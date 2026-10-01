@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 
 export interface Hit {
   path: string;
@@ -76,3 +77,7 @@ export const scanNow = (): Promise<boolean> => invoke("scan_now");
 
 export const onProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("scan_progress", (e) => cb(e.payload));
+
+export const openFile = (path: string): Promise<void> => openPath(path);
+
+export const revealDir = (path: string): Promise<void> => revealItemInDir(path);

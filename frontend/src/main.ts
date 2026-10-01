@@ -1,9 +1,11 @@
 import {
   configGet,
   onProgress,
+  openFile,
+  preview,
+  revealDir,
   scanNow,
   serviceStatus,
-  preview,
   type Config,
 } from "./ipc";
 import { applyStaticText, setLang, t } from "./i18n";
@@ -149,16 +151,79 @@ function wireNav(): void {
   });
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function queryTerms(q: string): string[] {
+  return q
+    .split(/\s+|(?=[&|!()])/)
+    .map((w) => w.replace(/^\\W+|\\W+$/g, ""))
+    .filter((w) => w.length > 0);
+}
+
+function highlightLine(line: string, terms: string[]): string {
+  let html = line
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  if (terms.length === 0) return html;
+  const re = new RegExp(`(${terms.map(escapeRegExp).join("|")})`, "gi");
+  return html.replace(re, "<mark>$1</mark>");
+}
+
 async function showPreview(path: string): Promise<void> {
   const pane = el("preview-view");
+  document.getElementById("preview-actions")?.remove();
   document.getElementById("preview-body")?.remove();
+
+  const actions = document.createElement("div");
+  actions.id = "preview-actions";
+  const pathEl = document.createElement("span");
+  pathEl.id = "preview-path";
+  pathEl.title = path;
+  pathEl.textContent = path;
+  const report = document.createElement("span");
+  report.id = "preview-action-err";
+  report.style.color = "var(--danger, #c00)";
+  report.style.fontSize = "11px";
+  const openBtn = document.createElement("button");
+  openBtn.type = "button";
+  openBtn.textContent = t("openFile");
+  openBtn.addEventListener("click", () => {
+    openFile(path).catch((e) => {
+      report.textContent = "openFile: " + JSON.stringify(e);
+    });
+  });
+  const dirBtn = document.createElement("button");
+  dirBtn.type = "button";
+  dirBtn.textContent = t("openDir");
+  dirBtn.addEventListener("click", () => {
+    revealDir(path).catch((e) => {
+      report.textContent = "revealDir: " + JSON.stringify(e);
+    });
+  });
+  actions.append(pathEl, openBtn, dirBtn, report);
+  pane.appendChild(actions);
+
   const body = document.createElement("div");
   body.id = "preview-body";
   body.textContent = t("loading");
   pane.appendChild(body);
   try {
     const text = await preview(path);
-    body.textContent = text ?? t("noResults");
+    if (text == null) {
+      body.textContent = t("noResults");
+      return;
+    }
+    const terms = queryTerms(state.query);
+    const lines = text.split(/\r?\n/);
+    body.innerHTML = lines
+      .map(
+        (line, i) =>
+          `<div class="pl"><span class="ln">${i + 1}</span><span class="lt">${highlightLine(line, terms)}</span></div>`,
+      )
+      .join("");
   } catch (e) {
     body.textContent = String(e);
   }

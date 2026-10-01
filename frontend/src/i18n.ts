@@ -30,6 +30,9 @@ const zh = {
   etaSuffix: "预计 {s}s",
   sortedCapNote: "排序在已加载的 {n} 条内生效",
   loading: "加载中…",
+  openFile: "打开文件",
+  openDir: "打开所在目录",
+  previewLines: "{n} 行",
 } as const;
 
 export type TKey = keyof typeof zh;
@@ -64,6 +67,9 @@ const en: Record<TKey, string> = {
   etaSuffix: "~{s}s left",
   sortedCapNote: "Sorting applies to the loaded {n} results",
   loading: "Loading…",
+  openFile: "Open file",
+  openDir: "Open containing folder",
+  previewLines: "{n} lines",
 };
 
 let lang: Lang = "zh";
