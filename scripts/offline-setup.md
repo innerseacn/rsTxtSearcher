@@ -44,6 +44,7 @@ rustup component add rustfmt clippy
   - 验证：`cargo build --offline` ✓、`cargo test --offline` ✓（3 个占位测试）
   - 2026-10-01（Step 2 T6 依赖变更刷新）：新增 `tantivy 0.26.2` / `jieba-rs 0.11` / `rusqlite 0.40`(bundled) → 530 crates、758 MB
   - 2026-10-01（Step 3 T11 依赖变更刷新）：新增 `chardetng 1.0.0`(core_detect) / `encoding_rs 0.8.42`(multiversion_no_op, simdutf8) → 535 crates、762 MB；`cargo add -p rstxt-parsers`（范围修订：chardet→chardetng 经用户批准）
+  - 2026-10-01（Step 4 T14 依赖变更刷新）：新增 `walkdir 2.5.0` / `notify 8.2.0`(+fsevent-sys, inotify, kqueue, notify-types) / `toml 1.1.6` / `serde 1.0.229`(derive) → 551 crates、837 MB；`cargo add -p rstxt-service`
 
 ## npm 离线策略
 

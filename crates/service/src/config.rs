@@ -1,0 +1,288 @@
+//! Minimal `config.toml` (Q2a): scan roots, exclusion rules, interval.
+//! Loaded by the service now; read/written by the settings page in Step 5.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScanInterval {
+    #[serde(rename = "30min")]
+    ThirtyMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+    #[serde(rename = "2h")]
+    TwoHours,
+    #[serde(rename = "4h")]
+    FourHours,
+    #[serde(rename = "daily")]
+    Daily,
+}
+
+impl ScanInterval {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ScanInterval::ThirtyMinutes => "30min",
+            ScanInterval::OneHour => "1h",
+            ScanInterval::TwoHours => "2h",
+            ScanInterval::FourHours => "4h",
+            ScanInterval::Daily => "daily",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "30min" => Some(ScanInterval::ThirtyMinutes),
+            "1h" => Some(ScanInterval::OneHour),
+            "2h" => Some(ScanInterval::TwoHours),
+            "4h" => Some(ScanInterval::FourHours),
+            "daily" => Some(ScanInterval::Daily),
+            _ => None,
+        }
+    }
+
+    pub fn duration(&self) -> std::time::Duration {
+        let secs = match self {
+            ScanInterval::ThirtyMinutes => 30 * 60,
+            ScanInterval::OneHour => 60 * 60,
+            ScanInterval::TwoHours => 2 * 60 * 60,
+            ScanInterval::FourHours => 4 * 60 * 60,
+            ScanInterval::Daily => 24 * 60 * 60,
+        };
+        std::time::Duration::from_secs(secs)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Empty by default (Q1c): roots are added through the Step 5 settings page.
+    pub include_roots: Vec<PathBuf>,
+    /// Directory names (case-insensitive, exact) to prune.
+    pub exclude_dirs: Vec<String>,
+    /// Filename patterns (case-insensitive): matched when the name starts or
+    /// ends with the pattern (suffixes carry their dot: `.db`, `.log`, …).
+    pub exclude_patterns: Vec<String>,
+    /// Skip any path component starting with `.` (except the roots themselves).
+    pub skip_hidden: bool,
+    pub scan_interval: ScanInterval,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            include_roots: Vec::new(),
+            exclude_dirs: [
+                "node_modules",
+                "target",
+                "build",
+                "dist",
+                "vendor",
+                "__pycache__",
+                "venv",
+                ".venv",
+                ".cache",
+                "Library",
+                ".Trash",
+                // PLAN:27 AnyTXT-style junk dirs
+                "tmp",
+                "temp",
+                "cache",
+                "log",
+                "dump",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            exclude_patterns: [
+                ".db", ".sqlite", ".dat", ".journal", ".moc", ".qrc", ".tmp", ".cache", ".dump",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            skip_hidden: true,
+            scan_interval: ScanInterval::ThirtyMinutes,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(std::io::Error),
+    Toml(toml::de::Error),
+    Serialize(toml::ser::Error),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Io(e) => write!(f, "config io: {e}"),
+            ConfigError::Toml(e) => write!(f, "config parse: {e}"),
+            ConfigError::Serialize(e) => write!(f, "config serialize: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl From<std::io::Error> for ConfigError {
+    fn from(e: std::io::Error) -> Self {
+        ConfigError::Io(e)
+    }
+}
+
+impl From<toml::de::Error> for ConfigError {
+    fn from(e: toml::de::Error) -> Self {
+        ConfigError::Toml(e)
+    }
+}
+
+impl From<toml::ser::Error> for ConfigError {
+    fn from(e: toml::ser::Error) -> Self {
+        ConfigError::Serialize(e)
+    }
+}
+
+/// Load from `path`; a missing file yields [`Config::default`].
+pub fn load(path: &Path) -> Result<Config, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(toml::from_str(&s)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Write the config (creating parent directories as needed).
+pub fn save(config: &Config, path: &Path) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let text = toml::to_string_pretty(config)?;
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn tmp_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rstxt-cfg-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn default_config_matches_v1_decision() {
+        let cfg = Config::default();
+        assert!(cfg.include_roots.is_empty(), "Q1c: empty by default");
+        assert!(cfg.skip_hidden);
+        assert_eq!(cfg.scan_interval, ScanInterval::ThirtyMinutes);
+        for d in ["node_modules", "target", "vendor", "Library", ".Trash", "log", "tmp"] {
+            assert!(cfg.exclude_dirs.iter().any(|x| x == d), "missing dir {d}");
+        }
+        for p in [".db", ".sqlite", ".dat"] {
+            assert!(cfg.exclude_patterns.iter().any(|x| x == p), "missing pattern {p}");
+        }
+    }
+
+    #[test]
+    fn load_missing_file_returns_default() {
+        let cfg = load(Path::new("/nonexistent/config.toml")).unwrap();
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn load_partial_file_fills_defaults() {
+        let path = tmp_path("partial");
+        std::fs::write(&path, "include_roots = [\"/data/docs\"]\n").unwrap();
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.include_roots, vec![PathBuf::from("/data/docs")]);
+        assert!(cfg.skip_hidden, "missing field falls back to default");
+        assert_eq!(cfg.scan_interval, ScanInterval::ThirtyMinutes);
+        assert_eq!(cfg.exclude_dirs, Config::default().exclude_dirs);
+    }
+
+    #[test]
+    fn load_full_file_parses_all_fields() {
+        let path = tmp_path("full");
+        std::fs::write(
+            &path,
+            r#"
+include_roots = ["/a", "/b"]
+exclude_dirs = ["keepme"]
+exclude_patterns = [".zz"]
+skip_hidden = false
+scan_interval = "4h"
+"#,
+        )
+        .unwrap();
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.include_roots, vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert_eq!(cfg.exclude_dirs, vec!["keepme".to_string()]);
+        assert_eq!(cfg.exclude_patterns, vec![".zz".to_string()]);
+        assert!(!cfg.skip_hidden);
+        assert_eq!(cfg.scan_interval, ScanInterval::FourHours);
+    }
+
+    #[test]
+    fn load_invalid_interval_is_an_error() {
+        let path = tmp_path("bad");
+        std::fs::write(&path, "scan_interval = \"5h\"\n").unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::Toml(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let path = tmp_path("roundtrip");
+        let cfg = Config {
+            include_roots: vec![PathBuf::from("/x")],
+            exclude_dirs: vec!["onlythis".into()],
+            exclude_patterns: vec![".qq".into()],
+            skip_hidden: false,
+            scan_interval: ScanInterval::Daily,
+        };
+        save(&cfg, &path).unwrap();
+        let back = load(&path).unwrap();
+        assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn save_creates_parent_directories() {
+        let path = tmp_path("nested").join("sub/config.toml");
+        save(&Config::default(), &path).unwrap();
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn interval_string_codec_roundtrips() {
+        for iv in [
+            ScanInterval::ThirtyMinutes,
+            ScanInterval::OneHour,
+            ScanInterval::TwoHours,
+            ScanInterval::FourHours,
+            ScanInterval::Daily,
+        ] {
+            assert_eq!(ScanInterval::from_str(iv.as_str()), Some(iv));
+        }
+        assert_eq!(ScanInterval::from_str("30MIN"), Some(ScanInterval::ThirtyMinutes));
+        assert_eq!(ScanInterval::from_str("weekly"), None);
+        assert_eq!(ScanInterval::ThirtyMinutes.as_str(), "30min");
+        assert_eq!(ScanInterval::Daily.as_str(), "daily");
+    }
+
+    #[test]
+    fn interval_durations_match_plan() {
+        assert_eq!(ScanInterval::ThirtyMinutes.duration(), Duration::from_secs(30 * 60));
+        assert_eq!(ScanInterval::OneHour.duration(), Duration::from_secs(60 * 60));
+        assert_eq!(ScanInterval::TwoHours.duration(), Duration::from_secs(2 * 60 * 60));
+        assert_eq!(ScanInterval::FourHours.duration(), Duration::from_secs(4 * 60 * 60));
+        assert_eq!(ScanInterval::Daily.duration(), Duration::from_secs(24 * 60 * 60));
+    }
+}
