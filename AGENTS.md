@@ -9,7 +9,7 @@
 ## Environment (verified 2026-10-01)
 
 - macOS 26.7.1 (Apple Silicon) + Xcode CLT; node 26.9.0 / npm 11.19.1 (Homebrew); rustup stable `1.98.1` (minimal + rustfmt + clippy). Exact versions, tarball fallbacks, vendor/npm rules: `scripts/offline-setup.md`.
-- Offline-first: crates are **vendored** — root `.cargo/config.toml` replaces crates-io with `vendor/`, so every `cargo build` is offline by construction. Refresh `vendor/` only at checkpoint/release, then commit it. npm deps: `package-lock.json` in git, offline via `npm ci --offline` (cache snapshot). Prefer the crate choices already decided in PLAN.md (all cross-platform, pure-Rust where possible) — alternatives were vetted.
+- Offline-first: crates are **vendored** — root `.cargo/config.toml` replaces crates-io with `vendor/`, so every `cargo build` is offline by construction. Refresh `vendor/` only when deps change (move config aside → `cargo add` → `cargo vendor` → restore; then verify `--offline`) or at checkpoint/release, then commit it. npm deps: `package-lock.json` in git, offline via `npm ci --offline` (cache snapshot). Prefer the crate choices already decided in PLAN.md (all cross-platform, pure-Rust where possible) — alternatives were vetted.
 
 ## Layout (exists since Step 1)
 

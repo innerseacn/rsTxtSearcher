@@ -1,0 +1,16 @@
+[package]
+name = "jieba-macros"
+version.workspace = true
+
+categories = ["text-processing"]
+description = "Collections of proc-macro for jieba-rs"
+keywords = ["nlp", "chinese", "segmentation"]
+
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+
+[lib]
+proc-macro = true
+

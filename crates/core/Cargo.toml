@@ -5,3 +5,6 @@ description = "Tantivy index + jieba tokenization + meta.db file registry"
 edition.workspace = true
 
 [dependencies]
+jieba-rs = "0.11.0"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+tantivy = "0.26.2"

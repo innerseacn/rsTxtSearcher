@@ -34,13 +34,15 @@ rustup component add rustfmt clippy
 
 ## crates 离线策略（vendor）
 
-- **刷新规则**：`vendor/` 仅在 **checkpoint / 发版前** 刷新（日常开发走在线源，避免全量 vendor 的耗时与噪音）。
+- **刷新规则（2026-10-01 Q5 修订）**：触发条件二选一——① **新增/变更依赖时（必须；source 替换常开，不刷新则新 crate 装不进离线构建）**；② **checkpoint / 发版前（全量刷新 + 验证）**。无依赖变更的日常开发不刷新。
+- **刷新流程（依赖变更时）**：临时移走 `.cargo/config.toml` → `cargo add` / `cargo fetch`（在线） → `cargo vendor vendor` → 放回配置 → `cargo build --offline` 验证。
 - **入库**：`vendor/` 与 `Cargo.lock` 一并提交入 git（离线规格要求"整目录拷入"）。
 - **执行记录（2026-10-01）**：
   - `cargo vendor vendor` → 458 crates，原始 655 MB，gzip 压缩后 ≈ 77 MB（git pack 口径）
   - 体积构成：约 350 MB 为 Windows 专属 crate（`windows`/`winapi`/`webview2-com-sys` 等），跨平台规格下保留，不裁剪
   - 源替换：仓库根 `.cargo/config.toml`（`source.crates-io` → `replace-with = "vendored-sources"`）
   - 验证：`cargo build --offline` ✓、`cargo test --offline` ✓（3 个占位测试）
+  - 2026-10-01（Step 2 T6 依赖变更刷新）：新增 `tantivy 0.26.2` / `jieba-rs 0.11` / `rusqlite 0.40`(bundled) → 530 crates、758 MB
 
 ## npm 离线策略
 
