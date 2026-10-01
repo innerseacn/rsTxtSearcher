@@ -1,0 +1,487 @@
+use std::ops::{Bound, RangeInclusive};
+
+use tantivy::collector::TopDocs;
+use tantivy::query::{
+    AllQuery, BooleanQuery, EmptyQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery,
+};
+use tantivy::schema::{Field, IndexRecordOption, TantivyDocument, Value};
+use tantivy::snippet::SnippetGenerator;
+use tantivy::{IndexReader, Term};
+
+use crate::indexer::fields;
+use crate::query::{self, Node, ParseError};
+use crate::tokenizer;
+
+/// Search mode: precise (jieba word/phrase) or fuzzy (substring via ngram).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Precise,
+    Fuzzy,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchOptions {
+    pub mode: Mode,
+    /// Inclusive mtime filter in unix seconds.
+    pub mtime: Option<RangeInclusive<i64>>,
+    pub limit: usize,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        SearchOptions {
+            mode: Mode::Precise,
+            mtime: None,
+            limit: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+    pub category: String,
+    pub mtime_i64: i64,
+    pub size: i64,
+    pub score: f32,
+    /// Best snippet fragment of the content field.
+    pub snippet_text: String,
+    /// Byte ranges inside `snippet_text` that matched.
+    pub snippet_highlights: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Debug)]
+pub enum SearchError {
+    Parse(ParseError),
+    Tantivy(tantivy::TantivyError),
+    EmptyQuery,
+}
+
+impl std::fmt::Display for SearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SearchError::Parse(e) => write!(f, "parse: {e}"),
+            SearchError::Tantivy(e) => write!(f, "tantivy: {e}"),
+            SearchError::EmptyQuery => write!(f, "empty query"),
+        }
+    }
+}
+
+impl std::error::Error for SearchError {}
+
+impl From<ParseError> for SearchError {
+    fn from(e: ParseError) -> Self {
+        SearchError::Parse(e)
+    }
+}
+
+impl From<tantivy::TantivyError> for SearchError {
+    fn from(e: tantivy::TantivyError) -> Self {
+        SearchError::Tantivy(e)
+    }
+}
+
+fn cut_precise(text: &str) -> Vec<String> {
+    let mut analyzer = tokenizer::jieba_analyzer();
+    let mut stream = analyzer.token_stream(text);
+    let mut out = Vec::new();
+    while stream.advance() {
+        out.push(stream.token().text.clone());
+    }
+    out
+}
+
+fn cut_fuzzy(text: &str) -> Vec<String> {
+    let mut analyzer = tokenizer::fuzzy_analyzer();
+    let mut stream = analyzer.token_stream(text);
+    let mut out = Vec::new();
+    while stream.advance() {
+        out.push(stream.token().text.clone());
+    }
+    out
+}
+
+fn term_q(field: Field, token: &str) -> TermQuery {
+    TermQuery::new(
+        Term::from_field_text(field, token),
+        IndexRecordOption::Basic,
+    )
+}
+
+/// All tokens must match on `field` (unordered conjunction).
+fn all_tokens(field: Field, tokens: Vec<String>) -> Box<dyn Query> {
+    if tokens.is_empty() {
+        return Box::new(EmptyQuery);
+    }
+    let clauses = tokens
+        .iter()
+        .map(|t| (Occur::Must, Box::new(term_q(field, t)) as Box<dyn Query>))
+        .collect();
+    Box::new(BooleanQuery::new(clauses))
+}
+
+/// Bare term: all its jieba/ngram tokens must match content OR name.
+/// Name is always matched with the precise analyzer (Q2: fuzzy on filenames degrades).
+fn text_atom(text: &str, mode: Mode) -> Box<dyn Query> {
+    let content: Box<dyn Query> = match mode {
+        Mode::Precise => all_tokens(fields().content, cut_precise(text)),
+        Mode::Fuzzy => all_tokens(fields().content_fuzzy, cut_fuzzy(text)),
+    };
+    let name = all_tokens(fields().name, cut_precise(text));
+    Box::new(BooleanQuery::new(vec![
+        (Occur::Should, content),
+        (Occur::Should, name),
+    ]))
+}
+
+/// Quoted phrase: ordered match on content and name (precise).
+/// Fuzzy mode degrades phrases to unordered AND (documented in CONTEXT.md).
+fn phrase_atom(text: &str, mode: Mode) -> Box<dyn Query> {
+    if mode == Mode::Fuzzy {
+        return text_atom(text, mode);
+    }
+    let content_tokens = cut_precise(text);
+    let name_tokens = cut_precise(text);
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    if !content_tokens.is_empty() {
+        let terms = content_tokens
+            .iter()
+            .map(|t| Term::from_field_text(fields().content, t))
+            .collect();
+        clauses.push((Occur::Should, Box::new(PhraseQuery::new(terms))));
+    }
+    if !name_tokens.is_empty() {
+        let terms = name_tokens
+            .iter()
+            .map(|t| Term::from_field_text(fields().name, t))
+            .collect();
+        clauses.push((Occur::Should, Box::new(PhraseQuery::new(terms))));
+    }
+    if clauses.is_empty() {
+        Box::new(EmptyQuery)
+    } else {
+        Box::new(BooleanQuery::new(clauses))
+    }
+}
+
+fn build_node(node: &Node, mode: Mode) -> Box<dyn Query> {
+    match node {
+        Node::Term(text) => text_atom(text, mode),
+        Node::Phrase(text) => phrase_atom(text, mode),
+        Node::Ext(ext) => Box::new(term_q(fields().ext, ext)),
+        Node::And(children) => Box::new(BooleanQuery::new(
+            children
+                .iter()
+                .map(|c| (Occur::Must, build_node(c, mode)))
+                .collect(),
+        )),
+        Node::Or(children) => Box::new(BooleanQuery::new(
+            children
+                .iter()
+                .map(|c| (Occur::Should, build_node(c, mode)))
+                .collect(),
+        )),
+        Node::Not(inner) => Box::new(BooleanQuery::new(vec![
+            // self-anchor: a MustNot-only clause matches nothing in tantivy
+            (Occur::Should, Box::new(AllQuery)),
+            (Occur::MustNot, build_node(inner, mode)),
+        ])),
+    }
+}
+
+fn build_top(
+    node: Option<&Node>,
+    mode: Mode,
+    mtime: Option<&RangeInclusive<i64>>,
+) -> Box<dyn Query> {
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    if let Some(node) = node {
+        clauses.push((Occur::Must, build_node(node, mode)));
+    }
+    if let Some(range) = mtime {
+        clauses.push((
+            Occur::Must,
+            Box::new(RangeQuery::new(
+                Bound::Included(Term::from_field_i64(fields().mtime, *range.start())),
+                Bound::Included(Term::from_field_i64(fields().mtime, *range.end())),
+            )),
+        ));
+    }
+    let has_positive = clauses
+        .iter()
+        .any(|(o, _)| matches!(o, Occur::Must | Occur::Should));
+    if !has_positive {
+        // NOT-only queries need a positive anchor (tantivy matches nothing otherwise)
+        clauses.push((Occur::Should, Box::new(AllQuery)));
+    }
+    Box::new(BooleanQuery::new(clauses))
+}
+
+/// Build a tantivy query from a parsed node plus optional structured filters.
+pub fn build_query(
+    node: &Node,
+    mode: Mode,
+    mtime: Option<&RangeInclusive<i64>>,
+) -> Box<dyn Query> {
+    build_top(Some(node), mode, mtime)
+}
+
+/// Run a search: parse `query_str`, execute against `reader`, return ranked hits
+/// with snippets from the stored content field.
+pub fn search(
+    reader: &IndexReader,
+    query_str: &str,
+    opts: &SearchOptions,
+) -> Result<Vec<Hit>, SearchError> {
+    let trimmed = query_str.trim();
+    let node = if trimmed.is_empty() {
+        if opts.mtime.is_none() {
+            return Err(SearchError::EmptyQuery);
+        }
+        None
+    } else {
+        Some(query::parse(trimmed)?)
+    };
+
+    let query = build_top(node.as_ref(), opts.mode, opts.mtime.as_ref());
+    let searcher = reader.searcher();
+    let top = searcher.search(
+        query.as_ref(),
+        &TopDocs::with_limit(opts.limit).order_by_score(),
+    )?;
+
+    let snippet_gen = SnippetGenerator::create(&searcher, query.as_ref(), fields().content)?;
+    let mut hits = Vec::with_capacity(top.len());
+    for (score, addr) in top {
+        let doc: TantivyDocument = searcher.doc(addr)?;
+        let snippet = snippet_gen.snippet_from_doc(&doc);
+        hits.push(Hit {
+            path: doc_str(&doc, fields().path),
+            name: doc_str(&doc, fields().name),
+            ext: doc_str(&doc, fields().ext),
+            category: doc_str(&doc, fields().category),
+            mtime_i64: doc_i64(&doc, fields().mtime),
+            size: doc_i64(&doc, fields().size),
+            score,
+            snippet_text: snippet.fragment().to_string(),
+            snippet_highlights: snippet.highlighted().to_vec(),
+        });
+    }
+    Ok(hits)
+}
+
+fn doc_str(doc: &TantivyDocument, field: Field) -> String {
+    doc.get_first(field)
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+fn doc_i64(doc: &TantivyDocument, field: Field) -> i64 {
+    doc.get_first(field).and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indexer::Indexer;
+    use crate::registry::FileRecord;
+    use crate::schema::{build_schema, register_tokenizers};
+    use std::collections::HashSet;
+    use tantivy::Index;
+
+    fn record(path: &str, ext: &str, mtime: i64) -> FileRecord {
+        FileRecord {
+            path: path.to_string(),
+            ext: ext.to_string(),
+            category: "text".into(),
+            mtime_i64: mtime,
+            size: 1024,
+            indexed_at: Some(mtime),
+        }
+    }
+
+    /// In-ram index with four fixture documents; reader refreshed after commit.
+    fn fixtures() -> (Index, IndexReader) {
+        let schema = build_schema();
+        let index = Index::create_in_ram(schema);
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+
+        let docs = [
+            (record("/lib/a.md", "md", 1_700_000_000), "我爱北京天安门"),
+            (record("/lib/b.txt", "txt", 1_700_000_500), "我喜欢吃苹果香蕉"),
+            (record("/doc/c.md", "md", 1_600_000_000), "北极熊爱吃鱼"),
+            (record("/doc/关于年会的纪要.md", "md", 1_700_000_800), "无关内容"),
+        ];
+        for (rec, content) in docs {
+            indexer.upsert(&rec, content).unwrap();
+        }
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+        (index, reader)
+    }
+
+    fn paths(hits: &[Hit]) -> HashSet<String> {
+        hits.iter().map(|h| h.path.clone()).collect()
+    }
+
+    fn run(query: &str, opts: SearchOptions) -> Vec<Hit> {
+        let (_index, reader) = fixtures();
+        search(&reader, query, &opts).expect(query)
+    }
+
+    #[test]
+    fn precise_term_matches_content() {
+        let hits = run("北京", SearchOptions::default());
+        assert_eq!(paths(&hits), HashSet::from(["/lib/a.md".to_string()]));
+    }
+
+    #[test]
+    fn fuzzy_substring_hits_where_precise_misses() {
+        let fuzzy = run(
+            "京天",
+            SearchOptions { mode: Mode::Fuzzy, ..Default::default() },
+        );
+        assert_eq!(paths(&fuzzy), HashSet::from(["/lib/a.md".to_string()]));
+
+        let precise = run("京天", SearchOptions::default());
+        assert!(precise.is_empty(), "precise must not match across word boundary");
+    }
+
+    #[test]
+    fn phrase_is_ordered() {
+        let hits = run("\"我爱\"", SearchOptions::default());
+        assert_eq!(paths(&hits), HashSet::from(["/lib/a.md".to_string()]));
+
+        let reversed = run("\"爱 我\"", SearchOptions::default());
+        assert!(reversed.is_empty(), "reversed phrase must not match");
+    }
+
+    #[test]
+    fn ext_filter_selects_extension() {
+        let hits = run("ext:md", SearchOptions::default());
+        assert_eq!(
+            paths(&hits),
+            HashSet::from([
+                "/lib/a.md".to_string(),
+                "/doc/c.md".to_string(),
+                "/doc/关于年会的纪要.md".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn mtime_range_filters_structured() {
+        let hits = run(
+            "",
+            SearchOptions {
+                mtime: Some(1_650_000_000..=1_800_000_000),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            paths(&hits),
+            HashSet::from([
+                "/lib/a.md".to_string(),
+                "/lib/b.txt".to_string(),
+                "/doc/关于年会的纪要.md".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn empty_query_without_filters_errors() {
+        let (_index, reader) = fixtures();
+        let err = search(&reader, "   ", &SearchOptions::default()).unwrap_err();
+        assert!(matches!(err, SearchError::EmptyQuery));
+    }
+
+    #[test]
+    fn not_only_query_matches_complement() {
+        let hits = run("!(苹果)", SearchOptions::default());
+        assert_eq!(
+            paths(&hits),
+            HashSet::from([
+                "/lib/a.md".to_string(),
+                "/doc/c.md".to_string(),
+                "/doc/关于年会的纪要.md".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn or_combines_alternatives() {
+        let hits = run("苹果 | 北京", SearchOptions::default());
+        assert_eq!(
+            paths(&hits),
+            HashSet::from(["/lib/a.md".to_string(), "/lib/b.txt".to_string()])
+        );
+    }
+
+    #[test]
+    fn name_field_matches_even_when_content_does_not() {
+        let hits = run("纪要", SearchOptions::default());
+        assert_eq!(paths(&hits), HashSet::from(["/doc/关于年会的纪要.md".to_string()]));
+    }
+
+    #[test]
+    fn fuzzy_still_finds_name_via_precise_tokens() {
+        let hits = run(
+            "纪要",
+            SearchOptions { mode: Mode::Fuzzy, ..Default::default() },
+        );
+        assert_eq!(paths(&hits), HashSet::from(["/doc/关于年会的纪要.md".to_string()]));
+    }
+
+    #[test]
+    fn and_combines_ext_and_text() {
+        let hits = run("ext:md & 北京", SearchOptions::default());
+        assert_eq!(paths(&hits), HashSet::from(["/lib/a.md".to_string()]));
+    }
+
+    #[test]
+    fn snippet_contains_highlighted_match() {
+        let hits = run("北京", SearchOptions::default());
+        let hit = &hits[0];
+        assert!(
+            hit.snippet_text.contains("北京"),
+            "snippet: {:?}",
+            hit.snippet_text
+        );
+        assert!(!hit.snippet_highlights.is_empty(), "expected highlight ranges");
+        let highlighted: Vec<&str> = hit
+            .snippet_highlights
+            .iter()
+            .filter_map(|r| hit.snippet_text.get(r.clone()).map(|s| s as &str))
+            .collect();
+        assert!(
+            highlighted.iter().any(|s| *s == "北京"),
+            "highlighted slices: {highlighted:?}"
+        );
+    }
+
+    #[test]
+    fn limit_is_respected() {
+        let hits = run(
+            "ext:md",
+            SearchOptions { limit: 2, ..Default::default() },
+        );
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn hits_carry_stored_metadata() {
+        let hits = run("北京", SearchOptions::default());
+        let hit = &hits[0];
+        assert_eq!(hit.name, "a.md");
+        assert_eq!(hit.ext, "md");
+        assert_eq!(hit.category, "text");
+        assert_eq!(hit.mtime_i64, 1_700_000_000);
+        assert_eq!(hit.size, 1024);
+        assert!(hit.score > 0.0);
+    }
+}
