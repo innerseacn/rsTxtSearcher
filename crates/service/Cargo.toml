@@ -9,3 +9,6 @@ notify = "8.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.6"
 walkdir = "2.5.0"
+rstxt-core = { path = "../core" }
+rstxt-parsers = { path = "../parsers" }
+tantivy = "0.26.2"
