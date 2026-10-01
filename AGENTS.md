@@ -2,25 +2,28 @@
 
 ## Repo status
 
-- Greenfield project: **no code yet**. The only content is `PLAN.md` (untracked) — the full spec for rsTxtSearcher, a cross-platform full-text file search app (Tauri v2 + Rust/Tantivy) replicating AnyTXT Searcher.
-- `PLAN.md` is the source of truth for architecture, crate layout, and step-by-step plan (Steps 0–7). Read it before scaffolding anything. It is **hashline-formatted** (header lines with `#HL` refs); use hashline edit tools when modifying it, don't rewrite it wholesale.
+- Step 0 + Step 1 **done** (2026-10-01): Cargo workspace + Tauri v2 shell + offline build chain all verified. Remaining: Steps 2–7 (PLAN.md checkboxes below). Progress lives in GitHub issues — #1–#5 (Step 0/1) all closed; each later step gets fresh rolled tickets before work starts.
+- rsTxtSearcher = cross-platform full-text file search app (Tauri v2 + Rust/Tantivy) replicating AnyTXT Searcher.
+- `PLAN.md` is the source of truth for architecture, crate layout, and step-by-step plan (Steps 0–7). Read it before extending anything. It is plain markdown — edit normally (do not rewrite wholesale).
 
 ## Environment (verified 2026-10-01)
 
-- macOS (Apple Silicon), Homebrew node/npm present; **no Rust toolchain** (`cargo`/`rustc` missing, no `~/.cargo`). Step 0 of PLAN.md covers installing rustup.
-- Offline-first constraints are part of the spec: crates go through `cargo vendor` + `vendor/`, npm deps via lockfile + tarballs. Prefer the crate choices already decided in PLAN.md (all cross-platform, pure-Rust where possible) — alternatives were vetted.
+- macOS 26.7.1 (Apple Silicon) + Xcode CLT; node 26.9.0 / npm 11.19.1 (Homebrew); rustup stable `1.98.1` (minimal + rustfmt + clippy). Exact versions, tarball fallbacks, vendor/npm rules: `scripts/offline-setup.md`.
+- Offline-first: crates are **vendored** — root `.cargo/config.toml` replaces crates-io with `vendor/`, so every `cargo build` is offline by construction. Refresh `vendor/` only at checkpoint/release, then commit it. npm deps: `package-lock.json` in git, offline via `npm ci --offline` (cache snapshot). Prefer the crate choices already decided in PLAN.md (all cross-platform, pure-Rust where possible) — alternatives were vetted.
 
-## Planned layout (will exist after Step 1)
+## Layout (exists since Step 1)
 
-Cargo workspace with `crates/app` (Tauri binary), `crates/core` (`rstxt-core`: Tantivy index + jieba + meta.db), `crates/parsers` (`rstxt-parsers`), `crates/service` (`rstxt-service`: walkdir/notify scanning); frontend in `frontend/` (Vite + TypeScript, no UI framework).
+Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: Tantivy index + jieba + meta.db — stub), `crates/parsers` (`rstxt-parsers` — stub), `crates/service` (`rstxt-service`: walkdir/notify scanning — stub); frontend in `frontend/` (Vite + TypeScript, no UI framework).
 
-Expected commands once scaffolded (verify against `package.json`/`Cargo.toml` then, not before):
+Verified commands:
 
 ```sh
-cargo build --offline    # vendored deps
-cargo test
-npm run build
-npm run tauri build      # produces .app/.dmg
+npm install             # first time; npm registry flaky → retry with ally tunnel env (see Network)
+cargo build --offline   # all cargo builds are offline via vendored sources
+cargo test --offline
+npm run build           # tsc + vite → frontend/dist
+npm run tauri dev       # dev window with live frontend
+npm run tauri build     # → target/release/bundle/{macos/rsTxtSearcher.app, *.dmg}
 ```
 
 ## Key decisions (locked in PLAN.md — don't relitigate)
