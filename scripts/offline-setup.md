@@ -1,6 +1,6 @@
 # 离线环境准备清单（PLAN Step 0）
 
-> 状态：2026-10-01 本机（macOS 26.7.1 / Apple Silicon）验证通过。本文档随 Step 0 收尾持续补全（vendor / npm 节见下）。
+> 状态：2026-10-01 本机（macOS 26.7.1 / Apple Silicon）验证全部通过，Step 0 收尾完成。
 
 ## Rust 工具链
 
@@ -36,8 +36,15 @@ rustup component add rustfmt clippy
 
 - **刷新规则**：`vendor/` 仅在 **checkpoint / 发版前** 刷新（日常开发走在线源，避免全量 vendor 的耗时与噪音）。
 - **入库**：`vendor/` 与 `Cargo.lock` 一并提交入 git（离线规格要求"整目录拷入"）。
-- 待 Step 0 收尾补充：vendor 命令、`.cargo/config.toml` 源替换、`--offline` 验证结果。
+- **执行记录（2026-10-01）**：
+  - `cargo vendor vendor` → 458 crates，原始 655 MB，gzip 压缩后 ≈ 77 MB（git pack 口径）
+  - 体积构成：约 350 MB 为 Windows 专属 crate（`windows`/`winapi`/`webview2-com-sys` 等），跨平台规格下保留，不裁剪
+  - 源替换：仓库根 `.cargo/config.toml`（`source.crates-io` → `replace-with = "vendored-sources"`）
+  - 验证：`cargo build --offline` ✓、`cargo test --offline` ✓（3 个占位测试）
 
 ## npm 离线策略
 
-- 待 Step 0 收尾补充：验证结论（npm cache 路径 `npm ci --offline`）。
+- **结论（已验证）**：npm cache 快照路径可行——有网 `npm install` 后，`rm -rf node_modules && npm ci --offline` 通过（20 packages；node 26.9.0 / npm 11.19.1）。
+- `package-lock.json` 提交入 git；`node_modules/` 不入库。
+- 完全断网备选（PLAN 原案）：整目录拷贝 `node_modules/`，或零构建静态 HTML。
+- **网络经验**：npm registry 直连可能长时间无输出/超时（本机实测 5 min 超时）；带 `HTTPS_PROXY=socks5h://127.0.0.1:$PORT`（ally 隧道）后 20 s 完成。crates.io / rust-lang.org 直连可用。
