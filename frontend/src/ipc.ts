@@ -1,0 +1,78 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export interface Hit {
+  path: string;
+  name: string;
+  ext: string;
+  category: string;
+  mtime: number;
+  size: number;
+  score: number;
+  snippet: string;
+  highlights: [number, number][];
+}
+
+export interface SearchOut {
+  hits: Hit[];
+  total: number;
+  elapsed_ms: number;
+}
+
+export interface Filters {
+  categories?: string[] | null;
+  dir?: string | null;
+  time_from?: number | null;
+  time_to?: number | null;
+}
+
+export interface SearchReq {
+  query: string;
+  mode: string;
+  filters: Filters;
+  limit?: number;
+}
+
+export interface Progress {
+  files_seen: number;
+  files_indexed: number;
+  files_skipped: number;
+  files_removed: number;
+  files_failed: number;
+  elapsed_secs: number;
+  eta_secs: number | null;
+  done: boolean;
+}
+
+export interface Status {
+  state: "idle" | "scanning" | "watching";
+  progress: Progress | null;
+}
+
+export interface Config {
+  include_roots: string[];
+  exclude_dirs: string[];
+  exclude_patterns: string[];
+  skip_hidden: boolean;
+  scan_interval: string;
+  theme: "system" | "light" | "dark";
+  language: "zh" | "en";
+  hotkey: string;
+}
+
+export const search = (req: SearchReq): Promise<SearchOut> =>
+  invoke("search", { req });
+
+export const preview = (path: string): Promise<string | null> =>
+  invoke("preview", { path });
+
+export const configGet = (): Promise<Config> => invoke("config_get");
+
+export const configSet = (cfg: Config): Promise<void> => invoke("config_set", { cfg });
+
+export const serviceStatus = (): Promise<Status> => invoke("service_status");
+
+export const scanNow = (): Promise<boolean> => invoke("scan_now");
+
+export const onProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
+  listen<Progress>("scan_progress", (e) => cb(e.payload));

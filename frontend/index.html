@@ -7,15 +7,64 @@
     <title>rsTxtSearcher</title>
     <script type="module" src="/src/main.ts" defer></script>
   </head>
-
   <body>
-    <main class="container">
-      <h1>rsTxtSearcher</h1>
-      <p>IPC smoke test (Rust ⇄ JS)</p>
-      <div class="row">
-        <button id="ping-btn" type="button">Ping</button>
-        <p id="ping-result">…</p>
+    <div id="app">
+      <header id="search-bar">
+        <input id="q" type="text" autocomplete="off" spellcheck="false" />
+        <div id="mode-switch" role="tablist">
+          <button data-mode="fuzzy" type="button"></button>
+          <button data-mode="precise" type="button"></button>
+          <button data-mode="syntax" type="button"></button>
+        </div>
+        <button id="nav-settings" type="button" title="settings">⚙</button>
+      </header>
+
+      <div id="filter-row">
+        <select id="f-category"></select>
+        <input id="f-dir" type="text" autocomplete="off" spellcheck="false" />
+        <select id="f-time">
+          <option value=""></option>
+          <option value="today"></option>
+          <option value="7d"></option>
+          <option value="30d"></option>
+          <option value="365d"></option>
+        </select>
+        <button id="f-reset" type="button"></button>
       </div>
-    </main>
+
+      <div id="progress-bar" hidden><div id="progress-fill"></div><span id="progress-text"></span></div>
+
+      <div id="content">
+        <section id="main-view">
+          <div id="table-head">
+            <span data-sort="name" class="col-name"></span>
+            <span data-sort="" class="col-dir"></span>
+            <span data-sort="" class="col-type"></span>
+            <span data-sort="mtime" class="col-mtime"></span>
+            <span data-sort="size" class="col-size"></span>
+          </div>
+          <div id="table-scroll">
+            <div id="table-spacer">
+              <div id="table-rows"></div>
+            </div>
+            <div id="table-empty" hidden></div>
+          </div>
+          <div id="result-meta"></div>
+        </section>
+
+        <aside id="preview-view">
+          <div id="preview-empty"></div>
+        </aside>
+
+        <section id="settings-view" hidden>
+          <div id="settings-body"></div>
+        </section>
+      </div>
+
+      <footer id="status-bar">
+        <span id="status-state"></span>
+        <span id="status-hits"></span>
+      </footer>
+    </div>
   </body>
 </html>
