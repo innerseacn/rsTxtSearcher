@@ -1,0 +1,7 @@
+[package]
+name = "rstxt-core"
+version.workspace = true
+description = "Tantivy index + jieba tokenization + meta.db file registry"
+edition.workspace = true
+
+[dependencies]

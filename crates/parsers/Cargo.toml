@@ -1,0 +1,7 @@
+[package]
+name = "rstxt-parsers"
+version.workspace = true
+description = "Text extraction for txt/code, Office, PDF, eml, archives"
+edition.workspace = true
+
+[dependencies]
