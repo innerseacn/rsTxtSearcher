@@ -262,6 +262,14 @@ impl Scanner {
         &self.registry
     }
 
+    /// Commit pending index ops immediately (used by the watcher after each
+    /// debounced event batch so searches see fresh results).
+    pub fn commit(&mut self) -> Result<(), ScanError> {
+        self.indexer.commit()?;
+        self.pending_ops = 0;
+        Ok(())
+    }
+
     fn should_skip_file(&self, path: &Path) -> bool {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
