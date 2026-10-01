@@ -2,7 +2,7 @@
 
 ## Repo status
 
-- Step 0 + Step 1 **done** (2026-10-01): Cargo workspace + Tauri v2 shell + offline build chain all verified. **Step 2 done** (2026-10-01): Tantivy index/registry/query/search in `rstxt-core` (56+1 tests green). Remaining: Steps 3–7 (PLAN.md checkboxes). Progress lives in GitHub issues — #1–#10 all closed through Step 2; each later step gets fresh rolled tickets before work starts.
+- Step 0 + Step 1 **done** (2026-10-01): Cargo workspace + Tauri v2 shell + offline build chain all verified. **Step 2 done** (2026-10-01): Tantivy index/registry/query/search in `rstxt-core` (56+1 tests green). **Step 3 done** (2026-10-01): text/code extraction only — scope cut approved by user (docx/pdf/eml/archives deferred to increment tickets after Step 5); `rstxt-parsers` + `category_for_path` single source of truth. Remaining: Steps 4–7 (PLAN.md checkboxes). Progress lives in GitHub issues — #1–#13 all closed through Step 3; each later step gets fresh rolled tickets before work starts.
 - rsTxtSearcher = cross-platform full-text file search app (Tauri v2 + Rust/Tantivy) replicating AnyTXT Searcher.
 - `PLAN.md` is the source of truth for architecture, crate layout, and step-by-step plan (Steps 0–7). Read it before extending anything. It is plain markdown — edit normally (do not rewrite wholesale).
 - Domain vocabulary: `CONTEXT.md` (created Step 2 — read it before touching query/index semantics).
@@ -14,7 +14,7 @@
 
 ## Layout (exists since Step 1)
 
-Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: schema/tokenizers, meta.db registry, indexer, query parser, search+snippets — TDD'd, 57 tests), `crates/parsers` (`rstxt-parsers` — stub), `crates/service` (`rstxt-service`: walkdir/notify scanning — stub); frontend in `frontend/` (Vite + TypeScript, no UI framework).
+Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: schema/tokenizers, meta.db registry, indexer, query parser, search+snippets, category table — TDD'd, 61 tests), `crates/parsers` (`rstxt-parsers`: text/code extraction with chardetng+encoding_rs — 12 unit + 1 e2e tests; other formats deferred), `crates/service` (`rstxt-service`: walkdir/notify scanning — stub); frontend in `frontend/` (Vite + TypeScript, no UI framework).
 
 Verified commands:
 

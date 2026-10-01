@@ -3304,6 +3304,7 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "rstxt-core",
+ "tantivy",
 ]
 
 [[package]]

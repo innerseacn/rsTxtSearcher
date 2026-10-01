@@ -38,3 +38,20 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 
 **数据目录（DataDir）**
 `$RSTXT_HOME`（非空时整路径覆盖），否则 `~/.rstxt`；index/、meta.db、logs/、config.toml 都在其下。
+
+## 抽取（Step 3，2026-10-01 范围缩编后）
+
+**抽取（Extraction）**
+把文件字节变成 UTF-8 文本交给索引层。v1 **只做 text/code 两类**（用户决定先跑通全流程）；docx/pptx/xlsx/xls/pdf/eml/zip/7z/tar 后置到后续增量票（清单见 PLAN Step 3 行）。
+
+**类目派发（Category dispatch）**
+`rstxt_core::category::category_for_path(path)` 是**单一事实源**：注册表 `category` 值与 parsers 派发共用同一张表（ext 九类 + 无扩展名特殊名 Makefile/Dockerfile/LICENSE/.gitignore…）。非 text/code → `ExtractError::Unsupported`，**不打开文件**（故不存在扩展的误报 Io）。无扩展名且不在特殊名表 → `other` → v1 不抽取。
+
+**解码管线（Decode pipeline）**
+顺序不可换：① BOM 优先（`Encoding::for_bom`，UTF-8/16LE/16BE/32，UTF-16 BOM 含 NUL 必须先于嗅探）→ ② 前 8KB NUL 嗅探（命中且无 BOM → `Binary`）→ ③ chardetng 探测（`Iso2022JpDetection::Allow` + `Utf8Detection::Allow`）→ ④ encoding_rs lossy 解码。v1 政策：**无 BOM 的 UTF-16 视为二进制拒绝**（短文本探测不可靠）；纯 ASCII 判定 UTF-8。
+
+**截断（Truncation）**
+单文件读取上限 10 MiB（`parsers::MAX_BYTES`），超出返回 `Extracted.truncated=true`，截断点按字节切、尾部残缺字符由解码器容错。巨型文件保护，防单文件打爆索引内存。
+
+**验证语料（fixtures/corpus/）**
+Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的真 GBK 字节）/ `utf16_bom.txt`（UTF-16BE + BOM）/ `sample.rs`。每个文件带可断言的唯一关键词；单元测试用内嵌字节字面量，真文件只给端到端冒烟用。
