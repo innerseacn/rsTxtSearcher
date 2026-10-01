@@ -29,3 +29,21 @@ npm run tauri build      # produces .app/.dmg
 - Same-process indexing in the Tauri app (no separate daemon/FFI layer yet; daemon is a later split).
 - Tokenizers: `jieba-rs` for precise/whole-word search, Tantivy built-in `cjk` for fuzzy. Traditional/simplified mixing is phase 2.
 - v1 scope excludes: rar (no pure-Rust reader), OCR, old OLE doc/ppt, paid licensing. Don't add these unprompted.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub issues for `innerseacn/rsTxtSearcher`, managed via the `gh` CLI (proxy: see Network below). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `CONTEXT.md` + `docs/adr/` at the repo root (created lazily by `/domain-modeling`). See `docs/agents/domain.md`.
+
+### Network
+
+GitHub/境外网络不稳定: use the **ally-proxy** skill — SSH SOCKS5 tunnel (ports 10808–10818, `ally` host in `~/.ssh/config`); `gh`/HTTPS commands need `HTTPS_PROXY=socks5h://127.0.0.1:$PORT` env. `git` over SSH already tunnels via `ProxyJump ally`. rustup/npm/crates.io go direct first; retry via tunnel on failure. Never export proxy env for the whole session.
