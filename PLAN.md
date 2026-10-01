@@ -1,0 +1,133 @@
+# rsTxtSearcher — Mac 原生全文搜索（Tantivy 核心）复刻方案
+
+> 状态:已按反馈修订(2026-09-10 第 1 轮:改 Tauri 跨平台壳、~/.rstxt 数据目录)
+
+## Context(为什么做)
+
+复刻 `/Applications/anytxt.app/`(AnyTXT Searcher 1.3.3173, CBEWIN Tech, Qt 跨平台版)为一个 **跨平台(Tauri)** 全文内容搜索软件,核心索引引擎用 **Tantivy**(Rust)。
+
+原软件定位:"文件内容秒搜" — 本地离线全文搜索引擎,对数十种文档格式提取文本后建立倒排索引,按关键词快速检索内容、高亮预览、过滤(类型/目录/时间)、管理索引。
+
+## 原软件逆向分析(/Applications/anytxt.app/)
+
+### 进程架构(5 个二进制,均为 x86_64)
+| 进程 | 体积 | 职责 |
+|---|---|---|
+| `ATGUI` | 24MB | Qt GUI 主程序:搜索/结果/预览/设置/书签/历史/HTTP搜索服务(Qt CHTTPServer,默认端口 9966)/用户授权 |
+| `ATService` | 5.8MB | launchd 后台索引服务("Full-Text Indexing Engine"):枚举+监控文件、解析文本、构建索引、JSON-RPC 服务(UNIX socket) |
+| `ATOHHelper` | 140MB | OCR RPC 服务(`ATRpcServer.OCR`):OpenCV 4.0.6 + Wt 3.7.0 + GPU 加速,图片文字识别 |
+| `ATDHelper` / `ATDHelper2` | 9.5/2MB | 文档解析助手:OOXML/ODF 解析(CommonXMLDocumentParser、ODFOOXMLParser) |
+
+### 核心技术栈(从二进制字符串提取)
+- **索引**:SQLite 3.46.0 + **FTS5**(含 fts5vocab);数据库用 **sqlite_crypt**(SQLCipher 兼容)加密;设置表 `Setting(key,value)`、`ExtSupportStat(ext,stat)`、浏览历史表 `(ID,SEARCHWORDS,TIME,NAME,PATH)`
+- **中文分词**:**cppjieba 5.1.0**(Jieba C++ 移植:dict/hmm/stop_words),`CIdeoWords` 词表 + `CharDistributionAnalysis` 编码/字符分析
+- **IPC**:Qt JsonRpc over **UNIX domain socket**(GUI↔Service,Service↔OCR 均为 RPC);另有 HTTP 搜索(浏览器远程搜,端口 9966)
+- **PDF**:MuPDF(AGPL)封装为 `Libs/libPdfCore.dylib`;**xlsx**:QXlsx;**压缩包**:bit7z + lib7z + libminizip;另含 OpenCV 4.0.6(libopencv_world.406)
+- **文本编码检测**:universalchardet(类 chardet)
+- 索引数据文件扩展名:`.ati` / `.atc`;排除目录模式:`tmp|temp|cache|log|dump|.db|.sqlite|.dat|moc_|qrc_|journal` 等
+
+### 功能清单(自 zh_CHS.ini + 符号表)
+- 搜索:模糊/精准(全词)模式;高级搜索操作符 `& | ! ( ) "完全匹配"`;正则搜索;大小写/全词匹配;繁简中文混合搜索;从现有结果中搜索/排除
+- 过滤:文件类型分类(Word/电子表格/幻灯片/电子书/图片/代码/压缩归档/全部)+ 目录 + 时间段(今天/昨天/本周/本月/近三月/今年/近三年/三年以前);文件名过滤
+- 结果:列(名称/目录/类型/修改日期/大小)、相似度或修改时间排序、匹配内容预览(高亮+行号+浮动预览窗口)、翻页
+- 索引管理:按文件类型设置包含/排除目录规则;自动更新(30分/1/2/4 小时/每天定时);立即更新;重建索引;存储路径设置;索引进度/剩余时间
+- 文件类型支持:txt 及代码(200+ 扩展名)、doc/docx、xls/xlsx、ppt/pptx、pdf、wps/et/dps、eid/eis/eip、ODF/OFD、eml、epub/mobi/chm/fb2/azw、xmind/mm、图片(OCR:jpg/png/bmp)、二进制(exe/dll)、zip/7z/rar/iso
+- 其他:托盘+全局热键(Alt+Q)唤醒、目录右键菜单、书签/分组、浏览历史、多语言(17 种)、主题(默认/浅色/深色)、开机自启、导出结果、授权/登录(付费功能:预览、高级搜索、主题)
+- 命令行:`atgui /s 关键字 [/d 盘符] [/e 后缀]`
+
+## 目标环境(本机)
+
+- **Apple Silicon (arm64)**,macOS 26.6.2,Homebrew 6.0.21,Swift 6.3.3 + Xcode CLT
+- **无 Rust 工具链**(无 ~/.cargo / ~/.rustup),**离线环境**,用户手动安装所需包(待给出清单)
+- 工作目录 `/Users/innersea/works/rsTxtSearcher/` 为空 git 仓库
+
+## Approach(推荐方案)
+
+**Tauri v2 跨平台壳 + Rust/Tantivy 核心(同进程,无需 FFI 层)**:
+
+```
+┌──────────────────────────────────────────────────┐
+│  Tauri v2 应用(跨平台: macOS / Windows / Linux)    │
+│  前端: Vite + TypeScript(原生 webview 渲染)        │
+│  搜索框·结果表格·预览高亮·索引管理·设置·托盘·热键    │
+├─────────── Rust 后端(编译进同一二进制) ───────────┤
+│  core:      Tantivy 索引/检索 + jieba 分词         │
+│  parsers:   各格式文本提取(docx/xlsx/pptx/pdf/eml…) │
+│  service:   目录遍历 + notify 文件监控 + 增量更新    │
+└──────────────────────────────────────────────────┘
+```
+
+- **同进程架构**:Tauri 的 `[command]` 即 Rust↔JS IPC,替代原版的 UNIX socket JSON-RPC;无需 cdylib/FFI 桥接(已取消)
+- **数据目录**:根目录 `~/.rstxt/`,可用环境变量 **`RSTXT_HOME`** 覆盖:
+  - `config.toml` — 设置(索引规则/热键/主题/更新周期)
+  - `index/` — Tantivy 索引
+  - `meta.db` — SQLite(rusqlite bundled 编译,免系统依赖):文件注册表(path/mtime/size)、搜索历史、书签
+  - `logs/`
+- **中文分词**(已确认):`jieba-rs` 定制 Tantivy tokenizer 用于精准(全词)搜索;Tantivy 内置 `cjk` tokenizer 用于模糊搜索;繁简混搜用 `opencc` 或同形词扩展(二期)
+- **跨平台选型**(已确认,全部跨平台 crate):
+  - 文件监控: `notify`(macOS FSEvents / Linux inotify / Windows ReadDirectoryChanges)
+  - 遍历: `walkdir`;编码检测: `chardet` + `encoding_rs`(纯 Rust,替代原版 universalchardet)
+  - 托盘/热键/自启: Tauri v2 `tray-icon` / `global-hotkey` / `autostart`
+  - PDF: v1 用纯 Rust `pdf-extract`(质量不足时二期评估 vendored MuPDF,注意 AGPL)
+  - OOXML: docx/pptx 用 `quick-xml`;xlsx/**xls** 用 `calamine`(纯 Rust,覆盖新旧格式)
+  - eml: `eml-parser`;epub: `epub-rs`;zip: `zip`;7z: `sevenz-rust`(纯 Rust);tar: `tar`;**rar 无可靠纯 Rust 读库 → v1 不做**
+- **进程模型**(已确认):初版索引服务跑在 App 进程内;后续可拆独立 daemon(跨平台,macOS 用 launchd)
+- **元数据加密**(默认决策,可调):不加密,保持简单(原版为 SQLCipher,非复刻必需)
+
+### 离线依赖策略(按"尽量现成"原则)
+1. **Rust 工具链**:rustup 一行命令安装(`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`);若执行环境完全断网,用 rustup 官方 arm64 tarball + `rustup-init` 本地安装(清单见 Step 0)
+2. **crates**:联网机器上 `cargo vendor` 生成 `vendor/` 目录 + `Cargo.lock`,整目录拷入(清单在 Step 0 固定)
+3. **npm**:前端保持极简(Vite + TypeScript,无 UI 框架),联网机器 `npm install` 后打包 `package-lock.json` + 全部 `*.tgz`(`npm pack` 清单),或整目录拷贝 `node_modules/`;完全断网时零构建方案:静态 HTML/JS 直接放 `frontend/`(备选)
+4. **系统依赖**:zstd/lz4 由 `zstd-sys`/`lz4-sys` 用 cc 从源码编译(macOS 已有 Xcode CLT ✓;Windows 需 VS Build Tools,Linux 需 build-essential — 仅交叉目标机需要)
+
+## Files to modify(规划)
+
+```
+rsTxtSearcher/
+├── PLAN.md                     # 本文件
+├── package.json                # 前端依赖(极简: vite + typescript)
+├── frontend/                   # Tauri 前端: index.html, src/main.ts, src/style.css
+│   └── src/                    #   组件: 搜索栏/结果表格/预览/设置/索引管理
+├── Cargo.toml                  # workspace: app / core / parsers / service
+├── crates/
+│   ├── app/                    # tauri 二进制: 窗口/托盘/热键/[command] 注册
+│   ├── core/                   # tantivy 索引+检索+jieba 分词+meta.db (crate: rstxt-core)
+│   ├── parsers/                # 各格式文本提取 (crate: rstxt-parsers)
+│   └── service/                # 遍历/notify 监控/增量更新/进度 (crate: rstxt-service)
+├── scripts/                    # 离线安装/打包/vendor 清单脚本
+└── vendor/                     # cargo vendor 输出(离线 crates,构建时生成)
+```
+
+## 已确认决策(第 1 轮反馈)
+
+1. UI 壳 = **Tauri v2**(跨平台,不用 macOS 原生 SwiftUI)
+2. 数据根目录 = **`~/.rstxt/`**,env **`RSTXT_HOME`** 可覆盖
+3. 分词 = jieba 精准 + tantivy cjk 模糊(方案可行)
+4. 进程模型 = 初版 App 进程内索引,后续拆 daemon
+5. Rust 工具链 = 现成一行命令(rustup);其余依赖尽量跨平台纯 Rust
+
+## v1 范围(默认建议,可在评审中调整)
+
+- **一期(v1)**:文本/代码(200+ 扩展名)、PDF、docx/xlsx/pptx(含旧 xls)、eml、zip/7z/tar 归档内文件;功能:模糊/精准搜索、高级语法 `& | ! ( ) "…"`、类型/目录/时间过滤、结果表格、内容预览高亮、索引管理(包含/排除规则)、定时+立即增量更新、托盘+热键、中英文界面
+- **二期**:旧 OLE doc/ppt、epub/mobi/chm、图片 OCR(重,原版为独立 140MB 进程)、wps/ofd、二进制、繁简混搜、正则搜索、HTTP 远程搜索、书签/历史/导出、i18n 全量
+- 砍掉/缓做:rar 解压(无纯 Rust 读库)、付费授权体系(原版有,复刻版不做)
+
+## Steps(实施清单)
+
+- [ ] **Step 0 离线环境准备**:输出工具链安装清单(rustup 一行命令 / 断网 fallback tarball)+ 固定 `Cargo.lock` 版本 + `cargo vendor` crates 清单 + npm tgz 清单;本机验证 `cargo build` 通过
+- [ ] **Step 1 项目骨架**:Cargo workspace(app/core/parsers/service)+ Tauri v2 空窗口 + Vite 前端 + IPC 冒烟(ping command)+ 打包冒烟(tauri build)
+- [ ] **Step 2 core 索引/检索**:Tantivy schema(path/name/ext/category/mtime_i64/size/内容字段,external content 模式);jieba 精准 tokenizer + cjk 模糊 tokenizer;查询构造(布尔/短语/模糊/范围 mtime/term ext);高亮 snippet;meta.db(rusqlite)文件注册表;单元测试
+- [ ] **Step 3 parsers 文本提取**:文本/代码(编码检测 chardet+encoding_rs)、docx/pptx(quick-xml)、xlsx+xls(calamine)、pdf(pdf-extract)、eml(eml-parser)、zip/7z/tar 归档(解压后递归解析)
+- [ ] **Step 4 service 扫描/增量**:walkdir 遍历(默认排除目录规则,仿原版)+ notify 监控事件队列 + 工作线程池解析 + 增量更新(新增/变更/删除)+ 进度/ETA + 定时扫描(30分/1/2/4小时/每天)
+- [ ] **Step 5 前端 UI**:搜索栏(模糊/精准/高级语法切换)+ 结果表格(名称/目录/类型/修改时间/大小,虚拟化滚动,排序)+ 过滤(类型分类/目录/时间段)+ 预览面板(高亮+行号)+ 设置页(索引管理/包含排除规则/存储路径/热键/主题)+ 中英文
+- [ ] **Step 6 系统集成**:托盘图标(含索引状态✓)、全局热键唤出、开机自启、目录右键"在此搜索"(macOS:Finder 扩展可选)、命令行参数(`--search 关键词 --ext xxx`)
+- [ ] **Step 7 打包/i18n**:tauri bundle(.app/.dmg/.msi/.deb),图标,版本号
+
+## Verification(验证方式)
+
+- **离线构建验证**:`cargo build --offline` + `npm run build`(用 vendored 依赖)+ `tauri build` 出 .app
+- **单元测试**:jieba 分词正确性(全词/模糊对比)、各 parser 对真实样本文件提取、查询构造(布尔/短语/范围)
+- **端到端**:对已知语料目录(含中文文档/Office/PDF/压缩包)全量索引 → 关键词搜索 → 结果数与高亮预览抽查
+- **增量验证**:新增/修改/删除文件后,等待 notify 事件,再搜索确认结果更新
+- **性能抽查**:1 万文件规模下首屏搜索 < 1s、增量扫描进度与 ETA 合理
+- **体验对比**:同一目录用 AnyTXT 与 rsTxtSearcher 搜相同关键词,对比召回与耗时
