@@ -116,7 +116,7 @@ rsTxtSearcher/
 
 - [x] **Step 0 离线环境准备**:输出工具链安装清单(rustup 一行命令 / 断网 fallback tarball)+ 固定 `Cargo.lock` 版本 + `cargo vendor` crates 清单 + npm tgz 清单;本机验证 `cargo build` 通过（2026-10-01 完成,详见 `scripts/offline-setup.md`:npm 采用 cache 快照路径而非 tgz 清单）
 - [x] **Step 1 项目骨架**:Cargo workspace(app/core/parsers/service)+ Tauri v2 空窗口 + Vite 前端 + IPC 冒烟(ping command)+ 打包冒烟(tauri build)（2026-10-01 完成）
-- [ ] **Step 2 core 索引/检索**:Tantivy schema(path/name/ext/category/mtime_i64/size/内容字段,external content 模式);jieba 精准 tokenizer + cjk 模糊 tokenizer;查询构造(布尔/短语/模糊/范围 mtime/term ext);高亮 snippet;meta.db(rusqlite)文件注册表;单元测试
+- [x] **Step 2 core 索引/检索**:Tantivy schema(path/name/ext/category/mtime_i64/size/内容字段,external content 模式);jieba 精准 tokenizer + cjk 模糊 tokenizer;查询构造(布尔/短语/模糊/范围 mtime/term ext);高亮 snippet;meta.db(rusqlite)文件注册表;单元测试（2026-10-01 完成,"external content 模式"歧义与 Q1a/Q2a/Q3 语义见 `CONTEXT.md`;mtime 走结构化参数而非文本语法）
 - [ ] **Step 3 parsers 文本提取**:文本/代码(编码检测 chardet+encoding_rs)、docx/pptx(quick-xml)、xlsx+xls(calamine)、pdf(pdf-extract)、eml(eml-parser)、zip/7z/tar 归档(解压后递归解析)
 - [ ] **Step 4 service 扫描/增量**:walkdir 遍历(默认排除目录规则,仿原版)+ notify 监控事件队列 + 工作线程池解析 + 增量更新(新增/变更/删除)+ 进度/ETA + 定时扫描(30分/1/2/4小时/每天)
 - [ ] **Step 5 前端 UI**:搜索栏(模糊/精准/高级语法切换)+ 结果表格(名称/目录/类型/修改时间/大小,虚拟化滚动,排序)+ 过滤(类型分类/目录/时间段)+ 预览面板(高亮+行号)+ 设置页(索引管理/包含排除规则/存储路径/热键/主题)+ 中英文
