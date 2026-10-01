@@ -1,3 +1,4 @@
+pub mod category;
 pub mod indexer;
 pub mod paths;
 pub mod query;

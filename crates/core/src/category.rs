@@ -1,0 +1,170 @@
+/// File category keys (Q3: nine values, stored as English keys in meta.db).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    Text,
+    Code,
+    Word,
+    Sheet,
+    Slides,
+    Pdf,
+    Email,
+    Archive,
+    Other,
+}
+
+impl Category {
+    /// The registry key — identical to the `ext:…` / result-list values.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Category::Text => "text",
+            Category::Code => "code",
+            Category::Word => "word",
+            Category::Sheet => "sheet",
+            Category::Slides => "slides",
+            Category::Pdf => "pdf",
+            Category::Email => "email",
+            Category::Archive => "archive",
+            Category::Other => "other",
+        }
+    }
+}
+
+/// Classify a path by its extension; extension-less special files (Makefile,
+/// Dockerfile, …) fall back to well-known names. Single source of truth for
+/// both the registry `category` value and parser dispatch.
+pub fn category_for_path(path: &std::path::Path) -> Category {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase());
+    match ext {
+        Some(e) => category_of_ext(&e),
+        None => match path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => category_of_file_name(&name.to_lowercase()),
+            None => Category::Other,
+        },
+    }
+}
+
+fn category_of_ext(ext_lower: &str) -> Category {
+    match ext_lower {
+        // text
+        "txt" | "md" | "markdown" | "log" | "rst" | "tex" | "org" | "text" | "nfo" => {
+            Category::Text
+        }
+        // code (incl. markup/config/data-as-code)
+        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "mjs" | "cjs" | "c" | "h" | "cpp"
+        | "hpp" | "cc" | "cxx" | "java" | "kt" | "kts" | "go" | "rb" | "php" | "sh"
+        | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" | "sql" | "html" | "htm"
+        | "css" | "scss" | "less" | "json" | "yaml" | "yml" | "toml" | "xml" | "ini"
+        | "cfg" | "conf" | "lua" | "r" | "dart" | "vue" | "swift" | "scala" | "cs"
+        | "vb" | "pl" | "pm" | "ex" | "exs" | "erl" | "hs" | "ml" | "m" | "asm"
+        | "gradle" | "properties" | "gitignore" | "env" => Category::Code,
+        // documents
+        "doc" | "docx" | "odt" | "rtf" | "pages" => Category::Word,
+        "xls" | "xlsx" | "csv" | "tsv" | "ods" | "numbers" => Category::Sheet,
+        "ppt" | "pptx" | "odp" | "key" => Category::Slides,
+        "pdf" => Category::Pdf,
+        "eml" | "mbox" => Category::Email,
+        "zip" | "7z" | "tar" | "gz" | "bz2" | "xz" | "rar" | "tgz" | "zst" => {
+            Category::Archive
+        }
+        _ => Category::Other,
+    }
+}
+
+fn category_of_file_name(name_lower: &str) -> Category {
+    match name_lower {
+        // extension-less special files
+        "makefile" | "gnumakefile" | "license" | "licence" | "copying" | "readme"
+        | "cname" | "changelog" | "authors" | "contributors" | "notice" | ".gitignore"
+        | ".gitattributes" | ".env" | ".editorconfig" | ".npmrc" => Category::Text,
+        "dockerfile" | "containerfile" | "rakefile" | "gemfile" | "vagrantfile"
+        | "justfile" | "brewfile" => Category::Code,
+        _ => Category::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn cat(p: &str) -> Category {
+        category_for_path(Path::new(p))
+    }
+
+    #[test]
+    fn known_extensions_map_to_nine_categories() {
+        assert_eq!(cat("/a/b.txt"), Category::Text);
+        assert_eq!(cat("/a/b.md"), Category::Text);
+        assert_eq!(cat("/a/b.log"), Category::Text);
+        assert_eq!(cat("/a/b.rs"), Category::Code);
+        assert_eq!(cat("/a/b.py"), Category::Code);
+        assert_eq!(cat("/a/b.js"), Category::Code);
+        assert_eq!(cat("/a/b.html"), Category::Code);
+        assert_eq!(cat("/a/b.docx"), Category::Word);
+        assert_eq!(cat("/a/b.doc"), Category::Word);
+        assert_eq!(cat("/a/b.xls"), Category::Sheet);
+        assert_eq!(cat("/a/b.xlsx"), Category::Sheet);
+        assert_eq!(cat("/a/b.csv"), Category::Sheet);
+        assert_eq!(cat("/a/b.pptx"), Category::Slides);
+        assert_eq!(cat("/a/b.ppt"), Category::Slides);
+        assert_eq!(cat("/a/b.pdf"), Category::Pdf);
+        assert_eq!(cat("/a/b.eml"), Category::Email);
+        assert_eq!(cat("/a/b.zip"), Category::Archive);
+        assert_eq!(cat("/a/b.7z"), Category::Archive);
+        assert_eq!(cat("/a/b.tar"), Category::Archive);
+        assert_eq!(cat("/a/b.gz"), Category::Archive);
+        assert_eq!(cat("/a/b.rar"), Category::Archive);
+        assert_eq!(cat("/a/b.xyzzy"), Category::Other);
+        assert_eq!(cat("/a/b"), Category::Other);
+    }
+
+    #[test]
+    fn extension_lookup_is_case_insensitive() {
+        assert_eq!(cat("/a/B.MD"), Category::Text);
+        assert_eq!(cat("/a/B.RS"), Category::Code);
+        assert_eq!(cat("/a/B.PDF"), Category::Pdf);
+        assert_eq!(cat("/a/B.DOCX"), Category::Word);
+    }
+
+    #[test]
+    fn extensionless_special_files_are_text_or_code() {
+        assert_eq!(cat("/proj/Makefile"), Category::Text);
+        assert_eq!(cat("/proj/makefile"), Category::Text);
+        assert_eq!(cat("/proj/Dockerfile"), Category::Code);
+        assert_eq!(cat("/proj/LICENSE"), Category::Text);
+        assert_eq!(cat("/proj/README"), Category::Text);
+        assert_eq!(cat("/proj/CNAME"), Category::Text);
+        assert_eq!(cat("/proj/Rakefile"), Category::Code);
+        assert_eq!(cat("/proj/.gitignore"), Category::Text);
+        assert_eq!(cat("/proj/.env"), Category::Text);
+    }
+
+    #[test]
+    fn unknown_extensionless_stays_other() {
+        assert_eq!(cat("/proj/somebinary"), Category::Other);
+        assert_eq!(cat("/proj/图标.icns"), Category::Other);
+        assert_eq!(cat("/proj/photo.png"), Category::Other);
+    }
+
+    #[test]
+    fn as_str_matches_q3_keys() {
+        for c in [
+            Category::Text,
+            Category::Code,
+            Category::Word,
+            Category::Sheet,
+            Category::Slides,
+            Category::Pdf,
+            Category::Email,
+            Category::Archive,
+            Category::Other,
+        ] {
+            assert!(!c.as_str().is_empty());
+        }
+        assert_eq!(Category::Text.as_str(), "text");
+        assert_eq!(Category::Other.as_str(), "other");
+    }
+}

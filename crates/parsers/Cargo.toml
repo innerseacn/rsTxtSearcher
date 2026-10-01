@@ -5,3 +5,5 @@ description = "Text extraction for txt/code, Office, PDF, eml, archives"
 edition.workspace = true
 
 [dependencies]
+chardetng = "1.0.0"
+encoding_rs = "0.8.42"
