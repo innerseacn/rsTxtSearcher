@@ -55,3 +55,29 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 
 **验证语料（fixtures/corpus/）**
 Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的真 GBK 字节）/ `utf16_bom.txt`（UTF-16BE + BOM）/ `sample.rs`。每个文件带可断言的唯一关键词；单元测试用内嵌字节字面量，真文件只给端到端冒烟用。
+
+## 扫描服务（Step 4）
+
+**增量判据（Incremental criterion）**
+`mtime_i64 + size` 与注册表比对，无内容哈希（锁定决策）。两者全等 → 视为新鲜跳过。
+
+**幂等单点（Idempotent single point）**
+`Scanner::update_if_changed(path)` 是唯一写入口——批量扫描、notify 事件、定时扫描、扫描期间挤入的竞态事件全部汇流于此；注册表已新鲜即无操作，因此乱序/重复事件天然安全。删除走 `remove_file`（registry+index 双删）。
+
+**双删规则（Double-delete rule）**
+已入库文件变更后再抽取失败（Binary/Io/Unsupported）→ registry 与 index 同步删除，防旧内容残留；从未入库的文件抽取失败 → 不入库。文件消失（metadata 失败）同理触发双删。
+
+**排除语义（Exclusion semantics）**
+- `skip_hidden`（默认 true）：**仅目录**——点前缀目录在遍历入口剪枝；隐藏文件交由 category 表判断（`.gitignore`/`.env` 是 text 照常索引，`.DS_Store` 是 other 自然跳过）。
+- `exclude_dirs`：目录名（大小写不敏感、全等）命中即剪枝。
+- `exclude_patterns`：文件名（小写后）**首或尾**匹配——后缀模式带点（`.db`/`.tmp`），前缀模式如 `moc_`；裸词放 dirs 而非 patterns（避免 `logic.rs` 撞 `log`）。
+- 规则变更的后果：曾入库但新规则下遍历不到的文件，在**下轮清扫中被移除**（规则即语义）。
+
+**进度/ETA**
+200ms 节流回调；`eta` 用扫描开始时"本轮根下 registry 计数"作 total_hint——首轮无历史 → `eta=None`，二轮起可估算。每 200 个操作分批 commit + 收尾 commit。
+
+**去抖（Debounce）**
+notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 旧→删 / 新→更新；drain 用 `try_lock`——绝不阻塞在全量扫描持有的锁上，未及处理的事件留在队列下一拍再按幂等单点消化（代价：stop 时可能丢最后一个事件，下轮扫描兜底）。
+
+**默认扫描根为空（Q1c，2026-10-01 用户选定）**
+开箱不索引任何目录，`include_roots` 由 Step 5 设置页配置；默认排除名单（node_modules/vendor/Library/…）在加入根后生效。

@@ -1,0 +1,282 @@
+//! Service handle: owns the scanner, watcher and scheduler threads.
+//! UI-agnostic — progress flows through a callback + status snapshots;
+//! Tauri IPC wiring arrives in Step 5.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use rstxt_core::indexer::Indexer;
+use rstxt_core::registry::{self, Registry};
+use rstxt_core::schema::{build_schema, register_tokenizers};
+use tantivy::Index;
+
+use crate::config::{self, Config};
+use crate::scheduler::Scheduler;
+use crate::scanner::{ScanProgress, Scanner};
+use crate::watcher::Watcher;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceStatus {
+    /// No roots configured: nothing running.
+    Idle,
+    /// A scan is in flight (initial, scheduled, or on-demand).
+    Scanning(ScanProgress),
+    /// No scan running; file watching is active.
+    Watching,
+}
+
+#[derive(Debug)]
+pub enum ServiceError {
+    Io(std::io::Error),
+    Index(tantivy::TantivyError),
+    Registry(registry::Error),
+    Config(config::ConfigError),
+}
+
+impl std::fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServiceError::Io(e) => write!(f, "io: {e}"),
+            ServiceError::Index(e) => write!(f, "index: {e}"),
+            ServiceError::Registry(e) => write!(f, "registry: {e}"),
+            ServiceError::Config(e) => write!(f, "config: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+impl From<std::io::Error> for ServiceError {
+    fn from(e: std::io::Error) -> Self {
+        ServiceError::Io(e)
+    }
+}
+impl From<tantivy::TantivyError> for ServiceError {
+    fn from(e: tantivy::TantivyError) -> Self {
+        ServiceError::Index(e)
+    }
+}
+impl From<registry::Error> for ServiceError {
+    fn from(e: registry::Error) -> Self {
+        ServiceError::Registry(e)
+    }
+}
+impl From<config::ConfigError> for ServiceError {
+    fn from(e: config::ConfigError) -> Self {
+        ServiceError::Config(e)
+    }
+}
+
+type ProgressFn = Arc<dyn Fn(&ScanProgress) + Send + Sync>;
+
+pub struct Service {
+    scanner: Arc<Mutex<Scanner>>,
+    roots: Vec<PathBuf>,
+    scanning: Arc<AtomicBool>,
+    last_progress: Arc<Mutex<Option<ScanProgress>>>,
+    on_progress: ProgressFn,
+    scan_thread: Mutex<Option<JoinHandle<()>>>,
+    watcher: Option<Watcher>,
+    scheduler: Option<Scheduler>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Service {
+    /// Production paths: `data_dir()/config.toml`, `meta.db`, `index/`
+    /// (RSTXT_HOME override applies), roots taken from the config file.
+    pub fn start(
+        on_progress: impl Fn(&ScanProgress) + Send + Sync + 'static,
+    ) -> Result<Service, ServiceError> {
+        let data_dir = rstxt_core::paths::data_dir();
+        let cfg = config::load(&data_dir.join("config.toml"))?;
+        let roots = cfg.include_roots.clone();
+        Service::start_in(cfg, roots, &data_dir, on_progress)
+    }
+
+    /// Explicit data directory (tests / custom installs): uses the given
+    /// config + roots as-is.
+    pub fn start_in(
+        cfg: Config,
+        roots: Vec<PathBuf>,
+        data_dir: &Path,
+        on_progress: impl Fn(&ScanProgress) + Send + Sync + 'static,
+    ) -> Result<Service, ServiceError> {
+        std::fs::create_dir_all(data_dir)?;
+
+        let index = open_or_create_index(&data_dir.join("index"))?;
+        let registry = Registry::open(&data_dir.join("meta.db"))?;
+        let indexer = Indexer::new(index, 1, 15_000_000)?;
+        let scanner = Arc::new(Mutex::new(Scanner::new(registry, indexer, cfg.clone())));
+        let scanning = Arc::new(AtomicBool::new(false));
+        let last_progress = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let on_progress: ProgressFn = Arc::new(on_progress);
+
+        let watcher = Watcher::start(&roots, scanner.clone())
+            .map_err(|e| ServiceError::Io(std::io::Error::other(e)))?;
+
+        let scheduler = Scheduler::start(cfg.scan_interval.duration(), {
+            let sched_scanner = scanner.clone();
+            let sched_scanning = scanning.clone();
+            let sched_progress = last_progress.clone();
+            let sched_roots = roots.clone();
+            let sched_cb = on_progress.clone();
+            let sched_stop = stop.clone();
+            move || {
+                if sched_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if sched_scanning.swap(true, Ordering::SeqCst) {
+                    return; // coalesce with a running scan
+                }
+                run_scan(
+                    &sched_scanner,
+                    &sched_roots,
+                    &sched_scanning,
+                    &sched_progress,
+                    &sched_cb,
+                );
+            }
+        });
+
+        let service = Service {
+            scanner,
+            roots,
+            scanning,
+            last_progress,
+            on_progress,
+            scan_thread: Mutex::new(None),
+            watcher: Some(watcher),
+            scheduler: Some(scheduler),
+            stop,
+        };
+
+        // initial full scan: flag flips synchronously, so status() never
+        // reports Watching before the first scan has been scheduled
+        service.spawn_scan();
+        Ok(service)
+    }
+
+    /// Trigger a full scan on a background thread; coalesces (returns false)
+    /// when one is already running.
+    pub fn scan_now(&self) -> bool {
+        self.spawn_scan()
+    }
+
+    pub fn status(&self) -> ServiceStatus {
+        if self.scanning.load(Ordering::SeqCst) {
+            let p = self
+                .last_progress
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .unwrap_or_default();
+            ServiceStatus::Scanning(p)
+        } else if !self.roots.is_empty() {
+            ServiceStatus::Watching
+        } else {
+            ServiceStatus::Idle
+        }
+    }
+
+    /// Wait until no scan is running (helper for tests/integrations).
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if !self.scanning.load(Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn spawn_scan(&self) -> bool {
+        if self.scanning.swap(true, Ordering::SeqCst) {
+            return false; // coalesce with the running scan
+        }
+        let scanner = self.scanner.clone();
+        let roots = self.roots.clone();
+        let scanning = self.scanning.clone();
+        let progress = self.last_progress.clone();
+        let cb = self.on_progress.clone();
+        let handle = std::thread::Builder::new()
+            .name("rstxt-scan".into())
+            .spawn(move || run_scan(&scanner, &roots, &scanning, &progress, &cb))
+            .expect("spawn scan thread");
+        let mut slot = self.scan_thread.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(finished) = slot.take() {
+            let _ = finished.join(); // previous scan already ended (flag was false)
+        }
+        *slot = Some(handle);
+        true
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(w) = self.watcher.take() {
+            w.stop();
+        }
+        if let Some(s) = self.scheduler.take() {
+            s.stop();
+        }
+        // let a running scan finish, then join it
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while self.scanning.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(h) = self
+            .scan_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Assumes `scanning` is already true (set by the caller); always clears it.
+fn run_scan(
+    scanner: &Arc<Mutex<Scanner>>,
+    roots: &[PathBuf],
+    scanning: &AtomicBool,
+    store: &Mutex<Option<ScanProgress>>,
+    cb: &ProgressFn,
+) {
+    let mut guard = scanner.lock().unwrap_or_else(PoisonError::into_inner);
+    let result = guard.scan(roots, |p| {
+        *store.lock().unwrap_or_else(PoisonError::into_inner) = Some(p.clone());
+        cb(p);
+    });
+    if let Ok(final_progress) = result {
+        *store.lock().unwrap_or_else(PoisonError::into_inner) = Some(final_progress);
+    }
+    scanning.store(false, Ordering::SeqCst);
+}
+
+fn open_or_create_index(index_dir: &Path) -> Result<Index, ServiceError> {
+    std::fs::create_dir_all(index_dir)?;
+    let index = if index_dir.join("meta.json").exists() {
+        // tokenizers live in the per-handle registry: must re-register on
+        // reopen too (otherwise every restart loses the jieba tokenizer)
+        Index::open_in_dir(index_dir)?
+    } else {
+        Index::create_in_dir(index_dir, build_schema())?
+    };
+    register_tokenizers(&index);
+    Ok(index)
+}

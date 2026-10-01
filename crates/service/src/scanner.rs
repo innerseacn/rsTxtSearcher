@@ -12,7 +12,7 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::config::Config;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScanProgress {
     pub files_seen: u64,
     pub files_indexed: u64,

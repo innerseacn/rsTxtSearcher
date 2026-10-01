@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -86,10 +86,6 @@ fn classify(kind: &EventKind) -> Option<Action> {
     }
 }
 
-fn lock<'a>(scanner: &'a Arc<Mutex<Scanner>>) -> std::sync::MutexGuard<'a, Scanner> {
-    scanner.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn run(
     rx: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
     scanner: Arc<Mutex<Scanner>>,
@@ -150,7 +146,11 @@ fn run(
             .map(|(k, _)| k.clone())
             .collect();
         if !due.is_empty() {
-            let mut guard = lock(&scanner);
+            // try_lock: never block behind a running full scan — pending
+            // stays queued and drains on a later tick (idempotent anyway)
+            let Ok(mut guard) = scanner.try_lock() else {
+                continue;
+            };
             for path in due {
                 if let Some(p) = pending.remove(&path) {
                     match p.action {
@@ -165,21 +165,5 @@ fn run(
             }
             let _ = guard.commit();
         }
-    }
-
-    // flush what is still pending at shutdown (bounded by DEBOUNCE)
-    if !pending.is_empty() {
-        let mut guard = lock(&scanner);
-        for (path, p) in pending {
-            match p.action {
-                Action::Update => {
-                    let _ = guard.update_if_changed(&path);
-                }
-                Action::Remove => {
-                    let _ = guard.remove_file(&path);
-                }
-            }
-        }
-        let _ = guard.commit();
     }
 }
