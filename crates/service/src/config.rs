@@ -54,6 +54,25 @@ impl ScanInterval {
     }
 }
 
+/// UI theme (wired to CSS in the frontend; persisted in config.toml).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// UI language (Step5 dictionary switch; default Chinese).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Zh,
+    En,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -67,6 +86,12 @@ pub struct Config {
     /// Skip any path component starting with `.` (except the roots themselves).
     pub skip_hidden: bool,
     pub scan_interval: ScanInterval,
+    #[serde(default)]
+    pub theme: Theme,
+    #[serde(default)]
+    pub language: Language,
+    #[serde(default)]
+    pub hotkey: String,
 }
 
 impl Default for Config {
@@ -103,6 +128,9 @@ impl Default for Config {
             .collect(),
             skip_hidden: true,
             scan_interval: ScanInterval::ThirtyMinutes,
+            theme: Theme::default(),
+            language: Language::default(),
+            hotkey: String::new(),
         }
     }
 }
@@ -247,6 +275,7 @@ scan_interval = "4h"
             exclude_patterns: vec![".qq".into()],
             skip_hidden: false,
             scan_interval: ScanInterval::Daily,
+            ..Config::default()
         };
         save(&cfg, &path).unwrap();
         let back = load(&path).unwrap();
@@ -284,5 +313,29 @@ scan_interval = "4h"
         assert_eq!(ScanInterval::TwoHours.duration(), Duration::from_secs(2 * 60 * 60));
         assert_eq!(ScanInterval::FourHours.duration(), Duration::from_secs(4 * 60 * 60));
         assert_eq!(ScanInterval::Daily.duration(), Duration::from_secs(24 * 60 * 60));
+    }
+
+    #[test]
+    fn ui_fields_default_when_absent() {
+        let path = tmp_path("ui-absent");
+        std::fs::write(&path, "include_roots = [\"/x\"]\n").unwrap();
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.theme, Theme::System, "system-following default");
+        assert_eq!(cfg.language, Language::Zh, "Chinese default");
+        assert_eq!(cfg.hotkey, "", "hotkey unset until Step6 wires it");
+    }
+
+    #[test]
+    fn ui_fields_round_trip() {
+        let path = tmp_path("ui-round");
+        let mut cfg = Config::default();
+        cfg.theme = Theme::Dark;
+        cfg.language = Language::En;
+        cfg.hotkey = "CommandOrControl+K".to_string();
+        save(&cfg, &path).unwrap();
+        let back = load(&path).unwrap();
+        assert_eq!(back.theme, Theme::Dark);
+        assert_eq!(back.language, Language::En);
+        assert_eq!(back.hotkey, "CommandOrControl+K");
     }
 }

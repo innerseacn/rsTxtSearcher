@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{self, Registry};
-use rstxt_core::schema::{build_schema, register_tokenizers};
 use tantivy::Index;
 
 use crate::config::{self, Config};
@@ -269,14 +268,6 @@ fn run_scan(
 }
 
 fn open_or_create_index(index_dir: &Path) -> Result<Index, ServiceError> {
-    std::fs::create_dir_all(index_dir)?;
-    let index = if index_dir.join("meta.json").exists() {
-        // tokenizers live in the per-handle registry: must re-register on
-        // reopen too (otherwise every restart loses the jieba tokenizer)
-        Index::open_in_dir(index_dir)?
-    } else {
-        Index::create_in_dir(index_dir, build_schema())?
-    };
-    register_tokenizers(&index);
-    Ok(index)
+    // core helper owns the create/open split + per-handle tokenizer re-register
+    Ok(rstxt_core::schema::open_index_or_create(index_dir)?)
 }

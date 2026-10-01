@@ -95,6 +95,23 @@ pub fn path_term(path: &str) -> Term {
     Term::from_field_text(fields().path, path)
 }
 
+/// Read the stored full body for `path` (preview source: index snapshot,
+/// never the file on disk). `None` when the path is not in the index.
+pub fn get_stored_content(reader: &tantivy::IndexReader, path: &str) -> Option<String> {
+    use tantivy::collector::TopDocs;
+    use tantivy::query::TermQuery;
+    use tantivy::schema::{IndexRecordOption, Value};
+
+    let searcher = reader.searcher();
+    let query = TermQuery::new(path_term(path), IndexRecordOption::Basic);
+    let top = searcher.search(&query, &TopDocs::with_limit(1).order_by_score()).ok()?;
+    let (_score, addr) = *top.first()?;
+    let doc: TantivyDocument = searcher.doc(addr).ok()?;
+    doc.get_first(fields().content)?
+        .as_str()
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +236,29 @@ mod tests {
         indexer.commit().unwrap();
         reader.reload().unwrap();
         assert_eq!(reader.searcher().num_docs(), 0);
+    }
+
+    #[test]
+    fn get_stored_content_returns_body_or_none() {
+        let index = tantivy::Index::create_in_ram(build_schema());
+        crate::schema::register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+        let rec = FileRecord {
+            path: "/x/a.txt".into(),
+            ext: "txt".into(),
+            category: "text".into(),
+            mtime_i64: 1,
+            size: 3,
+            indexed_at: None,
+        };
+        indexer.upsert(&rec, "正文 ABC").unwrap();
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+        assert_eq!(
+            get_stored_content(&reader, "/x/a.txt").as_deref(),
+            Some("正文 ABC")
+        );
+        assert_eq!(get_stored_content(&reader, "/x/none.txt"), None);
     }
 }

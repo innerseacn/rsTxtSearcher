@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rstxt_core::registry::Registry;
-use rstxt_core::schema::build_schema;
 use rstxt_core::search::{search, SearchOptions};
 use rstxt_service::config::{self, Config, ScanInterval};
 use rstxt_service::scanner::ScanProgress;

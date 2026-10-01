@@ -56,6 +56,20 @@ pub fn register_tokenizers(index: &Index) {
     manager.register(TOKENIZER_FUZZY, crate::tokenizer::fuzzy_analyzer());
 }
 
+/// Open an existing index dir (re-registering tokenizers on the new handle)
+/// or create a fresh one with the canonical schema. Tokenizer registration is
+/// per-handle, so every code path that opens an index must go through here.
+pub fn open_index_or_create(index_dir: &std::path::Path) -> tantivy::Result<Index> {
+    std::fs::create_dir_all(index_dir)?;
+    let index = if index_dir.join("meta.json").exists() {
+        Index::open_in_dir(index_dir)?
+    } else {
+        Index::create_in_dir(index_dir, build_schema())?
+    };
+    register_tokenizers(&index);
+    Ok(index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +163,30 @@ mod tests {
         let manager = index.tokenizers();
         assert!(manager.get(TOKENIZER_JIEBA).is_some(), "jieba analyzer registered");
         assert!(manager.get(TOKENIZER_FUZZY).is_some(), "fuzzy analyzer registered");
+    }
+
+    #[test]
+    fn open_index_or_create_creates_with_tokenizers() {
+        let dir = std::env::temp_dir().join(format!("rstxt-oid-{}-a", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = open_index_or_create(&dir).unwrap();
+        assert!(index.tokenizers().get(TOKENIZER_JIEBA).is_some(), "fresh create registers jieba");
+        assert!(index.tokenizers().get(TOKENIZER_FUZZY).is_some());
+        assert!(dir.join("meta.json").exists(), "index dir materialised");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_index_or_create_reopen_reregisters_tokenizers() {
+        let dir = std::env::temp_dir().join(format!("rstxt-oid-{}-b", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = open_index_or_create(&dir).unwrap();
+        drop(first);
+        let second = open_index_or_create(&dir).unwrap();
+        assert!(second.tokenizers().get(TOKENIZER_JIEBA).is_some(), "reopen keeps jieba");
+        drop(second);
+        let third = open_index_or_create(&dir).unwrap();
+        assert!(third.tokenizers().get(TOKENIZER_FUZZY).is_some(), "idempotent third open");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

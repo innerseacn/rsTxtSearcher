@@ -1,14 +1,25 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn ping() -> String {
-    "pong".to_string()
-}
+mod ipc;
 
+/// App entry: wires plugins, service state, and the IPC surface.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![ping])
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            ipc::setup_state(&app.handle().clone())
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            ipc::ping,
+            ipc::search,
+            ipc::preview,
+            ipc::config_get,
+            ipc::config_set,
+            ipc::service_status,
+            ipc::scan_now
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

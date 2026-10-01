@@ -25,6 +25,10 @@ pub struct SearchOptions {
     pub mode: Mode,
     /// Inclusive mtime filter in unix seconds.
     pub mtime: Option<RangeInclusive<i64>>,
+    /// Category whitelist (OR). `None` or empty = no filter.
+    pub categories: Option<Vec<String>>,
+    /// Directory prefix filter on the path field (separator-boundary safe).
+    pub dir: Option<String>,
     pub limit: usize,
 }
 
@@ -33,6 +37,8 @@ impl Default for SearchOptions {
         SearchOptions {
             mode: Mode::Precise,
             mtime: None,
+            categories: None,
+            dir: None,
             limit: 20,
         }
     }
@@ -196,6 +202,8 @@ fn build_top(
     node: Option<&Node>,
     mode: Mode,
     mtime: Option<&RangeInclusive<i64>>,
+    categories: Option<&[String]>,
+    dir: Option<&str>,
 ) -> Box<dyn Query> {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     if let Some(node) = node {
@@ -209,6 +217,29 @@ fn build_top(
                 Bound::Included(Term::from_field_i64(fields().mtime, *range.end())),
             )),
         ));
+    }
+    if let Some(cats) = categories {
+        if !cats.is_empty() {
+            let sub: Vec<(Occur, Box<dyn Query>)> = cats
+                .iter()
+                .map(|c| (Occur::Should, Box::new(term_q(fields().category, c)) as Box<dyn Query>))
+                .collect();
+            clauses.push((Occur::Must, Box::new(BooleanQuery::new(sub))));
+        }
+    }
+    if let Some(dir) = dir {
+        if !dir.is_empty() {
+            // separator boundary: "/base" must not match "/baseball"
+            let prefix = format!("{}{}", dir.trim_end_matches(['/', '\\']), std::path::MAIN_SEPARATOR);
+            let start = Term::from_field_text(fields().path, &prefix);
+            let mut end_text = prefix.clone();
+            end_text.push(char::MAX);
+            let end = Term::from_field_text(fields().path, &end_text);
+            clauses.push((
+                Occur::Must,
+                Box::new(RangeQuery::new(Bound::Included(start), Bound::Excluded(end))),
+            ));
+        }
     }
     let has_positive = clauses
         .iter()
@@ -225,8 +256,41 @@ pub fn build_query(
     node: &Node,
     mode: Mode,
     mtime: Option<&RangeInclusive<i64>>,
+    categories: Option<&[String]>,
+    dir: Option<&str>,
 ) -> Box<dyn Query> {
-    build_top(Some(node), mode, mtime)
+    build_top(Some(node), mode, mtime, categories, dir)
+}
+
+/// Parse `query_str` under `opts` and assemble the top-level tantivy query
+/// (text node + mtime/category/dir filters). Shared by `search` and `count`.
+fn compose_query(query_str: &str, opts: &SearchOptions) -> Result<Box<dyn Query>, SearchError> {
+    let trimmed = query_str.trim();
+    let has_filters = opts.mtime.is_some()
+        || opts.dir.as_deref().is_some_and(|d| !d.is_empty())
+        || opts.categories.as_deref().is_some_and(|c| !c.is_empty());
+    let node = if trimmed.is_empty() {
+        if !has_filters {
+            return Err(SearchError::EmptyQuery);
+        }
+        None
+    } else {
+        Some(query::parse(trimmed)?)
+    };
+    Ok(build_top(
+        node.as_ref(),
+        opts.mode,
+        opts.mtime.as_ref(),
+        opts.categories.as_deref(),
+        opts.dir.as_deref(),
+    ))
+}
+
+/// Total matching documents (ignores `limit`) — drives the UI hit counter.
+pub fn count(reader: &IndexReader, query_str: &str, opts: &SearchOptions) -> Result<usize, SearchError> {
+    let query = compose_query(query_str, opts)?;
+    let searcher = reader.searcher();
+    Ok(searcher.search(query.as_ref(), &tantivy::collector::Count)?)
 }
 
 /// Run a search: parse `query_str`, execute against `reader`, return ranked hits
@@ -236,17 +300,7 @@ pub fn search(
     query_str: &str,
     opts: &SearchOptions,
 ) -> Result<Vec<Hit>, SearchError> {
-    let trimmed = query_str.trim();
-    let node = if trimmed.is_empty() {
-        if opts.mtime.is_none() {
-            return Err(SearchError::EmptyQuery);
-        }
-        None
-    } else {
-        Some(query::parse(trimmed)?)
-    };
-
-    let query = build_top(node.as_ref(), opts.mode, opts.mtime.as_ref());
+    let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
     let top = searcher.search(
         query.as_ref(),
@@ -483,5 +537,131 @@ mod tests {
         assert_eq!(hit.mtime_i64, 1_700_000_000);
         assert_eq!(hit.size, 1024);
         assert!(hit.score > 0.0);
+    }
+
+    #[test]
+    fn category_filter_restricts_hits() {
+        let index = Index::create_in_ram(build_schema());
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        let mut t = record("/t/1.txt", "txt", 1_700_000_000);
+        t.category = "text".into();
+        let mut c = record("/t/2.rs", "rs", 1_700_000_000);
+        c.category = "code".into();
+        indexer.upsert(&t, "共享词内容甲").unwrap();
+        indexer.upsert(&c, "共享词内容乙").unwrap();
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+
+        let opts = SearchOptions {
+            categories: Some(vec!["code".to_string()]),
+            ..Default::default()
+        };
+        let hits = search(&reader, "共享词", &opts).unwrap();
+        assert_eq!(hits.len(), 1, "code-only filter");
+        assert!(hits[0].path.ends_with("2.rs"), "got {:?}", hits[0].path);
+
+        let opts = SearchOptions {
+            categories: Some(vec!["text".to_string(), "code".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(search(&reader, "共享词", &opts).unwrap().len(), 2, "multi = OR");
+
+        let opts = SearchOptions {
+            categories: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert_eq!(search(&reader, "共享词", &opts).unwrap().len(), 2, "empty vec = no filter");
+
+        // categories alone is a positive filter: empty query allowed
+        let opts = SearchOptions {
+            categories: Some(vec!["text".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(search(&reader, "", &opts).unwrap().len(), 1, "filter-only search");
+    }
+
+    #[test]
+    fn dir_filter_prefix_requires_separator_boundary() {
+        let index = Index::create_in_ram(build_schema());
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        for p in [
+            "/base/a.txt",
+            "/base/b.txt",
+            "/base/sub/deep.txt",
+            "/baseball/z.txt",
+            "/base2/w.txt",
+        ] {
+            let mut r = record(p, "txt", 1_700_000_000);
+            r.category = "text".into();
+            indexer.upsert(&r, "目录过滤样本").unwrap();
+        }
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+
+        let dir_hits = |dir: &str| {
+            let opts = SearchOptions {
+                dir: Some(dir.to_string()),
+                ..Default::default()
+            };
+            search(&reader, "", &opts).unwrap().len()
+        };
+        assert_eq!(dir_hits("/base"), 3, "boundary: no /baseball or /base2");
+        assert_eq!(dir_hits("/base/"), 3, "trailing slash normalises");
+        assert_eq!(dir_hits("/base/sub"), 1, "nested dir");
+        assert_eq!(dir_hits("/base/s"), 0, "partial dir name must not match");
+        assert_eq!(dir_hits("/"), 5, "root matches every absolute path");
+        assert_eq!(dir_hits("/none"), 0);
+    }
+
+    #[test]
+    fn fixtures_dir_filter_works_with_query() {
+        let (_index, reader) = fixtures();
+        let opts = SearchOptions {
+            dir: Some("/doc".to_string()),
+            ..Default::default()
+        };
+        // "苹果" only exists under /lib, so the dir filter must exclude it
+        let hits = search(&reader, "苹果", &opts).unwrap();
+        assert!(hits.is_empty(), "/doc must not reach /lib docs");
+        let opts = SearchOptions {
+            dir: Some("/lib".to_string()),
+            ..Default::default()
+        };
+        let hits = search(&reader, "苹果", &opts).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].path.contains("/lib/"));
+    }
+
+    #[test]
+    fn count_reports_total_beyond_limit() {
+        let (_index, reader) = fixtures();
+        let opts = SearchOptions { limit: 1, ..Default::default() };
+        let hits = search(&reader, "我", &opts).unwrap();
+        assert_eq!(hits.len(), 1, "limit caps hits");
+        let total = count(&reader, "我", &opts).unwrap();
+        assert!(total >= 2, "total must exceed the limited hits, got {total}");
+    }
+
+    #[test]
+    fn count_honours_filters_and_empty_guard() {
+        let (_index, reader) = fixtures();
+        let opts = SearchOptions {
+            dir: Some("/lib".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(count(&reader, "", &opts).unwrap(), 2, "filter-only count");
+        assert!(matches!(
+            count(&reader, "", &SearchOptions::default()),
+            Err(SearchError::EmptyQuery)
+        ));
+        let opts = SearchOptions {
+            categories: Some(vec!["code".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(count(&reader, "我", &opts).unwrap(), 0, "no code docs in fixtures");
     }
 }

@@ -1,0 +1,342 @@
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use rstxt_core::indexer::get_stored_content;
+use rstxt_core::search::{count as core_count, search as core_search, Hit, Mode, SearchOptions};
+use rstxt_service::config::{self, Config};
+use rstxt_service::scanner::ScanProgress;
+use rstxt_service::service::{Service, ServiceStatus};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+pub struct AppState {
+    pub service: Mutex<Option<Service>>,
+    pub reader: Mutex<tantivy::IndexReader>,
+    pub config_path: PathBuf,
+}
+
+const DEFAULT_LIMIT: usize = 200;
+const PREVIEW_CAP: usize = 50 * 1024;
+
+// ---- IPC DTOs (service/core types stay serde-free) ----
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProgressOut {
+    pub files_seen: u64,
+    pub files_indexed: u64,
+    pub files_skipped: u64,
+    pub files_removed: u64,
+    pub files_failed: u64,
+    pub elapsed_secs: f64,
+    pub eta_secs: Option<f64>,
+    pub done: bool,
+}
+
+impl From<&ScanProgress> for ProgressOut {
+    fn from(p: &ScanProgress) -> Self {
+        ProgressOut {
+            files_seen: p.files_seen,
+            files_indexed: p.files_indexed,
+            files_skipped: p.files_skipped,
+            files_removed: p.files_removed,
+            files_failed: p.files_failed,
+            elapsed_secs: p.elapsed.as_secs_f64(),
+            eta_secs: p.eta.map(|d| d.as_secs_f64()),
+            done: p.done,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusOut {
+    pub state: String,
+    pub progress: Option<ProgressOut>,
+}
+
+impl From<&ServiceStatus> for StatusOut {
+    fn from(s: &ServiceStatus) -> Self {
+        match s {
+            ServiceStatus::Idle => StatusOut { state: "idle".into(), progress: None },
+            ServiceStatus::Watching => StatusOut { state: "watching".into(), progress: None },
+            ServiceStatus::Scanning(p) => StatusOut {
+                state: "scanning".into(),
+                progress: Some(ProgressOut::from(p)),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FiltersReq {
+    pub categories: Option<Vec<String>>,
+    pub dir: Option<String>,
+    pub time_from: Option<i64>,
+    pub time_to: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchReq {
+    pub query: String,
+    /// "fuzzy" | "precise" | "syntax" (syntax = precise: the boolean parser
+    /// is always active, the mode only picks the tokenizer)
+    pub mode: String,
+    #[serde(default)]
+    pub filters: FiltersReq,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+fn default_limit() -> usize {
+    DEFAULT_LIMIT
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HitOut {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+    pub category: String,
+    pub mtime: i64,
+    pub size: i64,
+    pub score: f32,
+    pub snippet: String,
+    pub highlights: Vec<[usize; 2]>,
+}
+
+impl From<&Hit> for HitOut {
+    fn from(h: &Hit) -> Self {
+        HitOut {
+            path: h.path.clone(),
+            name: h.name.clone(),
+            ext: h.ext.clone(),
+            category: h.category.clone(),
+            mtime: h.mtime_i64,
+            size: h.size,
+            score: h.score,
+            snippet: h.snippet_text.clone(),
+            highlights: h.snippet_highlights.iter().map(|r| [r.start, r.end]).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchOut {
+    pub hits: Vec<HitOut>,
+    pub total: usize,
+    pub elapsed_ms: u64,
+}
+
+fn map_mode(m: &str) -> Mode {
+    match m {
+        "fuzzy" => Mode::Fuzzy,
+        // "precise" and "syntax" share the precise tokenizer; syntax queries
+        // (& | ! ( ) "\u{2026}") parse identically in either mode
+        _ => Mode::Precise,
+    }
+}
+
+fn build_opts(req: &SearchReq) -> SearchOptions {
+    let mtime = match (req.filters.time_from, req.filters.time_to) {
+        (None, None) => None,
+        (from, to) => Some(from.unwrap_or(i64::MIN)..=to.unwrap_or(i64::MAX)),
+    };
+    SearchOptions {
+        mode: map_mode(&req.mode),
+        mtime,
+        categories: req
+            .filters
+            .categories
+            .clone()
+            .filter(|v| !v.is_empty()),
+        dir: req.filters.dir.clone().filter(|d| !d.is_empty()),
+        limit: req.limit.max(1),
+    }
+}
+
+/// Fields whose change forces a service restart (everything except UI-only
+/// theme/language/hotkey).
+fn scan_relevant(c: &Config) -> impl PartialEq {
+    (
+        c.include_roots.clone(),
+        c.exclude_dirs.clone(),
+        c.exclude_patterns.clone(),
+        c.skip_hidden,
+        c.scan_interval,
+    )
+}
+
+pub fn start_service(
+    app: &AppHandle,
+    cfg: &Config,
+    data_dir: &std::path::Path,
+) -> Result<Service, String> {
+    let handle = app.clone();
+    let cb = move |p: &ScanProgress| {
+        let _ = handle.emit("scan_progress", ProgressOut::from(p));
+    };
+    Service::start_in(cfg.clone(), cfg.include_roots.clone(), data_dir, cb)
+        .map_err(|e| e.to_string())
+}
+
+/// Build index reader + start the service + manage app state (setup path).
+pub fn setup_state(app: &AppHandle) -> Result<(), String> {
+    let data_dir = rstxt_core::paths::data_dir();
+    let config_path = data_dir.join("config.toml");
+    let cfg = config::load(&config_path).unwrap_or_default();
+    let index = rstxt_core::schema::open_index_or_create(&data_dir.join("index"))
+        .map_err(|e| e.to_string())?;
+    let reader = index.reader().map_err(|e| e.to_string())?;
+    drop(index);
+    let service = start_service(app, &cfg, &data_dir)?;
+    app.manage(AppState {
+        service: Mutex::new(Some(service)),
+        reader: Mutex::new(reader),
+        config_path,
+    });
+    Ok(())
+}
+
+// ---- commands ----
+
+#[tauri::command]
+pub fn ping() -> String {
+    "pong".to_string()
+}
+
+#[tauri::command]
+pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, String> {
+    let started = Instant::now();
+    let opts = build_opts(&req);
+    let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
+    let _ = reader.reload();
+    let hits = core_search(&reader, &req.query, &opts).map_err(|e| e.to_string())?;
+    let total = core_count(&reader, &req.query, &opts).map_err(|e| e.to_string())?;
+    Ok(SearchOut {
+        hits: hits.iter().map(HitOut::from).collect(),
+        total,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[tauri::command]
+pub fn preview(state: State<'_, AppState>, path: String) -> Result<Option<String>, String> {
+    let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
+    let _ = reader.reload();
+    let Some(text) = get_stored_content(&reader, &path) else {
+        return Ok(None);
+    };
+    if text.len() <= PREVIEW_CAP {
+        return Ok(Some(text));
+    }
+    let mut end = PREVIEW_CAP;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(Some(text[..end].to_string()))
+}
+
+#[tauri::command]
+pub fn config_get(state: State<'_, AppState>) -> Result<Config, String> {
+    config::load(&state.config_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn config_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cfg: Config,
+) -> Result<(), String> {
+    let old = config::load(&state.config_path).unwrap_or_default();
+    config::save(&cfg, &state.config_path).map_err(|e| e.to_string())?;
+    if scan_relevant(&old) != scan_relevant(&cfg) {
+        let data_dir = state.config_path.parent().ok_or("config has no parent")?.to_path_buf();
+        let mut slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+        *slot = None; // drop → stop() → joins watcher/scheduler/scan threads
+        *slot = Some(start_service(&app, &cfg, &data_dir)?);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn service_status(state: State<'_, AppState>) -> Result<StatusOut, String> {
+    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    Ok(match slot.as_ref() {
+        Some(s) => StatusOut::from(&s.status()),
+        None => StatusOut { state: "idle".into(), progress: None },
+    })
+}
+
+#[tauri::command]
+pub fn scan_now(state: State<'_, AppState>) -> Result<bool, String> {
+    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    Ok(slot.as_ref().map(|s| s.scan_now()).unwrap_or(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dto_maps_progress_and_status() {
+        let p = ScanProgress {
+            elapsed: std::time::Duration::from_secs(3),
+            eta: Some(std::time::Duration::from_secs(9)),
+            done: true,
+            ..Default::default()
+        };
+        let out = ProgressOut::from(&p);
+        assert_eq!(out.elapsed_secs, 3.0);
+        assert_eq!(out.eta_secs, Some(9.0));
+        assert!(out.done);
+        let st = StatusOut::from(&ServiceStatus::Scanning(p));
+        assert_eq!(st.state, "scanning");
+        assert!(st.progress.is_some());
+        assert_eq!(StatusOut::from(&ServiceStatus::Watching).state, "watching");
+        assert_eq!(StatusOut::from(&ServiceStatus::Idle).state, "idle");
+    }
+
+    #[test]
+    fn mode_mapping_and_filters() {
+        assert_eq!(map_mode("fuzzy"), Mode::Fuzzy);
+        assert_eq!(map_mode("precise"), Mode::Precise);
+        assert_eq!(map_mode("syntax"), Mode::Precise);
+        assert_eq!(map_mode("anything-else"), Mode::Precise);
+
+        let req = SearchReq {
+            query: "x".into(),
+            mode: "fuzzy".into(),
+            filters: FiltersReq {
+                categories: Some(vec![]),
+                dir: Some("".into()),
+                time_from: Some(100),
+                time_to: None,
+            },
+            limit: 0,
+        };
+        let opts = build_opts(&req);
+        assert_eq!(opts.mode, Mode::Fuzzy);
+        assert!(opts.categories.is_none(), "empty vec collapses to no filter");
+        assert!(opts.dir.is_none(), "empty dir collapses to no filter");
+        assert_eq!(opts.mtime, Some(100..=i64::MAX));
+        assert_eq!(opts.limit, 1, "limit floor");
+    }
+
+    #[test]
+    fn scan_relevant_ignores_ui_only_fields() {
+        let mut a = Config::default();
+        let mut b = Config::default();
+        b.theme = rstxt_service::config::Theme::Dark;
+        b.language = rstxt_service::config::Language::En;
+        b.hotkey = "Cmd+K".into();
+        assert!(scan_relevant(&a) == scan_relevant(&b), "UI fields must not restart service");
+
+        b.include_roots.push(PathBuf::from("/x"));
+        assert!(scan_relevant(&a) != scan_relevant(&b), "roots change must restart");
+
+        a = Config::default();
+        b = Config::default();
+        b.scan_interval = rstxt_service::config::ScanInterval::TwoHours;
+        assert!(scan_relevant(&a) != scan_relevant(&b), "interval change restarts scheduler");
+    }
+}

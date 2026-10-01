@@ -52,3 +52,9 @@ rustup component add rustfmt clippy
 - `package-lock.json` 提交入 git；`node_modules/` 不入库。
 - 完全断网备选（PLAN 原案）：整目录拷贝 `node_modules/`，或零构建静态 HTML。
 - **网络经验**：npm registry 直连可能长时间无输出/超时（本机实测 5 min 超时）；带 `HTTPS_PROXY=socks5h://127.0.0.1:$PORT`（ally 隧道）后 20 s 完成。crates.io / rust-lang.org 直连可用。
+
+## 2026-10-01 · Step5 T18 增量（vendor 刷新）
+
+- 新增：`tauri-plugin-dialog` 2.8.1（cargo，Q5 流程）+ `@tauri-apps/plugin-dialog` 2.8.1（npm）
+- `cargo vendor` 后总量 **838 MB**；npm 侧 `package-lock.json` 更新（cache 快照随之刷新）
+- 验证：`cargo build --offline`、`cargo test --offline`（109 绿）、`npm run build`
