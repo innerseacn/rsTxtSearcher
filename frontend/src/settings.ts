@@ -1,0 +1,308 @@
+import { open as pickDirectory } from "@tauri-apps/plugin-dialog";
+import {
+  configGet,
+  configSet,
+  dataDir,
+  revealDir,
+  scanNow,
+  serviceStatus,
+  type Config,
+} from "./ipc";
+import { applyStaticText, setLang, t, type TKey } from "./i18n";
+
+const IV_KEYS: Record<string, TKey> = {
+  "30min": "iv30m",
+  "1h": "iv1h",
+  "2h": "iv2h",
+  "4h": "iv4h",
+  daily: "ivDaily",
+};
+
+function section(titleKey: TKey): { sec: HTMLElement; inner: HTMLElement } {
+  const sec = document.createElement("div");
+  sec.className = "set-section";
+  const h2 = document.createElement("h2");
+  h2.textContent = t(titleKey);
+  const inner = document.createElement("div");
+  inner.className = "set-inner";
+  sec.append(h2, inner);
+  return { sec, inner };
+}
+
+function rowLabel(key: TKey): HTMLLabelElement {
+  const lbl = document.createElement("label");
+  lbl.className = "lbl";
+  lbl.textContent = t(key);
+  return lbl;
+}
+
+function select(options: [string, string][], value: string): HTMLSelectElement {
+  const sel = document.createElement("select");
+  sel.className = "set-select";
+  for (const [val, text] of options) {
+    const o = document.createElement("option");
+    o.value = val;
+    o.textContent = text;
+    if (val === value) o.selected = true;
+    sel.appendChild(o);
+  }
+  return sel;
+}
+
+function textarea(value: string[]): HTMLTextAreaElement {
+  const ta = document.createElement("textarea");
+  ta.className = "set-textarea";
+  ta.value = value.join("\n");
+  return ta;
+}
+
+function splitLines(v: string): string[] {
+  return v
+    .split("\n")
+    .map((x) => x.trim())
+    .filter((x) => x.length > 0);
+}
+
+async function loadStatus(span: HTMLElement): Promise<void> {
+  try {
+    const st = await serviceStatus();
+    const key = ("state" + st.state.charAt(0).toUpperCase() + st.state.slice(1)) as TKey;
+    span.textContent = t(key);
+  } catch {
+    span.textContent = t("statusUnknown");
+  }
+}
+
+export function refreshSettingsStatus(): void {
+  const span = document.getElementById("set-status");
+  if (span) void loadStatus(span);
+}
+
+export async function openSettings(onSaved: () => void): Promise<void> {
+  const body = document.getElementById("settings-body");
+  if (!body) return;
+  body.textContent = t("loading");
+  let cfg: Config;
+  try {
+    cfg = await configGet();
+  } catch (e) {
+    body.textContent = String(e);
+    return;
+  }
+  body.textContent = "";
+
+  const h1 = document.createElement("h1");
+  h1.textContent = t("settingsTitle");
+  body.appendChild(h1);
+
+  // ---- roots ----
+  const roots = [...cfg.include_roots];
+  const { sec: secRoots, inner: innerRoots } = section("secRoots");
+  const list = document.createElement("ul");
+  list.id = "roots-list";
+  const hint = document.createElement("div");
+  hint.className = "set-hint";
+  hint.textContent = t("rootsHint");
+  const renderRoots = (): void => {
+    list.textContent = "";
+    if (roots.length === 0) {
+      const li = document.createElement("li");
+      li.className = "set-hint";
+      li.textContent = t("noRoots");
+      list.appendChild(li);
+      return;
+    }
+    roots.forEach((r, i) => {
+      const li = document.createElement("li");
+      const span = document.createElement("span");
+      span.className = "root-path";
+      span.textContent = r;
+      span.title = r;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "set-btn small";
+      rm.textContent = t("removeRoot");
+      rm.addEventListener("click", () => {
+        roots.splice(i, 1);
+        renderRoots();
+      });
+      li.append(span, rm);
+      list.appendChild(li);
+    });
+  };
+  renderRoots();
+  const addBtn = document.createElement("button");
+  addBtn.type = "button";
+  addBtn.className = "set-btn";
+  addBtn.textContent = t("addRoot");
+  addBtn.addEventListener("click", () => {
+    void (async () => {
+      const picked = await pickDirectory({ directory: true, multiple: false });
+      if (typeof picked === "string" && !roots.includes(picked)) {
+        roots.push(picked);
+        renderRoots();
+      }
+    })();
+  });
+  innerRoots.append(list, addBtn, hint);
+  body.appendChild(secRoots);
+
+  // ---- excludes ----
+  const { sec: secEx, inner: innerEx } = section("secExclude");
+  const exDirs = textarea(cfg.exclude_dirs);
+  const lblDirs = rowLabel("excludeDirsLabel");
+  lblDirs.htmlFor = "ex-dirs";
+  exDirs.id = "ex-dirs";
+  const exPat = textarea(cfg.exclude_patterns);
+  const lblPat = rowLabel("excludePatternsLabel");
+  lblPat.htmlFor = "ex-pat";
+  exPat.id = "ex-pat";
+  innerEx.append(lblDirs, exDirs, lblPat, exPat);
+  body.appendChild(secEx);
+
+  // ---- interval ----
+  const { sec: secIv, inner: innerIv } = section("secInterval");
+  const ivSel = select(
+    Object.entries(IV_KEYS).map(([v, k]) => [v, t(k)] as [string, string]),
+    cfg.scan_interval,
+  );
+  ivSel.id = "iv-sel";
+  innerIv.appendChild(ivSel);
+  body.appendChild(secIv);
+
+  // ---- storage ----
+  const { sec: secSt, inner: innerSt } = section("secStorage");
+  const dirRow = document.createElement("div");
+  dirRow.className = "set-row";
+  const dirSpan = document.createElement("span");
+  dirSpan.className = "root-path";
+  dirSpan.style.fontFamily = 'ui-monospace, "SF Mono", Menlo, monospace';
+  dirSpan.style.fontSize = "12.5px";
+  dirSpan.textContent = t("loading");
+  void dataDir()
+    .then((d) => {
+      dirSpan.textContent = d;
+      dirSpan.title = d;
+    })
+    .catch(() => (dirSpan.textContent = "?"));
+  const openDirBtn = document.createElement("button");
+  openDirBtn.type = "button";
+  openDirBtn.className = "set-btn";
+  openDirBtn.textContent = t("openStorage");
+  openDirBtn.addEventListener("click", () => {
+    void dataDir()
+      .then((d) => revealDir(d))
+      .catch(() => undefined);
+  });
+  dirRow.append(dirSpan, openDirBtn);
+  innerSt.appendChild(dirRow);
+  body.appendChild(secSt);
+
+  // ---- appearance ----
+  const { sec: secAp, inner: innerAp } = section("secAppearance");
+  const themeRow = document.createElement("div");
+  themeRow.className = "set-row";
+  const themeLbl = rowLabel("labelTheme");
+  themeLbl.htmlFor = "theme-sel";
+  const themeSel = select(
+    [
+      ["system", t("themeSystem")],
+      ["light", t("themeLight")],
+      ["dark", t("themeDark")],
+    ],
+    cfg.theme,
+  );
+  themeSel.id = "theme-sel";
+  themeRow.append(themeLbl, themeSel);
+  const langRow = document.createElement("div");
+  langRow.className = "set-row";
+  const langLbl = rowLabel("labelLanguage");
+  langLbl.htmlFor = "lang-sel";
+  const langSel = select(
+    [
+      ["zh", "中文"],
+      ["en", "English"],
+    ],
+    cfg.language,
+  );
+  langSel.id = "lang-sel";
+  langRow.append(langLbl, langSel);
+  const hkRow = document.createElement("div");
+  hkRow.className = "set-row";
+  const hkLbl = rowLabel("labelHotkey");
+  hkLbl.htmlFor = "hk-in";
+  const hkIn = document.createElement("input");
+  hkIn.className = "set-input";
+  hkIn.id = "hk-in";
+  hkIn.disabled = true;
+  hkIn.value = cfg.hotkey;
+  hkRow.append(hkLbl, hkIn);
+  innerAp.append(themeRow, langRow, hkRow);
+  body.appendChild(secAp);
+
+  // ---- service ----
+  const { sec: secSvc, inner: innerSvc } = section("secService");
+  const svcRow = document.createElement("div");
+  svcRow.className = "set-row";
+  const statusSpan = document.createElement("span");
+  statusSpan.id = "set-status";
+  svcRow.appendChild(statusSpan);
+  const scanBtn = document.createElement("button");
+  scanBtn.type = "button";
+  scanBtn.className = "set-btn";
+  scanBtn.textContent = t("scanNowBtn");
+  scanBtn.addEventListener("click", () => {
+    void scanNow().then(() => loadStatus(statusSpan));
+  });
+  svcRow.appendChild(scanBtn);
+  innerSvc.appendChild(svcRow);
+  body.appendChild(secSvc);
+  void loadStatus(statusSpan);
+
+  // ---- save ----
+  const saveBar = document.createElement("div");
+  saveBar.id = "set-savebar";
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "set-btn primary";
+  saveBtn.textContent = t("saveSettings");
+  const savedSpan = document.createElement("span");
+  savedSpan.id = "set-saved";
+  const errSpan = document.createElement("span");
+  errSpan.id = "set-err";
+  saveBar.append(saveBtn, savedSpan, errSpan);
+  body.appendChild(saveBar);
+
+  saveBtn.addEventListener("click", () => {
+    void (async () => {
+      errSpan.textContent = "";
+      savedSpan.textContent = "";
+      const next: Config = {
+        include_roots: [...roots],
+        exclude_dirs: splitLines(exDirs.value),
+        exclude_patterns: splitLines(exPat.value),
+        skip_hidden: cfg.skip_hidden,
+        scan_interval: ivSel.value,
+        theme: themeSel.value as Config["theme"],
+        language: langSel.value as Config["language"],
+        hotkey: cfg.hotkey,
+      };
+      try {
+        await configSet(next);
+        savedSpan.textContent = t("savedTip");
+        // apply language/theme immediately, then rebuild with new strings
+        setLang(next.language);
+        if (next.theme !== "system") {
+          document.documentElement.dataset.theme = next.theme;
+        } else {
+          delete document.documentElement.dataset.theme;
+        }
+        applyStaticText();
+        onSaved();
+        await openSettings(onSaved);
+      } catch (e) {
+        errSpan.textContent = t("saveFailed") + String(e);
+      }
+    })();
+  });
+}

@@ -268,6 +268,11 @@ pub fn service_status(state: State<'_, AppState>) -> Result<StatusOut, String> {
 }
 
 #[tauri::command]
+pub fn data_dir() -> String {
+    rstxt_core::paths::data_dir().display().to_string()
+}
+
+#[tauri::command]
 pub fn scan_now(state: State<'_, AppState>) -> Result<bool, String> {
     let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
     Ok(slot.as_ref().map(|s| s.scan_now()).unwrap_or(false))
@@ -324,19 +329,25 @@ mod tests {
 
     #[test]
     fn scan_relevant_ignores_ui_only_fields() {
-        let mut a = Config::default();
-        let mut b = Config::default();
-        b.theme = rstxt_service::config::Theme::Dark;
-        b.language = rstxt_service::config::Language::En;
-        b.hotkey = "Cmd+K".into();
+        let a = Config::default();
+        let b = Config {
+            theme: rstxt_service::config::Theme::Dark,
+            language: rstxt_service::config::Language::En,
+            hotkey: "Cmd+K".into(),
+            ..Default::default()
+        };
         assert!(scan_relevant(&a) == scan_relevant(&b), "UI fields must not restart service");
 
-        b.include_roots.push(PathBuf::from("/x"));
+        let b = Config {
+            include_roots: vec![PathBuf::from("/x")],
+            ..b
+        };
         assert!(scan_relevant(&a) != scan_relevant(&b), "roots change must restart");
 
-        a = Config::default();
-        b = Config::default();
-        b.scan_interval = rstxt_service::config::ScanInterval::TwoHours;
+        let b = Config {
+            scan_interval: rstxt_service::config::ScanInterval::TwoHours,
+            ..Default::default()
+        };
         assert!(scan_relevant(&a) != scan_relevant(&b), "interval change restarts scheduler");
     }
 }

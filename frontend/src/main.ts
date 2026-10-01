@@ -4,11 +4,11 @@ import {
   openFile,
   preview,
   revealDir,
-  scanNow,
   serviceStatus,
   type Config,
 } from "./ipc";
 import { applyStaticText, setLang, t } from "./i18n";
+import { openSettings, refreshSettingsStatus } from "./settings";
 import {
   loadMore,
   patch,
@@ -148,6 +148,7 @@ function wireNav(): void {
     main.hidden = goingSettings;
     previewPane.hidden = goingSettings;
     patch({ view: goingSettings ? "settings" : "search" });
+    if (goingSettings) void openSettings(() => void renderStatus());
   });
 }
 
@@ -295,8 +296,10 @@ window.addEventListener("DOMContentLoaded", () => {
     wireProgress();
     await renderStatus();
     renderAll();
+    // keep status indicators fresh (service states change without events)
+    setInterval(() => {
+      void renderStatus();
+      if (!document.getElementById("settings-view")?.hidden) refreshSettingsStatus();
+    }, 3000);
   })();
 });
-
-// referenced by the T21 settings page (scan-now button) — keep the API hot
-void scanNow;

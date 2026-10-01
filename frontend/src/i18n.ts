@@ -33,6 +33,35 @@ const zh = {
   openFile: "打开文件",
   openDir: "打开所在目录",
   previewLines: "{n} 行",
+  secRoots: "扫描根目录",
+  addRoot: "添加目录…",
+  removeRoot: "移除",
+  noRoots: "尚未配置扫描根目录（默认不扫描任何目录）",
+  rootsHint: "保存时自动重启监控服务",
+  secExclude: "排除规则",
+  excludeDirsLabel: "目录名（精确匹配，每行一个）",
+  excludePatternsLabel: "文件名模式（前后缀匹配，每行一个）",
+  secInterval: "扫描间隔",
+  iv30m: "30 分钟",
+  iv1h: "1 小时",
+  iv2h: "2 小时",
+  iv4h: "4 小时",
+  ivDaily: "每天",
+  secStorage: "存储位置",
+  openStorage: "打开",
+  secAppearance: "界面",
+  labelTheme: "主题",
+  themeSystem: "跟随系统",
+  themeLight: "浅色",
+  themeDark: "深色",
+  labelLanguage: "语言",
+  labelHotkey: "全局热键（预留）",
+  secService: "服务",
+  scanNowBtn: "立即扫描",
+  saveSettings: "保存设置",
+  savedTip: "已保存",
+  saveFailed: "保存失败：",
+  statusUnknown: "未知",
 } as const;
 
 export type TKey = keyof typeof zh;
@@ -70,6 +99,35 @@ const en: Record<TKey, string> = {
   openFile: "Open file",
   openDir: "Open containing folder",
   previewLines: "{n} lines",
+  secRoots: "Scan roots",
+  addRoot: "Add folder…",
+  removeRoot: "Remove",
+  noRoots: "No scan roots configured (nothing is scanned by default)",
+  rootsHint: "The watcher restarts automatically when you save",
+  secExclude: "Exclusion rules",
+  excludeDirsLabel: "Directory names (exact, one per line)",
+  excludePatternsLabel: "Filename patterns (prefix/suffix, one per line)",
+  secInterval: "Scan interval",
+  iv30m: "30 minutes",
+  iv1h: "1 hour",
+  iv2h: "2 hours",
+  iv4h: "4 hours",
+  ivDaily: "Daily",
+  secStorage: "Storage location",
+  openStorage: "Open",
+  secAppearance: "Appearance",
+  labelTheme: "Theme",
+  themeSystem: "System",
+  themeLight: "Light",
+  themeDark: "Dark",
+  labelLanguage: "Language",
+  labelHotkey: "Global hotkey (reserved)",
+  secService: "Service",
+  scanNowBtn: "Scan now",
+  saveSettings: "Save settings",
+  savedTip: "Saved",
+  saveFailed: "Save failed: ",
+  statusUnknown: "Unknown",
 };
 
 let lang: Lang = "zh";
@@ -126,6 +184,4 @@ export function applyStaticText(): void {
   head(".col-size", "colSize");
   const pe = document.getElementById("preview-empty");
   if (pe) pe.textContent = t("previewHint");
-  const st = document.getElementById("settings-body");
-  if (st) st.textContent = t("settingsTitle");
 }

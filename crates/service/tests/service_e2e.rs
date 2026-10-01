@@ -3,7 +3,7 @@
 //! registry assertions on disk -> restart (reopen branch).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ fn world(tag: &str) -> World {
     World { root, data }
 }
 
-fn external_hits(data: &PathBuf, query: &str) -> Vec<String> {
+fn external_hits(data: &Path, query: &str) -> Vec<String> {
     let index = Index::open_in_dir(data.join("index")).expect("open index dir");
     rstxt_core::schema::register_tokenizers(&index); // per-handle registry
     let reader = index.reader().unwrap();
@@ -44,9 +44,11 @@ fn service_e2e_lifecycle() {
     fs::write(w.root.join("second.txt"), "另一个文件内容 乙").unwrap();
 
     // config.toml round-trip -> roots come from the file
-    let mut cfg = Config::default();
-    cfg.include_roots = vec![w.root.clone()];
-    cfg.scan_interval = ScanInterval::OneHour;
+    let cfg = Config {
+        include_roots: vec![w.root.clone()],
+        scan_interval: ScanInterval::OneHour,
+        ..Default::default()
+    };
     let cfg_path = w.data.join("config.toml");
     config::save(&cfg, &cfg_path).unwrap();
     let loaded = config::load(&cfg_path).unwrap();

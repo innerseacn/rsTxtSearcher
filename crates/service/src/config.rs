@@ -31,6 +31,7 @@ impl ScanInterval {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "30min" => Some(ScanInterval::ThirtyMinutes),
@@ -328,10 +329,12 @@ scan_interval = "4h"
     #[test]
     fn ui_fields_round_trip() {
         let path = tmp_path("ui-round");
-        let mut cfg = Config::default();
-        cfg.theme = Theme::Dark;
-        cfg.language = Language::En;
-        cfg.hotkey = "CommandOrControl+K".to_string();
+        let cfg = Config {
+            theme: Theme::Dark,
+            language: Language::En,
+            hotkey: "CommandOrControl+K".to_string(),
+            ..Default::default()
+        };
         save(&cfg, &path).unwrap();
         let back = load(&path).unwrap();
         assert_eq!(back.theme, Theme::Dark);

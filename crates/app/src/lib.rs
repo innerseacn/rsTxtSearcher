@@ -18,7 +18,8 @@ pub fn run() {
             ipc::config_get,
             ipc::config_set,
             ipc::service_status,
-            ipc::scan_now
+            ipc::scan_now,
+            ipc::data_dir
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

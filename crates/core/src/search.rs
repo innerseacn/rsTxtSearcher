@@ -513,7 +513,7 @@ mod tests {
             .filter_map(|r| hit.snippet_text.get(r.clone()).map(|s| s as &str))
             .collect();
         assert!(
-            highlighted.iter().any(|s| *s == "北京"),
+            highlighted.contains(&"北京"),
             "highlighted slices: {highlighted:?}"
         );
     }

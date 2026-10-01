@@ -75,6 +75,8 @@ export const serviceStatus = (): Promise<Status> => invoke("service_status");
 
 export const scanNow = (): Promise<boolean> => invoke("scan_now");
 
+export const dataDir = (): Promise<string> => invoke("data_dir");
+
 export const onProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("scan_progress", (e) => cb(e.payload));
 
