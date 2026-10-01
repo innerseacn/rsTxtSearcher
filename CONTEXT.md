@@ -81,3 +81,10 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 
 **默认扫描根为空（Q1c，2026-10-01 用户选定）**
 开箱不索引任何目录，`include_roots` 由 Step 5 设置页配置；默认排除名单（node_modules/vendor/Library/…）在加入根后生效。
+
+**界面（Step 5）**
+- 类目显示标签：registry/index 存英文 key（`text`…），UI 经 `categoryLabel()` 映射 zh/en（下拉选项与表格类型列共用；语言切换后 `applyStaticText` 重标选项、`renderAll` 重渲表格行）。
+- 结果加载：首屏 200 + 滚到底追加 200（`onNearEnd` 距底 240px 触发）；**排序仅对已加载批次生效**（提示"排序在已加载的 N 条内生效"，`total>hits` 才显示）；排序态下 loadMore 一次取 `SORT_CAP` 上限。
+- 预览 = Tantivy store 快照（索引时点），行号/高亮在前端按 snippet 偏移切分；打开文件/所在目录走 opener 插件（`open_path` 需 `/**` scope）。
+- 设置保存分级：`scan_relevant`（roots/excludes/interval…）触发 保存→服务重启→状态轮询联动；theme/language/hotkey 即时生效。
+- 状态双轮询：footer 与设置页各自 3s `service_status` 轮询；进度走 `scan_progress` 事件（200ms 节流，`done` 即隐藏进度条）。

@@ -119,7 +119,7 @@ rsTxtSearcher/
 - [x] **Step 2 core 索引/检索**:Tantivy schema(path/name/ext/category/mtime_i64/size/内容字段,external content 模式);jieba 精准 tokenizer + cjk 模糊 tokenizer;查询构造(布尔/短语/模糊/范围 mtime/term ext);高亮 snippet;meta.db(rusqlite)文件注册表;单元测试（2026-10-01 完成,"external content 模式"歧义与 Q1a/Q2a/Q3 语义见 `CONTEXT.md`;mtime 走结构化参数而非文本语法）
 - [x] **Step 3 parsers 文本提取**(2026-10-01 范围修订,用户批准:先纯文本/代码跑通全流程):编码检测(chardetng+encoding_rs,BOM 优先)+二进制嗅探+10MiB 截断;ext/特殊名→category 表(text/code)入 rstxt-core 作单一事实源;**后置到后续增量票**:docx/pptx(quick-xml)、xlsx+xls(calamine)、pdf(pdf-extract)、eml(eml-parser)、zip/7z/tar 归档(解压后递归解析)（2026-10-01 完成:12 单元测试红→绿 + fixtures/corpus 四文件端到端冒烟;解码语义见 `CONTEXT.md`）
 - [x] **Step 4 service 扫描/增量**:walkdir 遍历(默认排除目录规则,仿原版)+ notify 监控事件队列 + 工作线程池解析 + 增量更新(新增/变更/删除)+ 进度/ETA + 定时扫描(30分/1/2/4小时/每天)（2026-10-01 完成:config/扫描器/watcher/scheduler/Service 句柄;PLAN:131 增删改验证测试 3 跑稳定;语义细节见 `CONTEXT.md`）
-- [ ] **Step 5 前端 UI**:搜索栏(模糊/精准/高级语法切换)+ 结果表格(名称/目录/类型/修改时间/大小,虚拟化滚动,排序)+ 过滤(类型分类/目录/时间段)+ 预览面板(高亮+行号)+ 设置页(索引管理/包含排除规则/存储路径/热键/主题)+ 中英文
+- [x] **Step 5 前端 UI**:搜索栏(模糊/精准/高级语法切换)+ 结果表格(名称/目录/类型/修改时间/大小,虚拟化滚动,排序)+ 过滤(类型分类/目录/时间段)+ 预览面板(高亮+行号)+ 设置页(索引管理/包含排除规则/存储路径/热键/主题)+ 中英文
 - [ ] **Step 6 系统集成**:托盘图标(含索引状态✓)、全局热键唤出、开机自启、目录右键"在此搜索"(macOS:Finder 扩展可选)、命令行参数(`--search 关键词 --ext xxx`)
 - [ ] **Step 7 打包/i18n**:tauri bundle(.app/.dmg/.msi/.deb),图标,版本号
 

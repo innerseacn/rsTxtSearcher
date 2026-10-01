@@ -7,7 +7,7 @@ import {
   serviceStatus,
   type Config,
 } from "./ipc";
-import { applyStaticText, setLang, t } from "./i18n";
+import { applyStaticText, categoryLabel, setLang, t } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
   loadMore,
@@ -110,7 +110,7 @@ function wireSearchBar(): void {
 function wireFilters(): void {
   const cat = el<HTMLSelectElement>("f-category");
   cat.appendChild(new Option(t("categoryAll"), ""));
-  for (const c of CATEGORIES) cat.appendChild(new Option(c, c));
+  for (const c of CATEGORIES) cat.appendChild(new Option(categoryLabel(c), c));
   cat.addEventListener("change", () => setCategory(cat.value));
   const dir = el<HTMLInputElement>("f-dir");
   let dirTimer: number | undefined;
@@ -148,7 +148,11 @@ function wireNav(): void {
     main.hidden = goingSettings;
     previewPane.hidden = goingSettings;
     patch({ view: goingSettings ? "settings" : "search" });
-    if (goingSettings) void openSettings(() => void renderStatus());
+    if (goingSettings)
+      void openSettings(() => {
+        renderAll();
+        void renderStatus();
+      });
   });
 }
 
@@ -193,7 +197,7 @@ async function showPreview(path: string): Promise<void> {
   openBtn.textContent = t("openFile");
   openBtn.addEventListener("click", () => {
     openFile(path).catch((e) => {
-      report.textContent = "openFile: " + JSON.stringify(e);
+      report.textContent = t("openFailed") + JSON.stringify(e);
     });
   });
   const dirBtn = document.createElement("button");
@@ -201,7 +205,7 @@ async function showPreview(path: string): Promise<void> {
   dirBtn.textContent = t("openDir");
   dirBtn.addEventListener("click", () => {
     revealDir(path).catch((e) => {
-      report.textContent = "revealDir: " + JSON.stringify(e);
+      report.textContent = t("revealFailed") + JSON.stringify(e);
     });
   });
   actions.append(pathEl, openBtn, dirBtn, report);

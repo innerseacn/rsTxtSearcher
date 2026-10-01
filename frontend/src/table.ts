@@ -1,6 +1,6 @@
 import type { Hit } from "./ipc";
 import { state } from "./state";
-import { t } from "./i18n";
+import { categoryLabel, t } from "./i18n";
 
 const ROW_H = 32;
 const OVERSCAN = 6;
@@ -99,7 +99,7 @@ export class VirtualTable {
         `<div class="row${sel}" data-idx="${i}" style="top:${i * ROW_H}px">` +
           `<span class="col-name" title="${esc(h.path)}">${esc(h.name)}</span>` +
           `<span class="col-dir" title="${esc(h.path)}">${esc(dirOf(h.path))}</span>` +
-          `<span class="col-type">${esc(h.category)}</span>` +
+          `<span class="col-type">${esc(categoryLabel(h.category))}</span>` +
           `<span class="col-mtime">${formatMtime(h.mtime)}</span>` +
           `<span class="col-size">${formatSize(h.size)}</span>` +
           `</div>`,

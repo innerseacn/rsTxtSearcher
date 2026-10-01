@@ -6,6 +6,15 @@ const zh = {
   modePrecise: "精准",
   modeSyntax: "语法",
   categoryAll: "全部类型",
+  catText: "文本",
+  catCode: "代码",
+  catWord: "文档",
+  catSheet: "表格",
+  catSlides: "幻灯",
+  catPdf: "PDF",
+  catEmail: "邮件",
+  catArchive: "压缩",
+  catOther: "其他",
   dirPlaceholder: "目录前缀，如 /Users/me/docs",
   timeAll: "全部时间",
   timeToday: "今天",
@@ -62,6 +71,8 @@ const zh = {
   savedTip: "已保存",
   saveFailed: "保存失败：",
   statusUnknown: "未知",
+  openFailed: "打开失败：",
+  revealFailed: "定位失败：",
 } as const;
 
 export type TKey = keyof typeof zh;
@@ -72,6 +83,15 @@ const en: Record<TKey, string> = {
   modePrecise: "Precise",
   modeSyntax: "Syntax",
   categoryAll: "All types",
+  catText: "Text",
+  catCode: "Code",
+  catWord: "Document",
+  catSheet: "Spreadsheet",
+  catSlides: "Slides",
+  catPdf: "PDF",
+  catEmail: "Email",
+  catArchive: "Archive",
+  catOther: "Other",
   dirPlaceholder: "Directory prefix, e.g. /Users/me/docs",
   timeAll: "Any time",
   timeToday: "Today",
@@ -128,6 +148,8 @@ const en: Record<TKey, string> = {
   savedTip: "Saved",
   saveFailed: "Save failed: ",
   statusUnknown: "Unknown",
+  openFailed: "Open failed: ",
+  revealFailed: "Reveal failed: ",
 };
 
 let lang: Lang = "zh";
@@ -151,6 +173,23 @@ export function t(k: TKey, vars?: Record<string, string | number>): string {
   return s;
 }
 
+const CAT_KEYS: Record<string, TKey> = {
+  text: "catText",
+  code: "catCode",
+  word: "catWord",
+  sheet: "catSheet",
+  slides: "catSlides",
+  pdf: "catPdf",
+  email: "catEmail",
+  archive: "catArchive",
+  other: "catOther",
+};
+
+export function categoryLabel(cat: string): string {
+  const k = CAT_KEYS[cat];
+  return k ? t(k) : cat;
+}
+
 export function applyStaticText(): void {
   const q = document.getElementById("q") as HTMLInputElement | null;
   if (q) q.placeholder = t("searchPlaceholder");
@@ -161,8 +200,13 @@ export function applyStaticText(): void {
   btn("fuzzy", "modeFuzzy");
   btn("precise", "modePrecise");
   btn("syntax", "modeSyntax");
-  const cat = document.getElementById("f-category");
-  if (cat && cat.firstElementChild) cat.firstElementChild.textContent = t("categoryAll");
+  const cat = document.getElementById("f-category") as HTMLSelectElement | null;
+  if (cat) {
+    const opts = cat.querySelectorAll("option");
+    opts.forEach((o) => {
+      o.textContent = o.value === "" ? t("categoryAll") : categoryLabel(o.value);
+    });
+  }
   const dir = document.getElementById("f-dir") as HTMLInputElement | null;
   if (dir) dir.placeholder = t("dirPlaceholder");
   const time = document.getElementById("f-time");
