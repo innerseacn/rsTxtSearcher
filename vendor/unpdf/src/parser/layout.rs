@@ -1,0 +1,2981 @@
+//! Layout analysis for PDF documents.
+//!
+//! This module provides text extraction with position and font information,
+//! enabling proper heading detection, paragraph separation, and structure analysis.
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
+
+use super::backend::{get_number_from_value, PdfBackend, PdfValue};
+use crate::error::{Error, Result};
+
+/// A text span with position and style information.
+#[derive(Debug, Clone)]
+pub struct TextSpan {
+    /// The text content
+    pub text: String,
+    /// X position (left edge)
+    pub x: f32,
+    /// Y position (baseline)
+    pub y: f32,
+    /// Width of the text
+    pub width: f32,
+    /// Font size in points
+    pub font_size: f32,
+    /// Font name (e.g., "Helvetica-Bold")
+    pub font_name: String,
+    /// Whether the font appears to be bold
+    pub is_bold: bool,
+    /// Whether the font appears to be italic
+    pub is_italic: bool,
+}
+
+impl TextSpan {
+    /// Create a new text span.
+    pub fn new(text: String, x: f32, y: f32, font_size: f32, font_name: String) -> Self {
+        let is_bold = font_name.to_lowercase().contains("bold")
+            || font_name.to_lowercase().contains("black")
+            || font_name.to_lowercase().contains("heavy");
+        let is_italic = font_name.to_lowercase().contains("italic")
+            || font_name.to_lowercase().contains("oblique");
+
+        Self {
+            text,
+            x,
+            y,
+            width: 0.0, // Will be calculated later if needed
+            font_size,
+            font_name,
+            is_bold,
+            is_italic,
+        }
+    }
+
+    /// Get the bottom Y coordinate (approximate, based on font size).
+    pub fn bottom(&self) -> f32 {
+        self.y - self.font_size * 0.2 // Approximate descender
+    }
+
+    /// Get the top Y coordinate (approximate, based on font size).
+    pub fn top(&self) -> f32 {
+        self.y + self.font_size * 0.8 // Approximate ascender
+    }
+}
+
+/// A text line composed of multiple spans on the same baseline.
+#[derive(Debug, Clone)]
+pub struct TextLine {
+    /// The spans in this line, sorted by X position
+    pub spans: Vec<TextSpan>,
+    /// Y position (baseline)
+    pub y: f32,
+    /// Leftmost X position
+    pub x: f32,
+    /// Dominant font size in this line
+    pub font_size: f32,
+    /// Whether this line appears to be a heading
+    pub is_heading: bool,
+    /// Detected heading level (1-6, or 0 for non-heading)
+    pub heading_level: u8,
+}
+
+/// True if a span's text is nothing but a run of `.` characters (a PDF-rendered
+/// TOC dot leader), long enough not to be a truncated prose ellipsis. Unlike the
+/// text-level regex in `render::cleanup`, this checks a single span in isolation —
+/// a span with *only* dots is a far stronger signal than a dot run inside otherwise
+/// mixed text, so a lower, more inclusive threshold is safe here.
+fn is_dot_leader_span(span: &TextSpan) -> bool {
+    let t = span.text.trim();
+    t.len() >= 4 && t.chars().all(|c| c == '.')
+}
+
+/// Strip PDF-rendered TOC dot leaders directly from a line's spans, before line-
+/// joining collapses the exact span boundaries a text-level regex would otherwise
+/// have to guess at from whitespace alone. A run of one or more consecutive
+/// dot-leader spans is dropped; if a purely-numeric span immediately follows the
+/// run, it is kept and reformatted as `(p.N)` (matching `render::cleanup`'s output
+/// shape) instead of being left as a bare trailing digit.
+///
+/// This only catches the case where the dot leader is its own span(s) — a PDF
+/// backend that emits an entire "Title .... N" line as one merged span is still
+/// caught downstream by the (optional) `render::cleanup` regex pass; the two are
+/// complementary, not redundant.
+///
+/// `pub(crate)`: also used by `pdf_parser`'s low-confidence table-row fallback,
+/// which builds paragraph text directly from spans without going through
+/// `TextLine`.
+pub(crate) fn normalize_dot_leaders(spans: Vec<TextSpan>) -> Vec<TextSpan> {
+    let mut out: Vec<TextSpan> = Vec::with_capacity(spans.len());
+    let mut i = 0;
+    while i < spans.len() {
+        if !is_dot_leader_span(&spans[i]) {
+            out.push(spans[i].clone());
+            i += 1;
+            continue;
+        }
+
+        // Consume the whole run of consecutive dot-leader spans.
+        let mut j = i + 1;
+        while j < spans.len() && is_dot_leader_span(&spans[j]) {
+            j += 1;
+        }
+
+        // A purely-numeric span immediately after the run is the page number.
+        if let Some(page_span) = spans.get(j) {
+            let digits = page_span.text.trim();
+            let is_page_number = !digits.is_empty()
+                && digits.len() <= 5
+                && digits.chars().all(|c| c.is_ascii_digit());
+            if is_page_number {
+                let mut renumbered = page_span.clone();
+                renumbered.text = format!("(p.{})", digits);
+                out.push(renumbered);
+                i = j + 1;
+                continue;
+            }
+        }
+
+        i = j;
+    }
+    out
+}
+
+impl TextLine {
+    /// Create a new text line from spans.
+    pub fn from_spans(mut spans: Vec<TextSpan>) -> Self {
+        if spans.is_empty() {
+            return Self {
+                spans: vec![],
+                y: 0.0,
+                x: 0.0,
+                font_size: 0.0,
+                is_heading: false,
+                heading_level: 0,
+            };
+        }
+
+        // Sort spans by X position
+        spans.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Position is taken from the original leftmost span, before dot-leader
+        // normalization — a line that turns out to be leader-only still occupies
+        // its real position on the page.
+        let y = spans[0].y;
+        let x = spans[0].x;
+
+        let spans = normalize_dot_leaders(spans);
+        if spans.is_empty() {
+            return Self {
+                spans,
+                y,
+                x,
+                font_size: 0.0,
+                is_heading: false,
+                heading_level: 0,
+            };
+        }
+
+        // Calculate dominant font size (weighted by text length)
+        let total_chars: usize = spans.iter().map(|s| s.text.len()).sum();
+        let weighted_size: f32 = spans
+            .iter()
+            .map(|s| s.font_size * s.text.len() as f32)
+            .sum();
+        let font_size = if total_chars > 0 {
+            weighted_size / total_chars as f32
+        } else {
+            spans[0].font_size
+        };
+
+        Self {
+            spans,
+            y,
+            x,
+            font_size,
+            is_heading: false,
+            heading_level: 0,
+        }
+    }
+
+    /// Get the combined text of all spans with appropriate spacing.
+    ///
+    /// Inserts spaces between spans based on their X coordinate gaps.
+    /// For CJK characters, no space is inserted between adjacent characters.
+    pub fn text(&self) -> String {
+        if self.spans.is_empty() {
+            return String::new();
+        }
+
+        if self.spans.len() == 1 {
+            return self.spans[0].text.clone();
+        }
+
+        let mut result = String::new();
+
+        for (i, span) in self.spans.iter().enumerate() {
+            if i == 0 {
+                result.push_str(&span.text);
+                continue;
+            }
+
+            if should_insert_space_between(&self.spans[i - 1], span) {
+                result.push(' ');
+            }
+
+            result.push_str(&span.text);
+        }
+
+        // Apply BiDi reordering for RTL scripts (Arabic, Hebrew, etc.)
+        if super::bidi::contains_rtl(&result) {
+            result = super::bidi::reorder_bidi(&result);
+        }
+
+        result
+    }
+
+    /// The line's text broken into per-span pieces, with any gap-inserted space
+    /// attached to the span that precedes it. Each entry is `(text, span_index)`,
+    /// and concatenating the texts reproduces [`Self::text`] (minus BiDi
+    /// reordering, which operates on the joined string). The structured parser
+    /// uses this to build styled inline runs whose spacing matches `text()`.
+    pub(crate) fn styled_segments(&self) -> Vec<(String, usize)> {
+        let mut segs = Vec::with_capacity(self.spans.len());
+        for (i, span) in self.spans.iter().enumerate() {
+            if i > 0 && should_insert_space_between(&self.spans[i - 1], span) {
+                segs.push((" ".to_string(), i - 1));
+            }
+            segs.push((span.text.clone(), i));
+        }
+        segs
+    }
+
+    /// Check if the line is predominantly bold.
+    pub fn is_bold(&self) -> bool {
+        let bold_chars: usize = self
+            .spans
+            .iter()
+            .filter(|s| s.is_bold)
+            .map(|s| s.text.len())
+            .sum();
+        let total_chars: usize = self.spans.iter().map(|s| s.text.len()).sum();
+        total_chars > 0 && bold_chars as f32 / total_chars as f32 > 0.5
+    }
+
+    /// Check if the line appears to be uppercase.
+    pub fn is_uppercase(&self) -> bool {
+        let text = self.text();
+        let letters: Vec<char> = text.chars().filter(|c| c.is_alphabetic()).collect();
+        !letters.is_empty() && letters.iter().all(|c| c.is_uppercase())
+    }
+}
+
+/// A text block (paragraph, heading, etc.).
+#[derive(Debug, Clone)]
+pub struct TextBlock {
+    /// The lines in this block
+    pub lines: Vec<TextLine>,
+    /// Block type
+    pub block_type: BlockType,
+    /// Heading level (1-6 for headings, 0 otherwise)
+    pub heading_level: u8,
+    /// For `BlockType::ListItem`: the item's printed number, or `None` for an
+    /// unordered (bullet/enclosed-enumeration) item. Meaningless otherwise.
+    pub list_item_number: Option<u32>,
+    /// For `BlockType::ListItem`: bytes of `text()` that are the marker and its
+    /// trailing whitespace — stripped by [`TextBlock::list_item_text`].
+    list_marker_len: usize,
+}
+
+/// A detected column in the page layout.
+#[derive(Debug, Clone)]
+pub struct Column {
+    /// Left boundary X coordinate
+    pub left: f32,
+    /// Right boundary X coordinate
+    pub right: f32,
+    /// Column index (0 = leftmost)
+    pub index: usize,
+}
+
+impl Column {
+    /// Check if an X coordinate falls within this column.
+    pub fn contains(&self, x: f32) -> bool {
+        x >= self.left && x <= self.right
+    }
+
+    /// Check if a span belongs to this column.
+    pub fn contains_span(&self, span: &TextSpan) -> bool {
+        // A span belongs to a column if its left edge is within the column
+        // or if its center point is within the column
+        let center = span.x + span.width / 2.0;
+        self.contains(span.x) || self.contains(center)
+    }
+}
+
+/// Type of text block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockType {
+    /// A heading (H1-H6)
+    Heading,
+    /// A regular paragraph
+    Paragraph,
+    /// A list item
+    ListItem,
+    /// Unknown or unclassified
+    Unknown,
+}
+
+impl TextBlock {
+    /// Create a new text block.
+    pub fn new(lines: Vec<TextLine>, block_type: BlockType) -> Self {
+        Self {
+            lines,
+            block_type,
+            heading_level: 0,
+            list_item_number: None,
+            list_marker_len: 0,
+        }
+    }
+
+    /// Get the combined text of all lines.
+    pub fn text(&self) -> String {
+        self.lines
+            .iter()
+            .map(|l| l.text())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The list item's visible text with its marker (bullet or `N.`/`N)`) and
+    /// the whitespace after it stripped from the front. Meaningless when
+    /// `block_type` isn't `ListItem` (returns the same as [`Self::text`]).
+    pub fn list_item_text(&self) -> String {
+        let full = self.text();
+        full.get(self.list_marker_len..)
+            .unwrap_or(&full)
+            .trim_start()
+            .to_string()
+    }
+
+    /// Check if the block is empty.
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty() || self.text().trim().is_empty()
+    }
+}
+
+/// Layout analyzer for extracting structured text from PDF pages.
+pub struct LayoutAnalyzer<'a> {
+    backend: &'a dyn PdfBackend,
+    /// Font size statistics for the document
+    font_stats: FontStatistics,
+    /// Whether to drop an invisible OCR text layer that decodes to nothing meaningful.
+    suppress_low_confidence_ocr: bool,
+    /// Set when a page's text layer was dropped by that gate.
+    ocr_text_suppressed: Cell<bool>,
+    /// 마지막으로 분석한 페이지의 텍스트 쇼잉 오퍼레이터(Tj/TJ/'/") 수.
+    /// `parse_operations` 진입 시 리셋 — 같은 페이지가 재분석돼도 최종값이 유효.
+    text_op_count: Cell<u32>,
+    /// 마지막으로 분석한 페이지의 XObject `Do` 호출 수.
+    image_op_count: Cell<u32>,
+    /// Text runs the font decoder discarded on the page last analysed.
+    ///
+    /// Reset on entry to `parse_operations`, like the operator counts above, so a
+    /// re-analysed page reports the last pass rather than the sum of every pass.
+    suppressed_text_runs: Cell<usize>,
+    /// Content streams of the page last analysed that could not be decoded.
+    ///
+    /// Set each time the page's content is read, so it reports the last pass.
+    undecodable_content_streams: Cell<usize>,
+}
+
+/// What a page's content stream says about how its text was produced.
+///
+/// A searchable scan draws the page as one raster image and puts the OCR result on
+/// top in rendering mode 3, which paints nothing — the text exists only to be
+/// selected and searched. That combination identifies an OCR layer; whether the
+/// layer is worth keeping is a separate question, answered by [`super::ocr_gate`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PageTextLayerSignals {
+    /// Share of characters drawn in text rendering mode 3 (invisible).
+    pub invisible_char_ratio: f32,
+    /// Whether an XObject was drawn covering essentially the whole page.
+    pub has_page_covering_image: bool,
+}
+
+impl PageTextLayerSignals {
+    /// Fraction of the page an image must cover to count as the page itself.
+    const PAGE_COVERAGE: f32 = 0.9;
+    /// Share of invisible characters above which the layer is not meant to be read.
+    const INVISIBLE_TEXT: f32 = 0.9;
+
+    /// Whether the page looks like a scan with an OCR text layer on top.
+    pub fn is_ocr_layer_over_scan(&self) -> bool {
+        self.has_page_covering_image && self.invisible_char_ratio >= Self::INVISIBLE_TEXT
+    }
+}
+
+/// Whether a character marks the line it opens as a list item rather than a heading.
+///
+/// Such a line is an enumeration inside body content no matter how large its font is, and a
+/// document that renders its lists in a display face would otherwise fill the output with
+/// headings. Enclosed enumerations (①, ⒈, ㈀, ❶ …) count: Korean documents use them for
+/// choices and clause lists, which are the least heading-like things on the page.
+fn starts_a_list_item(c: char) -> bool {
+    const BULLETS: &[char] = &[
+        '-', '–', '—', '*', '·', '∙', 'ㆍ', 'ㅇ', '•', '◦', '○', '●', '◎', '■', '□', '▪', '▫', '◼',
+        '◾', '◆', '◇', '★', '☆', '※', '→', '▶', '►', '▷', '▹', '◁', '◀', '◃', '◂', '☞',
+    ];
+
+    BULLETS.contains(&c)
+        || matches!(c,
+            // Enclosed Alphanumerics: ①-⑳, ⑴-⒇, ⒈-⒛, ⓐ-ⓩ, Ⓐ-Ⓩ, ⓪, ⓫-⓾
+            '\u{2460}'..='\u{24FF}'
+            // Dingbats: negative and sans-serif circled digits ❶-➓
+            | '\u{2776}'..='\u{2793}'
+            // Enclosed CJK: parenthesized hangul ㈀-㈜, circled hangul ㉠-㉻
+            | '\u{3200}'..='\u{32FF}'
+        )
+}
+
+/// A list marker recognized at the very start of a line's text.
+struct ListMarkerMatch {
+    /// `Some(n)` for an ordered item's printed number; `None` for a bullet or
+    /// enclosed-enumeration glyph ([`starts_a_list_item`]).
+    ordered_number: Option<u32>,
+    /// Bytes of the line's text — the marker plus the whitespace right after
+    /// it — to strip before treating the rest as the item's visible content.
+    prefix_len: usize,
+}
+
+/// Recognize a list marker opening `text`, if any.
+///
+/// The unordered case reuses [`starts_a_list_item`]'s bullet/enclosed-enumeration
+/// glyphs. The ordered case is a literal `"<1-3 digits>."` or `"<1-3 digits>)"`
+/// prefix — the number is read off the page as printed, not inferred: unpdf
+/// analyzes one page at a time and has no cross-line state to detect a
+/// *continuing* sequence the way undoc/unhwp's two-pass IR can (see the
+/// umbrella ROADMAP's U-3 notes on why that logic doesn't port). The 3-digit
+/// cap keeps a 4+ digit prefix (a year, in "2024. 01. 15") from being read as
+/// an implausible ordered-list start.
+fn detect_list_marker(text: &str) -> Option<ListMarkerMatch> {
+    let leading_ws = text.len() - text.trim_start().len();
+    let trimmed = &text[leading_ws..];
+    let first = trimmed.chars().next()?;
+
+    if starts_a_list_item(first) {
+        let marker_len = first.len_utf8();
+        let after = &trimmed[marker_len..];
+        let ws_len = after.len() - after.trim_start().len();
+        return Some(ListMarkerMatch {
+            ordered_number: None,
+            prefix_len: leading_ws + marker_len + ws_len,
+        });
+    }
+
+    let digits_len = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    if digits_len == 0 || digits_len > 3 {
+        return None;
+    }
+    let after_digits = &trimmed[digits_len..];
+    let delim = after_digits.chars().next()?;
+    if delim != '.' && delim != ')' {
+        return None;
+    }
+    let after_delim = &after_digits[delim.len_utf8()..];
+    if !after_delim.is_empty() && !after_delim.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let number: u32 = trimmed[..digits_len].parse().ok()?;
+    let ws_len = after_delim.len() - after_delim.trim_start().len();
+    Some(ListMarkerMatch {
+        ordered_number: Some(number),
+        prefix_len: leading_ws + digits_len + delim.len_utf8() + ws_len,
+    })
+}
+
+/// Font statistics for heading detection.
+#[derive(Debug, Clone, Default)]
+pub struct FontStatistics {
+    /// Body text font size (most common)
+    pub body_size: f32,
+    /// Font sizes larger than body (potential headings)
+    pub heading_sizes: Vec<f32>,
+    /// All observed font sizes with frequency (BTreeMap for deterministic iteration)
+    pub size_histogram: BTreeMap<i32, usize>,
+}
+
+impl FontStatistics {
+    /// Add a font size observation.
+    pub fn add_size(&mut self, size: f32) {
+        let key = (size * 10.0) as i32; // Round to 0.1 precision
+        *self.size_histogram.entry(key).or_insert(0) += 1;
+    }
+
+    /// Calculate body size and heading sizes.
+    pub fn analyze(&mut self) {
+        if self.size_histogram.is_empty() {
+            self.body_size = 12.0;
+            return;
+        }
+
+        // Find the most common font size (body text)
+        let (body_key, _) = self
+            .size_histogram
+            .iter()
+            .max_by_key(|(_, count)| *count)
+            .unwrap();
+        self.body_size = *body_key as f32 / 10.0;
+
+        // Find sizes larger than body (potential headings)
+        let mut larger_sizes: Vec<f32> = self
+            .size_histogram
+            .keys()
+            .filter(|k| **k as f32 / 10.0 > self.body_size + 0.5)
+            .map(|k| *k as f32 / 10.0)
+            .collect();
+        larger_sizes.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        self.heading_sizes = larger_sizes;
+    }
+
+    /// Get heading level for a font size (1-6, or 0 for body text).
+    ///
+    /// Conservative: requires font size ≥ body + 2.5 to qualify, or body + 1.5
+    /// combined with bold. Caps at level 4 to avoid `#####` spam.
+    pub fn get_heading_level(&self, font_size: f32, is_bold: bool) -> u8 {
+        let strong_threshold = self.body_size + 2.5;
+        let bold_threshold = self.body_size + 1.5;
+
+        let qualifies = font_size >= strong_threshold || (is_bold && font_size >= bold_threshold);
+        if !qualifies {
+            return 0;
+        }
+
+        // Rank within distinct heading-size tiers. We dedupe `heading_sizes`
+        // on the fly so that sizes clustered within 2pt count as one tier —
+        // Hancom docs have many discrete sizes that would otherwise produce
+        // erratic H-level assignment.
+        let mut tier = 0u8;
+        let mut last_tier_size: Option<f32> = None;
+        for &heading_size in &self.heading_sizes {
+            let is_new_tier = match last_tier_size {
+                None => true,
+                Some(prev) => (prev - heading_size).abs() >= 2.0,
+            };
+            if is_new_tier {
+                tier = tier.saturating_add(1);
+                last_tier_size = Some(heading_size);
+            }
+            if font_size >= heading_size - 0.5 {
+                return tier.min(4);
+            }
+        }
+        4
+    }
+}
+
+impl<'a> LayoutAnalyzer<'a> {
+    /// Create a new layout analyzer.
+    pub fn new(backend: &'a dyn PdfBackend) -> Self {
+        Self {
+            backend,
+            font_stats: FontStatistics::default(),
+            suppress_low_confidence_ocr: true,
+            ocr_text_suppressed: Cell::new(false),
+            text_op_count: Cell::new(0),
+            image_op_count: Cell::new(0),
+            suppressed_text_runs: Cell::new(0),
+            undecodable_content_streams: Cell::new(0),
+        }
+    }
+
+    /// Enable or disable dropping of low-confidence OCR text layers.
+    pub fn with_ocr_suppression(mut self, enabled: bool) -> Self {
+        self.suppress_low_confidence_ocr = enabled;
+        self
+    }
+
+    /// Whether any page analysed so far had its OCR text layer dropped.
+    pub fn ocr_text_suppressed(&self) -> bool {
+        self.ocr_text_suppressed.get()
+    }
+
+    /// Text runs discarded by the font decoder on the page last analysed.
+    ///
+    /// Non-zero means the page's output is missing content the document contained —
+    /// the decoder could not read those runs and dropped them rather than emit noise.
+    pub fn suppressed_text_runs(&self) -> usize {
+        self.suppressed_text_runs.get()
+    }
+
+    /// Content streams of the page last analysed that could not be decoded.
+    ///
+    /// Non-zero means the page's output is missing whatever those streams held.
+    pub fn undecodable_content_streams(&self) -> usize {
+        self.undecodable_content_streams.get()
+    }
+
+    /// 마지막으로 분석한 페이지의 `(text_op_count, image_op_count)`.
+    /// 텍스트 쇼잉 오퍼레이터 수와 XObject `Do` 호출 수 — 스캔 페이지와
+    /// 빈 페이지를 가르는 판별자로 `parse_single_page` 가 Page 에 옮겨 적는다.
+    pub fn page_op_counts(&self) -> (u32, u32) {
+        (self.text_op_count.get(), self.image_op_count.get())
+    }
+
+    /// Get mutable reference to font statistics (for external use).
+    pub fn font_stats_mut(&mut self) -> &mut FontStatistics {
+        &mut self.font_stats
+    }
+
+    /// Public wrapper for group_spans_into_lines.
+    pub fn group_spans_into_lines_pub(&self, spans: Vec<TextSpan>) -> Vec<TextLine> {
+        self.group_spans_into_lines(spans)
+    }
+
+    /// Public wrapper for detect_headings.
+    pub fn detect_headings_pub(&self, lines: Vec<TextLine>) -> Vec<TextLine> {
+        Self::detect_headings(&self.font_stats, lines)
+    }
+
+    /// Public wrapper for group_lines_into_blocks.
+    pub fn group_lines_into_blocks_pub(&self, lines: Vec<TextLine>) -> Vec<TextBlock> {
+        self.group_lines_into_blocks(lines)
+    }
+
+    /// Filter header/footer spans in-place using page dimensions.
+    ///
+    /// Exposed so callers that operate on raw spans (e.g., the table-detection
+    /// path) can apply the same margin filtering that `extract_page_blocks` uses.
+    pub fn filter_spans_for_page(&self, spans: &mut Vec<TextSpan>, page_num: u32) {
+        let pages = self.backend.pages();
+        if let Some(&page_id) = pages.get(&page_num) {
+            let (_, page_height) = self.backend.page_dimensions(page_id);
+            filter_header_footer_spans(spans, page_height);
+        }
+    }
+
+    /// Extract text spans from a page with position and font information.
+    pub fn extract_page_spans(&self, page_num: u32) -> Result<Vec<TextSpan>> {
+        Ok(self.extract_page_spans_and_lattice_grids(page_num)?.0)
+    }
+
+    /// Like [`extract_page_spans`](Self::extract_page_spans), but also returns
+    /// the page's inferred lattice (ruling-line) grids — used by lattice-mode
+    /// table detection. Kept `pub(crate)`: `LatticeGrid` is an internal
+    /// detection-pipeline type, not part of this crate's public surface.
+    pub(crate) fn extract_page_spans_and_lattice_grids(
+        &self,
+        page_num: u32,
+    ) -> Result<(Vec<TextSpan>, Vec<super::lattice::LatticeGrid>)> {
+        let pages = self.backend.pages();
+        let page_id = pages
+            .get(&page_num)
+            .ok_or(Error::PageOutOfRange(page_num, pages.len() as u32))?;
+
+        // Build font info map
+        let backend_fonts = self.backend.page_fonts(*page_id)?;
+        let mut fonts = HashMap::new();
+        for fi in &backend_fonts {
+            fonts.insert(
+                fi.name.clone(),
+                FontInfo {
+                    name: fi.base_font.clone(),
+                },
+            );
+        }
+
+        let content = self.backend.page_content_with_losses(*page_id)?;
+        self.undecodable_content_streams
+            .set(content.undecodable_streams);
+        let content = content.data;
+        let (spans, signals, grids) = self.parse_operations(&content, &fonts, *page_id)?;
+
+        if self.suppress_low_confidence_ocr && signals.is_ocr_layer_over_scan() {
+            let text = spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if super::ocr_gate::is_incoherent_text(&text) {
+                log::debug!(
+                    "Page {}: dropping invisible OCR text layer — no readable text recognised",
+                    page_num
+                );
+                self.ocr_text_suppressed.set(true);
+                return Ok((Vec::new(), Vec::new()));
+            }
+        }
+
+        Ok((spans, grids))
+    }
+
+    /// Extract structured text blocks from a page.
+    pub fn extract_page_blocks(&mut self, page_num: u32) -> Result<Vec<TextBlock>> {
+        // Get page dimensions for header/footer filtering
+        let pages = self.backend.pages();
+        let page_id = pages
+            .get(&page_num)
+            .ok_or(Error::PageOutOfRange(page_num, pages.len() as u32))?;
+        let (_page_width, page_height) = self.backend.page_dimensions(*page_id);
+
+        let mut spans = self.extract_page_spans(page_num)?;
+
+        // Filter out page numbers / running headers from top/bottom margins
+        filter_header_footer_spans(&mut spans, page_height);
+
+        // Update font statistics
+        for span in &spans {
+            self.font_stats.add_size(span.font_size);
+        }
+        self.font_stats.analyze();
+
+        // Group spans into lines
+        let lines = self.group_spans_into_lines(spans);
+
+        // Detect headings
+        let lines = Self::detect_headings(&self.font_stats, lines);
+
+        // Group lines into blocks (paragraphs)
+        let blocks = self.group_lines_into_blocks(lines);
+
+        Ok(blocks)
+    }
+
+    /// Parse content stream operations into text spans.
+    ///
+    /// Delegates content decoding and text decoding to the backend,
+    /// keeping layout.rs free from concrete PDF library types.
+    fn parse_operations(
+        &self,
+        content: &[u8],
+        fonts: &HashMap<Vec<u8>, FontInfo>,
+        page_id: super::backend::PageId,
+    ) -> Result<(
+        Vec<TextSpan>,
+        PageTextLayerSignals,
+        Vec<super::lattice::LatticeGrid>,
+    )> {
+        let operations = self.backend.decode_content(content)?;
+        let ruling_lines = super::vector_graphics::extract_lines(&operations);
+        let lattice_grids =
+            super::lattice::infer_grids(&ruling_lines, &super::lattice::LatticeConfig::default());
+        log::debug!(
+            "page has {} painted vector line segments; {} lattice grid(s) inferred",
+            ruling_lines.len(),
+            lattice_grids.len()
+        );
+        // 페이지 오퍼레이터 통계 리셋 — 같은 페이지를 재분석해도(fallback 경로)
+        // 마지막 호출의 집계가 그대로 유효하도록 진입 시점에 0으로 되돌린다.
+        self.text_op_count.set(0);
+        self.image_op_count.set(0);
+        self.suppressed_text_runs.set(0);
+        let page_area = {
+            let (w, h) = self.backend.page_dimensions(page_id);
+            w * h
+        };
+        // Text rendering mode (`Tr`): 3 paints nothing — the mode OCR layers use.
+        let mut render_mode: i64 = 0;
+        let mut render_mode_stack: Vec<i64> = Vec::new();
+        let mut invisible_chars = 0usize;
+        let mut total_chars = 0usize;
+        let mut suppressed_runs = 0usize;
+        let mut signals = PageTextLayerSignals::default();
+
+        let mut spans = Vec::new();
+        // Text state (ISO 32000-1 §9.3) is part of the graphics state: `q`/`Q` save and
+        // restore it along with the CTM, and it persists across `BT`/`ET`.
+        let mut text_state = TextState::default();
+        let mut text_state_stack: Vec<TextState> = Vec::new();
+        let mut text_matrix = TextMatrix::default();
+        let mut in_text_block = false;
+        // Current Transformation Matrix (starts as identity [1,0,0,1,0,0])
+        let mut ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
+
+        for op in &operations {
+            // 페이지 판별용 오퍼레이터 통계 — 아래 본 match 의 가드 조건과
+            // 무관하게 항상 집계한다 (`Do` arm 은 page_area 가드가 있음).
+            match op.operator.as_str() {
+                "Tj" | "TJ" | "'" | "\"" => self.text_op_count.set(self.text_op_count.get() + 1),
+                "Do" => self.image_op_count.set(self.image_op_count.get() + 1),
+                _ => {}
+            }
+            let operand = |i: usize| op.operands.get(i).and_then(get_number_from_value);
+            match op.operator.as_str() {
+                "q" => {
+                    ctm_stack.push(ctm);
+                    render_mode_stack.push(render_mode);
+                    text_state_stack.push(text_state.clone());
+                }
+                "Q" => {
+                    if let Some(saved) = ctm_stack.pop() {
+                        ctm = saved;
+                    }
+                    if let Some(saved) = render_mode_stack.pop() {
+                        render_mode = saved;
+                    }
+                    if let Some(saved) = text_state_stack.pop() {
+                        text_state = saved;
+                    }
+                }
+                "Tr" if !op.operands.is_empty() => {
+                    if let Some(mode) = operand(0) {
+                        render_mode = mode as i64;
+                    }
+                }
+                "Do" if page_area > 0.0 => {
+                    // The CTM maps the unit square to where the XObject lands, so its
+                    // column lengths are the drawn width and height.
+                    let drawn_w = ctm[0].hypot(ctm[1]);
+                    let drawn_h = ctm[2].hypot(ctm[3]);
+                    if drawn_w * drawn_h / page_area >= PageTextLayerSignals::PAGE_COVERAGE {
+                        signals.has_page_covering_image = true;
+                    }
+                }
+                "cm" if op.operands.len() >= 6 => {
+                    let cm = [
+                        operand(0).unwrap_or(1.0),
+                        operand(1).unwrap_or(0.0),
+                        operand(2).unwrap_or(0.0),
+                        operand(3).unwrap_or(1.0),
+                        operand(4).unwrap_or(0.0),
+                        operand(5).unwrap_or(0.0),
+                    ];
+                    ctm = apply_cm(&ctm, &cm);
+                }
+                "BT" => {
+                    in_text_block = true;
+                    text_matrix = TextMatrix::default();
+                }
+                "ET" => {
+                    in_text_block = false;
+                }
+                "Tf" if op.operands.len() >= 2 => {
+                    if let PdfValue::Name(font_name) = &op.operands[0] {
+                        text_state.font_resource = font_name.clone();
+                        text_state.font = match fonts.get(font_name.as_slice()) {
+                            Some(info) => info.name.clone(),
+                            None => String::from_utf8_lossy(font_name.as_slice()).to_string(),
+                        };
+                    }
+                    text_state.font_size = operand(1).unwrap_or(12.0);
+                }
+                "Tc" => {
+                    if let Some(v) = operand(0) {
+                        text_state.char_spacing = v;
+                    }
+                }
+                "Tw" => {
+                    if let Some(v) = operand(0) {
+                        text_state.word_spacing = v;
+                    }
+                }
+                "Tz" => {
+                    if let Some(v) = operand(0) {
+                        text_state.horizontal_scale = v / 100.0;
+                    }
+                }
+                "TL" => {
+                    if let Some(v) = operand(0) {
+                        text_state.leading = v;
+                    }
+                }
+                "Td" | "TD" if op.operands.len() >= 2 => {
+                    let tx = operand(0).unwrap_or(0.0);
+                    let ty = operand(1).unwrap_or(0.0);
+                    if op.operator == "TD" {
+                        text_state.leading = -ty;
+                    }
+                    text_matrix.translate(tx, ty);
+                }
+                "Tm" if op.operands.len() >= 6 => {
+                    text_matrix.set(
+                        operand(0).unwrap_or(1.0),
+                        operand(1).unwrap_or(0.0),
+                        operand(2).unwrap_or(0.0),
+                        operand(3).unwrap_or(1.0),
+                        operand(4).unwrap_or(0.0),
+                        operand(5).unwrap_or(0.0),
+                    );
+                }
+                "T*" => {
+                    text_matrix.next_line(text_state.leading);
+                }
+                "Tj" | "TJ" | "'" | "\"" => {
+                    // `'` and `"` move to the next line before showing; `"` also sets the
+                    // word and character spacing it is given.
+                    if op.operator == "\"" {
+                        if let (Some(aw), Some(ac)) = (operand(0), operand(1)) {
+                            text_state.word_spacing = aw;
+                            text_state.char_spacing = ac;
+                        }
+                    }
+                    if op.operator == "'" || op.operator == "\"" {
+                        text_matrix.next_line(text_state.leading);
+                    }
+                    if !in_text_block {
+                        continue;
+                    }
+
+                    let items: &[PdfValue] = match op.operator.as_str() {
+                        "TJ" => match op.operands.first() {
+                            Some(PdfValue::Array(arr)) => arr,
+                            _ => &[],
+                        },
+                        "\"" => op.operands.get(2..3).unwrap_or(&[]),
+                        _ => op.operands.get(..1).unwrap_or(&[]),
+                    };
+
+                    // The run's text, and how far it moves the text position in text
+                    // space — `None` as soon as one string's glyph widths are unknown.
+                    let mut text = String::new();
+                    let mut advance: Option<f32> = Some(0.0);
+                    // Adjustments before the first string move where the run *starts*, not
+                    // how long it is: a TJ that opens with a large offset draws its first
+                    // glyph far to the right of the text origin (a right-aligned date, a
+                    // tab stop). They depend on the font size only, never on glyph widths.
+                    let mut lead: f32 = 0.0;
+                    let mut drawn = false;
+                    for item in items {
+                        match item {
+                            PdfValue::Str(bytes) => {
+                                drawn = true;
+                                let decoded = self.backend.decode_text(
+                                    page_id,
+                                    &text_state.font_resource,
+                                    bytes,
+                                );
+                                note_suppression(&decoded, &mut suppressed_runs);
+                                text.push_str(&decoded.text);
+                                advance = advance.and_then(|sum| {
+                                    self.backend
+                                        .glyph_advances(page_id, &text_state.font_resource, bytes)
+                                        .map(|glyphs| sum + text_state.advance_of(&glyphs))
+                                });
+                            }
+                            // TJ adjustments: thousandths of text space, subtracted.
+                            PdfValue::Integer(_) | PdfValue::Real(_) => {
+                                let n = get_number_from_value(item).unwrap_or(0.0);
+                                let shift = -n / 1000.0
+                                    * text_state.font_size
+                                    * text_state.horizontal_scale;
+                                if !drawn {
+                                    lead += shift;
+                                }
+                                maybe_insert_space_tj(&mut text, -n);
+                                if let Some(sum) = advance.as_mut() {
+                                    *sum += shift;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let (tx, ty) = text_matrix.position_after(lead);
+                    let (x, y) = apply_ctm(&ctm, tx, ty);
+                    let effective_size =
+                        text_state.font_size * text_matrix.get_scale() * ctm_y_scale(&ctm);
+                    // The run's extent in device space, from its first glyph to where it
+                    // left the text position.
+                    let measured_width = advance.map(|run| {
+                        let (ex, ey) = text_matrix.position_after(run);
+                        let (dx, dy) = apply_ctm(&ctm, ex, ey);
+                        (dx - x).hypot(dy - y)
+                    });
+
+                    if !text.trim().is_empty() {
+                        count_render_mode(
+                            &text,
+                            render_mode,
+                            &mut total_chars,
+                            &mut invisible_chars,
+                        );
+                        let mut span =
+                            TextSpan::new(text, x, y, effective_size, text_state.font.clone());
+                        if let Some(width) = measured_width {
+                            span.width = width;
+                        }
+                        spans.push(span);
+                    } else if text.chars().any(char::is_whitespace) {
+                        attach_word_space(&mut spans, x, y, effective_size, measured_width);
+                    }
+
+                    if let Some(run) = advance {
+                        text_matrix.advance(run);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if total_chars > 0 {
+            signals.invisible_char_ratio = invisible_chars as f32 / total_chars as f32;
+        }
+        self.suppressed_text_runs.set(suppressed_runs);
+
+        Ok((spans, signals, lattice_grids))
+    }
+
+    /// Detect columns in a page based on vertical gap (gutter) detection.
+    ///
+    /// This looks for vertical empty spaces between text regions to identify
+    /// column boundaries. Returns columns sorted from left to right.
+    fn detect_columns(&self, spans: &[TextSpan]) -> Vec<Column> {
+        if spans.is_empty() {
+            return vec![];
+        }
+
+        // Find minimum and maximum X to determine page extent
+        let min_x = spans
+            .iter()
+            .map(|s| s.x)
+            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(0.0);
+        let max_x = spans
+            .iter()
+            .map(|s| s.x + s.width)
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(0.0);
+
+        let page_width = max_x - min_x;
+
+        // Don't detect columns if page is too narrow
+        if page_width < 250.0 {
+            return vec![Column {
+                left: min_x - 10.0,
+                right: max_x + 10.0,
+                index: 0,
+            }];
+        }
+
+        // Divide page into vertical slices and count spans in each
+        let slice_width = 3.0; // Finer slices for better precision
+        let num_slices = ((page_width / slice_width) as usize) + 1;
+        let mut slice_occupancy = vec![0usize; num_slices];
+
+        // Count how many spans occupy each slice
+        for span in spans {
+            let start_slice = ((span.x - min_x) / slice_width) as usize;
+            let end_slice = (((span.x + span.width) - min_x) / slice_width) as usize;
+
+            for slot in slice_occupancy
+                .iter_mut()
+                .take(end_slice.min(num_slices - 1) + 1)
+                .skip(start_slice)
+            {
+                *slot += 1;
+            }
+        }
+
+        // Find the largest gap (sequence of empty slices) in the middle 70% of the page
+        // Extended from 50% to catch more gutters
+        let search_start = num_slices * 15 / 100; // Start at 15%
+        let search_end = num_slices * 85 / 100; // End at 85%
+
+        let mut best_gap_start = 0;
+        let mut best_gap_len = 0;
+        let mut best_gap_center_dist = f32::MAX; // Distance from center
+
+        let page_center = num_slices / 2;
+        let mut current_gap_start = 0;
+        let mut current_gap_len = 0;
+
+        for (i, &occupancy) in slice_occupancy
+            .iter()
+            .enumerate()
+            .take(search_end)
+            .skip(search_start)
+        {
+            if occupancy == 0 {
+                if current_gap_len == 0 {
+                    current_gap_start = i;
+                }
+                current_gap_len += 1;
+            } else {
+                if current_gap_len > 0 {
+                    let gap_center = current_gap_start + current_gap_len / 2;
+                    let center_dist = (gap_center as i32 - page_center as i32).abs() as f32;
+
+                    // Prefer gaps that are:
+                    // 1. Larger (more confident it's a gutter)
+                    // 2. Closer to center (more likely to be a column separator)
+                    let current_gap_width = current_gap_len as f32 * slice_width;
+
+                    if current_gap_width >= 10.0 {
+                        // Minimum 10pt gap
+                        // Score: gap_width * (1 - center_distance_ratio)
+                        let best_gap_width = best_gap_len as f32 * slice_width;
+
+                        // Prefer larger gaps, or similar-sized gaps closer to center
+                        if current_gap_width > best_gap_width * 1.5
+                            || (current_gap_width >= best_gap_width * 0.7
+                                && center_dist < best_gap_center_dist)
+                        {
+                            best_gap_start = current_gap_start;
+                            best_gap_len = current_gap_len;
+                            best_gap_center_dist = center_dist;
+                        }
+                    }
+                }
+                current_gap_len = 0;
+            }
+        }
+
+        // Check the last gap
+        if current_gap_len > 0 {
+            let gap_center = current_gap_start + current_gap_len / 2;
+            let center_dist = (gap_center as i32 - page_center as i32).abs() as f32;
+            let current_gap_width = current_gap_len as f32 * slice_width;
+            let best_gap_width = best_gap_len as f32 * slice_width;
+
+            if current_gap_width >= 10.0
+                && (current_gap_width > best_gap_width * 1.5
+                    || (current_gap_width >= best_gap_width * 0.7
+                        && center_dist < best_gap_center_dist))
+            {
+                best_gap_start = current_gap_start;
+                best_gap_len = current_gap_len;
+            }
+        }
+
+        // Convert gap to actual X coordinates
+        let gap_width = best_gap_len as f32 * slice_width;
+
+        log::debug!(
+            "Best gap: width={:.1}pt at x={:.1}, page_width={:.1}",
+            gap_width,
+            min_x + best_gap_start as f32 * slice_width,
+            page_width
+        );
+
+        // Require a minimum gap width for column detection (at least 12 points)
+        if gap_width < 12.0 {
+            log::debug!("Gap too small (< 12pt), treating as single column");
+            return vec![Column {
+                left: min_x - 10.0,
+                right: max_x + 10.0,
+                index: 0,
+            }];
+        }
+
+        // Calculate gutter center
+        let gutter_center =
+            min_x + (best_gap_start as f32 + best_gap_len as f32 / 2.0) * slice_width;
+
+        // Validate that both columns have reasonable width (at least 80 points each)
+        let left_col_width = gutter_center - min_x;
+        let right_col_width = max_x - gutter_center;
+
+        log::debug!(
+            "Column widths: left={:.1}, right={:.1}",
+            left_col_width,
+            right_col_width
+        );
+
+        if left_col_width < 80.0 || right_col_width < 80.0 {
+            log::debug!("Column too narrow, treating as single column");
+            return vec![Column {
+                left: min_x - 10.0,
+                right: max_x + 10.0,
+                index: 0,
+            }];
+        }
+
+        // Validate that both columns have spans
+        let left_spans = spans
+            .iter()
+            .filter(|s| s.x + s.width / 2.0 < gutter_center)
+            .count();
+        let right_spans = spans
+            .iter()
+            .filter(|s| s.x + s.width / 2.0 >= gutter_center)
+            .count();
+
+        log::debug!(
+            "Spans: left={}, right={}, total={}",
+            left_spans,
+            right_spans,
+            spans.len()
+        );
+
+        // Both columns should have at least 10% of spans
+        let min_spans = spans.len() / 10;
+        if left_spans < min_spans.max(2) || right_spans < min_spans.max(2) {
+            log::debug!("Spans too imbalanced, treating as single column");
+            return vec![Column {
+                left: min_x - 10.0,
+                right: max_x + 10.0,
+                index: 0,
+            }];
+        }
+
+        vec![
+            Column {
+                left: min_x - 10.0,
+                right: gutter_center,
+                index: 0,
+            },
+            Column {
+                left: gutter_center,
+                right: max_x + 10.0,
+                index: 1,
+            },
+        ]
+    }
+
+    /// Group spans into lines based on Y position, using XY-Cut for layout segmentation.
+    ///
+    /// Uses the recursive XY-Cut algorithm to detect multi-column layouts and
+    /// other complex structures. Each segmented region is processed independently
+    /// as a single-column block.
+    fn group_spans_into_lines(&self, spans: Vec<TextSpan>) -> Vec<TextLine> {
+        if spans.is_empty() {
+            return vec![];
+        }
+
+        // Convert spans to XY-cut blocks
+        let blocks: Vec<super::xycut::Block> = spans
+            .iter()
+            .map(|s| super::xycut::Block {
+                x: s.x,
+                y: s.y,
+                width: if s.width > 0.0 {
+                    s.width
+                } else {
+                    estimate_text_width(&s.text, s.font_size)
+                },
+                height: s.font_size,
+            })
+            .collect();
+
+        // Determine gap thresholds based on median font size. These are
+        // intentionally large so XY-Cut only fires on true multi-column
+        // layouts — not on intra-table cell gaps or bulleted list
+        // indentation, which previously fragmented pages into dozens of
+        // groups on Hancom-produced PDFs.
+        let median_font = median_font_size(&spans);
+        let min_x_gap = (median_font * 5.0).max(60.0);
+        let min_y_gap = (median_font * 3.0).max(36.0);
+
+        let groups = super::xycut::xycut_segment(&blocks, min_x_gap, min_y_gap);
+
+        log::debug!(
+            "XY-Cut segmented {} spans into {} groups (median_font={:.1}, min_x_gap={:.1}, min_y_gap={:.1})",
+            spans.len(),
+            groups.len(),
+            median_font,
+            min_x_gap,
+            min_y_gap,
+        );
+
+        if groups.len() <= 1 {
+            // Single column — use simple grouping
+            return self.group_spans_into_lines_single_column(spans);
+        }
+
+        // Multi-column: process each group independently
+        let mut all_lines = Vec::new();
+        for group in &groups {
+            // Match spans to this group's blocks by position
+            let group_spans: Vec<TextSpan> = spans
+                .iter()
+                .filter(|s| {
+                    group
+                        .iter()
+                        .any(|b| (s.x - b.x).abs() < 1.0 && (s.y - b.y).abs() < 1.0)
+                })
+                .cloned()
+                .collect();
+            let lines = self.group_spans_into_lines_single_column(group_spans);
+            all_lines.extend(lines);
+        }
+        all_lines
+    }
+
+    /// Group spans into lines using the legacy column-detection approach.
+    ///
+    /// This method uses `detect_columns()` to find a single gutter and split
+    /// spans into columns. Kept as fallback; the primary path now uses XY-Cut
+    /// via `group_spans_into_lines()`.
+    #[allow(dead_code)]
+    fn group_spans_into_lines_legacy_columns(&self, spans: Vec<TextSpan>) -> Vec<TextLine> {
+        if spans.is_empty() {
+            return vec![];
+        }
+
+        // Detect columns first
+        let columns = self.detect_columns(&spans);
+
+        log::debug!("Detected {} columns", columns.len());
+        for col in &columns {
+            log::debug!(
+                "  Column {}: left={:.1}, right={:.1}",
+                col.index,
+                col.left,
+                col.right
+            );
+        }
+
+        // If single column, use simple Y-based grouping
+        if columns.len() <= 1 {
+            return self.group_spans_into_lines_single_column(spans);
+        }
+
+        // Multi-column layout: process each column separately, then interleave
+        let mut column_lines: Vec<Vec<TextLine>> = vec![Vec::new(); columns.len()];
+
+        // Assign spans to columns
+        let mut column_spans: Vec<Vec<TextSpan>> = vec![Vec::new(); columns.len()];
+        for span in spans {
+            // Find which column this span belongs to
+            let col_idx = columns
+                .iter()
+                .position(|c| c.contains_span(&span))
+                .unwrap_or(0);
+            column_spans[col_idx].push(span);
+        }
+
+        log::debug!(
+            "Spans per column: {:?}",
+            column_spans.iter().map(|v| v.len()).collect::<Vec<_>>()
+        );
+
+        // Group each column's spans into lines
+        for (col_idx, col_spans) in column_spans.into_iter().enumerate() {
+            column_lines[col_idx] = self.group_spans_into_lines_single_column(col_spans);
+        }
+
+        // Interleave lines from columns by Y position (top to bottom reading order)
+        // First, collect all lines with their column index
+        let mut all_lines: Vec<(usize, TextLine)> = Vec::new();
+        for (col_idx, lines) in column_lines.into_iter().enumerate() {
+            for line in lines {
+                all_lines.push((col_idx, line));
+            }
+        }
+
+        // Read each column sequentially: all lines from column 0, then column 1, etc.
+        // Within each column, maintain top-to-bottom order (Y descending).
+        all_lines.sort_by(|(col_a, line_a), (col_b, line_b)| {
+            let col_cmp = col_a.cmp(col_b);
+            if col_cmp != std::cmp::Ordering::Equal {
+                col_cmp
+            } else {
+                line_b
+                    .y
+                    .partial_cmp(&line_a.y)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }
+        });
+
+        all_lines.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// Simple Y-based line grouping for single-column layout.
+    fn group_spans_into_lines_single_column(&self, spans: Vec<TextSpan>) -> Vec<TextLine> {
+        if spans.is_empty() {
+            return vec![];
+        }
+
+        let mut spans = coalesce_runs(spans);
+
+        // Widths are needed downstream by `should_insert_space_between` and by table
+        // detection, but they must be assigned *after* merging: `merge_fragmented_spans`
+        // uses `width == 0.0` as its "unmeasured fragment" signal. The estimate is also
+        // only ever used as a plausible bounding box — it is not an advance width.
+        for span in &mut spans {
+            if span.width <= 0.0 {
+                span.width = estimate_text_width(&span.text, span.font_size);
+            }
+        }
+
+        let mut lines: Vec<TextLine> = Vec::new();
+        let mut current_line_spans: Vec<TextSpan> = Vec::new();
+        let mut current_y: Option<f32> = None;
+        // Font size of the span that opened the current line. Used together with
+        // the incoming span's size so a large-font line can't pull a small-font
+        // neighbour onto its baseline (a 20pt title's 30% tolerance would
+        // otherwise swallow a 10pt line sitting a few points above it and the
+        // two would average into a mid-size pseudo-heading).
+        let mut current_line_font_size: f32 = 0.0;
+
+        for span in spans {
+            // Allow 30% of font size variance, measured on the *smaller* of the
+            // two sizes so tolerance scales with the line, not with whichever
+            // span happens to arrive next.
+            let y_tolerance = span.font_size.min(current_line_font_size) * 0.3;
+
+            if let Some(y) = current_y {
+                if (span.y - y).abs() <= y_tolerance {
+                    // Same line
+                    current_line_spans.push(span);
+                } else {
+                    // New line
+                    if !current_line_spans.is_empty() {
+                        lines.push(TextLine::from_spans(std::mem::take(
+                            &mut current_line_spans,
+                        )));
+                    }
+                    current_line_font_size = span.font_size;
+                    current_y = Some(span.y);
+                    current_line_spans.push(span);
+                }
+            } else {
+                current_line_font_size = span.font_size;
+                current_y = Some(span.y);
+                current_line_spans.push(span);
+            }
+        }
+
+        // Don't forget the last line
+        if !current_line_spans.is_empty() {
+            lines.push(TextLine::from_spans(current_line_spans));
+        }
+
+        attach_script_lines(lines)
+    }
+
+    /// Detect headings based on font size hierarchy.
+    /// Takes the font statistics explicitly rather than reading `self`: everything this
+    /// decision depends on is in there, and a heading rule that can be exercised without a
+    /// backend is a heading rule that can be tested.
+    fn detect_headings(font_stats: &FontStatistics, mut lines: Vec<TextLine>) -> Vec<TextLine> {
+        // Snapshot each line's font size so neighbour lookups aren't polluted
+        // by mutations inside the loop.
+        let sizes: Vec<f32> = lines.iter().map(|l| l.font_size).collect();
+        let body_size = font_stats.body_size;
+
+        for (i, line) in lines.iter_mut().enumerate() {
+            let visible_chars: usize = line
+                .text()
+                .chars()
+                .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+                .count();
+            if visible_chars < 3 {
+                continue;
+            }
+
+            // List / bullet marker exclusion — never promote a line that
+            // begins with a common bullet/list glyph. These are inline
+            // enumerations inside body content, regardless of font size.
+            let trimmed = line.text();
+            let trimmed = trimmed.trim_start();
+            if trimmed.chars().next().is_some_and(starts_a_list_item) {
+                continue;
+            }
+
+            // Uppercase stands in for bold: a run of capitals is how many PDFs mark a heading
+            // whose font carries no bold variant.
+            let size_level =
+                font_stats.get_heading_level(line.font_size, line.is_bold() || line.is_uppercase());
+
+            // Style-based fallback: a short, bold, ALL-CAPS line at body size is a
+            // section header ("EDUCATION", "EXPERIENCE") even though its font size
+            // never reaches the size thresholds. Mixed-case bold lines (job titles,
+            // names-in-bold) are deliberately excluded by the uppercase test so they
+            // stay body text. These get a fixed level rather than a size tier.
+            let (level, from_size) = if size_level > 0 {
+                (size_level, true)
+            } else if line.is_bold() && line.is_uppercase() && visible_chars <= 40 {
+                (2, false)
+            } else {
+                continue;
+            };
+
+            // Neighbour-context suppression — if EITHER adjacent line shares this line's font
+            // size (±0.5pt), the line is probably one of a run of siblings: a table column, a
+            // list, a paragraph whose body font drifts by a point or two between cells. A
+            // heading normally sits alone within its size cohort. The `body_size + 6.0` escape
+            // keeps genuinely large headings that happen to be adjacent to another. Only
+            // applies to size-based headings: a style-based header shares the body size with
+            // its neighbours by definition, so the check would always suppress it.
+            if from_size {
+                let prev_size = if i > 0 { Some(sizes[i - 1]) } else { None };
+                let next_size = if i + 1 < sizes.len() {
+                    Some(sizes[i + 1])
+                } else {
+                    None
+                };
+                let same = |a: f32, b: f32| (a - b).abs() < 0.5;
+                let matches_prev = prev_size.is_some_and(|p| same(p, line.font_size));
+                let matches_next = next_size.is_some_and(|n| same(n, line.font_size));
+                if (matches_prev || matches_next) && line.font_size < body_size + 6.0 {
+                    continue;
+                }
+            }
+
+            line.is_heading = true;
+            line.heading_level = level;
+        }
+        lines
+    }
+
+    /// Group lines into blocks (paragraphs) based on spacing.
+    fn group_lines_into_blocks(&self, lines: Vec<TextLine>) -> Vec<TextBlock> {
+        if lines.is_empty() {
+            return vec![];
+        }
+
+        let mut blocks: Vec<TextBlock> = Vec::new();
+        let mut current_block_lines: Vec<TextLine> = Vec::new();
+
+        // Calculate average line spacing
+        let avg_spacing = self.calculate_avg_line_spacing(&lines);
+
+        for (i, line) in lines.into_iter().enumerate() {
+            if i == 0 {
+                current_block_lines.push(line);
+                continue;
+            }
+
+            let prev_line = current_block_lines.last().unwrap();
+
+            // Check if this should start a new block
+            let should_break = self.should_break_block(prev_line, &line, avg_spacing);
+
+            if should_break {
+                // Create block from current lines
+                if !current_block_lines.is_empty() {
+                    blocks.push(Self::finish_block(std::mem::take(&mut current_block_lines)));
+                }
+            }
+
+            current_block_lines.push(line);
+        }
+
+        // Don't forget the last block
+        if !current_block_lines.is_empty() {
+            blocks.push(Self::finish_block(current_block_lines));
+        }
+
+        blocks
+    }
+
+    /// Classify a finished run of lines into a [`TextBlock`], deriving the
+    /// heading level or list-item marker each type carries.
+    ///
+    /// Heading takes precedence over list-marker detection: `detect_headings`
+    /// already declines to promote a bullet/enclosed-enumeration line (see
+    /// `starts_a_list_item`), so a line that still reaches here `is_heading`
+    /// is never itself an unordered marker — but an ordered numeral prefix
+    /// (`"1. "`) isn't excluded there, since a numbered *heading*
+    /// ("1. Introduction") is common and must stay a heading when the
+    /// font-size heuristic already caught it.
+    fn finish_block(lines: Vec<TextLine>) -> TextBlock {
+        if lines.iter().any(|l| l.is_heading) {
+            let heading_level = lines
+                .iter()
+                .filter(|l| l.is_heading)
+                .map(|l| l.heading_level)
+                .min()
+                .unwrap_or(0);
+            let mut block = TextBlock::new(lines, BlockType::Heading);
+            block.heading_level = heading_level;
+            return block;
+        }
+
+        if let Some(marker) = lines.first().and_then(|l| detect_list_marker(&l.text())) {
+            let mut block = TextBlock::new(lines, BlockType::ListItem);
+            block.list_item_number = marker.ordered_number;
+            block.list_marker_len = marker.prefix_len;
+            return block;
+        }
+
+        TextBlock::new(lines, BlockType::Paragraph)
+    }
+
+    /// Calculate average line spacing.
+    fn calculate_avg_line_spacing(&self, lines: &[TextLine]) -> f32 {
+        if lines.len() < 2 {
+            return 12.0; // Default
+        }
+
+        let spacings: Vec<f32> = lines
+            .windows(2)
+            .map(|w| (w[0].y - w[1].y).abs())
+            .filter(|s| *s > 0.1) // Filter out very small spacings
+            .collect();
+
+        if spacings.is_empty() {
+            return 12.0;
+        }
+
+        spacings.iter().sum::<f32>() / spacings.len() as f32
+    }
+
+    /// Determine if a new block should start.
+    fn should_break_block(
+        &self,
+        prev_line: &TextLine,
+        curr_line: &TextLine,
+        avg_spacing: f32,
+    ) -> bool {
+        // Heading always starts a new block, UNLESS the previous line is
+        // also a heading of the same level sitting close by (within ~2x
+        // line-height). This merges decorative stacked titles on covers —
+        // e.g. "스마트\n제조혁신\n통합공고" stays one heading block.
+        if curr_line.is_heading {
+            // Merge consecutive heading lines that are spatially close and
+            // at similar font size (≤ 2pt delta). Level difference is
+            // tolerated — decorative stacked titles often vary font size
+            // per word. The block picks up the minimum (most prominent)
+            // level via existing `block.heading_level = ...min()` logic.
+            if prev_line.is_heading && (prev_line.font_size - curr_line.font_size).abs() <= 2.0 {
+                let gap = (prev_line.y - curr_line.y).abs();
+                let bigger = prev_line.font_size.max(curr_line.font_size);
+                let close = gap <= (bigger * 2.5).max(avg_spacing * 2.0);
+                if close {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // After a heading, start new block
+        if prev_line.is_heading {
+            return true;
+        }
+
+        // A list marker (bullet or "N."/"N)") always opens a new item — never
+        // silently merge it into whatever block precedes it, the way the
+        // indentation tolerance below deliberately merges a wrapped item's
+        // own continuation lines (no marker) into the same block. Neither
+        // `curr_line` nor `prev_line` can be a heading here (both cases
+        // returned above), so a numbered *heading* never reaches this check.
+        if detect_list_marker(&curr_line.text()).is_some() {
+            return true;
+        }
+
+        // Large spacing indicates new paragraph
+        let spacing = (prev_line.y - curr_line.y).abs();
+        if spacing > avg_spacing * 1.5 {
+            return true;
+        }
+
+        // Significant font size change (only break on >=2pt difference —
+        // smaller changes are common in superscripts / mixed-font Korean
+        // text and shouldn't fragment paragraphs).
+        if (prev_line.font_size - curr_line.font_size).abs() >= 2.0 {
+            return true;
+        }
+
+        // Significant left margin change (indentation) — raised from 20pt
+        // to 40pt so minor indent variation within a Hancom bullet list
+        // doesn't start a new block per line.
+        if (prev_line.x - curr_line.x).abs() > 40.0 {
+            return true;
+        }
+
+        false
+    }
+}
+
+/// Filter out header/footer text spans (page numbers, running headers).
+///
+/// Removes spans in the top/bottom margin that contain only numbers or short
+/// page-number patterns (e.g. "- 3 -", "Page 5", "2 / 10").
+fn filter_header_footer_spans(spans: &mut Vec<TextSpan>, page_height: f32) {
+    if spans.is_empty() || page_height <= 0.0 {
+        return;
+    }
+
+    // Define margin regions: top/bottom 5% of page height.
+    // PDF Y axis is bottom-up: Y=0 is at the bottom of the page.
+    let margin = page_height * 0.05;
+    let top_threshold = page_height - margin; // Near the top edge
+    let bottom_threshold = margin; // Near the bottom edge
+
+    spans.retain(|span| {
+        let in_header = span.y >= top_threshold;
+        let in_footer = span.y <= bottom_threshold;
+
+        if !in_header && !in_footer {
+            return true; // Keep spans that are not in the margins
+        }
+
+        let text = span.text.trim();
+        if text.is_empty() {
+            return false; // Remove empty spans in margins
+        }
+
+        // Keep the span unless it looks like a bare page number
+        let is_page_num = text.chars().all(|c| c.is_ascii_digit()) || is_page_number_pattern(text);
+
+        !is_page_num
+    });
+}
+
+/// Return `true` if `text` matches a common page-number decoration pattern.
+///
+/// Recognised patterns:
+/// - `"- N -"` / `"– N –"` / `"— N —"` (hyphen/dash-surrounded numbers)
+/// - `"Page N"` / `"page N"`
+/// - `"N / M"` or `"N of M"` (fraction-style)
+fn is_page_number_pattern(text: &str) -> bool {
+    let text = text.trim();
+
+    // Pattern: "- N -" or "– N –" or "— N —"
+    for dash in &['-', '–', '—'] {
+        let dash_str = dash.to_string();
+        if let Some(inner) = text.strip_prefix(dash_str.as_str()) {
+            if let Some(inner) = inner.trim().strip_suffix(dash_str.as_str()) {
+                if inner.trim().chars().all(|c| c.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Pattern: "Page N" or "page N"
+    if let Some(rest) = text
+        .strip_prefix("Page ")
+        .or_else(|| text.strip_prefix("page "))
+    {
+        if rest.trim().chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+
+    // Pattern: "N / M" or "N of M"
+    // Split on whitespace and '/', keep non-empty tokens
+    let tokens: Vec<&str> = text
+        .split(|c: char| c == '/' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.len() == 3
+        && tokens[0].chars().all(|c| c.is_ascii_digit())
+        && (tokens[1] == "of" || tokens[1] == "/")
+        && tokens[2].chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    // "N / M" where slash is surrounded by spaces → tokens = ["N", "M"] after filtering
+    if tokens.len() == 2
+        && tokens[0].chars().all(|c| c.is_ascii_digit())
+        && tokens[1].chars().all(|c| c.is_ascii_digit())
+        && text.contains('/')
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Font information.
+#[derive(Debug, Clone)]
+struct FontInfo {
+    name: String,
+}
+
+/// The text-related parameters of the graphics state (ISO 32000-1 §9.3).
+#[derive(Debug, Clone)]
+struct TextState {
+    /// Font resource name as `Tf` names it (the key into the page's `/Font`).
+    font_resource: Vec<u8>,
+    /// The font's base name, for bold/italic detection.
+    font: String,
+    /// `Tfs`, in unscaled text space units.
+    font_size: f32,
+    /// `Tc`, in unscaled text space units.
+    char_spacing: f32,
+    /// `Tw`, in unscaled text space units.
+    word_spacing: f32,
+    /// `Th`: `Tz` / 100.
+    horizontal_scale: f32,
+    /// `TL`, in unscaled text space units.
+    leading: f32,
+}
+
+impl Default for TextState {
+    fn default() -> Self {
+        Self {
+            font_resource: Vec::new(),
+            font: String::new(),
+            font_size: 12.0,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            horizontal_scale: 1.0,
+            leading: 0.0,
+        }
+    }
+}
+
+impl TextState {
+    /// How far showing `glyphs` moves the text position, in text space (§9.4.4):
+    /// `tx = ((w0 / 1000) × Tfs + Tc + Tw) × Th`, with `Tw` only for a word space.
+    fn advance_of(&self, glyphs: &[super::backend::GlyphAdvance]) -> f32 {
+        glyphs
+            .iter()
+            .map(|g| {
+                let word = if g.is_word_space {
+                    self.word_spacing
+                } else {
+                    0.0
+                };
+                (g.width / 1000.0 * self.font_size + self.char_spacing + word)
+                    * self.horizontal_scale
+            })
+            .sum()
+    }
+}
+
+/// The text matrix `Tm` and the text line matrix `Tlm` (ISO 32000-1 §9.4.2).
+///
+/// Showing text moves `Tm` along the line; `Td`, `TD`, `T*` and friends move to a new
+/// line relative to `Tlm`, the start of the current one. Keeping one matrix for both
+/// is right only while nothing advances `Tm` — which stops being true as soon as glyph
+/// widths are known.
+#[derive(Debug, Clone)]
+struct TextMatrix {
+    /// `[a, b, c, d, e, f]` of `Tm`.
+    tm: [f32; 6],
+    /// `[a, b, c, d, e, f]` of `Tlm`.
+    tlm: [f32; 6],
+}
+
+impl Default for TextMatrix {
+    fn default() -> Self {
+        const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        Self {
+            tm: IDENTITY,
+            tlm: IDENTITY,
+        }
+    }
+}
+
+impl TextMatrix {
+    fn set(&mut self, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) {
+        self.tm = [a, b, c, d, e, f];
+        self.tlm = self.tm;
+    }
+
+    /// `Td`: start a new line offset from the start of the current one.
+    fn translate(&mut self, tx: f32, ty: f32) {
+        let [a, b, c, d, e, f] = self.tlm;
+        self.tlm = [a, b, c, d, e + tx * a + ty * c, f + tx * b + ty * d];
+        self.tm = self.tlm;
+    }
+
+    /// `T*`: start the next line, `leading` below the current one.
+    fn next_line(&mut self, leading: f32) {
+        self.translate(0.0, -leading);
+    }
+
+    /// Move the text position `tx` along the line, as showing text does.
+    fn advance(&mut self, tx: f32) {
+        let (e, f) = self.position_after(tx);
+        self.tm[4] = e;
+        self.tm[5] = f;
+    }
+
+    /// Where the text position would be after moving `tx` along the line.
+    fn position_after(&self, tx: f32) -> (f32, f32) {
+        let [a, b, _, _, e, f] = self.tm;
+        (e + tx * a, f + tx * b)
+    }
+
+    fn get_scale(&self) -> f32 {
+        // Return the vertical scale factor
+        let [a, _, c, ..] = self.tm;
+        (a * a + c * c).sqrt()
+    }
+}
+
+/// Insert a space into `text` if it doesn't already end with one and the
+/// last character is not from a spaceless script (CJK/Japanese).
+/// Insert a space in TJ array based on kerning adjustment, with script-aware thresholds.
+///
+/// TJ adjustments are in 1/1000 text space units. The threshold for inserting a space
+/// varies by script:
+/// - Latin: 120 units. Real-world word gaps sit well under the nominal ~250-unit
+///   space width of many fonts — EB Garamond body text, for example, spaces words
+///   with adjustments of ~167-200, while intra-word kerning and display-header
+///   letterspacing stay at or below ~95. 120 splits that gap; the previous 200
+///   threshold missed genuine word spaces and concatenated whole sentences.
+/// - Hangul (Korean): 500 units (~50% of typical char width 1000)
+///   Korean uses word spaces, but kerning between syllables is typically 100-300 units.
+/// - CJK (Chinese/Japanese): never insert spaces (handled by is_spaceless_script_char)
+fn maybe_insert_space_tj(text: &mut String, adjustment: f32) {
+    if text.is_empty() || text.ends_with(' ') || text.ends_with('\u{00A0}') {
+        return;
+    }
+
+    if let Some(last_char) = text.chars().last() {
+        if is_spaceless_script_char(last_char) {
+            return;
+        }
+
+        let threshold = if is_hangul_char(last_char) {
+            500.0
+        } else {
+            120.0
+        };
+        if adjustment > threshold {
+            text.push(' ');
+        }
+    }
+}
+
+/// Concatenate two PDF transformation matrices (right-multiply: result = a × b).
+/// Matrix form: `[a, b, c, d, e, f]` where a point `(x,y)` transforms as
+/// `x' = a*x + c*y + e`,  `y' = b*x + d*y + f`.
+fn concat_matrix(a: &[f32; 6], b: &[f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ]
+}
+
+/// Tally a decoded run that the font decoder discarded.
+///
+/// Counted per run rather than per character: the discarded text was never decoded,
+/// so its length is unknown — the only honest unit is "how many runs went missing".
+fn note_suppression(decoded: &super::backend::DecodedText, suppressed_runs: &mut usize) {
+    if let Some(reason) = decoded.suppressed {
+        *suppressed_runs += 1;
+        log::debug!("dropped an unreadable text run: {:?}", reason);
+    }
+}
+
+/// Tally characters by whether they were painted, for [`PageTextLayerSignals`].
+///
+/// Rendering mode 3 (and 7, which only sets a clipping path) draws nothing.
+fn count_render_mode(text: &str, render_mode: i64, total: &mut usize, invisible: &mut usize) {
+    let chars = text.chars().filter(|c| !c.is_whitespace()).count();
+    *total += chars;
+    if render_mode == 3 || render_mode == 7 {
+        *invisible += chars;
+    }
+}
+
+/// The CTM after a `cm` operator with operands `cm`.
+///
+/// `cm` maps the new user space into the *current* one, so the operand matrix is
+/// applied first: CTM' = cm × CTM (ISO 32000-1 §8.4.4). The reverse order agrees
+/// with it only while the CTM is the identity or a pure scale, which is why it
+/// goes unnoticed on simple files — and why a browser-printed page, which opens
+/// with a flipped and scaled CTM and then nests `cm` translations, came out with
+/// every coordinate far off the page.
+pub(crate) fn apply_cm(ctm: &[f32; 6], cm: &[f32; 6]) -> [f32; 6] {
+    concat_matrix(cm, ctm)
+}
+
+/// Apply a CTM to a user-space point, returning device-space coordinates.
+#[inline]
+pub(crate) fn apply_ctm(ctm: &[f32; 6], x: f32, y: f32) -> (f32, f32) {
+    (
+        ctm[0] * x + ctm[2] * y + ctm[4],
+        ctm[1] * x + ctm[3] * y + ctm[5],
+    )
+}
+
+/// Return the scaling factor applied by `ctm` to the Y axis.
+/// Used to scale font sizes into device space for layout comparisons.
+#[inline]
+fn ctm_y_scale(ctm: &[f32; 6]) -> f32 {
+    // Y-axis unit vector (0,1) transforms to (ctm[2], ctm[3]).
+    (ctm[2] * ctm[2] + ctm[3] * ctm[3]).sqrt().max(0.01)
+}
+
+/// Check if a character is a Hangul (Korean) syllable or jamo.
+fn is_hangul_char(c: char) -> bool {
+    let code = c as u32;
+    // Hangul Syllables
+    (0xAC00..=0xD7AF).contains(&code)
+    // Hangul Jamo
+    || (0x1100..=0x11FF).contains(&code)
+    // Hangul Compatibility Jamo
+    || (0x3130..=0x318F).contains(&code)
+    // Hangul Jamo Extended-A/B
+    || (0xA960..=0xA97F).contains(&code)
+    || (0xD7B0..=0xD7FF).contains(&code)
+}
+
+/// Check if a character is a CJK (Chinese/Japanese/Korean) character.
+///
+/// CJK characters typically don't need spaces between them.
+/// Compute the median font size from a slice of spans.
+fn median_font_size(spans: &[TextSpan]) -> f32 {
+    if spans.is_empty() {
+        return 12.0;
+    }
+    let mut sizes: Vec<f32> = spans.iter().map(|s| s.font_size).collect();
+    sizes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sizes[sizes.len() / 2]
+}
+
+/// Decide whether a space belongs between two adjacent spans on the same line,
+/// based on the gap between the previous span's right edge and the current
+/// span's left edge. Shared by [`TextLine::text`] and [`TextLine::styled_segments`]
+/// so the plain-text and styled-run views of a line always agree on spacing.
+/// For CJK characters, no space is inserted between adjacent characters.
+fn should_insert_space_between(prev_span: &TextSpan, span: &TextSpan) -> bool {
+    // Calculate gap between end of previous span and start of current span
+    let prev_end = prev_span.x + prev_span.width;
+    let gap = span.x - prev_end;
+
+    // Estimate average character width from current span
+    let char_count = span.text.chars().count();
+    let avg_char_width = if char_count > 0 && span.width > 0.0 {
+        span.width / char_count as f32
+    } else {
+        span.font_size * 0.5 // Fallback: assume half of font size
+    };
+
+    // Gap threshold: if gap is more than 20% of average char width, insert space
+    let space_threshold = avg_char_width * 0.2;
+    if gap <= space_threshold {
+        return false;
+    }
+
+    // Don't insert a space between two CJK characters
+    let prev_is_cjk = prev_span
+        .text
+        .chars()
+        .last()
+        .map(is_spaceless_script_char)
+        .unwrap_or(false);
+    let curr_is_cjk = span
+        .text
+        .chars()
+        .next()
+        .map(is_spaceless_script_char)
+        .unwrap_or(false);
+    if prev_is_cjk && curr_is_cjk {
+        return false;
+    }
+
+    // Don't double up when either side already carries whitespace
+    let prev_ends_with_space =
+        prev_span.text.ends_with(' ') || prev_span.text.ends_with('\u{00A0}');
+    let curr_starts_with_space = span.text.starts_with(' ') || span.text.starts_with('\u{00A0}');
+    !prev_ends_with_space && !curr_starts_with_space
+}
+
+/// Check if character is from a script that doesn't use word spaces.
+/// Chinese and Japanese don't use spaces between words, but Korean does.
+fn is_spaceless_script_char(c: char) -> bool {
+    let code = c as u32;
+
+    // CJK Unified Ideographs (Chinese characters, used in Chinese/Japanese)
+    (0x4E00..=0x9FFF).contains(&code)
+    // CJK Unified Ideographs Extension A
+    || (0x3400..=0x4DBF).contains(&code)
+    // CJK Unified Ideographs Extension B-F
+    || (0x20000..=0x2A6DF).contains(&code)
+    || (0x2A700..=0x2B73F).contains(&code)
+    || (0x2B740..=0x2B81F).contains(&code)
+    || (0x2B820..=0x2CEAF).contains(&code)
+    || (0x2CEB0..=0x2EBEF).contains(&code)
+    // Hiragana (Japanese)
+    || (0x3040..=0x309F).contains(&code)
+    // Katakana (Japanese)
+    || (0x30A0..=0x30FF).contains(&code)
+    // NOTE: Hangul (Korean) is NOT included - Korean uses word spaces like English
+    // CJK Symbols and Punctuation
+    || (0x3000..=0x303F).contains(&code)
+}
+
+/// Estimate the drawn width of a text run from its characters and font size.
+///
+/// The PDF text-showing operators don't report an advance width and unpdf does
+/// not parse the font's glyph-width tables, so `TextSpan.width` would otherwise
+/// stay 0 — which makes XY-Cut treat every span as a zero-width point and split
+/// a single-column page on any horizontal gap (e.g. right-aligned dates), and
+/// leaves the span-join spacing heuristic with nothing to measure against. A
+/// per-script average advance is enough to give layout a plausible bounding box:
+/// - CJK ideographs / kana / Hangul syllables: ~1.0 em (full-width)
+/// - whitespace: ~0.25 em
+/// - everything else (Latin, digits, punctuation): ~0.5 em
+fn estimate_text_width(text: &str, font_size: f32) -> f32 {
+    let ems: f32 = text
+        .chars()
+        .map(|c| {
+            if is_spaceless_script_char(c) || is_hangul_char(c) {
+                1.0
+            } else if c.is_whitespace() {
+                0.25
+            } else {
+                0.5
+            }
+        })
+        .sum();
+    ems * font_size
+}
+
+/// Attach an inter-word space to the most recent span.
+///
+/// Some producers (Word/LibreOffice exports) emit
+/// each word as its own `BT … ET` object and put the word gaps in
+/// whitespace-only text runs such as `[( )] TJ`. Those runs carry no content of
+/// their own, but they are the only in-band evidence of the gap: `span.width`
+/// is an estimate and cannot reliably recover it. Append a single space to the
+/// preceding run on the same baseline instead of dropping the whitespace run.
+///
+/// `x` and `measured_width` place the whitespace run itself: when the font's widths
+/// are known, the preceding run's extent grows to cover it exactly.
+fn attach_word_space(
+    spans: &mut [TextSpan],
+    x: f32,
+    y: f32,
+    font_size: f32,
+    measured_width: Option<f32>,
+) {
+    let Some(prev) = spans.last_mut() else {
+        return;
+    };
+
+    // A whitespace run that opens a line is indentation, not a word gap: only
+    // join it to a run on the same baseline.
+    if (prev.y - y).abs() > font_size.max(prev.font_size) * 0.3 {
+        return;
+    }
+
+    // Don't accumulate spaces.
+    if prev.text.ends_with(' ') || prev.text.ends_with('\u{00A0}') {
+        return;
+    }
+
+    prev.text.push(' ');
+    // Keep the extent consistent with the appended glyph: measured when both runs
+    // were, otherwise estimated (a no-op for unmeasured runs, whose width is 0 until
+    // after merging).
+    match measured_width {
+        Some(width) if prev.width > 0.0 => {
+            prev.width = prev.width.max(x + width - prev.x);
+        }
+        _ if prev.width > 0.0 => {
+            prev.width += estimate_text_width(" ", prev.font_size);
+        }
+        _ => {}
+    }
+}
+
+/// Fold lines that are really subscripts or superscripts back into the line they belong to.
+///
+/// A script is set smaller and shifted off the baseline, often by more than the same-line
+/// tolerance, so baseline grouping gives it a line of its own — which then becomes a
+/// paragraph between two body lines and, for a superscript, comes *before* its own line.
+/// `lines` is in reading order (top to bottom), so a script line's owner is one of its
+/// two neighbours: the line above for a subscript, the line below for a superscript.
+fn attach_script_lines(lines: Vec<TextLine>) -> Vec<TextLine> {
+    let mut out: Vec<TextLine> = Vec::with_capacity(lines.len());
+    let mut pending = lines.into_iter().peekable();
+    while let Some(line) = pending.next() {
+        let above = out.last().filter(|owner| is_script_of(&line, owner));
+        let below = pending.peek().filter(|owner| is_script_of(&line, owner));
+        // Both can qualify only for a script squeezed between two lines; the nearer
+        // baseline is the one it was set against.
+        let into_above = match (above, below) {
+            (Some(a), Some(b)) => (a.y - line.y).abs() <= (b.y - line.y).abs(),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => {
+                out.push(line);
+                continue;
+            }
+        };
+        if into_above {
+            let owner = out.pop().expect("checked above");
+            out.push(owner.with_scripts(line));
+        } else {
+            let owner = pending.next().expect("checked below");
+            out.push(owner.with_scripts(line));
+        }
+    }
+    out
+}
+
+/// Whether every span of `line` reads as a script of `owner`: set clearly smaller,
+/// shifted off `owner`'s baseline by less than a script's usual rise or drop, and sitting
+/// beside `owner`'s text rather than over it.
+///
+/// The last condition is what keeps a genuine small line — a byline under a title, a
+/// caption line — its own: it runs *across* its neighbour's text, a script runs *after*
+/// a word.
+fn is_script_of(line: &TextLine, owner: &TextLine) -> bool {
+    let size = owner.font_size;
+    if line.spans.is_empty() || owner.spans.is_empty() || size <= 0.0 {
+        return false;
+    }
+    let smaller = line.spans.iter().all(|s| s.font_size <= size * 0.9);
+    let near = (line.y - owner.y).abs() <= size * 0.6;
+    if !smaller || !near {
+        return false;
+    }
+    let extent = |s: &TextSpan| {
+        let width = if s.width > 0.0 {
+            s.width
+        } else {
+            estimate_text_width(&s.text, s.font_size)
+        };
+        (s.x, s.x + width)
+    };
+    let left = owner
+        .spans
+        .iter()
+        .map(|s| extent(s).0)
+        .fold(f32::MAX, f32::min);
+    let right = owner
+        .spans
+        .iter()
+        .map(|s| extent(s).1)
+        .fold(f32::MIN, f32::max);
+    // Estimated extents are approximate; a sliver of overlap is not "over the text".
+    let slack = size * 0.25;
+    line.spans.iter().all(|script| {
+        let (x0, x1) = extent(script);
+        let beside_owner = x0 >= left - size && x0 <= right + size;
+        let over_text = owner.spans.iter().any(|s| {
+            let (o0, o1) = extent(s);
+            x0 < o1 - slack && x1 > o0 + slack
+        });
+        beside_owner && !over_text
+    })
+}
+
+impl TextLine {
+    /// This line with `scripts`' spans merged in, keeping this line's baseline.
+    fn with_scripts(self, scripts: TextLine) -> TextLine {
+        let (y, font_size) = (self.y, self.font_size);
+        let mut spans = self.spans;
+        spans.extend(scripts.spans);
+        let mut merged = TextLine::from_spans(spans);
+        merged.y = y;
+        merged.font_size = font_size;
+        merged
+    }
+}
+
+/// Put spans in reading order (top to bottom, then left to right) and join the
+/// fragments of one run: glyphs a producer drew one operator at a time, so that each
+/// span is a stretch of text rather than an accident of how it was drawn.
+///
+/// Everything that reasons about span positions should see runs, not fragments —
+/// line grouping, and table detection before it: a column edge found at the start of
+/// a fragment is a boundary in the middle of a word. Applying it twice is harmless;
+/// joined runs are no longer fragments.
+pub(crate) fn coalesce_runs(mut spans: Vec<TextSpan>) -> Vec<TextSpan> {
+    spans.sort_by(|a, b| {
+        let y_cmp = b.y.partial_cmp(&a.y).unwrap_or(std::cmp::Ordering::Equal);
+        if y_cmp == std::cmp::Ordering::Equal {
+            a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            y_cmp
+        }
+    });
+    merge_fragmented_spans(spans)
+}
+
+/// Whether `next` continues `prev` on the same line, in the same font, starting where
+/// `prev` ends. Both extents must be measured.
+///
+/// The tolerance is a tenth of an em: kerning moves a glyph by a few hundredths, while
+/// the narrowest word space in common fonts is about a fifth of an em.
+fn abuts(prev: &TextSpan, next: &TextSpan) -> bool {
+    let size = prev.font_size;
+    let same_line = (prev.y - next.y).abs() <= size.min(next.font_size) * 0.3;
+    let same_font = prev.font_name == next.font_name && (size - next.font_size).abs() < 0.1;
+    let gap = next.x - (prev.x + prev.width);
+    same_line && same_font && gap <= size * 0.1 && gap >= -size * 0.3
+}
+
+/// Merge adjacent fragmented spans that likely form words.
+///
+/// Some PDFs render text character-by-character with separate Tj operations,
+/// creating many single-character spans with width=0. This function merges
+/// consecutive short spans (≤3 chars) with width=0 that are:
+/// - On the same baseline (same Y within tolerance)
+/// - Using the same font at the same size
+/// - Positioned sequentially without large gaps
+///
+/// Only merges into width=0 spans — when the previous span also has width=0 or
+/// is itself a recently-merged fragment. This prevents merging normal
+/// multi-character spans that happen to be adjacent.
+fn merge_fragmented_spans(spans: Vec<TextSpan>) -> Vec<TextSpan> {
+    if spans.len() < 2 {
+        return spans;
+    }
+
+    let mut result: Vec<TextSpan> = Vec::with_capacity(spans.len());
+    // Track which result spans were created by merging (started as width=0)
+    let mut was_fragment: Vec<bool> = Vec::with_capacity(spans.len());
+
+    for span in spans {
+        // Runs whose extent was measured from the font's widths abut exactly when they
+        // belong to one word, so they need no guess: join them when the next one starts
+        // where the previous one ends. A word gap drawn as whitespace is already part of
+        // the previous run (`attach_word_space`); a gap drawn as a move is left for the
+        // line's spacing rule to turn into a space.
+        if let Some(prev) = result.last_mut() {
+            if prev.width > 0.0 && span.width > 0.0 && abuts(prev, &span) {
+                prev.width = prev.width.max(span.x + span.width - prev.x);
+                prev.text.push_str(&span.text);
+                continue;
+            }
+        }
+
+        let is_fragment = span.text.chars().count() <= 3 && span.width <= 0.0;
+
+        let should_merge =
+            if let Some((prev, prev_was_frag)) = result.last().zip(was_fragment.last()) {
+                // Only merge if BOTH are fragments (or prev was already merged from fragments)
+                if !is_fragment || !prev_was_frag {
+                    false
+                } else {
+                    // Same baseline (Y within tolerance)
+                    let y_tolerance = span.font_size * 0.3;
+                    let same_y = (prev.y - span.y).abs() <= y_tolerance;
+
+                    // Same font and size
+                    let same_font = prev.font_name == span.font_name
+                        && (prev.font_size - span.font_size).abs() < 0.1;
+
+                    if !same_y || !same_font {
+                        false
+                    } else {
+                        // Estimate character width from font size
+                        let est_char_width = prev.font_size * 0.6;
+
+                        // Estimate where the previous span ends
+                        let prev_end = if prev.width > 0.0 {
+                            prev.x + prev.width
+                        } else {
+                            prev.x + est_char_width * prev.text.chars().count() as f32
+                        };
+
+                        let gap = span.x - prev_end;
+
+                        // Merge if gap is small enough to not be a word space.
+                        // Character-to-character gap within a word: 0 to ~0.3 * char_width
+                        // Word space gap: ~0.4 * char_width or more
+                        gap < est_char_width * 0.4 && gap > -est_char_width * 0.5
+                    }
+                }
+            } else {
+                false
+            };
+
+        if should_merge {
+            let prev = result.last_mut().unwrap();
+            // Update width to cover the merged extent
+            let new_end = span.x + span.font_size * 0.6 * span.text.chars().count() as f32;
+            prev.width = new_end - prev.x;
+            prev.text.push_str(&span.text);
+
+            // A merged fragment that now ends in a word space is a completed word:
+            // don't let the next fragment chain onto it.
+            if let Some(flag) = was_fragment.last_mut() {
+                *flag = !prev.text.ends_with(char::is_whitespace);
+            }
+        } else {
+            was_fragment.push(is_fragment);
+            result.push(span);
+        }
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Font statistics for a document whose body text is 12pt.
+    fn body_12pt_stats(heading_sizes: &[f32]) -> FontStatistics {
+        let mut stats = FontStatistics::default();
+        for _ in 0..100 {
+            stats.add_size(12.0);
+        }
+        for size in heading_sizes {
+            for _ in 0..3 {
+                stats.add_size(*size);
+            }
+        }
+        stats.analyze();
+        stats
+    }
+
+    fn line_at(text: &str, y: f32, font_size: f32, font: &str) -> TextLine {
+        TextLine::from_spans(vec![TextSpan::new(
+            text.to_string(),
+            0.0,
+            y,
+            font_size,
+            font.to_string(),
+        )])
+    }
+
+    /// A line of spans with widths assigned, as they are by the time lines are grouped.
+    fn span_line(parts: &[(&str, f32, f32, f32)]) -> TextLine {
+        TextLine::from_spans(
+            parts
+                .iter()
+                .map(|&(text, x, y, size)| TextSpan {
+                    width: estimate_text_width(text, size),
+                    ..TextSpan::new(text.to_string(), x, y, size, "Helvetica".to_string())
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_superscript_line_joins_the_line_below_it() {
+        let body = span_line(&[("own right.", 72.0, 686.0, 12.0)]);
+        let sup = span_line(&[(
+            "[35]",
+            72.0 + estimate_text_width("own right.", 12.0),
+            690.2,
+            9.6,
+        )]);
+        let lines = attach_script_lines(vec![sup, body]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "own right.[35]");
+        assert_eq!(lines[0].y, 686.0, "the merged line keeps the body baseline");
+    }
+
+    #[test]
+    fn a_small_line_running_across_its_neighbour_is_not_a_script() {
+        // A byline set smaller just under a title: close enough and small enough, but it
+        // spans the title's text instead of sitting after a word.
+        let title = span_line(&[("A Study of Leaf Anatomy", 72.0, 700.0, 14.0)]);
+        let byline = span_line(&[("by A. Author and B. Author", 72.0, 694.0, 10.0)]);
+        let lines = attach_script_lines(vec![title, byline]);
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn a_same_size_line_is_never_a_script() {
+        let first = span_line(&[("first line", 72.0, 700.0, 12.0)]);
+        let second = span_line(&[("tail", 200.0, 696.0, 12.0)]);
+        assert_eq!(attach_script_lines(vec![first, second]).len(), 2);
+    }
+
+    #[test]
+    fn test_detect_headings_promotes_a_lone_larger_line() {
+        let stats = body_12pt_stats(&[20.0]);
+        let lines = vec![
+            line_at("Body text before the heading.", 100.0, 12.0, "Helvetica"),
+            line_at("Chapter One", 80.0, 20.0, "Helvetica"),
+            line_at("Body text after the heading.", 60.0, 12.0, "Helvetica"),
+        ];
+
+        let result = LayoutAnalyzer::detect_headings(&stats, lines);
+
+        assert!(!result[0].is_heading);
+        assert!(
+            result[1].is_heading,
+            "a lone 20pt line among 12pt body text"
+        );
+        assert!(result[1].heading_level > 0);
+        assert!(!result[2].is_heading);
+    }
+
+    /// A line that opens with a list marker is an enumeration inside body content, whatever
+    /// its font size. Enclosed enumerations count: Korean documents use them for choices and
+    /// clause lists, and a document that sets them in a display face would otherwise turn
+    /// every one of them into a heading.
+    #[test]
+    fn test_detect_headings_skips_list_markers_regardless_of_size() {
+        let stats = body_12pt_stats(&[20.0]);
+        for marker in ["- ", "• ", "① ", "❶ ", "㉠ ", "※ ", "◦ "] {
+            let lines = vec![
+                line_at("Body text.", 100.0, 12.0, "Helvetica"),
+                line_at(
+                    &format!("{marker}An enumerated item"),
+                    80.0,
+                    20.0,
+                    "Helvetica",
+                ),
+                line_at("Body text.", 60.0, 12.0, "Helvetica"),
+            ];
+
+            let result = LayoutAnalyzer::detect_headings(&stats, lines);
+            assert!(
+                !result[1].is_heading,
+                "{marker:?} opens a list item, not a heading"
+            );
+        }
+    }
+
+    #[test]
+    fn test_detect_list_marker_bullet() {
+        let m = detect_list_marker("- first item").expect("bullet should match");
+        assert_eq!(m.ordered_number, None);
+        assert_eq!(&"- first item"[m.prefix_len..], "first item");
+    }
+
+    #[test]
+    fn test_detect_list_marker_ordered() {
+        let m = detect_list_marker("12) twelfth item").expect("ordered marker should match");
+        assert_eq!(m.ordered_number, Some(12));
+        assert_eq!(&"12) twelfth item"[m.prefix_len..], "twelfth item");
+    }
+
+    #[test]
+    fn test_detect_list_marker_rejects_a_decimal_number() {
+        assert!(detect_list_marker("1.5cm gap").is_none());
+    }
+
+    #[test]
+    fn test_detect_list_marker_rejects_a_four_digit_year() {
+        assert!(detect_list_marker("2024. 01. 15").is_none());
+    }
+
+    #[test]
+    fn test_detect_list_marker_rejects_plain_prose() {
+        assert!(detect_list_marker("Regular paragraph text.").is_none());
+    }
+
+    #[test]
+    fn test_finish_block_classifies_bullet_as_list_item_with_marker_stripped() {
+        let lines = vec![line_at("• Buy milk", 100.0, 12.0, "Helvetica")];
+        let block = LayoutAnalyzer::finish_block(lines);
+        assert_eq!(block.block_type, BlockType::ListItem);
+        assert_eq!(block.list_item_number, None);
+        assert_eq!(block.list_item_text(), "Buy milk");
+    }
+
+    #[test]
+    fn test_finish_block_classifies_ordered_marker_as_list_item_with_number() {
+        let lines = vec![line_at("3. Third step", 100.0, 12.0, "Helvetica")];
+        let block = LayoutAnalyzer::finish_block(lines);
+        assert_eq!(block.block_type, BlockType::ListItem);
+        assert_eq!(block.list_item_number, Some(3));
+        assert_eq!(block.list_item_text(), "Third step");
+    }
+
+    /// A numbered *heading* ("1. Introduction", large font) must stay a heading —
+    /// `detect_headings` already decided that before `finish_block` ever runs, and an
+    /// ordered-marker line isn't excluded there the way a bullet line is (see the doc
+    /// comment on `finish_block`).
+    #[test]
+    fn test_finish_block_a_numbered_heading_stays_a_heading() {
+        let mut line = line_at("1. Introduction", 100.0, 20.0, "Helvetica");
+        line.is_heading = true;
+        line.heading_level = 1;
+        let block = LayoutAnalyzer::finish_block(vec![line]);
+        assert_eq!(block.block_type, BlockType::Heading);
+    }
+
+    /// Sibling lines of the same size are a run — a table column, a list, a paragraph whose
+    /// body font drifts between cells — and a heading normally sits alone in its size cohort.
+    #[test]
+    fn test_detect_headings_suppresses_a_line_with_a_same_size_neighbour() {
+        let stats = body_12pt_stats(&[16.0]);
+        let lines = vec![
+            line_at("Body text.", 100.0, 12.0, "Helvetica"),
+            line_at("Cell one of a row", 80.0, 16.0, "Helvetica"),
+            line_at("Cell two of a row", 60.0, 16.0, "Helvetica"),
+        ];
+
+        let result = LayoutAnalyzer::detect_headings(&stats, lines);
+
+        assert!(
+            !result[1].is_heading && !result[2].is_heading,
+            "16pt is under body + 6.0, so a same-size neighbour suppresses both"
+        );
+    }
+
+    /// The suppression above has an escape hatch: a line far enough above body size is a
+    /// heading even next to another of its size, or a document with two adjacent headings
+    /// would lose both.
+    #[test]
+    fn test_detect_headings_keeps_large_lines_despite_a_same_size_neighbour() {
+        let stats = body_12pt_stats(&[24.0]);
+        let lines = vec![
+            line_at("Part I", 100.0, 24.0, "Helvetica"),
+            line_at("Chapter One", 80.0, 24.0, "Helvetica"),
+            line_at("Body text.", 60.0, 12.0, "Helvetica"),
+        ];
+
+        let result = LayoutAnalyzer::detect_headings(&stats, lines);
+
+        assert!(result[0].is_heading && result[1].is_heading);
+    }
+
+    /// Uppercase stands in for bold. A PDF whose heading font has no bold variant marks the
+    /// heading by setting it in capitals, and that is the only signal available.
+    #[test]
+    fn test_detect_headings_treats_uppercase_as_bold() {
+        // 14pt is body + 2.0: short of the plain threshold (+2.5), past the bold one (+1.5).
+        let stats = body_12pt_stats(&[14.0]);
+        let mixed = LayoutAnalyzer::detect_headings(
+            &stats,
+            vec![
+                line_at("Body text.", 100.0, 12.0, "Helvetica"),
+                line_at("Introduction here", 80.0, 14.0, "Helvetica"),
+                line_at("Body text.", 60.0, 12.0, "Helvetica"),
+            ],
+        );
+        assert!(
+            !mixed[1].is_heading,
+            "14pt alone does not reach the plain threshold"
+        );
+
+        let upper = LayoutAnalyzer::detect_headings(
+            &stats,
+            vec![
+                line_at("Body text.", 100.0, 12.0, "Helvetica"),
+                line_at("INTRODUCTION HERE", 80.0, 14.0, "Helvetica"),
+                line_at("Body text.", 60.0, 12.0, "Helvetica"),
+            ],
+        );
+        assert!(
+            upper[1].is_heading,
+            "the same size in capitals qualifies through the bold threshold"
+        );
+    }
+
+    /// Too few visible characters to be a heading — page furniture, a stray glyph, a rule.
+    #[test]
+    fn test_detect_headings_skips_lines_with_almost_no_text() {
+        let stats = body_12pt_stats(&[20.0]);
+        let lines = vec![
+            line_at("Body text.", 100.0, 12.0, "Helvetica"),
+            line_at("A.", 80.0, 20.0, "Helvetica"),
+            line_at("Body text.", 60.0, 12.0, "Helvetica"),
+        ];
+
+        let result = LayoutAnalyzer::detect_headings(&stats, lines);
+
+        assert!(!result[1].is_heading);
+    }
+
+    #[test]
+    fn test_font_statistics() {
+        let mut stats = FontStatistics::default();
+        // Simulate body text (most common)
+        for _ in 0..100 {
+            stats.add_size(12.0);
+        }
+        // Simulate headings
+        for _ in 0..5 {
+            stats.add_size(18.0);
+        }
+        for _ in 0..3 {
+            stats.add_size(24.0);
+        }
+
+        stats.analyze();
+
+        assert!((stats.body_size - 12.0).abs() < 0.1);
+        assert_eq!(stats.get_heading_level(12.0, false), 0);
+        assert!(stats.get_heading_level(18.0, false) > 0);
+        assert!(stats.get_heading_level(24.0, false) > 0);
+    }
+
+    #[test]
+    fn test_text_span_bold_detection() {
+        let span = TextSpan::new(
+            "Test".to_string(),
+            0.0,
+            0.0,
+            12.0,
+            "Helvetica-Bold".to_string(),
+        );
+        assert!(span.is_bold);
+        assert!(!span.is_italic);
+
+        let span2 = TextSpan::new(
+            "Test".to_string(),
+            0.0,
+            0.0,
+            12.0,
+            "Helvetica-Oblique".to_string(),
+        );
+        assert!(!span2.is_bold);
+        assert!(span2.is_italic);
+    }
+
+    #[test]
+    fn test_merge_fragmented_spans_single_chars() {
+        // Simulate per-character rendering: "Hello" as 5 separate spans
+        let spans: Vec<TextSpan> = "Hello"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| TextSpan {
+                text: c.to_string(),
+                x: 100.0 + i as f32 * 6.0,
+                y: 500.0,
+                width: 0.0, // width=0 is the fragmentation signal
+                font_size: 12.0,
+                font_name: "Helvetica".to_string(),
+                is_bold: false,
+                is_italic: false,
+            })
+            .collect();
+
+        let merged = merge_fragmented_spans(spans);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "Hello");
+    }
+
+    #[test]
+    fn test_merge_fragmented_spans_preserves_normal() {
+        // Normal multi-character spans should not be merged unnecessarily
+        let spans = vec![
+            TextSpan {
+                text: "Hello".to_string(),
+                x: 100.0,
+                y: 500.0,
+                width: 30.0,
+                font_size: 12.0,
+                font_name: "Helvetica".to_string(),
+                is_bold: false,
+                is_italic: false,
+            },
+            TextSpan {
+                text: "World".to_string(),
+                x: 145.0, // gap indicates word space
+                y: 500.0,
+                width: 30.0,
+                font_size: 12.0,
+                font_name: "Helvetica".to_string(),
+                is_bold: false,
+                is_italic: false,
+            },
+        ];
+
+        let merged = merge_fragmented_spans(spans);
+        // Should not merge because fragmentation threshold is not met
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn test_attach_word_space_appends_once_on_the_same_baseline() {
+        let mut spans = vec![TextSpan::new(
+            "Hello".to_string(),
+            0.0,
+            500.0,
+            12.0,
+            "Helvetica".to_string(),
+        )];
+
+        attach_word_space(&mut spans, 0.0, 500.0, 12.0, None);
+        assert_eq!(spans[0].text, "Hello ");
+
+        attach_word_space(&mut spans, 0.0, 500.0, 12.0, None);
+        assert_eq!(spans[0].text, "Hello ", "must not accumulate spaces");
+    }
+
+    #[test]
+    fn test_attach_word_space_ignores_a_different_baseline() {
+        let mut spans = vec![TextSpan::new(
+            "Hello".to_string(),
+            0.0,
+            500.0,
+            12.0,
+            "Helvetica".to_string(),
+        )];
+
+        attach_word_space(&mut spans, 0.0, 400.0, 12.0, None);
+        assert_eq!(spans[0].text, "Hello", "indentation is not a word gap");
+    }
+
+    #[test]
+    fn test_merge_fragmented_spans_does_not_absorb_after_a_word_space() {
+        let chars = ["H", "e", "l", "l", "o ", "W"];
+        let xs = [0.0, 6.0, 12.0, 18.0, 24.0, 40.0];
+        let spans: Vec<TextSpan> = chars
+            .iter()
+            .zip(xs)
+            .map(|(c, x)| TextSpan::new(c.to_string(), x, 500.0, 12.0, "Helvetica".to_string()))
+            .collect();
+
+        let merged = merge_fragmented_spans(spans);
+
+        assert_eq!(
+            merged.len(),
+            2,
+            "a fragment ending in a space is a finished word"
+        );
+        assert_eq!(merged[0].text, "Hello ");
+        assert_eq!(merged[1].text, "W");
+    }
+
+    #[test]
+    fn test_column_contains() {
+        let col = Column {
+            left: 100.0,
+            right: 200.0,
+            index: 0,
+        };
+        assert!(col.contains(100.0));
+        assert!(col.contains(150.0));
+        assert!(col.contains(200.0));
+        assert!(!col.contains(99.0));
+        assert!(!col.contains(201.0));
+    }
+
+    #[test]
+    fn test_column_contains_span() {
+        let col = Column {
+            left: 100.0,
+            right: 200.0,
+            index: 0,
+        };
+
+        // Span fully inside column
+        let span1 = TextSpan::new(
+            "Test".to_string(),
+            120.0,
+            0.0,
+            12.0,
+            "Helvetica".to_string(),
+        );
+        let span1 = TextSpan {
+            width: 50.0,
+            ..span1
+        };
+        assert!(col.contains_span(&span1));
+
+        // Span center inside column
+        let span2 = TextSpan::new("Test".to_string(), 90.0, 0.0, 12.0, "Helvetica".to_string());
+        let span2 = TextSpan {
+            width: 40.0,
+            ..span2
+        }; // center at 110
+        assert!(col.contains_span(&span2));
+
+        // Span completely outside
+        let span3 = TextSpan::new(
+            "Test".to_string(),
+            250.0,
+            0.0,
+            12.0,
+            "Helvetica".to_string(),
+        );
+        let span3 = TextSpan {
+            width: 30.0,
+            ..span3
+        };
+        assert!(!col.contains_span(&span3));
+    }
+
+    /// Helper: a span at a given x/width, dots leader spans included.
+    fn span_at(text: &str, x: f32, width: f32) -> TextSpan {
+        TextSpan {
+            width,
+            ..TextSpan::new(text.to_string(), x, 500.0, 12.0, "Helvetica".to_string())
+        }
+    }
+
+    #[test]
+    fn test_normalize_dot_leaders_drops_leader_keeps_page_number() {
+        let spans = vec![
+            span_at("Chapter 1", 100.0, 54.0),
+            span_at("....................", 160.0, 120.0),
+            span_at("6", 290.0, 6.0),
+        ];
+
+        let result = normalize_dot_leaders(spans);
+
+        assert_eq!(result.len(), 2, "leader span dropped, title and page kept");
+        assert_eq!(result[0].text, "Chapter 1");
+        assert_eq!(result[1].text, "(p.6)");
+    }
+
+    #[test]
+    fn test_normalize_dot_leaders_drops_leader_without_page_number() {
+        let spans = vec![
+            span_at("Introduction", 100.0, 70.0),
+            span_at("............................", 180.0, 150.0),
+        ];
+
+        let result = normalize_dot_leaders(spans);
+
+        assert_eq!(result.len(), 1, "leader dropped, nothing follows to keep");
+        assert_eq!(result[0].text, "Introduction");
+    }
+
+    #[test]
+    fn test_normalize_dot_leaders_merges_a_split_leader_run() {
+        // Some backends emit the leader as several adjacent dot-only spans rather
+        // than one — the run must still be treated as a single leader.
+        let spans = vec![
+            span_at("Chapter 1", 100.0, 54.0),
+            span_at("..........", 160.0, 60.0),
+            span_at("..........", 220.0, 60.0),
+            span_at("6", 290.0, 6.0),
+        ];
+
+        let result = normalize_dot_leaders(spans);
+
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].text, "Chapter 1");
+        assert_eq!(result[1].text, "(p.6)");
+    }
+
+    #[test]
+    fn test_normalize_dot_leaders_inline_between_two_titles() {
+        // "Chapter 1 .......... Chapter 2" — a leader with no page number on either
+        // side, e.g. two TOC entries whose own line-joining put them on one line.
+        let spans = vec![
+            span_at("Chapter 1", 100.0, 54.0),
+            span_at("....................", 160.0, 120.0),
+            span_at("Chapter 2", 290.0, 54.0),
+        ];
+
+        let result = normalize_dot_leaders(spans);
+
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].text, "Chapter 1");
+        assert_eq!(result[1].text, "Chapter 2");
+    }
+
+    #[test]
+    fn test_normalize_dot_leaders_preserves_short_prose_ellipsis() {
+        // A 3-dot span (e.g. a quoted trailing pause) is under the 4-dot floor and
+        // must survive untouched — mirrors render::cleanup's own prose guard.
+        let spans = vec![span_at("Wait", 100.0, 24.0), span_at("...", 130.0, 10.0)];
+
+        let result = normalize_dot_leaders(spans.clone());
+
+        assert_eq!(result.len(), spans.len());
+        assert_eq!(result[1].text, "...");
+    }
+
+    #[test]
+    fn test_normalize_dot_leaders_ignores_non_numeric_span_after_run() {
+        // A leader followed by more prose text (not a page number) — drop the
+        // leader, leave the following span exactly as it was.
+        let spans = vec![
+            span_at("Section", 100.0, 50.0),
+            span_at("........", 155.0, 60.0),
+            span_at("Appendix", 220.0, 60.0),
+        ];
+
+        let result = normalize_dot_leaders(spans);
+
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[1].text, "Appendix");
+    }
+
+    #[test]
+    fn test_from_spans_renders_toc_entry_end_to_end() {
+        let line = TextLine::from_spans(vec![
+            span_at("Chapter 1", 100.0, 54.0),
+            span_at("....................", 160.0, 120.0),
+            span_at("6", 290.0, 6.0),
+        ]);
+
+        assert_eq!(line.text(), "Chapter 1 (p.6)");
+    }
+
+    #[test]
+    fn test_from_spans_leader_only_line_is_empty() {
+        // A pure divider line of dots with no title and no page number — decorative
+        // noise, not content. Must not panic on an all-filtered span list.
+        let line =
+            TextLine::from_spans(vec![span_at("............................", 100.0, 150.0)]);
+
+        assert_eq!(line.text(), "");
+        assert!(line.spans.is_empty());
+    }
+}

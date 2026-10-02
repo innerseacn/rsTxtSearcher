@@ -1,0 +1,686 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+
+namespace Unpdf;
+
+/// <summary>
+/// Options for markdown rendering.
+/// </summary>
+public class MarkdownOptions
+{
+    /// <summary>
+    /// Include YAML frontmatter with document metadata.
+    /// </summary>
+    public bool IncludeFrontmatter { get; set; } = false;
+
+    /// <summary>
+    /// Escape special markdown characters.
+    /// </summary>
+    public bool EscapeSpecialChars { get; set; } = false;
+
+    /// <summary>
+    /// Mark each page boundary with an HTML comment (<c>&lt;!-- page N --&gt;</c>).
+    /// </summary>
+    public bool PageMarkers { get; set; } = false;
+
+    /// <summary>
+    /// Apply the lossless, idempotent markdown shape-refinement pass (table
+    /// shape, ordered-list numbering, link/image paths, frontmatter, section
+    /// anchors) after rendering. Default: <see langword="false"/>.
+    /// </summary>
+    public bool Refine { get; set; } = false;
+
+    internal int ToFlags()
+    {
+        int flags = 0;
+        if (IncludeFrontmatter) flags |= NativeMethods.UNPDF_FLAG_FRONTMATTER;
+        if (EscapeSpecialChars) flags |= NativeMethods.UNPDF_FLAG_ESCAPE_SPECIAL;
+        if (PageMarkers) flags |= NativeMethods.UNPDF_FLAG_PAGE_MARKERS;
+        if (Refine) flags |= NativeMethods.UNPDF_FLAG_REFINE;
+        return flags;
+    }
+}
+
+/// <summary>
+/// Options for parsing a document.
+/// </summary>
+/// <remarks>
+/// Every property is nullable; a property left <see langword="null"/> keeps unpdf's own
+/// default for that setting rather than overriding it. Passed to the native library as a
+/// JSON payload — see the Rust <c>ffi::FfiParseOptions</c> docs for the schema this mirrors.
+/// </remarks>
+public class ParseOptions
+{
+    /// <summary>Fail on any parse error instead of skipping invalid content and continuing. Default: lenient (<see langword="false"/>).</summary>
+    public bool? Strict { get; set; }
+
+    /// <summary>
+    /// Extract the text content of each page. Default: <see langword="true"/>. Set it to
+    /// <see langword="false"/> for structure only — every page is still produced, carrying
+    /// its number and dimensions, with none of its content blocks. It is independent of
+    /// <see cref="ExtractResources"/>.
+    /// </summary>
+    public bool? ExtractText { get; set; }
+
+    /// <summary>
+    /// Extract embedded resources (images) so <see cref="UnpdfDocument.ResourceCount"/>,
+    /// <see cref="UnpdfDocument.GetResourceIds"/>, etc. are populated. Off by default — a
+    /// large PDF loading every embedded image into memory is the largest peak-memory vector
+    /// in this library. See <see cref="MinImageDimension"/> to also tune which images count.
+    /// </summary>
+    public bool? ExtractResources { get; set; }
+
+    /// <summary>
+    /// Minimum pixel width/height for an extracted image to be kept — images below this on
+    /// either axis are dropped as decorative (logos, rule lines, tracking pixels). Default:
+    /// 64. Set to 0 to keep every image regardless of size.
+    /// </summary>
+    public uint? MinImageDimension { get; set; }
+
+    /// <summary>Use parallel (multi-threaded) page processing. Default: <see langword="true"/>.</summary>
+    public bool? Parallel { get; set; }
+
+    /// <summary>Password for encrypted documents.</summary>
+    public string? Password { get; set; }
+
+    /// <summary>
+    /// Drop an invisible OCR text layer whose recognized text is not readable, rather than
+    /// keeping the raw (often garbled) layer. Default: <see langword="true"/>.
+    /// </summary>
+    public bool? SuppressLowConfidenceOcr { get; set; }
+
+    internal string? ToJson()
+    {
+        var set = Strict.HasValue || ExtractText.HasValue || ExtractResources.HasValue
+            || MinImageDimension.HasValue || Parallel.HasValue || Password is not null
+            || SuppressLowConfidenceOcr.HasValue;
+        if (!set) return null;
+
+        var payload = new Dictionary<string, object?>();
+        if (Strict.HasValue) payload["error_mode"] = Strict.Value ? "strict" : "lenient";
+        if (ExtractText.HasValue) payload["extract_text"] = ExtractText.Value;
+        if (ExtractResources.HasValue) payload["extract_resources"] = ExtractResources.Value;
+        if (MinImageDimension.HasValue) payload["min_image_dimension"] = MinImageDimension.Value;
+        if (Parallel.HasValue) payload["parallel"] = Parallel.Value;
+        if (Password is not null) payload["password"] = Password;
+        if (SuppressLowConfidenceOcr.HasValue) payload["suppress_low_confidence_ocr"] = SuppressLowConfidenceOcr.Value;
+        return JsonSerializer.Serialize(payload);
+    }
+}
+
+/// <summary>
+/// Represents a parsed PDF document.
+/// </summary>
+/// <remarks>
+/// This class provides methods to extract content from PDF documents
+/// in various formats (Markdown, plain text, JSON).
+/// </remarks>
+public class UnpdfDocument : IDisposable
+{
+    private IntPtr _handle;
+    private bool _disposed;
+
+    private UnpdfDocument(IntPtr handle)
+    {
+        _handle = handle;
+    }
+
+    /// <summary>
+    /// Get the unpdf library version.
+    /// </summary>
+    public static string Version
+    {
+        get
+        {
+            var ptr = NativeMethods.unpdf_version();
+            return Marshal.PtrToStringAnsi(ptr) ?? "unknown";
+        }
+    }
+
+    /// <summary>
+    /// Parse a document from a file path.
+    /// </summary>
+    /// <param name="path">Path to the PDF file</param>
+    /// <param name="options">
+    /// Parsing options. <see langword="null"/> (the default) uses unpdf's own defaults —
+    /// identical to omitting this parameter entirely.
+    /// </param>
+    /// <returns>Parsed document</returns>
+    /// <exception cref="UnpdfException">If parsing fails</exception>
+    /// <exception cref="FileNotFoundException">If file doesn't exist</exception>
+    public static UnpdfDocument ParseFile(string path, ParseOptions? options = null)
+    {
+        if (!System.IO.File.Exists(path))
+            throw new System.IO.FileNotFoundException($"File not found: {path}", path);
+
+        var handle = NativeMethods.unpdf_parse_file_with_options(path, options?.ToJson());
+        if (handle == IntPtr.Zero)
+            throw Failure($"Failed to parse {path}");
+
+        return new UnpdfDocument(handle);
+    }
+
+    /// <summary>
+    /// Parse a document from a byte array.
+    /// </summary>
+    /// <param name="data">Document content as bytes</param>
+    /// <param name="options">
+    /// Parsing options. <see langword="null"/> (the default) uses unpdf's own defaults —
+    /// identical to omitting this parameter entirely.
+    /// </param>
+    /// <returns>Parsed document</returns>
+    /// <exception cref="UnpdfException">If parsing fails</exception>
+    public static UnpdfDocument ParseBytes(byte[] data, ParseOptions? options = null)
+    {
+        var dataPtr = Marshal.AllocHGlobal(data.Length);
+        try
+        {
+            Marshal.Copy(data, 0, dataPtr, data.Length);
+            var handle = NativeMethods.unpdf_parse_bytes_with_options(
+                dataPtr, (UIntPtr)data.Length, options?.ToJson());
+            if (handle == IntPtr.Zero)
+                throw Failure("Failed to parse bytes");
+
+            return new UnpdfDocument(handle);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(dataPtr);
+        }
+    }
+
+    /// <summary>
+    /// Convert the document to Markdown.
+    /// </summary>
+    /// <param name="options">Optional rendering options</param>
+    /// <returns>Markdown string</returns>
+    public string ToMarkdown(MarkdownOptions? options = null)
+    {
+        ThrowIfDisposed();
+        int flags = options?.ToFlags() ?? 0;
+        var ptr = NativeMethods.unpdf_to_markdown(_handle, flags);
+        if (ptr == IntPtr.Zero)
+            throw Failure("Failed to convert to markdown");
+
+        try
+        {
+            return PtrToStringUtf8(ptr);
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Convert the document to plain text.
+    /// </summary>
+    /// <returns>Plain text string</returns>
+    public string ToText()
+    {
+        ThrowIfDisposed();
+        var ptr = NativeMethods.unpdf_to_text(_handle);
+        if (ptr == IntPtr.Zero)
+            throw Failure("Failed to convert to text");
+
+        try
+        {
+            return PtrToStringUtf8(ptr);
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Convert the document to JSON.
+    /// </summary>
+    /// <param name="compact">Use compact JSON format</param>
+    /// <returns>JSON string</returns>
+    public string ToJson(bool compact = false)
+    {
+        ThrowIfDisposed();
+        int format = compact ? NativeMethods.UNPDF_JSON_COMPACT : NativeMethods.UNPDF_JSON_PRETTY;
+        var ptr = NativeMethods.unpdf_to_json(_handle, format);
+        if (ptr == IntPtr.Zero)
+            throw Failure("Failed to convert to JSON");
+
+        try
+        {
+            return PtrToStringUtf8(ptr);
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Get plain text content (faster than ToText for simple extraction).
+    /// </summary>
+    /// <returns>Plain text string</returns>
+    public string PlainText()
+    {
+        ThrowIfDisposed();
+        var ptr = NativeMethods.unpdf_plain_text(_handle);
+        if (ptr == IntPtr.Zero)
+            throw Failure("Failed to get plain text");
+
+        try
+        {
+            return PtrToStringUtf8(ptr);
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Get the number of sections (pages) in the document.
+    /// </summary>
+    public int SectionCount
+    {
+        get
+        {
+            ThrowIfDisposed();
+            var count = NativeMethods.unpdf_section_count(_handle);
+            if (count < 0)
+                throw Failure("Failed to get section count");
+            return count;
+        }
+    }
+
+    /// <summary>
+    /// Get the number of extracted resources (images) in the document.
+    /// </summary>
+    /// <remarks>
+    /// Counts the document's resource inventory, which is populated only when
+    /// parsing runs with resource extraction enabled. The FFI parse entry points
+    /// use default options where resource extraction is <b>off</b> (since 0.4.0,
+    /// to bound peak memory), so this returns 0 for documents parsed through
+    /// <see cref="ParseFile"/> / <see cref="ParseBytes"/>. It is <b>not</b> a count
+    /// of images referenced by page content streams — to detect image-only
+    /// (scanned) pages use <see cref="GetPageStats"/> or
+    /// <see cref="GetExtractionQuality"/> instead.
+    /// </remarks>
+    public int ResourceCount
+    {
+        get
+        {
+            ThrowIfDisposed();
+            var count = NativeMethods.unpdf_resource_count(_handle);
+            if (count < 0)
+                throw Failure("Failed to get resource count");
+            return count;
+        }
+    }
+
+    /// <summary>
+    /// Get the document title, if set.
+    /// </summary>
+    public string? Title
+    {
+        get
+        {
+            ThrowIfDisposed();
+            var ptr = NativeMethods.unpdf_get_title(_handle);
+            if (ptr == IntPtr.Zero)
+                return null;
+
+            try
+            {
+                return PtrToStringUtf8(ptr);
+            }
+            finally
+            {
+                NativeMethods.unpdf_free_string(ptr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Get the document author, if set.
+    /// </summary>
+    public string? Author
+    {
+        get
+        {
+            ThrowIfDisposed();
+            var ptr = NativeMethods.unpdf_get_author(_handle);
+            if (ptr == IntPtr.Zero)
+                return null;
+
+            try
+            {
+                return PtrToStringUtf8(ptr);
+            }
+            finally
+            {
+                NativeMethods.unpdf_free_string(ptr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Convert a single page to Markdown.
+    /// </summary>
+    /// <param name="pageNumber">Page number (1-indexed)</param>
+    /// <param name="options">Optional rendering options</param>
+    /// <returns>Markdown string for the specified page</returns>
+    /// <exception cref="UnpdfException">If the page number is out of range or rendering fails</exception>
+    public string PageToMarkdown(int pageNumber, MarkdownOptions? options = null)
+    {
+        ThrowIfDisposed();
+        int flags = options?.ToFlags() ?? 0;
+        var ptr = NativeMethods.unpdf_page_to_markdown(_handle, pageNumber, flags);
+        if (ptr == IntPtr.Zero)
+            throw Failure($"Failed to convert page {pageNumber} to markdown");
+
+        try
+        {
+            return PtrToStringUtf8(ptr);
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Get the plain text of a single page.
+    /// </summary>
+    /// <param name="pageNumber">Page number (1-indexed)</param>
+    /// <returns>Plain text string for the specified page</returns>
+    /// <exception cref="UnpdfException">If the page number is out of range</exception>
+    public string PageToText(int pageNumber)
+    {
+        ThrowIfDisposed();
+        var ptr = NativeMethods.unpdf_page_to_text(_handle, pageNumber);
+        if (ptr == IntPtr.Zero)
+            throw Failure($"Failed to get text for page {pageNumber}");
+
+        try
+        {
+            return PtrToStringUtf8(ptr);
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Get extraction quality diagnostics for the document.
+    /// </summary>
+    /// <remarks>
+    /// Use this to tell why extraction produced little or no text:
+    /// <see cref="ExtractionQuality.IsScanPdf"/> identifies an image-only
+    /// (scanned) document that needs OCR. For page-level discrimination in
+    /// mixed documents use <see cref="GetPageStats"/>.
+    /// </remarks>
+    /// <returns>Quality diagnostics</returns>
+    /// <exception cref="UnpdfException">If retrieval fails</exception>
+    public ExtractionQuality GetExtractionQuality()
+    {
+        ThrowIfDisposed();
+        var ptr = NativeMethods.unpdf_get_extraction_quality(_handle);
+        if (ptr == IntPtr.Zero)
+            throw Failure("Failed to get extraction quality");
+
+        try
+        {
+            var json = PtrToStringUtf8(ptr);
+            return JsonSerializer.Deserialize<ExtractionQuality>(json)
+                ?? throw new UnpdfException("Failed to deserialize extraction quality");
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Get content-stream operator statistics for a single page.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="PageStats.TextOpCount"/> == 0 with
+    /// <see cref="PageStats.ImageOpCount"/> &gt; 0 identifies an image-only
+    /// (scanned) page; both 0 means a genuinely blank page.
+    /// <para>
+    /// A <em>searchable</em> scan (page image plus an invisible OCR text layer)
+    /// reports <see cref="PageStats.TextOpCount"/> &gt; 0 — combine the check with
+    /// <see cref="PageStats.OcrTextSuppressed"/>, which flags pages whose
+    /// unreadable OCR layer was dropped.
+    /// </para>
+    /// </remarks>
+    /// <param name="pageNumber">Page number (1-indexed)</param>
+    /// <returns>Per-page operator statistics</returns>
+    /// <exception cref="UnpdfException">If the page number is out of range</exception>
+    public PageStats GetPageStats(int pageNumber)
+    {
+        ThrowIfDisposed();
+        var ptr = NativeMethods.unpdf_page_stats(_handle, pageNumber);
+        if (ptr == IntPtr.Zero)
+            throw Failure($"Failed to get stats for page {pageNumber}");
+
+        try
+        {
+            var json = PtrToStringUtf8(ptr);
+            return JsonSerializer.Deserialize<PageStats>(json)
+                ?? throw new UnpdfException("Failed to deserialize page stats");
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Raw JSON payload behind <see cref="GetExtractionQuality"/>, before it is
+    /// deserialized into <see cref="ExtractionQuality"/>.
+    /// </summary>
+    /// <remarks>
+    /// Test-only: lets the field-coverage regression suite compare the native
+    /// payload's actual keys against <see cref="ExtractionQuality"/>'s declared
+    /// properties by reflection, instead of a hand-maintained field list that can
+    /// silently drift from either side.
+    /// </remarks>
+    internal string GetExtractionQualityRawJson()
+    {
+        ThrowIfDisposed();
+        var ptr = NativeMethods.unpdf_get_extraction_quality(_handle);
+        if (ptr == IntPtr.Zero)
+            throw Failure("Failed to get extraction quality");
+
+        try
+        {
+            return PtrToStringUtf8(ptr);
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Raw JSON payload behind <see cref="GetPageStats"/>, before it is
+    /// deserialized into <see cref="PageStats"/>. Test-only — see
+    /// <see cref="GetExtractionQualityRawJson"/> for why this exists.
+    /// </summary>
+    internal string GetPageStatsRawJson(int pageNumber)
+    {
+        ThrowIfDisposed();
+        var ptr = NativeMethods.unpdf_page_stats(_handle, pageNumber);
+        if (ptr == IntPtr.Zero)
+            throw Failure($"Failed to get stats for page {pageNumber}");
+
+        try
+        {
+            return PtrToStringUtf8(ptr);
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Get list of resource IDs in the document.
+    /// </summary>
+    /// <returns>Array of resource ID strings</returns>
+    public string[] GetResourceIds()
+    {
+        ThrowIfDisposed();
+        var ptr = NativeMethods.unpdf_get_resource_ids(_handle);
+        if (ptr == IntPtr.Zero)
+            return Array.Empty<string>();
+
+        try
+        {
+            var json = PtrToStringUtf8(ptr);
+            return JsonSerializer.Deserialize<string[]>(json) ?? Array.Empty<string>();
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Get metadata for a resource.
+    /// </summary>
+    /// <param name="resourceId">The resource ID</param>
+    /// <returns>Resource metadata as JSON, or null if not found</returns>
+    public JsonDocument? GetResourceInfo(string resourceId)
+    {
+        ThrowIfDisposed();
+        var ptr = NativeMethods.unpdf_get_resource_info(_handle, resourceId);
+        if (ptr == IntPtr.Zero)
+            return null;
+
+        try
+        {
+            var json = PtrToStringUtf8(ptr);
+            return JsonDocument.Parse(json);
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_string(ptr);
+        }
+    }
+
+    /// <summary>
+    /// Get binary data for a resource.
+    /// </summary>
+    /// <param name="resourceId">The resource ID</param>
+    /// <returns>Resource data as bytes, or null if not found</returns>
+    public byte[]? GetResourceData(string resourceId)
+    {
+        ThrowIfDisposed();
+        var ptr = NativeMethods.unpdf_get_resource_data(_handle, resourceId, out var length);
+        if (ptr == IntPtr.Zero)
+            return null;
+
+        try
+        {
+            var data = new byte[(int)length];
+            Marshal.Copy(ptr, data, 0, data.Length);
+            return data;
+        }
+        finally
+        {
+            NativeMethods.unpdf_free_bytes(ptr, length);
+        }
+    }
+
+    private static string GetLastError()
+    {
+        var ptr = NativeMethods.unpdf_last_error();
+        if (ptr == IntPtr.Zero)
+            return "Unknown error";
+        // The native side emits UTF-8; messages embed file paths, which are routinely
+        // non-ASCII. Decoding them as ANSI mangles those paths.
+        var message = PtrToStringUtf8(ptr);
+        return message.Length == 0 ? "Unknown error" : message;
+    }
+
+    /// <summary>
+    /// Build an exception from the native error state.
+    /// </summary>
+    /// <remarks>
+    /// Reads the message and its classification together, before any further native
+    /// call can overwrite the thread-local error slot.
+    /// </remarks>
+    private static UnpdfException Failure(string context)
+    {
+        var message = GetLastError();
+        var kind = (UnpdfErrorKind)NativeMethods.unpdf_last_error_kind();
+        return new UnpdfException($"{context}: {message}", kind);
+    }
+
+    private static string PtrToStringUtf8(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero)
+            return string.Empty;
+
+        // Find null terminator
+        int len = 0;
+        while (Marshal.ReadByte(ptr, len) != 0)
+            len++;
+
+        if (len == 0)
+            return string.Empty;
+
+        byte[] buffer = new byte[len];
+        Marshal.Copy(ptr, buffer, 0, len);
+        return Encoding.UTF8.GetString(buffer);
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(nameof(UnpdfDocument));
+    }
+
+    /// <summary>
+    /// Releases all resources used by this <see cref="UnpdfDocument"/>.
+    /// </summary>
+    public void Dispose()
+    {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Releases the unmanaged resources used by this <see cref="UnpdfDocument"/>
+    /// and optionally releases the managed resources.
+    /// </summary>
+    /// <param name="disposing">
+    /// <see langword="true"/> to release both managed and unmanaged resources;
+    /// <see langword="false"/> to release only unmanaged resources.
+    /// </param>
+    protected virtual void Dispose(bool disposing)
+    {
+        if (!_disposed)
+        {
+            if (_handle != IntPtr.Zero)
+            {
+                NativeMethods.unpdf_free_document(_handle);
+                _handle = IntPtr.Zero;
+            }
+            _disposed = true;
+        }
+    }
+
+    /// <summary>
+    /// Finalizer that ensures the native document handle is freed.
+    /// </summary>
+    ~UnpdfDocument()
+    {
+        Dispose(false);
+    }
+}

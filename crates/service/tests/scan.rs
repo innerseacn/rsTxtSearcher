@@ -197,3 +197,28 @@ fn progress_reports_eta_after_total_hint_known() {
     let second = w.scan();
     assert_eq!(second.files_skipped, 5);
 }
+
+/// End-to-end proof that PDFs are no longer skipped: the fixture's only
+/// character map is the predefined /UniGB-UCS2-H encoding, so a hit here means
+/// the CID registry tables did their job.
+#[test]
+fn pdf_text_layer_is_indexed_and_searchable() {
+    let mut w = world("pdf");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/corpus/pdf/cjk_predefined.pdf");
+    fs::copy(&fixture, p(&w, "paper.pdf")).unwrap();
+
+    let progress = w.scan();
+    assert_eq!(progress.files_seen, 1);
+    assert_eq!(progress.files_indexed, 1, "pdf must not be skipped");
+    assert_eq!(w.registered().len(), 1);
+
+    assert!(
+        !w.hits("全文搜索引擎原理").is_empty(),
+        "chinese text inside the pdf must be searchable"
+    );
+    assert!(
+        !w.hits("北京地铁四号线").is_empty(),
+        "second line of the same pdf"
+    );
+}

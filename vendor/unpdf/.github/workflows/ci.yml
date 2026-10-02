@@ -1,0 +1,251 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version-check:
+    name: Version Consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify all package versions match
+        shell: bash
+        run: |
+          # Extract version strings from the four canonical files listed in
+          # CLAUDE.md's "Version Bump Checklist". CI fails fast when any are
+          # out of sync — a full release can't ship mismatched versions.
+          root=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          cli=$(grep -m1 '^version = ' cli/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          wasm=$(grep -m1 '^version = ' unpdf-wasm/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          py=$(grep -m1 '^version = ' bindings/python/pyproject.toml | sed 's/.*"\(.*\)".*/\1/')
+          cs=$(grep -oE '<Version>[^<]+</Version>' bindings/csharp/Unpdf/Unpdf.csproj | head -1 | sed 's/<[^>]*>//g')
+
+          echo "Root Cargo.toml:                    $root"
+          echo "cli/Cargo.toml:                     $cli"
+          echo "unpdf-wasm/Cargo.toml:              $wasm"
+          echo "bindings/python/pyproject.toml:     $py"
+          echo "bindings/csharp/Unpdf/Unpdf.csproj: $cs"
+
+          # Also verify the workspace's CLI dep on unpdf points at the same
+          # version so consumers of the published crate aren't broken.
+          dep=$(grep -m1 'unpdf = { version =' cli/Cargo.toml | sed 's/.*version = "\([^"]*\)".*/\1/')
+          echo "cli -> unpdf dep version:           $dep"
+          wasm_dep=$(grep -m1 'unpdf = { version =' unpdf-wasm/Cargo.toml | sed 's/.*version = "\([^"]*\)".*/\1/')
+          echo "unpdf-wasm -> unpdf dep version:    $wasm_dep"
+
+          fail=0
+          for v in "$cli" "$wasm" "$py" "$cs" "$dep" "$wasm_dep"; do
+            if [ "$v" != "$root" ]; then
+              fail=1
+            fi
+          done
+
+          if [ $fail -eq 1 ]; then
+            echo "::error::Version mismatch — update all canonical files AND unpdf-wasm/Cargo.toml per CLAUDE.md Version Bump Checklist."
+            exit 1
+          fi
+          echo "All versions match: $root"
+
+  security-audit:
+    name: Security Audit
+    needs: version-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Prebuilt binary — avoids compiling cargo-audit on every run.
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # Fails on any vulnerability not listed in .cargo/audit.toml. Accepted
+      # advisories (transitive, unreachable) are documented there with the
+      # reasoning, so this gate stays green until a NEW advisory appears.
+      # Informational warnings (unmaintained/unsound) are reported, not fatal.
+      - name: Audit dependencies
+        run: cargo audit
+
+  build:
+    name: Build and Test
+    needs: version-check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        rust: [stable]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build
+        run: cargo build --release --all-features
+
+      - name: Run tests
+        # --workspace: without it only the root package is tested, so the cli and
+        # wasm crates' own tests never run.
+        run: cargo test --workspace --all-features
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        # --all-targets covers tests, benches and examples. Without it clippy
+        # lints only the library and binary targets, so lint debt accumulates
+        # in exactly the code that is hardest to review.
+        # --workspace covers the cli and wasm crates. Without it clippy lints only
+        # the root package, which left two published crates unlinted -- the same
+        # gap `cargo test --workspace` on the line above had already closed.
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  # The manifest declares rust-version, and consumers build against it. Every
+  # other job here runs on stable, where a raised floor is invisible -- which is
+  # exactly how the declaration came to name a version the crate did not build on.
+  #
+  # This checks the workspace rather than running the test suite, unlike the
+  # sibling crates' equivalent job. rust-version is a promise about building this
+  # crate, and dev-dependencies are not part of what a consumer compiles; binding
+  # the declaration to them could only push it above what consumers actually need,
+  # which is the same false declaration in the other direction.
+  msrv:
+    name: MSRV
+    needs: version-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read rust-version from the manifest
+        id: msrv
+        shell: bash
+        run: |
+          version=$(grep -m1 '^rust-version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          echo "toolchain=$version" >> "$GITHUB_OUTPUT"
+          echo "Declared MSRV: $version"
+
+      - name: Install the declared toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.toolchain }}
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-msrv-
+
+      - name: Check the workspace on the declared MSRV
+        run: cargo check --workspace
+
+      - name: Check it again with every feature enabled
+        # Features are part of the published surface, and a feature-gated
+        # dependency can carry a floor of its own that the default build never
+        # compiles.
+        run: cargo check --workspace --all-features
+
+  # Build FFI library
+  build-ffi:
+    name: Build FFI Library
+    needs: version-check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            lib: libunpdf.so
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            lib: libunpdf.so
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            lib: unpdf.dll
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            lib: libunpdf.dylib
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl-tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Set RUSTFLAGS for musl
+        if: contains(matrix.target, 'musl')
+        run: echo "RUSTFLAGS=-C target-feature=-crt-static" >> $GITHUB_ENV
+
+      - name: Build FFI library
+        run: cargo build --release --features ffi --target ${{ matrix.target }}
+
+  build-wasm:
+    name: Build WASM
+    needs: version-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-wasm-
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Build WASM (bundler)
+        run: wasm-pack build unpdf-wasm --target bundler
+
+      - name: Build WASM (nodejs)
+        run: wasm-pack build unpdf-wasm --target nodejs --out-dir pkg-node
+
+      - name: Run WASM tests
+        run: wasm-pack test --node unpdf-wasm
+

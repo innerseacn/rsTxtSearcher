@@ -6,7 +6,7 @@
 ## 索引（Step 2）
 
 **文件（Document）**
-索引的最小单元 = 磁盘上的一个文本文件。注册表行与 Tantivy 文档以 `path` 为唯一键一一对应；文件变更/删除通过 path 术语（Term）原地替换或删除。
+索引的最小单元 = 磁盘上的一个**可抽取文件**——文本/代码文件，或 PDF 这样的容器格式；**不等于"文本文件"**（PDF 的字节不是文本，本期起此定义必须容纳它）。注册表行与 Tantivy 文档以 `path` 为唯一键一一对应；文件变更/删除通过 path 术语（Term）原地替换或删除。
 
 **注册表（Registry / meta.db）**
 `~/.rstxt/meta.db`（rusqlite）的 `files` 表：path(主键)、ext、category、mtime_i64、size、indexed_at。职责 = 增量扫描的比对基准（mtime+size 即变更判据，v1 不做内容哈希）。schema 版本用 `PRAGMA user_version` 迁移。
@@ -39,13 +39,24 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 **数据目录（DataDir）**
 `$RSTXT_HOME`（非空时整路径覆盖），否则 `~/.rstxt`；index/、meta.db、logs/、config.toml 都在其下。
 
-## 抽取（Step 3，2026-10-01 范围缩编后）
+## PDF 抽取（Step 5 之后的增量，2026-10-02）
+
+- 类目 `pdf` 从"只登记不抽取"转为**真抽取**：扫描器对 `.pdf` 不再 Ignored，走 `rstxt_parsers` 的 PDF 路径。
+- 抽取可行性判断收敛到 parsers 的 `is_extractable`，扫描器不再自带一份 Text|Code 副本（原来那份会随格式增加而漂移）。
+- 页与页之间用空行拼接，**不插入页码标记**——标记会污染分词与高亮，且将来要页码时可以从"拼接"增量迁移到"页偏移字段"，反向不行。
+- 预览对 `.pdf` 加注"行号取自文本层"，避免行号语义混淆。
+- `ExtractError` 新增 `Parse` / `TooLarge` / `Timeout` 三个词汇（见「解析失败」「抽取护栏」）。
+
+## 抽取（Step 3，2026-10-01 范围缩编后 + 2026-10-02 增补 pdf）
 
 **抽取（Extraction）**
-把文件字节变成 UTF-8 文本交给索引层。v1 **只做 text/code 两类**（用户决定先跑通全流程）；docx/pptx/xlsx/xls/pdf/eml/zip/7z/tar 后置到后续增量票（清单见 PLAN Step 3 行）。
+把文件变成 UTF-8 文本交给索引层。v1 覆盖 **text/code 两类**（字节→文本，走解码管线）与 **pdf**（容器→文本层，走 PDF 路径）；docx/pptx/xlsx/xls/eml/zip/7z/tar 仍后置到后续增量票（清单见 PLAN Step 3 行）。派发依据是 **category 而非内容嗅探**：同一段字节挂在 `.txt` 下走解码管线、挂在 `.pdf` 下走 PDF 路径。
+
+**抽取可行性（Extractability）**
+"这个文件有没有抽取路径"的**单一事实源**是 `rstxt_parsers::is_extractable(path)`（category ∈ {text, code, pdf}）。调用方（扫描器）只问它，不自己复写一遍类目表——复制品会随每加一种格式而漂移。
 
 **类目派发（Category dispatch）**
-`rstxt_core::category::category_for_path(path)` 是**单一事实源**：注册表 `category` 值与 parsers 派发共用同一张表（ext 九类 + 无扩展名特殊名 Makefile/Dockerfile/LICENSE/.gitignore…）。非 text/code → `ExtractError::Unsupported`，**不打开文件**（故不存在扩展的误报 Io）。无扩展名且不在特殊名表 → `other` → v1 不抽取。
+`rstxt_core::category::category_for_path(path)` 是**单一事实源**：注册表 `category` 值与 parsers 派发共用同一张表（ext 九类 + 无扩展名特殊名 Makefile/Dockerfile/LICENSE/.gitignore…）。无抽取路径的类目 → `ExtractError::Unsupported`，**不打开文件**（故不存在扩展的误报 Io）。无扩展名且不在特殊名表 → `other` → 不抽取。
 
 **解码管线（Decode pipeline）**
 顺序不可换：① BOM 优先（`Encoding::for_bom`，UTF-8/16LE/16BE/32，UTF-16 BOM 含 NUL 必须先于嗅探）→ ② 前 8KB NUL 嗅探（命中且无 BOM → `Binary`）→ ③ chardetng 探测（`Iso2022JpDetection::Allow` + `Utf8Detection::Allow`）→ ④ encoding_rs lossy 解码。v1 政策：**无 BOM 的 UTF-16 视为二进制拒绝**（短文本探测不可靠）；纯 ASCII 判定 UTF-8。
@@ -53,8 +64,25 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 **截断（Truncation）**
 单文件读取上限 10 MiB（`parsers::MAX_BYTES`），超出返回 `Extracted.truncated=true`，截断点按字节切、尾部残缺字符由解码器容错。巨型文件保护，防单文件打爆索引内存。
 
+**解析失败（Parse failure）**
+容器格式（本期只有 PDF）的字节不是合法的该容器：magic 不符、结构损坏、加密无口令 → `ExtractError::Parse`。它与 `Binary`（文本路径的 NUL 嗅探）、`Unsupported`（根本没有抽取路径，读都没读）三者语义不同：**前两者一个在读之后判、一个在读之前判**，混为一谈会让"这个文件坏了"和"这个格式没做"在计数与提示上无法区分。
+
+**PDF 文本层（PDF text layer）**
+PDF 页面上的字符本身（由字体与字符映射表描述），与"页面看起来的样子"无关。本期**只索引文本层，不做 OCR**，因此纯扫描件抽出为空。字符映射的可靠性排序：`/ToUnicode` > 预定义 CJK CMap（Type0 + `/UniGB-UCS2-H`，在无 `/ToUnicode` 时是唯一出路）> 字体内置编码。选哪个库等于选这套映射能力，事实与理由记在 PLAN。
+
+**文本层行（Text-layer line）**
+PDF 预览里的"行"= 抽取器按文本块切出的行（通常由字形 y 坐标聚类），**不是文件的行**——PDF 字节流里本就没有行。UI 必须在 PDF 预览里标注这一点，否则用户会把"第 12 行"误当成能对应回编辑器同一位置。
+
+**无文本层（No text layer）**
+抽不出任何字符的 PDF（扫描件、纯图片）。决策：**照常入库、正文为空**——静默跳过等于告诉用户"这文件不存在"，而文件名仍可搜是实打实的价值。本期注册表**不记**该状态（无负缓存，见 PLAN 二期项），扫描结束时统计空正文 PDF 数量作为后续判断依据。
+
+**抽取护栏（Extraction guards）**
+护栏按各格式自己的失败模式设，不共用一个数字：
+- text/code：**字节**上限 10 MiB → 截断（尾部残缺字符由解码器容错），`truncated=true`。
+- PDF：**字符**上限 2,000,000 → 截断（同 `truncated=true`），因为 PDF 的字节数与文本量不成比例（2 MiB 可抽出 50 万字）；**文件**上限 64 MiB → 拒收（`TooLarge`，PDF 截半即损坏，不能像文本那样截）；**墙钟**上限 5s → 放弃入库（`Timeout`；PDF 解析没有我们够得着的取消点，只能把解析丢到独立线程后走人——被放弃的线程仍会跑完再死，期间占着那份 PDF 的内存）。
+
 **验证语料（fixtures/corpus/）**
-Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的真 GBK 字节）/ `utf16_bom.txt`（UTF-16BE + BOM）/ `sample.rs`。每个文件带可断言的唯一关键词；单元测试用内嵌字节字面量，真文件只给端到端冒烟用。
+Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的真 GBK 字节）/ `utf16_bom.txt`（UTF-16BE + BOM）/ `sample.rs`。每个文件带可断言的唯一关键词；单元测试用内嵌字节字面量，真文件只给端到端冒烟用。**PDF 语料是例外**：`scripts/generate-pdf-fixtures.py` 确定性生成（无时间戳、固定对象号，产物可 byte 级复现并入库），判定基准是 **poppler `pdftotext`**——与应用实现完全独立的对照物。PDF 体积大、CJK PDF 还需内嵌字体，单元测试改用"读入库产物"而非内嵌字节字面量；断言用 `contains` 而非全等（unpdf 拥有自己的块/空白排布，但**字符**才是契约）。其中 `cjk_predefined.pdf`（Type0 + `/UniGB-UCS2-H`、**无** `/ToUnicode`）是整个 PDF 增量的试金石。
 
 ## 扫描服务（Step 4）
 

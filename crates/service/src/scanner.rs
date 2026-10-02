@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rstxt_core::category::{category_for_path, Category};
+use rstxt_core::category::category_for_path;
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{FileRecord, Registry};
 use walkdir::{DirEntry, WalkDir};
@@ -117,7 +117,7 @@ impl Scanner {
     pub fn update_if_changed(&mut self, path: &Path) -> Result<UpdateOutcome, ScanError> {
         let path_str = path.to_string_lossy().into_owned();
 
-        if !is_text_like(path) {
+        if !rstxt_parsers::is_extractable(path) {
             if self.registry.get(&path_str)?.is_some() {
                 self.remove_file(path)?;
                 return Ok(UpdateOutcome::Removed);
@@ -326,11 +326,4 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-pub fn is_text_like(path: &Path) -> bool {
-    matches!(
-        category_for_path(path),
-        Category::Text | Category::Code
-    )
 }

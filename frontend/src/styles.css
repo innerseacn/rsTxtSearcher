@@ -239,6 +239,10 @@ input:focus-visible,
   font-family: var(--mono); font-size: var(--fs-xs); color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.preview-note {
+  font-size: var(--fs-xs); color: var(--muted); opacity: 0.85;
+  margin-top: 2px;
+}
 .preview-btns { flex: none; display: flex; gap: var(--sp-1); }
 #preview-actions button {
   padding: 3px var(--sp-2); font-size: var(--fs-sm); font-family: inherit;

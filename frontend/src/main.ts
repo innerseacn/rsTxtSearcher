@@ -189,7 +189,7 @@ function highlightLine(line: string, terms: string[]): string {
   return html.replace(re, "<mark>$1</mark>");
 }
 
-async function showPreview(path: string): Promise<void> {
+async function showPreview(path: string, ext: string): Promise<void> {
   const pane = el("preview-view");
   document.getElementById("preview-actions")?.remove();
   document.getElementById("preview-body")?.remove();
@@ -211,6 +211,12 @@ async function showPreview(path: string): Promise<void> {
   pathEl.title = path;
   pathEl.textContent = path;
   meta.append(nameEl, pathEl);
+  if (ext === "pdf") {
+    const note = document.createElement("span");
+    note.className = "preview-note";
+    note.textContent = t("pdfTextLayerNote");
+    meta.appendChild(note);
+  }
   const report = document.createElement("span");
   report.id = "preview-action-err";
   const openBtn = document.createElement("button");
@@ -264,7 +270,8 @@ function wireTable(): void {
     (idx) => {
       patch({ selectedIndex: idx });
       table?.render();
-      void showPreview(state.hits[idx]?.path ?? "");
+      const hit = state.hits[idx];
+      void showPreview(hit?.path ?? "", hit?.ext ?? "");
     },
     () => void loadMore(),
   );

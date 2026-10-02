@@ -1,0 +1,209 @@
+using System;
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+namespace Unpdf;
+
+/// <summary>
+/// P/Invoke declarations for the unpdf native library.
+/// </summary>
+internal static class NativeMethods
+{
+    // On Windows, we use unpdf_native.dll to avoid conflict with managed Unpdf.dll
+    // On Unix, libunpdf.so/dylib doesn't conflict with Unpdf.dll
+    private const string LibraryName = "unpdf";
+
+    static NativeMethods()
+    {
+        NativeLibrary.SetDllImportResolver(typeof(NativeMethods).Assembly, ResolveDllImport);
+    }
+
+    private static IntPtr ResolveDllImport(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
+    {
+        if (libraryName != LibraryName)
+            return IntPtr.Zero;
+
+        // Try platform-specific names
+        string[] namesToTry;
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            // On Windows, try unpdf_native.dll first (for test scenarios),
+            // then fall back to unpdf.dll (for NuGet package scenarios)
+            namesToTry = new[] { "unpdf_native", "unpdf" };
+        }
+        else
+        {
+            namesToTry = new[] { "unpdf" };
+        }
+
+        foreach (var name in namesToTry)
+        {
+            if (NativeLibrary.TryLoad(name, assembly, searchPath, out var handle))
+                return handle;
+        }
+
+        return IntPtr.Zero;
+    }
+
+    // Flags for markdown rendering
+    public const int UNPDF_FLAG_FRONTMATTER = 1;
+    public const int UNPDF_FLAG_ESCAPE_SPECIAL = 2;
+    // Bit 4 is retired: it named a paragraph-spacing option that never reached the
+    // renderer. Retired bits are not reused.
+    public const int UNPDF_FLAG_PAGE_MARKERS = 8;
+    public const int UNPDF_FLAG_REFINE = 16;
+
+    // JSON format options
+    public const int UNPDF_JSON_PRETTY = 0;
+    public const int UNPDF_JSON_COMPACT = 1;
+
+    /// <summary>
+    /// Get the library version.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_version();
+
+    /// <summary>
+    /// Get the last error message.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_last_error();
+
+    /// <summary>
+    /// Classify the last error. Written in lockstep with <see cref="unpdf_last_error"/>.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int unpdf_last_error_kind();
+
+    /// <summary>
+    /// Parse a document from a file path, with options. <paramref name="optionsJson"/> may be
+    /// <see langword="null"/> (defaults).
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    public static extern IntPtr unpdf_parse_file_with_options(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? optionsJson);
+
+    /// <summary>
+    /// Parse a document from a byte buffer, with options. <paramref name="optionsJson"/> may be
+    /// <see langword="null"/> (defaults).
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_parse_bytes_with_options(
+        IntPtr data,
+        UIntPtr len,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? optionsJson);
+
+    /// <summary>
+    /// Free a document handle.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void unpdf_free_document(IntPtr doc);
+
+    /// <summary>
+    /// Convert a document to Markdown.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_to_markdown(IntPtr doc, int flags);
+
+    /// <summary>
+    /// Convert a document to plain text.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_to_text(IntPtr doc);
+
+    /// <summary>
+    /// Convert a document to JSON.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_to_json(IntPtr doc, int format);
+
+    /// <summary>
+    /// Get the plain text content of a document.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_plain_text(IntPtr doc);
+
+    /// <summary>
+    /// Get the number of sections (pages) in a document.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int unpdf_section_count(IntPtr doc);
+
+    /// <summary>
+    /// Get the number of resources in a document.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int unpdf_resource_count(IntPtr doc);
+
+    /// <summary>
+    /// Get the document title.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_get_title(IntPtr doc);
+
+    /// <summary>
+    /// Get the document author.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_get_author(IntPtr doc);
+
+    /// <summary>
+    /// Convert a single page to Markdown.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_page_to_markdown(IntPtr doc, int pageNum, int flags);
+
+    /// <summary>
+    /// Get plain text of a single page.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_page_to_text(IntPtr doc, int pageNum);
+
+    /// <summary>
+    /// Free a string allocated by the library.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void unpdf_free_string(IntPtr str);
+
+    /// <summary>
+    /// Get extraction quality diagnostics as JSON.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_get_extraction_quality(IntPtr doc);
+
+    /// <summary>
+    /// Get per-page content-stream operator statistics as JSON.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_page_stats(IntPtr doc, int pageNum);
+
+    /// <summary>
+    /// Get all resource IDs as a JSON array.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr unpdf_get_resource_ids(IntPtr doc);
+
+    /// <summary>
+    /// Get resource metadata as JSON.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    public static extern IntPtr unpdf_get_resource_info(
+        IntPtr doc,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string resourceId);
+
+    /// <summary>
+    /// Get resource binary data.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    public static extern IntPtr unpdf_get_resource_data(
+        IntPtr doc,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string resourceId,
+        out UIntPtr outLen);
+
+    /// <summary>
+    /// Free binary data allocated by the library.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void unpdf_free_bytes(IntPtr data, UIntPtr len);
+}

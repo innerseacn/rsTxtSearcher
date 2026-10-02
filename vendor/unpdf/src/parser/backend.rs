@@ -1,0 +1,2109 @@
+//! PDF backend abstraction layer.
+//!
+//! Provides a trait-based interface for PDF operations, isolating
+//! the concrete PDF parser from the layout analysis logic.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::RwLock;
+
+use crate::error::{Error, Result};
+use crate::model::{FieldType, FieldValue, FormField};
+
+use super::core14::StandardFont;
+use super::encoding::{build_encoding_map, decode_with_encoding_map, BaseEncoding};
+use super::font::{
+    is_likely_binary, parse_to_unicode_cmap, parse_truetype_cmap_table, ToUnicodeMap,
+};
+use super::glyph_metrics::{expand_w_array, FontMetrics, WEntry};
+use super::sanitize::sanitize_extracted_text;
+
+/// Page identifier: (object number, generation number).
+pub type PageId = (u32, u16);
+
+/// Font information returned by the backend.
+#[derive(Debug, Clone)]
+pub struct BackendFontInfo {
+    /// Font resource name (key in the page's font dictionary).
+    pub name: Vec<u8>,
+    /// Base font name (e.g., "Helvetica-Bold").
+    pub base_font: String,
+}
+
+/// A value from a PDF content stream operand.
+#[derive(Debug, Clone)]
+pub enum PdfValue {
+    Integer(i64),
+    Real(f32),
+    Name(Vec<u8>),
+    Str(Vec<u8>),
+    Array(Vec<PdfValue>),
+    Other,
+}
+
+/// A single operation from a PDF content stream.
+#[derive(Debug, Clone)]
+pub struct ContentOp {
+    pub operator: String,
+    pub operands: Vec<PdfValue>,
+}
+
+/// Raw metadata from the PDF backend.
+#[derive(Debug, Clone, Default)]
+pub struct PdfMetadataRaw {
+    pub version: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub subject: Option<String>,
+    pub keywords: Option<String>,
+    pub creator: Option<String>,
+    pub producer: Option<String>,
+    pub creation_date: Option<String>,
+    pub mod_date: Option<String>,
+    pub encrypted: bool,
+}
+
+/// A raw outline (bookmark) item from the PDF.
+#[derive(Debug, Clone)]
+pub struct RawOutlineItem {
+    pub title: String,
+    pub page: Option<u32>,
+    pub level: u8,
+    pub children: Vec<RawOutlineItem>,
+}
+
+/// A raw XObject (image) extracted from a PDF page.
+#[derive(Debug, Clone)]
+pub struct RawXObject {
+    pub name: String,
+    pub subtype: String,
+    pub data: Vec<u8>,
+    pub filter: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub bits_per_component: Option<u8>,
+    pub color_space: Option<String>,
+}
+
+/// A page's decoded content, together with what decoding it had to drop.
+///
+/// A page's content may be split across several streams. When some of them cannot be
+/// decoded the rest still carry content, so the bytes are kept -- but the loss is
+/// reported, so a strict caller can fail the page instead of presenting it as complete.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageContent {
+    /// The decoded content of every stream that could be decoded, in order.
+    pub data: Vec<u8>,
+    /// Content streams of the page that could not be decoded and were left out of `data`.
+    pub undecodable_streams: usize,
+}
+
+impl PageContent {
+    /// Content decoded without losing anything.
+    pub fn complete(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            undecodable_streams: 0,
+        }
+    }
+
+    /// A page's single content stream, which could not be decoded.
+    fn one_undecodable_stream() -> Self {
+        Self {
+            data: Vec::new(),
+            undecodable_streams: 1,
+        }
+    }
+}
+
+/// What a backend had to drop while reading the document structure.
+///
+/// Reported alongside the extracted text so a caller can tell "this document says
+/// what it says" from "this is what survived a damaged file". The default is the
+/// intact case: nothing dropped, nothing to warn about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DocumentIntegrity {
+    /// Page count the document declares (root `Pages` `/Count`), when readable.
+    pub declared_page_count: Option<u32>,
+    /// Pages the document structure actually yielded, before any page selection.
+    pub found_page_count: u32,
+    /// Page-tree nodes that could not be used. Non-zero means the page set is
+    /// incomplete; it is not a count of lost pages.
+    pub unresolved_page_nodes: usize,
+    /// Objects the xref table pointed at that could not be loaded.
+    pub skipped_object_count: usize,
+}
+
+impl DocumentIntegrity {
+    /// Whether pages are known to be missing from the output.
+    ///
+    /// Two independent signals, because neither covers the other: an unusable page-tree
+    /// node is a loss the parser observed directly, while a declared count above the
+    /// pages found catches losses that left the tree structurally walkable (a truncated
+    /// `Kids` array, say). A declared count *below* what was found is not a loss — some
+    /// writers simply understate `/Count`.
+    pub fn pages_incomplete(&self) -> bool {
+        self.unresolved_page_nodes > 0
+            || self
+                .declared_page_count
+                .is_some_and(|declared| declared > self.found_page_count)
+    }
+}
+
+/// Why a decoder discarded a text run instead of returning what it decoded.
+///
+/// Both reasons are deliberate policy: emitting mojibake would be worse than emitting
+/// nothing. But a discarded run is content the document had and the output does not,
+/// so the reason travels with the (empty) result — see [`DecodedText`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSuppression {
+    /// A composite (Type0/CID) font whose codes could not be resolved to characters.
+    ///
+    /// The bytes are CID codes; interpreting them as single-byte characters is
+    /// categorically wrong rather than merely lossy, so no threshold is consulted —
+    /// every such run is discarded.
+    CompositeUnresolved,
+    /// A simple font whose fallback decode came out as binary noise.
+    ///
+    /// Judged by control-character density, so unlike [`Self::CompositeUnresolved`]
+    /// this one is a heuristic and can in principle be wrong in either direction.
+    BinaryDensity,
+}
+
+/// The outcome of decoding one text run.
+///
+/// `text` is empty whenever `suppressed` is set; the two fields are separate because
+/// an empty decode and a discarded decode mean opposite things to a caller trying to
+/// report extraction completeness.
+#[derive(Debug, Clone, Default)]
+pub struct DecodedText {
+    /// The decoded text, or empty if nothing was decoded or the run was discarded.
+    pub text: String,
+    /// Set when the decoder discarded a run it could not read.
+    pub suppressed: Option<TextSuppression>,
+}
+
+impl DecodedText {
+    /// A successful decode (possibly of an empty run).
+    pub fn text(text: String) -> Self {
+        Self {
+            text,
+            suppressed: None,
+        }
+    }
+
+    /// A run the decoder discarded, with the reason.
+    pub fn suppressed(reason: TextSuppression) -> Self {
+        Self {
+            text: String::new(),
+            suppressed: Some(reason),
+        }
+    }
+}
+
+/// One glyph's contribution to the text position, as the font declares it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlyphAdvance {
+    /// Horizontal displacement in thousandths of text space (the `w0` of
+    /// ISO 32000-1 §9.4.4).
+    pub width: f32,
+    /// Whether word spacing (`Tw`) applies: only a single-byte code 32 qualifies,
+    /// never a multi-byte code, whatever it maps to.
+    pub is_word_space: bool,
+}
+
+/// Abstract interface for PDF document access.
+///
+/// Implementations provide page enumeration, font info, content stream
+/// decoding, and text decoding — without exposing any concrete PDF library types.
+pub trait PdfBackend: Send + Sync {
+    /// Return all pages as (page_number → PageId).
+    fn pages(&self) -> BTreeMap<u32, PageId>;
+
+    /// Return font info for a given page.
+    fn page_fonts(&self, page: PageId) -> Result<Vec<BackendFontInfo>>;
+
+    /// Return the raw (decompressed) content stream bytes for a page.
+    ///
+    /// Fails when none of the page's content streams can be decoded. A page split across
+    /// several streams may still lose some of them here without failing --
+    /// [`page_content_with_losses`](Self::page_content_with_losses) reports those.
+    fn page_content(&self, page: PageId) -> Result<Vec<u8>>;
+
+    /// Like [`page_content`](Self::page_content), but also reports content streams that
+    /// could not be decoded.
+    ///
+    /// Defaults to "nothing dropped" so a backend that cannot tell partial decoding apart
+    /// does not claim a loss it did not observe -- the same default as [`integrity`](Self::integrity).
+    fn page_content_with_losses(&self, page: PageId) -> Result<PageContent> {
+        self.page_content(page).map(PageContent::complete)
+    }
+
+    /// Parse raw content stream bytes into a sequence of operations.
+    fn decode_content(&self, data: &[u8]) -> Result<Vec<ContentOp>>;
+
+    /// Decode a text byte sequence using the font's encoding on the given page.
+    /// Falls back to simple decoding if the font or encoding is unavailable.
+    ///
+    /// Implementations must return text: no C0/C1 control characters other than
+    /// `\n`, `\r` and `\t`. PDF string literals may legally contain control bytes,
+    /// and reporting one back as text corrupts every output format and cannot cross
+    /// the C ABI at all. Pass results through
+    /// [`sanitize_extracted_text`](super::sanitize::sanitize_extracted_text) —
+    /// on the way out, so any decode-quality judgement still sees the raw density.
+    ///
+    /// A decoder that gives up on a run must say so via
+    /// [`DecodedText::suppressed`] rather than returning a bare empty string:
+    /// "this run was discarded" and "this run held no text" look identical to the
+    /// caller otherwise, and the difference is the whole of the caller's diagnostic.
+    fn decode_text(&self, page: PageId, font_name: &[u8], bytes: &[u8]) -> DecodedText;
+
+    /// The advance of each code in `bytes`, as the font on the given page declares it.
+    ///
+    /// `None` when the font's widths are not available to this backend (no `/Widths`,
+    /// a CMap other than Identity, a font it cannot resolve): the caller then has no
+    /// measured extent for the run and falls back to estimating one. Defaults to
+    /// `None` so a backend that cannot read widths never claims a measurement.
+    fn glyph_advances(
+        &self,
+        _page: PageId,
+        _font_name: &[u8],
+        _bytes: &[u8],
+    ) -> Option<Vec<GlyphAdvance>> {
+        None
+    }
+
+    /// Return raw metadata (version, info dict fields, encryption status).
+    fn metadata(&self) -> PdfMetadataRaw;
+
+    /// Return page dimensions (width, height) in points.
+    /// Falls back to Letter size (612, 792) if MediaBox is absent.
+    fn page_dimensions(&self, page: PageId) -> (f32, f32);
+
+    /// Return the document outline (bookmarks) as a tree.
+    /// Implementations must handle cycle detection and depth limits.
+    fn outline(&self) -> Result<Vec<RawOutlineItem>>;
+
+    /// Return XObjects (images) from a page.
+    fn page_xobjects(&self, page: PageId) -> Result<Vec<RawXObject>>;
+
+    /// Extract AcroForm fields from the document.
+    fn acroform_fields(&self) -> Vec<FormField> {
+        vec![]
+    }
+
+    /// Report what reading the document structure had to drop.
+    ///
+    /// Defaults to "nothing dropped" so a backend that cannot distinguish partial
+    /// recovery does not claim damage it did not observe.
+    fn integrity(&self) -> DocumentIntegrity {
+        DocumentIntegrity::default()
+    }
+}
+
+// Re-export decode_text_simple as pub for external consumers.
+pub use super::font::decode_text_simple;
+
+/// Helper: extract a number from a [`PdfValue`].
+pub fn get_number_from_value(val: &PdfValue) -> Option<f32> {
+    match val {
+        PdfValue::Integer(i) => Some(*i as f32),
+        PdfValue::Real(r) => Some(*r),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RawBackend — concrete implementation backed by custom parser
+// ---------------------------------------------------------------------------
+
+use super::raw::content as raw_content;
+use super::raw::stream as raw_stream;
+use super::raw::tokenizer::{
+    dict_get as raw_dict_get, PdfDict as RawPdfDict, PdfObject as RawPdfObject,
+};
+use super::raw::RawDocument;
+
+/// Concrete [`PdfBackend`] backed by the custom `RawDocument` parser.
+pub struct RawBackend {
+    doc: RawDocument,
+    font_resolver: RawFontResolver,
+}
+
+impl RawBackend {
+    /// Load from a file path.
+    pub fn load_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
+        Self::load_file_with_password(path, None)
+    }
+
+    /// Load from a file path, offering `password` to an encrypted document.
+    pub fn load_file_with_password<P: AsRef<std::path::Path>>(
+        path: P,
+        password: Option<&str>,
+    ) -> Result<Self> {
+        let data = std::fs::read(path).map_err(Error::Io)?;
+        Self::load_bytes_with_password(&data, password)
+    }
+
+    /// Load from an in-memory byte slice.
+    pub fn load_bytes(data: &[u8]) -> Result<Self> {
+        Self::load_bytes_with_password(data, None)
+    }
+
+    /// Load from an in-memory byte slice, offering `password` to an encrypted document.
+    pub fn load_bytes_with_password(data: &[u8], password: Option<&str>) -> Result<Self> {
+        let doc = RawDocument::load_with_password(data, password)?;
+        Ok(Self {
+            doc,
+            font_resolver: RawFontResolver::new(),
+        })
+    }
+
+    /// Load from a reader.
+    pub fn load_reader<R: std::io::Read>(reader: R) -> Result<Self> {
+        Self::load_reader_with_password(reader, None)
+    }
+
+    /// Load from a reader, offering `password` to an encrypted document.
+    pub fn load_reader_with_password<R: std::io::Read>(
+        mut reader: R,
+        password: Option<&str>,
+    ) -> Result<Self> {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data)?;
+        Self::load_bytes_with_password(&data, password)
+    }
+
+    /// Check if the document is encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.doc.is_encrypted()
+    }
+}
+
+impl PdfBackend for RawBackend {
+    fn pages(&self) -> BTreeMap<u32, PageId> {
+        self.doc.pages()
+    }
+
+    fn integrity(&self) -> DocumentIntegrity {
+        let scan = self.doc.scan_page_tree();
+        DocumentIntegrity {
+            declared_page_count: self.doc.declared_page_count(),
+            found_page_count: scan.pages.len() as u32,
+            unresolved_page_nodes: scan.unresolved_nodes,
+            skipped_object_count: self.doc.skipped_object_count(),
+        }
+    }
+
+    fn page_fonts(&self, page: PageId) -> Result<Vec<BackendFontInfo>> {
+        self.font_resolver.page_fonts(&self.doc, page)
+    }
+
+    fn page_content(&self, page_id: PageId) -> Result<Vec<u8>> {
+        // Without the loss count an empty result would read as an empty page, so losing
+        // every stream is an error on this path.
+        let content = self.page_content_with_losses(page_id)?;
+        if content.data.is_empty() && content.undecodable_streams > 0 {
+            return Err(Error::PdfParse(format!(
+                "none of the page's {} content stream(s) could be decoded",
+                content.undecodable_streams
+            )));
+        }
+        Ok(content.data)
+    }
+
+    fn page_content_with_losses(&self, page_id: PageId) -> Result<PageContent> {
+        let page_dict = self
+            .doc
+            .get_dict(page_id)
+            .map_err(|e| Error::PdfParse(e.to_string()))?;
+
+        // `/Contents` is optional: a page without it is empty by definition, not damaged,
+        // so there is nothing to fail and nothing lost to count.
+        let Some(contents) = raw_dict_get(page_dict, b"Contents") else {
+            return Ok(PageContent::complete(Vec::new()));
+        };
+
+        let contents = self.doc.resolve(contents);
+
+        // A page's only content stream failing to decode is the same loss as one part of a
+        // content array failing (below), so it is counted the same way rather than failing
+        // here. A strict caller fails the page on the count; a lenient one keeps the page and
+        // reports it -- which an error at this point would have left it unable to do.
+        match contents {
+            RawPdfObject::Reference(n, g) => {
+                let obj = self
+                    .doc
+                    .get_object((*n, *g))
+                    .ok_or_else(|| Error::PdfParse("Content stream not found".to_string()))?;
+                let resolved = self.doc.resolve(obj);
+                if let Some(stream) = resolved.as_stream() {
+                    return Ok(raw_stream::decompress(stream).map_or_else(
+                        |_| PageContent::one_undecodable_stream(),
+                        PageContent::complete,
+                    ));
+                }
+                Err(Error::PdfParse("Invalid content stream".to_string()))
+            }
+            RawPdfObject::Stream(stream) => Ok(raw_stream::decompress(stream).map_or_else(
+                |_| PageContent::one_undecodable_stream(),
+                PageContent::complete,
+            )),
+            RawPdfObject::Array(arr) => {
+                let mut content = Vec::new();
+                let mut undecodable_streams = 0;
+                for item in arr {
+                    let resolved = self.doc.resolve(item);
+                    let stream_obj = match resolved {
+                        RawPdfObject::Stream(s) => s,
+                        RawPdfObject::Reference(n, g) => {
+                            if let Some(obj) = self.doc.get_object((*n, *g)) {
+                                let obj = self.doc.resolve(obj);
+                                match obj.as_stream() {
+                                    Some(s) => s,
+                                    None => continue,
+                                }
+                            } else {
+                                continue;
+                            }
+                        }
+                        _ => continue,
+                    };
+                    // A part that cannot be decoded is left out and counted, not hidden:
+                    // the other parts still carry content, but the page is incomplete.
+                    match raw_stream::decompress(stream_obj) {
+                        Ok(data) => {
+                            content.extend_from_slice(&data);
+                            content.push(b' ');
+                        }
+                        Err(_) => undecodable_streams += 1,
+                    }
+                }
+                Ok(PageContent {
+                    data: content,
+                    undecodable_streams,
+                })
+            }
+            _ => Err(Error::PdfParse("Invalid content stream".to_string())),
+        }
+    }
+
+    fn decode_content(&self, data: &[u8]) -> Result<Vec<ContentOp>> {
+        raw_content::parse_content_stream(data)
+    }
+
+    fn decode_text(&self, page: PageId, font_name: &[u8], bytes: &[u8]) -> DecodedText {
+        // Sanitising here — at the outermost return, not inside the decode paths —
+        // is deliberate: the inner resolver judges suspect decodes by control-character
+        // density, and that evidence must survive until after it has decided.
+        let decoded = self
+            .font_resolver
+            .decode_text(&self.doc, page, font_name, bytes);
+        DecodedText {
+            text: sanitize_extracted_text(decoded.text),
+            suppressed: decoded.suppressed,
+        }
+    }
+
+    fn glyph_advances(
+        &self,
+        page: PageId,
+        font_name: &[u8],
+        bytes: &[u8],
+    ) -> Option<Vec<GlyphAdvance>> {
+        self.font_resolver
+            .glyph_advances(&self.doc, page, font_name, bytes)
+    }
+
+    fn metadata(&self) -> PdfMetadataRaw {
+        let trailer = self.doc.trailer();
+        let mut meta = PdfMetadataRaw {
+            version: self.doc.version.clone(),
+            encrypted: self.doc.is_encrypted(),
+            ..Default::default()
+        };
+
+        if let Some(info_ref) = raw_dict_get(trailer, b"Info") {
+            if let Some((n, g)) = info_ref.as_reference() {
+                if let Ok(info_dict) = self.doc.get_dict((n, g)) {
+                    meta.title = raw_get_string(&self.doc, info_dict, b"Title");
+                    meta.author = raw_get_string(&self.doc, info_dict, b"Author");
+                    meta.subject = raw_get_string(&self.doc, info_dict, b"Subject");
+                    meta.keywords = raw_get_string(&self.doc, info_dict, b"Keywords");
+                    meta.creator = raw_get_string(&self.doc, info_dict, b"Creator");
+                    meta.producer = raw_get_string(&self.doc, info_dict, b"Producer");
+                    meta.creation_date = raw_get_string(&self.doc, info_dict, b"CreationDate");
+                    meta.mod_date = raw_get_string(&self.doc, info_dict, b"ModDate");
+                }
+            }
+        }
+
+        meta
+    }
+
+    fn page_dimensions(&self, page: PageId) -> (f32, f32) {
+        if let Some(dims) = self.find_media_box(page) {
+            return dims;
+        }
+        (612.0, 792.0)
+    }
+
+    fn outline(&self) -> Result<Vec<RawOutlineItem>> {
+        const MAX_DEPTH: u8 = 64;
+        let mut items = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+
+        let catalog = self.doc.catalog()?;
+        if let Some(outlines_obj) = raw_dict_get(catalog, b"Outlines") {
+            let outlines_obj = self.doc.resolve(outlines_obj);
+            let outlines_dict = match outlines_obj {
+                RawPdfObject::Dict(d) => Some(d),
+                RawPdfObject::Reference(n, g) => self.doc.get_dict((*n, *g)).ok(),
+                _ => None,
+            };
+
+            if let Some(outlines_dict) = outlines_dict {
+                if let Some(first) = raw_dict_get(outlines_dict, b"First") {
+                    if let Some(first_ref) = first.as_reference() {
+                        self.collect_outline_items(
+                            first_ref,
+                            0,
+                            MAX_DEPTH,
+                            &mut items,
+                            &mut visited,
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(items)
+    }
+
+    fn page_xobjects(&self, page: PageId) -> Result<Vec<RawXObject>> {
+        let mut xobjects = Vec::new();
+
+        let page_dict = self
+            .doc
+            .get_dict(page)
+            .map_err(|e| Error::PdfParse(e.to_string()))?;
+
+        let resources = match raw_dict_get(page_dict, b"Resources") {
+            Some(r) => r,
+            None => return Ok(xobjects),
+        };
+
+        let res_dict = raw_resolve_dict(&self.doc, resources);
+        let res_dict = match res_dict {
+            Some(d) => d,
+            None => return Ok(xobjects),
+        };
+
+        let xobj_entry = match raw_dict_get(res_dict, b"XObject") {
+            Some(x) => x,
+            None => return Ok(xobjects),
+        };
+
+        let xobj_dict = raw_resolve_dict(&self.doc, xobj_entry);
+        let xobj_dict = match xobj_dict {
+            Some(d) => d,
+            None => return Ok(xobjects),
+        };
+
+        for (name, obj) in xobj_dict {
+            if let Some((n, g)) = obj.as_reference() {
+                if let Some(raw_obj) = self.doc.get_object((n, g)) {
+                    let resolved = self.doc.resolve(raw_obj);
+                    if let Some(stream) = resolved.as_stream() {
+                        let dict = &stream.dict;
+
+                        let subtype = raw_dict_get(dict, b"Subtype")
+                            .and_then(|s| s.as_name())
+                            .map(|n| String::from_utf8_lossy(n).to_string())
+                            .unwrap_or_default();
+
+                        if subtype != "Image" {
+                            continue;
+                        }
+
+                        let filter = raw_dict_get(dict, b"Filter")
+                            .and_then(|f| f.as_name())
+                            .map(|n| String::from_utf8_lossy(n).to_string());
+
+                        let data = match filter.as_deref() {
+                            Some("DCTDecode") | Some("JPXDecode") => stream.raw_data.clone(),
+                            _ => raw_stream::decompress(stream)
+                                .unwrap_or_else(|_| stream.raw_data.clone()),
+                        };
+
+                        let width = raw_dict_get(dict, b"Width")
+                            .and_then(|w| w.as_i64())
+                            .map(|w| w as u32);
+                        let height = raw_dict_get(dict, b"Height")
+                            .and_then(|h| h.as_i64())
+                            .map(|h| h as u32);
+                        let bits = raw_dict_get(dict, b"BitsPerComponent")
+                            .and_then(|b| b.as_i64())
+                            .map(|b| b as u8);
+
+                        let color_space = raw_dict_get(dict, b"ColorSpace")
+                            .and_then(|cs| resolve_color_space_name(&self.doc, cs));
+
+                        xobjects.push(RawXObject {
+                            name: String::from_utf8_lossy(name).to_string(),
+                            subtype,
+                            data,
+                            filter,
+                            width,
+                            height,
+                            bits_per_component: bits,
+                            color_space,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(xobjects)
+    }
+
+    fn acroform_fields(&self) -> Vec<FormField> {
+        self.extract_acroform_fields()
+    }
+}
+
+/// Resolve an image XObject's `/ColorSpace` entry to a name.
+///
+/// `/ICCBased` is the common case for Office-exported images (an embedded sRGB/greyscale/CMYK
+/// ICC profile) but carries no component count of its own in the name — that lives on the
+/// referenced profile stream's `/N` entry. Consumers that gate on device color space (the PNG
+/// re-encoder among them) would otherwise see every `ICCBased` image as unrecognized, so this
+/// resolves `/N` (1/3/4 components) to the equivalent `Device*` name up front.
+fn resolve_color_space_name(doc: &RawDocument, cs: &RawPdfObject) -> Option<String> {
+    match cs {
+        RawPdfObject::Name(n) => Some(String::from_utf8_lossy(n).to_string()),
+        RawPdfObject::Array(arr) => {
+            let first_name = arr
+                .first()
+                .and_then(|o| o.as_name())
+                .map(|n| String::from_utf8_lossy(n).to_string())?;
+            if first_name == "ICCBased" {
+                if let Some(profile) = arr.get(1).map(|second| doc.resolve(second)) {
+                    if let Some(stream) = profile.as_stream() {
+                        if let Some(components) =
+                            raw_dict_get(&stream.dict, b"N").and_then(|n| n.as_i64())
+                        {
+                            return Some(
+                                match components {
+                                    1 => "DeviceGray",
+                                    3 => "DeviceRGB",
+                                    4 => "DeviceCMYK",
+                                    _ => return Some(first_name),
+                                }
+                                .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            Some(first_name)
+        }
+        _ => None,
+    }
+}
+
+impl RawBackend {
+    /// Extract AcroForm fields from the document.
+    fn extract_acroform_fields(&self) -> Vec<FormField> {
+        let catalog = match self.doc.catalog() {
+            Ok(c) => c,
+            Err(_) => return vec![],
+        };
+
+        let acroform = match raw_dict_get(catalog, b"AcroForm") {
+            Some(obj) => self.doc.resolve(obj),
+            None => return vec![],
+        };
+
+        let acroform_dict = match acroform {
+            RawPdfObject::Dict(d) => d,
+            RawPdfObject::Reference(n, g) => match self.doc.get_dict((*n, *g)) {
+                Ok(d) => d,
+                Err(_) => return vec![],
+            },
+            _ => return vec![],
+        };
+
+        let fields = match raw_dict_get(acroform_dict, b"Fields") {
+            Some(obj) => self.doc.resolve(obj),
+            None => return vec![],
+        };
+
+        let field_refs = match fields {
+            RawPdfObject::Array(arr) => arr,
+            RawPdfObject::Reference(n, g) => match self.doc.get_object((*n, *g)) {
+                Some(obj) => match self.doc.resolve(obj).as_array() {
+                    Some(arr) => arr,
+                    None => return vec![],
+                },
+                None => return vec![],
+            },
+            _ => return vec![],
+        };
+
+        let mut result = Vec::new();
+        for field_ref in field_refs {
+            if let Some(id) = field_ref.as_reference() {
+                self.traverse_field_tree(id, String::new(), None, &mut result);
+            }
+        }
+        result
+    }
+
+    fn traverse_field_tree(
+        &self,
+        field_id: PageId,
+        parent_name: String,
+        inherited_ft: Option<Vec<u8>>,
+        result: &mut Vec<FormField>,
+    ) {
+        let dict = match self.doc.get_dict(field_id) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+
+        // Build qualified name
+        let partial_name = raw_dict_get(dict, b"T")
+            .and_then(|o| o.as_str_bytes())
+            .map(sanitize_field_string);
+
+        let qualified_name = match &partial_name {
+            Some(name) if parent_name.is_empty() => name.clone(),
+            Some(name) => format!("{}.{}", parent_name, name),
+            None => parent_name.clone(),
+        };
+
+        // Get field type (may be inherited from parent)
+        let ft = raw_dict_get(dict, b"FT")
+            .and_then(|o| o.as_name())
+            .map(|n| n.to_vec())
+            .or(inherited_ft.clone());
+
+        // Check for Kids (non-terminal field)
+        if let Some(kids) = raw_dict_get(dict, b"Kids") {
+            let kids = self.doc.resolve(kids);
+            if let Some(kids_arr) = kids.as_array() {
+                for kid in kids_arr {
+                    if let Some(kid_id) = kid.as_reference() {
+                        self.traverse_field_tree(
+                            kid_id,
+                            qualified_name.clone(),
+                            ft.clone(),
+                            result,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+
+        // Terminal field — extract value
+        let ft_bytes = match &ft {
+            Some(ft) => ft.as_slice(),
+            None => return,
+        };
+
+        let ff = raw_dict_get(dict, b"Ff")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(0) as u32;
+
+        let field_type = match ft_bytes {
+            b"Tx" => FieldType::Text,
+            b"Btn" => {
+                if ff & (1 << 16) != 0 {
+                    FieldType::RadioButton
+                } else if ff & (1 << 17) != 0 {
+                    FieldType::PushButton
+                } else {
+                    FieldType::Checkbox
+                }
+            }
+            b"Ch" => {
+                if ff & (1 << 17) != 0 {
+                    FieldType::Dropdown
+                } else {
+                    FieldType::ListBox
+                }
+            }
+            b"Sig" => FieldType::Signature,
+            _ => return,
+        };
+
+        let value = self.extract_field_value(dict, &field_type);
+        let default_value =
+            raw_dict_get(dict, b"DV").and_then(|o| self.pdf_obj_to_field_value(o, &field_type));
+
+        result.push(FormField {
+            name: qualified_name,
+            field_type,
+            value,
+            default_value,
+        });
+    }
+
+    fn extract_field_value(&self, dict: &RawPdfDict, field_type: &FieldType) -> Option<FieldValue> {
+        let v = raw_dict_get(dict, b"V")?;
+        self.pdf_obj_to_field_value(v, field_type)
+    }
+
+    fn pdf_obj_to_field_value(
+        &self,
+        obj: &RawPdfObject,
+        field_type: &FieldType,
+    ) -> Option<FieldValue> {
+        let obj = self.doc.resolve(obj);
+        match field_type {
+            FieldType::Text => obj
+                .as_str_bytes()
+                .map(|s| FieldValue::Text(sanitize_field_string(s))),
+            FieldType::Checkbox | FieldType::RadioButton => {
+                obj.as_name().map(|n| FieldValue::Boolean(n != b"Off"))
+            }
+            FieldType::Dropdown | FieldType::ListBox => {
+                if let Some(s) = obj.as_str_bytes() {
+                    Some(FieldValue::Choice(sanitize_field_string(s)))
+                } else if let Some(arr) = obj.as_array() {
+                    let choices: Vec<String> = arr
+                        .iter()
+                        .filter_map(|o| o.as_str_bytes())
+                        .map(sanitize_field_string)
+                        .collect();
+                    Some(FieldValue::Choices(choices))
+                } else {
+                    None
+                }
+            }
+            FieldType::PushButton | FieldType::Signature => None,
+        }
+    }
+
+    /// Find MediaBox for a page, walking up the page tree for inherited values.
+    fn find_media_box(&self, page_id: PageId) -> Option<(f32, f32)> {
+        let dict = self.doc.get_dict(page_id).ok()?;
+
+        if let Some(media_box) = raw_dict_get(dict, b"MediaBox") {
+            if let Some(dims) = extract_dimensions_from_array(media_box) {
+                return Some(dims);
+            }
+        }
+
+        // Walk up to parent
+        if let Some(parent) = raw_dict_get(dict, b"Parent") {
+            if let Some(parent_id) = parent.as_reference() {
+                return self.find_media_box_in_ancestor(parent_id);
+            }
+        }
+
+        None
+    }
+
+    fn find_media_box_in_ancestor(&self, id: PageId) -> Option<(f32, f32)> {
+        let dict = self.doc.get_dict(id).ok()?;
+
+        if let Some(media_box) = raw_dict_get(dict, b"MediaBox") {
+            if let Some(dims) = extract_dimensions_from_array(media_box) {
+                return Some(dims);
+            }
+        }
+
+        if let Some(parent) = raw_dict_get(dict, b"Parent") {
+            if let Some(parent_id) = parent.as_reference() {
+                return self.find_media_box_in_ancestor(parent_id);
+            }
+        }
+
+        None
+    }
+
+    /// Collect outline items by following First/Next chain.
+    fn collect_outline_items(
+        &self,
+        item_ref: PageId,
+        level: u8,
+        max_depth: u8,
+        items: &mut Vec<RawOutlineItem>,
+        visited: &mut std::collections::HashSet<PageId>,
+    ) {
+        if !visited.insert(item_ref) || level > max_depth {
+            return;
+        }
+
+        if let Ok(item_dict) = self.doc.get_dict(item_ref) {
+            let title = raw_get_string(&self.doc, item_dict, b"Title").unwrap_or_default();
+            let page = self.resolve_outline_dest(item_dict);
+
+            let mut outline_item = RawOutlineItem {
+                title,
+                page,
+                level,
+                children: Vec::new(),
+            };
+
+            if let Some(first) = raw_dict_get(item_dict, b"First") {
+                if let Some(first_ref) = first.as_reference() {
+                    self.collect_outline_items(
+                        first_ref,
+                        level + 1,
+                        max_depth,
+                        &mut outline_item.children,
+                        visited,
+                    );
+                }
+            }
+
+            items.push(outline_item);
+
+            if let Some(next) = raw_dict_get(item_dict, b"Next") {
+                if let Some(next_ref) = next.as_reference() {
+                    self.collect_outline_items(next_ref, level, max_depth, items, visited);
+                }
+            }
+        }
+    }
+
+    /// Resolve an outline destination to a page number.
+    fn resolve_outline_dest(&self, item_dict: &RawPdfDict) -> Option<u32> {
+        let pages = self.doc.pages();
+
+        // Try Dest
+        if let Some(dest) = raw_dict_get(item_dict, b"Dest") {
+            let dest = self.doc.resolve(dest);
+            if let Some(arr) = dest.as_array() {
+                if let Some(first) = arr.first() {
+                    if let Some(page_ref) = first.as_reference() {
+                        for (num, id) in pages.iter() {
+                            if *id == page_ref {
+                                return Some(*num);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Try A (action) dictionary
+        if let Some(action) = raw_dict_get(item_dict, b"A") {
+            let action = self.doc.resolve(action);
+            let action_dict = match action {
+                RawPdfObject::Dict(d) => Some(d),
+                RawPdfObject::Reference(n, g) => self.doc.get_dict((*n, *g)).ok(),
+                _ => None,
+            };
+
+            if let Some(action_dict) = action_dict {
+                if let Some(dest) = raw_dict_get(action_dict, b"D") {
+                    let dest = self.doc.resolve(dest);
+                    if let Some(arr) = dest.as_array() {
+                        if let Some(first) = arr.first() {
+                            if let Some(page_ref) = first.as_reference() {
+                                for (num, id) in pages.iter() {
+                                    if *id == page_ref {
+                                        return Some(*num);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RawFontResolver — font resolution for RawBackend
+// ---------------------------------------------------------------------------
+
+struct RawFontResolver {
+    cmap_cache: RwLock<HashMap<PageId, Option<ToUnicodeMap>>>,
+    encoding_cache: RwLock<HashMap<PageId, Option<HashMap<u8, char>>>>,
+    cid_system_info_cache: RwLock<HashMap<PageId, Option<(String, String)>>>,
+    metrics_cache: RwLock<HashMap<PageId, Option<FontMetrics>>>,
+}
+
+impl RawFontResolver {
+    fn new() -> Self {
+        Self {
+            cmap_cache: RwLock::new(HashMap::new()),
+            encoding_cache: RwLock::new(HashMap::new()),
+            cid_system_info_cache: RwLock::new(HashMap::new()),
+            metrics_cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn glyph_advances(
+        &self,
+        doc: &RawDocument,
+        page: PageId,
+        font_name: &[u8],
+        bytes: &[u8],
+    ) -> Option<Vec<GlyphAdvance>> {
+        let fid = self.find_font_dict(doc, page, font_name)?;
+        {
+            let cache = self.metrics_cache.read().unwrap();
+            if let Some(cached) = cache.get(&fid) {
+                return cached.as_ref().map(|m| m.advances(bytes));
+            }
+        }
+        let metrics = self.parse_font_metrics(doc, fid);
+        let advances = metrics.as_ref().map(|m| m.advances(bytes));
+        self.metrics_cache.write().unwrap().insert(fid, metrics);
+        advances
+    }
+
+    /// Read the advance widths a font dictionary declares (ISO 32000-1 §9.2.4, §9.7.4.3).
+    ///
+    /// Only fonts whose code-to-glyph mapping is unambiguous without a CMap parser are
+    /// measured: simple fonts (one byte per code) and composite fonts under Identity-H
+    /// (two-byte code = CID). Anything else returns `None` rather than a width tied to
+    /// the wrong code.
+    fn parse_font_metrics(&self, doc: &RawDocument, font_obj_id: PageId) -> Option<FontMetrics> {
+        let font_dict = doc.get_dict(font_obj_id).ok()?;
+        let number = |obj: &RawPdfObject| doc.resolve(obj).as_f32();
+
+        if self.is_composite_font(doc, font_obj_id) {
+            let horizontal_identity = raw_dict_get(font_dict, b"Encoding")
+                .and_then(|e| e.as_name())
+                .is_some_and(|n| n == b"Identity-H");
+            if !horizontal_identity {
+                return None;
+            }
+            let cid_font = doc.get_dict(self.get_cid_font_id(doc, font_obj_id)?).ok()?;
+            let default_width = raw_dict_get(cid_font, b"DW")
+                .and_then(number)
+                .unwrap_or(1000.0);
+            let entries: Vec<WEntry> = raw_dict_get(cid_font, b"W")
+                .and_then(|w| doc.resolve(w).as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .map_while(|item| match doc.resolve(item) {
+                            RawPdfObject::Array(list) => {
+                                Some(WEntry::Array(list.iter().filter_map(number).collect()))
+                            }
+                            other => other.as_f32().map(WEntry::Number),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Some(FontMetrics::Cid {
+                widths: expand_w_array(&entries),
+                default_width,
+            });
+        }
+
+        let declared = raw_dict_get(font_dict, b"FirstChar")
+            .and_then(number)
+            .zip(raw_dict_get(font_dict, b"Widths").and_then(|w| doc.resolve(w).as_array()));
+        let Some((first_char, widths)) = declared else {
+            return self.standard_font_metrics(doc, font_obj_id);
+        };
+        let first_char = first_char as u32;
+        let widths: Vec<f32> = widths.iter().map(|w| number(w).unwrap_or(0.0)).collect();
+        let missing_width = raw_dict_get(font_dict, b"FontDescriptor")
+            .and_then(|d| raw_resolve_dict(doc, d))
+            .and_then(|d| raw_dict_get(d, b"MissingWidth"))
+            .and_then(number)
+            .unwrap_or(0.0);
+
+        // Type 3 glyph widths are in glyph space; FontMatrix maps them to text space.
+        // Every other simple font is already in thousandths of text space.
+        let is_type3 = raw_dict_get(font_dict, b"Subtype")
+            .and_then(|s| s.as_name())
+            .is_some_and(|n| n == b"Type3");
+        let scale = if is_type3 {
+            raw_dict_get(font_dict, b"FontMatrix")
+                .and_then(|m| doc.resolve(m).as_array())
+                .and_then(|m| m.first())
+                .and_then(number)
+                .map(|a| a * 1000.0)?
+        } else {
+            1.0
+        };
+
+        Some(FontMetrics::Simple {
+            first_char,
+            widths: widths.into_iter().map(|w| w * scale).collect(),
+            missing_width: missing_width * scale,
+        })
+    }
+
+    /// Widths for a simple font that declares none: one of the standard 14, named
+    /// by `/BaseFont` alone (ISO 32000-1 §9.6.2.2). Any other font without
+    /// `/Widths` stays unmeasured.
+    fn standard_font_metrics(&self, doc: &RawDocument, font_obj_id: PageId) -> Option<FontMetrics> {
+        let standard = self.standard_font(doc, font_obj_id)?;
+        // The same code → character map the text decoder uses: the font's
+        // `/Encoding`, or its built-in one. Symbol and ZapfDingbats ignore it.
+        let widths = match self.get_encoding_map(doc, font_obj_id) {
+            Some(declared) => standard.widths_by_code(&declared),
+            None => standard.widths_by_code(standard.builtin_encoding()),
+        };
+        Some(FontMetrics::Simple {
+            first_char: 0,
+            widths,
+            missing_width: 0.0,
+        })
+    }
+
+    /// The standard 14 font a simple font dictionary names, if any. Composite fonts
+    /// and Type 3 fonts are never standard fonts, whatever their `/BaseFont` says.
+    fn standard_font(&self, doc: &RawDocument, font_obj_id: PageId) -> Option<StandardFont> {
+        let font_dict = doc.get_dict(font_obj_id).ok()?;
+        let subtype = raw_dict_get(font_dict, b"Subtype").and_then(|s| s.as_name())?;
+        if !matches!(subtype, b"Type1" | b"MMType1" | b"TrueType") {
+            return None;
+        }
+        raw_dict_get(font_dict, b"BaseFont")
+            .and_then(|n| doc.resolve(n).as_name())
+            .and_then(StandardFont::from_base_font)
+    }
+
+    fn decode_text(
+        &self,
+        doc: &RawDocument,
+        page: PageId,
+        font_name: &[u8],
+        bytes: &[u8],
+    ) -> DecodedText {
+        let font_obj_id = self.find_font_dict(doc, page, font_name);
+        let mut is_identity_h = false;
+        let mut is_composite = false;
+
+        // 1. Try ToUnicode CMap first
+        if let Some(fid) = font_obj_id {
+            if let Some(cmap) = self.get_to_unicode_map(doc, fid) {
+                let decoded = cmap.decode(bytes);
+                if !decoded.is_empty() {
+                    return DecodedText::text(decoded);
+                }
+            }
+            is_identity_h = self.is_identity_cid_font(doc, fid);
+            is_composite = self.is_composite_font(doc, fid);
+        }
+
+        // 2. Try embedded TrueType cmap table (for Identity-H CID fonts without ToUnicode)
+        if let Some(fid) = font_obj_id {
+            if let Some(cmap) = self.get_embedded_cmap(doc, fid) {
+                let decoded = cmap.decode(bytes);
+                if !decoded.is_empty() {
+                    return DecodedText::text(decoded);
+                }
+            }
+        }
+
+        // 3. Try CIDSystemInfo-based CMap resource lookup (for Identity-H CID fonts)
+        if is_identity_h {
+            if let Some(fid) = font_obj_id {
+                if let Some((registry, ordering)) = self.get_cid_system_info_cached(doc, fid) {
+                    if let Some(decoded) = crate::parser::cmap_table::decode_with_cid_system_info(
+                        &registry, &ordering, bytes,
+                    ) {
+                        if !decoded.is_empty() {
+                            return DecodedText::text(decoded);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Try a predefined CJK CMap (`/Encoding /KSC-EUC-H` and friends)
+        if is_composite && !is_identity_h {
+            if let Some(fid) = font_obj_id {
+                if let (Some(name), Some((registry, ordering))) = (
+                    self.get_encoding_name(doc, fid),
+                    self.get_cid_system_info_cached(doc, fid),
+                ) {
+                    if let Some(decoded) =
+                        crate::parser::predefined_cmap::decode(&name, &registry, &ordering, bytes)
+                    {
+                        if !decoded.is_empty() {
+                            return DecodedText::text(decoded);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Try encoding dictionary (BaseEncoding + Differences)
+        if let Some(fid) = font_obj_id {
+            if let Some(enc_map) = self.get_encoding_map(doc, fid) {
+                let decoded = decode_with_encoding_map(bytes, &enc_map);
+                if !decoded.is_empty() {
+                    return DecodedText::text(decoded);
+                }
+            }
+        }
+
+        // For composite (Type0/CID) fonts the content-stream bytes are CID codes, not
+        // single-byte character codes. Byte-wise Latin-1 interpretation is categorically
+        // wrong for them and only produces mojibake (e.g. `/Encoding /KSC-EUC-H` fonts
+        // without ToUnicode), so emit nothing rather than unreadable text.
+        if is_identity_h || is_composite {
+            return DecodedText::suppressed(TextSuppression::CompositeUnresolved);
+        }
+
+        // 6. A standard 14 font without `/Encoding` uses its built-in encoding
+        //    (ISO 32000-1 §9.6.6). The control-character judgement below still runs
+        //    first: those codes have no glyph in any built-in encoding and would be
+        //    dropped, turning the very evidence of a mis-decoded run into clean text.
+        let simple = decode_text_simple(bytes);
+        if is_likely_binary(&simple) {
+            return DecodedText::suppressed(TextSuppression::BinaryDensity);
+        }
+        if let Some(standard) = font_obj_id.and_then(|fid| self.standard_font(doc, fid)) {
+            let decoded = decode_with_encoding_map(bytes, standard.builtin_encoding());
+            if !decoded.is_empty() {
+                return DecodedText::text(decoded);
+            }
+        }
+
+        // 7. Final fallback
+        DecodedText::text(simple)
+    }
+
+    /// Find the font dictionary object ID for a given font name on a page.
+    fn find_font_dict(&self, doc: &RawDocument, page: PageId, font_name: &[u8]) -> Option<PageId> {
+        // Try the page's own Resources
+        if let Some(fid) = self.find_font_in_resources(doc, page, font_name) {
+            return Some(fid);
+        }
+
+        // Walk up the Pages tree for inherited Resources
+        if let Ok(page_dict) = doc.get_dict(page) {
+            if let Some(parent) = raw_dict_get(page_dict, b"Parent") {
+                if let Some(parent_id) = parent.as_reference() {
+                    return self.find_font_in_ancestor(doc, parent_id, font_name);
+                }
+            }
+        }
+
+        None
+    }
+
+    fn find_font_in_resources(
+        &self,
+        doc: &RawDocument,
+        obj_id: PageId,
+        font_name: &[u8],
+    ) -> Option<PageId> {
+        let dict = doc.get_dict(obj_id).ok()?;
+        let resources = raw_dict_get(dict, b"Resources")?;
+        self.find_font_in_resource_obj(doc, resources, font_name)
+    }
+
+    fn find_font_in_resource_obj(
+        &self,
+        doc: &RawDocument,
+        resources: &RawPdfObject,
+        font_name: &[u8],
+    ) -> Option<PageId> {
+        let res_dict = raw_resolve_dict(doc, resources)?;
+        let font_obj = raw_dict_get(res_dict, b"Font")?;
+        let font_dict = raw_resolve_dict(doc, font_obj)?;
+        let font_entry = raw_dict_get(font_dict, font_name)?;
+        font_entry.as_reference()
+    }
+
+    fn find_font_in_ancestor(
+        &self,
+        doc: &RawDocument,
+        ancestor_id: PageId,
+        font_name: &[u8],
+    ) -> Option<PageId> {
+        let dict = doc.get_dict(ancestor_id).ok()?;
+
+        if let Some(resources) = raw_dict_get(dict, b"Resources") {
+            if let Some(fid) = self.find_font_in_resource_obj(doc, resources, font_name) {
+                return Some(fid);
+            }
+        }
+
+        if let Some(parent) = raw_dict_get(dict, b"Parent") {
+            if let Some(parent_id) = parent.as_reference() {
+                return self.find_font_in_ancestor(doc, parent_id, font_name);
+            }
+        }
+
+        None
+    }
+
+    /// Get or parse the ToUnicode CMap for a font.
+    fn get_to_unicode_map(&self, doc: &RawDocument, font_obj_id: PageId) -> Option<ToUnicodeMap> {
+        {
+            let cache = self.cmap_cache.read().unwrap();
+            if let Some(cached) = cache.get(&font_obj_id) {
+                return cached.clone();
+            }
+        }
+
+        let result = self.parse_font_to_unicode(doc, font_obj_id);
+        self.cmap_cache
+            .write()
+            .unwrap()
+            .insert(font_obj_id, result.clone());
+        result
+    }
+
+    fn parse_font_to_unicode(
+        &self,
+        doc: &RawDocument,
+        font_obj_id: PageId,
+    ) -> Option<ToUnicodeMap> {
+        let font_dict = doc.get_dict(font_obj_id).ok()?;
+        let to_unicode = raw_dict_get(font_dict, b"ToUnicode")?;
+        let to_unicode = doc.resolve(to_unicode);
+
+        let stream = match to_unicode {
+            RawPdfObject::Stream(s) => s,
+            RawPdfObject::Reference(n, g) => {
+                let obj = doc.get_object((*n, *g))?;
+                let resolved = doc.resolve(obj);
+                resolved.as_stream()?
+            }
+            _ => return None,
+        };
+
+        let data = raw_stream::decompress(stream).unwrap_or_else(|_| stream.raw_data.clone());
+        parse_to_unicode_cmap(&data)
+    }
+
+    /// Check if a font uses Identity-H or Identity-V CID encoding.
+    fn is_identity_cid_font(&self, doc: &RawDocument, font_obj_id: PageId) -> bool {
+        let font_dict = match doc.get_dict(font_obj_id) {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+
+        raw_dict_get(font_dict, b"Encoding")
+            .and_then(|e| e.as_name())
+            .map(|n| n == b"Identity-H" || n == b"Identity-V")
+            .unwrap_or(false)
+    }
+
+    /// Get the font's `/Encoding` when it is a name (a predefined CMap), not a
+    /// dictionary or an embedded CMap stream.
+    fn get_encoding_name(&self, doc: &RawDocument, font_obj_id: PageId) -> Option<String> {
+        let font_dict = doc.get_dict(font_obj_id).ok()?;
+        let name = raw_dict_get(font_dict, b"Encoding")?.as_name()?;
+        Some(String::from_utf8_lossy(name).into_owned())
+    }
+
+    /// Check if a font is a composite (Type0/CID) font.
+    ///
+    /// Composite fonts address glyphs through CIDs, so their content-stream bytes must
+    /// be decoded via a CMap (ToUnicode, embedded cmap, or a predefined CMap). Any
+    /// single-byte fallback decoding is meaningless for them.
+    fn is_composite_font(&self, doc: &RawDocument, font_obj_id: PageId) -> bool {
+        let font_dict = match doc.get_dict(font_obj_id) {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+
+        let is_type0 = raw_dict_get(font_dict, b"Subtype")
+            .and_then(|s| s.as_name())
+            .map(|n| n == b"Type0")
+            .unwrap_or(false);
+
+        is_type0 || raw_dict_get(font_dict, b"DescendantFonts").is_some()
+    }
+
+    /// Get the CIDFont's object ID from a Type0 font.
+    fn get_cid_font_id(&self, doc: &RawDocument, font_obj_id: PageId) -> Option<PageId> {
+        let font_dict = doc.get_dict(font_obj_id).ok()?;
+        let descendants = raw_dict_get(font_dict, b"DescendantFonts")?;
+        let descendants = doc.resolve(descendants);
+
+        let arr = descendants.as_array()?;
+        arr.first()?.as_reference()
+    }
+
+    /// Extract CIDSystemInfo (Registry, Ordering) from a CIDFont.
+    fn get_cid_system_info(
+        &self,
+        doc: &RawDocument,
+        font_obj_id: PageId,
+    ) -> Option<(String, String)> {
+        let cid_font_id = self.get_cid_font_id(doc, font_obj_id)?;
+        let cid_font_dict = doc.get_dict(cid_font_id).ok()?;
+
+        let csi = raw_dict_get(cid_font_dict, b"CIDSystemInfo")?;
+        let csi = doc.resolve(csi);
+        let csi_dict = match csi {
+            RawPdfObject::Dict(d) => d,
+            RawPdfObject::Reference(n, g) => doc.get_dict((*n, *g)).ok()?,
+            _ => return None,
+        };
+
+        let registry = raw_dict_get(csi_dict, b"Registry")
+            .and_then(|o| o.as_str_bytes())
+            .map(|s| String::from_utf8_lossy(s).to_string())?;
+
+        let ordering = raw_dict_get(csi_dict, b"Ordering")
+            .and_then(|o| o.as_str_bytes())
+            .map(|s| String::from_utf8_lossy(s).to_string())?;
+
+        Some((registry, ordering))
+    }
+
+    fn get_cid_system_info_cached(
+        &self,
+        doc: &RawDocument,
+        font_obj_id: PageId,
+    ) -> Option<(String, String)> {
+        {
+            let cache = self.cid_system_info_cache.read().unwrap();
+            if let Some(cached) = cache.get(&font_obj_id) {
+                return cached.clone();
+            }
+        }
+        let result = self.get_cid_system_info(doc, font_obj_id);
+        self.cid_system_info_cache
+            .write()
+            .unwrap()
+            .insert(font_obj_id, result.clone());
+        result
+    }
+
+    /// Get or parse embedded TrueType cmap for Identity-H fonts.
+    fn get_embedded_cmap(&self, doc: &RawDocument, font_obj_id: PageId) -> Option<ToUnicodeMap> {
+        let cid_font_id = self.get_cid_font_id(doc, font_obj_id)?;
+
+        {
+            let cache = self.cmap_cache.read().unwrap();
+            if let Some(cached) = cache.get(&cid_font_id) {
+                return cached.clone();
+            }
+        }
+
+        let result = self.parse_embedded_truetype_cmap(doc, font_obj_id);
+        self.cmap_cache
+            .write()
+            .unwrap()
+            .insert(cid_font_id, result.clone());
+        result
+    }
+
+    fn parse_embedded_truetype_cmap(
+        &self,
+        doc: &RawDocument,
+        font_obj_id: PageId,
+    ) -> Option<ToUnicodeMap> {
+        let font_dict = doc.get_dict(font_obj_id).ok()?;
+
+        // Check Identity-H/V encoding
+        let encoding = raw_dict_get(font_dict, b"Encoding")
+            .and_then(|e| e.as_name())
+            .map(|n| String::from_utf8_lossy(n).to_string())?;
+
+        if encoding != "Identity-H" && encoding != "Identity-V" {
+            return None;
+        }
+
+        // Get CIDFont from DescendantFonts
+        let cid_font_id = self.get_cid_font_id(doc, font_obj_id)?;
+        let cid_font_dict = doc.get_dict(cid_font_id).ok()?;
+
+        // Get FontDescriptor
+        let fd_ref = raw_dict_get(cid_font_dict, b"FontDescriptor")?.as_reference()?;
+        let fd_dict = doc.get_dict(fd_ref).ok()?;
+
+        // Get FontFile2 (TrueType)
+        let ff2 = raw_dict_get(fd_dict, b"FontFile2")?;
+        let ff2 = doc.resolve(ff2);
+        let font_stream = match ff2 {
+            RawPdfObject::Stream(s) => s,
+            RawPdfObject::Reference(n, g) => {
+                let obj = doc.get_object((*n, *g))?;
+                let resolved = doc.resolve(obj);
+                resolved.as_stream()?
+            }
+            _ => return None,
+        };
+
+        let font_data =
+            raw_stream::decompress(font_stream).unwrap_or_else(|_| font_stream.raw_data.clone());
+        parse_truetype_cmap_table(&font_data)
+    }
+
+    /// Get or parse the encoding map for a font.
+    fn get_encoding_map(
+        &self,
+        doc: &RawDocument,
+        font_obj_id: PageId,
+    ) -> Option<HashMap<u8, char>> {
+        {
+            let cache = self.encoding_cache.read().unwrap();
+            if let Some(cached) = cache.get(&font_obj_id) {
+                return cached.clone();
+            }
+        }
+
+        let result = self.parse_encoding_dict(doc, font_obj_id);
+        self.encoding_cache
+            .write()
+            .unwrap()
+            .insert(font_obj_id, result.clone());
+        result
+    }
+
+    /// Parse the /Encoding entry from a font dictionary.
+    ///
+    /// The /Encoding can be:
+    /// - A Name (e.g., /WinAnsiEncoding) → use that base encoding directly
+    /// - A Dict with /BaseEncoding and /Differences → build a custom encoding map
+    fn parse_encoding_dict(
+        &self,
+        doc: &RawDocument,
+        font_obj_id: PageId,
+    ) -> Option<HashMap<u8, char>> {
+        let font_dict = doc.get_dict(font_obj_id).ok()?;
+        let encoding_obj = raw_dict_get(font_dict, b"Encoding")?;
+        let encoding_obj = doc.resolve(encoding_obj);
+
+        match encoding_obj {
+            // Simple name: /WinAnsiEncoding, /MacRomanEncoding, /StandardEncoding
+            RawPdfObject::Name(name) => {
+                let base = BaseEncoding::from_name(name)?;
+                Some(build_encoding_map(Some(base), &[]))
+            }
+            // Encoding dictionary with optional BaseEncoding and Differences
+            RawPdfObject::Dict(dict) => {
+                let base = raw_dict_get(dict, b"BaseEncoding")
+                    .and_then(|b| b.as_name())
+                    .and_then(BaseEncoding::from_name);
+
+                let differences = self.parse_differences(doc, dict);
+                Some(build_encoding_map(base, &differences))
+            }
+            RawPdfObject::Reference(n, g) => {
+                let obj = doc.get_object((*n, *g))?;
+                let resolved = doc.resolve(obj);
+                match resolved {
+                    RawPdfObject::Name(name) => {
+                        let base = BaseEncoding::from_name(name)?;
+                        Some(build_encoding_map(Some(base), &[]))
+                    }
+                    RawPdfObject::Dict(dict) => {
+                        let base = raw_dict_get(dict, b"BaseEncoding")
+                            .and_then(|b| b.as_name())
+                            .and_then(BaseEncoding::from_name);
+                        let differences = self.parse_differences(doc, dict);
+                        Some(build_encoding_map(base, &differences))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Parse a /Differences array from an encoding dictionary.
+    ///
+    /// Format: `[code1 /name1 /name2 ... codeN /nameN ...]`
+    /// Each integer sets the starting code, and subsequent names map consecutive codes.
+    fn parse_differences(&self, doc: &RawDocument, dict: &RawPdfDict) -> Vec<(u8, String)> {
+        let mut result = Vec::new();
+        let diff_obj = match raw_dict_get(dict, b"Differences") {
+            Some(d) => d,
+            None => return result,
+        };
+        let diff_obj = doc.resolve(diff_obj);
+        let arr = match diff_obj.as_array() {
+            Some(a) => a,
+            None => return result,
+        };
+
+        let mut current_code: u32 = 0;
+        for item in arr {
+            let item = doc.resolve(item);
+            match item {
+                RawPdfObject::Integer(n) => {
+                    current_code = *n as u32;
+                }
+                RawPdfObject::Name(name) => {
+                    if current_code <= 255 {
+                        let glyph_name = String::from_utf8_lossy(name).to_string();
+                        result.push((current_code as u8, glyph_name));
+                    }
+                    current_code += 1;
+                }
+                _ => {}
+            }
+        }
+
+        result
+    }
+
+    /// Collect font info for a page (with inherited resources fallback).
+    fn page_fonts(&self, doc: &RawDocument, page: PageId) -> Result<Vec<BackendFontInfo>> {
+        if let Some(fonts) = self.collect_fonts_from_page(doc, page) {
+            if !fonts.is_empty() {
+                return Ok(fonts);
+            }
+        }
+
+        // Try inherited resources
+        if let Ok(page_dict) = doc.get_dict(page) {
+            if let Some(parent) = raw_dict_get(page_dict, b"Parent") {
+                if let Some(parent_id) = parent.as_reference() {
+                    if let Some(fonts) = self.collect_fonts_from_ancestor(doc, parent_id) {
+                        return Ok(fonts);
+                    }
+                }
+            }
+        }
+
+        Ok(Vec::new())
+    }
+
+    fn collect_fonts_from_page(
+        &self,
+        doc: &RawDocument,
+        page: PageId,
+    ) -> Option<Vec<BackendFontInfo>> {
+        let dict = doc.get_dict(page).ok()?;
+        let resources = raw_dict_get(dict, b"Resources")?;
+        self.collect_fonts_from_resource_obj(doc, resources)
+    }
+
+    fn collect_fonts_from_ancestor(
+        &self,
+        doc: &RawDocument,
+        ancestor_id: PageId,
+    ) -> Option<Vec<BackendFontInfo>> {
+        let dict = doc.get_dict(ancestor_id).ok()?;
+
+        if let Some(resources) = raw_dict_get(dict, b"Resources") {
+            if let Some(fonts) = self.collect_fonts_from_resource_obj(doc, resources) {
+                if !fonts.is_empty() {
+                    return Some(fonts);
+                }
+            }
+        }
+
+        if let Some(parent) = raw_dict_get(dict, b"Parent") {
+            if let Some(parent_id) = parent.as_reference() {
+                return self.collect_fonts_from_ancestor(doc, parent_id);
+            }
+        }
+
+        None
+    }
+
+    fn collect_fonts_from_resource_obj(
+        &self,
+        doc: &RawDocument,
+        resources: &RawPdfObject,
+    ) -> Option<Vec<BackendFontInfo>> {
+        let res_dict = raw_resolve_dict(doc, resources)?;
+        let font_obj = raw_dict_get(res_dict, b"Font")?;
+        let font_dict = raw_resolve_dict(doc, font_obj)?;
+
+        let mut result = Vec::new();
+        for (name, val) in font_dict {
+            let font_id = match val.as_reference() {
+                Some(r) => r,
+                None => continue,
+            };
+            let fd = match doc.get_dict(font_id) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let base_font = raw_dict_get(fd, b"BaseFont")
+                .and_then(|o| o.as_name())
+                .map(|n| String::from_utf8_lossy(n).to_string())
+                .unwrap_or_else(|| "Unknown".to_string());
+            result.push(BackendFontInfo {
+                name: name.clone(),
+                base_font,
+            });
+        }
+
+        Some(result)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RawBackend helper functions
+// ---------------------------------------------------------------------------
+
+/// Resolve a PdfObject to a dictionary reference (following references).
+fn raw_resolve_dict<'a>(doc: &'a RawDocument, obj: &'a RawPdfObject) -> Option<&'a RawPdfDict> {
+    let resolved = doc.resolve(obj);
+    match resolved {
+        RawPdfObject::Dict(d) => Some(d),
+        RawPdfObject::Stream(s) => Some(&s.dict),
+        _ => None,
+    }
+}
+
+/// Decode UTF-16BE code units, rejecting an odd length or unpaired surrogates.
+fn decode_utf16be_payload(payload: &[u8]) -> Option<String> {
+    if !payload.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = payload
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_be_bytes)
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Whether `bytes` is UTF-16BE written without the leading byte-order mark, decided by
+/// the one test that cannot be wrong: **every even-offset byte is zero.**
+///
+/// PDF 1.7 §7.9.2.2 says a text string is either PDFDocEncoded bytes or UTF-16BE
+/// preceded by `FE FF`. Producers do omit the mark, and then an all-ASCII string
+/// arrives as its characters interleaved with zero high bytes. That pattern — NUL at
+/// position 0, 2, 4 … without exception — has no single-byte reading that is text, so
+/// taking it as UTF-16BE cannot corrupt a legitimate string.
+///
+/// Anything looser does corrupt one. Requiring merely *some* even-offset NUL, even
+/// combined with "the UTF-16BE reading contains no control characters", accepts
+/// `CHAP\0TER` (`43 48 41 50 00 54 45 52`) and rewrites it as `䍈䅐T䕒`. A stray NUL in
+/// otherwise fine text is exactly what damaged page content looks like, so that
+/// mis-reading is not hypothetical: that exact input is an outline title in this
+/// repository's own test suite, and the looser rule broke it. Density thresholds fail
+/// the same way, only less predictably.
+///
+/// Consequences of staying narrow, both accepted deliberately:
+///
+/// - UTF-16BE with no mark that mixes ASCII with anything above U+00FF (`이름(name)`)
+///   is not detected — its even bytes are not all zero.
+/// - UTF-16BE with no mark and nothing below U+0100 (`성명` is `C1 31 CA 85`) carries no
+///   NUL at all and is indistinguishable from PDFDocEncoded text; `Café`
+///   (`43 61 66 E9`) reads as valid UTF-16BE too, so guessing would break real Latin-1.
+///
+/// Both are resolved by the byte-order mark the specification already requires.
+fn looks_like_bomless_utf16be(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes.iter().step_by(2).all(|&b| b == 0)
+}
+
+/// Decode a PDF text string, taking the UTF-16BE reading when the bytes are one.
+///
+/// Falls back to lossy single-byte decoding, which is what a PDFDocEncoded string
+/// wants. Callers that must distinguish "could not decode" from "decoded to something"
+/// should not use this — see [`raw_get_string`], which keeps `None` for a BOM-carrying
+/// string it cannot decode.
+fn decode_pdf_text_string(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        if let Some(s) = decode_utf16be_payload(&bytes[2..]) {
+            return s;
+        }
+    } else if looks_like_bomless_utf16be(bytes) {
+        if let Some(s) = decode_utf16be_payload(bytes) {
+            return s;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Decode a form field string (name or value) and enforce the text invariant.
+///
+/// Field strings used to be read one byte at a time with no UTF-16 handling at all,
+/// which is worse than it sounds: AcroForm producers write these as UTF-16BE *with* the
+/// byte-order mark, and `FE FF` is not valid UTF-8, so lossy decoding turned the mark
+/// itself into two U+FFFD. Measured on a real form, 55 of 59 field strings carried the
+/// mark, and their names came back as `\u{FFFD}\u{FFFD}topmostSubform[0]…` — one pair
+/// per path segment. The interleaved NULs were removed by the sanitiser, which recovered
+/// the ASCII by accident and hid the rest.
+///
+/// So the decode has to happen before the sanitiser sees the string, and it has to
+/// handle both the BOM-carrying and BOM-less forms — see [`decode_pdf_text_string`].
+fn sanitize_field_string(bytes: &[u8]) -> String {
+    sanitize_extracted_text(decode_pdf_text_string(bytes))
+}
+
+/// Extract a string value from a raw PDF dictionary.
+///
+/// The result is sanitised ([`sanitize_extracted_text`]) because these strings are
+/// reported as text — document metadata and outline titles. A NUL here is worse than
+/// on a page: [`unpdf_get_title`](crate::ffi) can only answer "no title" for a string
+/// it cannot transport, so the value would vanish without even an error.
+fn raw_get_string(doc: &RawDocument, dict: &RawPdfDict, key: &[u8]) -> Option<String> {
+    let obj = raw_dict_get(dict, key)?;
+    let obj = doc.resolve(obj);
+    let decoded = match obj {
+        RawPdfObject::Str(bytes) => {
+            if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+                // UTF-16BE with BOM. A string that announces its encoding and then
+                // fails to decode stays `None` rather than becoming mojibake: the
+                // caller reports "no title", which is honest about the loss.
+                decode_utf16be_payload(&bytes[2..])
+            } else if looks_like_bomless_utf16be(bytes) {
+                // UTF-16BE written without the BOM. Falls through to the single-byte
+                // reading when the units do not decode, because the BOM-less case is a
+                // guess and must not turn a decodable single-byte string into `None`.
+                decode_utf16be_payload(bytes)
+                    .or_else(|| Some(bytes.iter().map(|&b| b as char).collect::<String>()))
+            } else {
+                String::from_utf8(bytes.clone())
+                    .ok()
+                    .or_else(|| Some(bytes.iter().map(|&b| b as char).collect()))
+            }
+        }
+        RawPdfObject::Name(bytes) => String::from_utf8(bytes.clone()).ok(),
+        _ => None,
+    };
+    decoded.map(sanitize_extracted_text)
+}
+
+/// Extract (width, height) from a MediaBox array.
+fn extract_dimensions_from_array(obj: &RawPdfObject) -> Option<(f32, f32)> {
+    let arr = obj.as_array()?;
+    if arr.len() >= 4 {
+        let width = arr[2].as_f32().unwrap_or(612.0);
+        let height = arr[3].as_f32().unwrap_or(792.0);
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_get_number_from_value() {
+        assert_eq!(get_number_from_value(&PdfValue::Integer(42)), Some(42.0));
+        assert_eq!(
+            get_number_from_value(&PdfValue::Real(std::f32::consts::PI)),
+            Some(std::f32::consts::PI)
+        );
+        assert_eq!(get_number_from_value(&PdfValue::Other), None);
+    }
+}
+
+/// A PDF text string may be PDFDocEncoded or UTF-16BE, with or without the mark. Which
+/// reading applies is a decision the parser makes on every field name and title, and one
+/// of its failure modes shipped, so the discrimination is tested directly here rather
+/// than only through a parsed document.
+#[cfg(test)]
+mod text_string_decoding_tests {
+    use super::*;
+
+    /// Encode `s` as UTF-16BE, optionally with the byte-order mark.
+    fn utf16be(s: &str, bom: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if bom {
+            out.extend_from_slice(&[0xFE, 0xFF]);
+        }
+        for unit in s.encode_utf16() {
+            out.extend_from_slice(&unit.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn bomless_utf16be_ascii_decodes_instead_of_leaving_nuls() {
+        let bytes = utf16be("topmostSubform", false);
+        assert!(looks_like_bomless_utf16be(&bytes));
+        assert_eq!(decode_pdf_text_string(&bytes), "topmostSubform");
+    }
+
+    /// The counterexample that decided the rule. A looser test — "some even-offset NUL
+    /// and the UTF-16BE reading has no control characters" — accepts this and rewrites a
+    /// perfectly recoverable outline title as CJK. A stray NUL in otherwise fine text is
+    /// what damaged page content looks like, so this is not a hypothetical input.
+    #[test]
+    fn ascii_with_one_interior_nul_is_not_read_as_utf16() {
+        let bytes = b"CHAP\0TER".to_vec();
+        // A NUL does sit at an even offset (4), and the UTF-16BE reading does decode
+        // without control characters — it decodes to U+4348 U+4150 U+0054 U+4552.
+        assert!(bytes.iter().step_by(2).any(|&b| b == 0));
+        assert_eq!(decode_utf16be_payload(&bytes).as_deref(), Some("䍈䅐T䕒"));
+
+        assert!(!looks_like_bomless_utf16be(&bytes));
+        assert_eq!(decode_pdf_text_string(&bytes), "CHAP\0TER");
+        assert_eq!(sanitize_field_string(&bytes), "CHAPTER");
+    }
+
+    /// Limits of the narrow rule, asserted so they are decisions rather than surprises.
+    /// Anything the rule declines keeps the single-byte reading, which is what these
+    /// strings got before — nothing regresses, the case simply stays unfixed.
+    #[test]
+    fn bomless_utf16be_is_only_detected_when_every_even_byte_is_zero() {
+        // Mixed ASCII and non-ASCII: `이름(name)` has non-zero high bytes for the Korean.
+        let mixed = utf16be("이름(name)", false);
+        assert!(!looks_like_bomless_utf16be(&mixed));
+
+        // Nothing below U+0100 at all: `성명` is `C1 31 CA 85`, no NUL anywhere.
+        let no_nul = utf16be("성명", false);
+        assert!(!no_nul.contains(&0));
+        assert!(!looks_like_bomless_utf16be(&no_nul));
+
+        // The mark the spec requires resolves both.
+        assert_eq!(
+            decode_pdf_text_string(&utf16be("이름(name)", true)),
+            "이름(name)"
+        );
+        assert_eq!(decode_pdf_text_string(&utf16be("성명", true)), "성명");
+    }
+
+    #[test]
+    fn bom_carrying_utf16be_still_decodes() {
+        let bytes = utf16be("Title 제목", true);
+        assert_eq!(decode_pdf_text_string(&bytes), "Title 제목");
+    }
+
+    /// Damaged page text looks like a single-byte string with a stray NUL. Treating it
+    /// as UTF-16BE would replace a recoverable string with garbage.
+    #[test]
+    fn single_byte_string_with_a_stray_nul_is_not_read_as_utf16() {
+        let bytes = b"HELLO\0WORLD\0".to_vec();
+        assert!(!looks_like_bomless_utf16be(&bytes));
+        // The NULs remain for `sanitize_extracted_text` to remove — the text is intact.
+        assert_eq!(decode_pdf_text_string(&bytes), "HELLO\0WORLD\0");
+        assert_eq!(sanitize_field_string(&bytes), "HELLOWORLD");
+    }
+
+    #[test]
+    fn ordinary_single_byte_strings_are_untouched() {
+        for s in ["FirstName", "", "Agree", "a"] {
+            assert_eq!(decode_pdf_text_string(s.as_bytes()), s);
+        }
+    }
+
+    #[test]
+    fn odd_length_is_never_utf16() {
+        let bytes = b"\0a\0".to_vec();
+        assert!(!looks_like_bomless_utf16be(&bytes));
+        assert!(decode_utf16be_payload(&bytes).is_none());
+    }
+
+    #[test]
+    fn utf16le_bom_is_left_to_the_single_byte_path() {
+        // Not a PDF text string. Reading it as UTF-16BE would yield a byte-swapped
+        // result, which is worse than the honest single-byte reading.
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend_from_slice(&[0x41, 0x00, 0x42, 0x00]);
+        assert!(!looks_like_bomless_utf16be(&bytes));
+    }
+
+    #[test]
+    fn unpaired_surrogates_are_rejected_rather_than_replaced() {
+        // A lone high surrogate: `String::from_utf16` refuses it, and the caller falls
+        // back rather than emitting U+FFFD, which would pollute the font-decode metric.
+        let bytes = vec![0xD8, 0x00, 0x00, 0x41];
+        assert!(decode_utf16be_payload(&bytes).is_none());
+    }
+}
+
+#[cfg(test)]
+mod raw_backend_tests {
+    use super::*;
+    // Assembled in the test rather than read from disk -- see that module's docs.
+    use crate::parser::test_pdf::{one_page_pdf, ONE_PAGE_CONTENT};
+
+    fn backend() -> RawBackend {
+        RawBackend::load_bytes(&one_page_pdf()).expect("a well-formed PDF loads")
+    }
+
+    #[test]
+    fn pages_are_enumerated_from_one() {
+        let pages = backend().pages();
+        assert_eq!(pages.len(), 1);
+        assert!(pages.contains_key(&1));
+    }
+
+    #[test]
+    fn a_page_content_stream_is_returned_as_written() {
+        let raw = backend();
+        let content = raw.page_content(raw.pages()[&1]).unwrap();
+        assert_eq!(content.trim_ascii_end(), ONE_PAGE_CONTENT);
+    }
+
+    #[test]
+    fn a_content_stream_decodes_into_its_operators_in_order() {
+        let raw = backend();
+        let content = raw.page_content(raw.pages()[&1]).unwrap();
+        let operators: Vec<String> = raw
+            .decode_content(&content)
+            .unwrap()
+            .into_iter()
+            .map(|op| op.operator)
+            .collect();
+        assert_eq!(operators, ["BT", "Tf", "Td", "Tj", "ET"]);
+    }
+
+    /// A page whose only content stream claims `/FlateDecode` over bytes no decoder accepts.
+    fn undecodable_backend() -> RawBackend {
+        use crate::parser::test_pdf::{pdf, stream};
+        let bytes = pdf(
+            vec![
+                b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+                b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+                b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R>>".to_vec(),
+                // No zlib stream begins 0xFF 0xFF.
+                stream("<</Length 16/Filter/FlateDecode>>", &[0xFF; 16]),
+            ],
+            1,
+        );
+        RawBackend::load_bytes(&bytes).expect("the document structure is intact")
+    }
+
+    #[test]
+    fn an_undecodable_only_stream_is_counted_rather_than_an_error() {
+        let raw = undecodable_backend();
+        let content = raw.page_content_with_losses(raw.pages()[&1]).unwrap();
+        assert_eq!(content.data, Vec::<u8>::new());
+        assert_eq!(content.undecodable_streams, 1);
+    }
+
+    /// The plain accessor has no loss count to carry, so it must not turn "nothing could be
+    /// decoded" into an empty page.
+    #[test]
+    fn page_content_fails_when_no_stream_could_be_decoded() {
+        let raw = undecodable_backend();
+        assert!(raw.page_content(raw.pages()[&1]).is_err());
+    }
+
+    /// `/Contents` is optional -- its absence is an empty page, and nothing was lost.
+    #[test]
+    fn a_page_without_contents_is_empty_rather_than_an_error() {
+        use crate::parser::test_pdf::pdf;
+        let raw = RawBackend::load_bytes(&pdf(
+            vec![
+                b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+                b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+                b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]>>".to_vec(),
+            ],
+            1,
+        ))
+        .expect("the document structure is intact");
+        let page = raw.pages()[&1];
+
+        assert_eq!(
+            raw.page_content_with_losses(page).unwrap(),
+            PageContent::complete(Vec::new())
+        );
+        assert_eq!(raw.page_content(page).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn metadata_reports_the_header_version() {
+        assert_eq!(backend().metadata().version, "1.4");
+    }
+
+    #[test]
+    fn page_dimensions_come_from_the_media_box() {
+        let raw = backend();
+        assert_eq!(raw.page_dimensions(raw.pages()[&1]), (595.0, 842.0));
+    }
+}

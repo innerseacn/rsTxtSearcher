@@ -68,7 +68,8 @@
   - 文件监控: `notify`(macOS FSEvents / Linux inotify / Windows ReadDirectoryChanges)
   - 遍历: `walkdir`;编码检测: `chardet` + `encoding_rs`(纯 Rust,替代原版 universalchardet)
   - 托盘/热键/自启: Tauri v2 `tray-icon` / `global-hotkey` / `autostart`
-  - PDF: v1 用纯 Rust `pdf-extract`(质量不足时二期评估 vendored MuPDF,注意 AGPL)
+  - PDF: ~~v1 用纯 Rust `pdf-extract`~~ → **2026-10-02 改为 `unpdf` 0.23（`default-features = false`,MIT,纯 Rust）**。改判理由（实测 resolver 闭包 + 源码检索,非估计）：`pdf-extract` 源码里**不含任何预定义 CJK CMap 表**（grep `UniGB|AdobeGB|cid_to_unicode` 全无）,对没有 `/ToUnicode` 的 Type0/CID 中文字体（国产 PDF 生成器常态）**静默丢字**——中文用户搜不到字,这条线是残的;`unpdf` 内置 Adobe-GB1/Japan1/CNS1 的 CID→Unicode 表（7.3MB）,是唯一验证过覆盖的纯 Rust 选项。排除项:`mupdf` 是 **AGPL-3.0**（桌面应用分发不可接受）且需系统 libmupdf;`pdfium-render` 需**联网下载三平台 libpdfium**,破坏"每次 `cargo build` 全离线"这一仓库性质,且其文档明示非线程安全;`pdf_oxide` 要 60 个新 crate 且自带进程级全局字体缓存（#732/#407 跨文档缓存键冲突,长驻索引器上是真风险）。**须 `default-features = false`**:默认 feature 含 `ai`(会拉 `ureq`/`rustls`/整棵 `icu_*`,面向 LLM 管线而非索引),关掉后仅 +14 crate;`refine` 只影响 markdown 渲染,我们要 `plain_text()`,关掉零损失。
+  - **已知风险**:unpdf 2026-01-28 才发布、单一主作者、血统源自 pdf_oxide → 继承上述全局缓存缺陷。故设**上线闸门**:先由 `scripts/generate-pdf-fixtures.py` 生成的 CJK 语料（尤其**无 `/ToUnicode`** 的 `cjk_predefined.pdf`）过测试,并以 poppler `pdftotext` 为独立基准对拍,通过才进主干。
   - OOXML: docx/pptx 用 `quick-xml`;xlsx/**xls** 用 `calamine`(纯 Rust,覆盖新旧格式)
   - eml: `eml-parser`;epub: `epub-rs`;zip: `zip`;7z: `sevenz-rust`(纯 Rust);tar: `tar`;**rar 无可靠纯 Rust 读库 → v1 不做**
 - **进程模型**(已确认):初版索引服务跑在 App 进程内;后续可拆独立 daemon(跨平台,macOS 用 launchd)
@@ -117,7 +118,8 @@ rsTxtSearcher/
 - [x] **Step 0 离线环境准备**:输出工具链安装清单(rustup 一行命令 / 断网 fallback tarball)+ 固定 `Cargo.lock` 版本 + `cargo vendor` crates 清单 + npm tgz 清单;本机验证 `cargo build` 通过（2026-10-01 完成,详见 `scripts/offline-setup.md`:npm 采用 cache 快照路径而非 tgz 清单）
 - [x] **Step 1 项目骨架**:Cargo workspace(app/core/parsers/service)+ Tauri v2 空窗口 + Vite 前端 + IPC 冒烟(ping command)+ 打包冒烟(tauri build)（2026-10-01 完成）
 - [x] **Step 2 core 索引/检索**:Tantivy schema(path/name/ext/category/mtime_i64/size/内容字段,external content 模式);jieba 精准 tokenizer + cjk 模糊 tokenizer;查询构造(布尔/短语/模糊/范围 mtime/term ext);高亮 snippet;meta.db(rusqlite)文件注册表;单元测试（2026-10-01 完成,"external content 模式"歧义与 Q1a/Q2a/Q3 语义见 `CONTEXT.md`;mtime 走结构化参数而非文本语法）
-- [x] **Step 3 parsers 文本提取**(2026-10-01 范围修订,用户批准:先纯文本/代码跑通全流程):编码检测(chardetng+encoding_rs,BOM 优先)+二进制嗅探+10MiB 截断;ext/特殊名→category 表(text/code)入 rstxt-core 作单一事实源;**后置到后续增量票**:docx/pptx(quick-xml)、xlsx+xls(calamine)、pdf(pdf-extract)、eml(eml-parser)、zip/7z/tar 归档(解压后递归解析)（2026-10-01 完成:12 单元测试红→绿 + fixtures/corpus 四文件端到端冒烟;解码语义见 `CONTEXT.md`）
+- [x] **Step 3 parsers 文本提取**(2026-10-01 范围修订,用户批准:先纯文本/代码跑通全流程):编码检测(chardetng+encoding_rs,BOM 优先)+二进制嗅探+10MiB 截断;ext/特殊名→category 表(text/code)入 rstxt-core 作单一事实源;**后置到后续增量票**:docx/pptx(quick-xml)、xlsx+xls(calamine)、eml(eml-parser)、zip/7z/tar 归档(解压后递归解析)（2026-10-01 完成:12 单元测试红→绿 + fixtures/corpus 四文件端到端冒烟;解码语义见 `CONTEXT.md`）
+- [x] **Step 5.5 pdf 抽取**(2026-10-02,Step 5 UI 改版后追加):类目 `pdf` 从"只登记不抽取"转为真抽取;页间空行拼接不插页码标记;护栏 = 字符上限 2,000,000(截断)+ 文件上限 64MiB(拒收,PDF 不可截半)+ 墙钟 5s(放弃入库);无文本层扫描件**入库但正文为空**(静默跳过=告诉用户"文件不存在"),不做 OCR;预览标注行号来自文本层;`ExtractError` 增 `Parse`/`TooLarge`/`Timeout`;抽取可行性收敛到 parsers 的 `is_extractable`,扫描器不再自带 Text|Code 副本;语料 = `scripts/generate-pdf-fixtures.py` 确定性生成并入库,以 poppler `pdftotext` 对拍（术语与理由见 `CONTEXT.md`;库改判见上方"跨平台选型"）
 - [x] **Step 4 service 扫描/增量**:walkdir 遍历(默认排除目录规则,仿原版)+ notify 监控事件队列 + 工作线程池解析 + 增量更新(新增/变更/删除)+ 进度/ETA + 定时扫描(30分/1/2/4小时/每天)（2026-10-01 完成:config/扫描器/watcher/scheduler/Service 句柄;PLAN:131 增删改验证测试 3 跑稳定;语义细节见 `CONTEXT.md`）
 - [x] **Step 5 前端 UI**:搜索栏(模糊/精准/高级语法切换)+ 结果表格(名称/目录/类型/修改时间/大小,虚拟化滚动,排序)+ 过滤(类型分类/目录/时间段)+ 预览面板(高亮+行号)+ 设置页(索引管理/包含排除规则/存储路径/热键/主题)+ 中英文
 - [ ] **Step 6 系统集成**:托盘图标(含索引状态✓)、全局热键唤出、开机自启、目录右键"在此搜索"(macOS:Finder 扩展可选)、命令行参数(`--search 关键词 --ext xxx`)

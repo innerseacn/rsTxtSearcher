@@ -1,15 +1,18 @@
-//! Text extraction for plain-text and code files (Step 3, narrowed scope).
+//! Text extraction for text/code files and PDFs.
 //!
-//! Dispatch is driven by `rstxt_core::category_for_path`: only
-//! `Category::Text | Category::Code` are extracted; every other category
-//! returns [`ExtractError::Unsupported`] without touching the filesystem.
-//! Future extractors (docx/pdf/eml/archives) plug in as new dispatch arms.
+//! Dispatch is driven by `rstxt_core::category_for_path`: `Category::Text |
+//! Category::Code` go through the decode pipeline, `Category::Pdf` through the
+//! PDF text-layer path, every other category returns [`ExtractError::Unsupported`]
+//! without touching the filesystem. Future extractors (docx/eml/archives) plug
+//! in as new dispatch arms behind [`is_extractable`].
 
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
 use rstxt_core::category::{category_for_path, Category};
+
+mod pdf;
 
 /// Hard cap on bytes read from a file (10 MiB); longer files are truncated.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -26,10 +29,17 @@ pub struct Extracted {
 
 #[derive(Debug)]
 pub enum ExtractError {
-    /// Category not text/code (docx, pdf, images, unknown, …) — not read.
+    /// Category has no extraction path yet (docx, images, archives, …) — not read.
     Unsupported,
     /// Looks binary (NUL byte in the sniff window, no text BOM).
     Binary,
+    /// The file's bytes are not a well-formed instance of its container
+    /// (broken PDF, wrong magic, encrypted without a password).
+    Parse(String),
+    /// Declined before reading: past the size ceiling for its format.
+    TooLarge,
+    /// Extraction exceeded its wall-clock budget and was abandoned.
+    Timeout,
     Io(std::io::Error),
 }
 
@@ -40,6 +50,9 @@ impl PartialEq for ExtractError {
             (self, other),
             (ExtractError::Unsupported, ExtractError::Unsupported)
                 | (ExtractError::Binary, ExtractError::Binary)
+                | (ExtractError::Parse(_), ExtractError::Parse(_))
+                | (ExtractError::TooLarge, ExtractError::TooLarge)
+                | (ExtractError::Timeout, ExtractError::Timeout)
                 | (ExtractError::Io(_), ExtractError::Io(_))
         )
     }
@@ -50,6 +63,9 @@ impl fmt::Display for ExtractError {
         match self {
             ExtractError::Unsupported => write!(f, "unsupported file type"),
             ExtractError::Binary => write!(f, "binary file"),
+            ExtractError::Parse(m) => write!(f, "parse: {m}"),
+            ExtractError::TooLarge => write!(f, "too large"),
+            ExtractError::Timeout => write!(f, "extraction timed out"),
             ExtractError::Io(e) => write!(f, "io: {e}"),
         }
     }
@@ -66,7 +82,37 @@ impl From<std::io::Error> for ExtractError {
 /// Extract text from a file on disk (category-checked, capped read).
 pub fn extract(path: &Path) -> Result<Extracted, ExtractError> {
     // category check first: Unsupported must win over Io (no file touched)
-    check_category(path)?;
+    match category_for_path(path) {
+        Category::Pdf => pdf::extract_pdf_file(path),
+        Category::Text | Category::Code => extract_text_file(path),
+        _ => Err(ExtractError::Unsupported),
+    }
+}
+
+/// Extract text from in-memory bytes; `path` is only used for category dispatch.
+pub fn extract_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
+    match category_for_path(path) {
+        Category::Pdf => {
+            if bytes.len() as u64 > pdf::PDF_MAX_FILE_BYTES {
+                return Err(ExtractError::TooLarge);
+            }
+            pdf::extract_pdf_bytes(bytes)
+        }
+        Category::Text | Category::Code => decode(bytes),
+        _ => Err(ExtractError::Unsupported),
+    }
+}
+
+/// Does this file have an extraction path? The single source of truth for
+/// "should the scanner bother" — dispatch lives here, not in each caller.
+pub fn is_extractable(path: &Path) -> bool {
+    matches!(
+        category_for_path(path),
+        Category::Text | Category::Code | Category::Pdf
+    )
+}
+
+fn extract_text_file(path: &Path) -> Result<Extracted, ExtractError> {
     let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut buf)?;
@@ -77,19 +123,6 @@ pub fn extract(path: &Path) -> Result<Extracted, ExtractError> {
     let mut out = decode(&buf)?;
     out.truncated |= truncated;
     Ok(out)
-}
-
-/// Extract text from in-memory bytes; `path` is only used for category dispatch.
-pub fn extract_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
-    check_category(path)?;
-    decode(bytes)
-}
-
-fn check_category(path: &Path) -> Result<(), ExtractError> {
-    match category_for_path(path) {
-        Category::Text | Category::Code => Ok(()),
-        _ => Err(ExtractError::Unsupported),
-    }
 }
 
 fn decode(bytes: &[u8]) -> Result<Extracted, ExtractError> {

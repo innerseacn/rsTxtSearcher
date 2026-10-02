@@ -1,0 +1,7 @@
+# cargo-audit configuration.
+#
+# Advisories listed here are known, reviewed, and accepted. Everything else
+# fails `cargo audit` (see the Security Audit job in .github/workflows/ci.yml).
+
+[advisories]
+ignore = []
