@@ -13,7 +13,7 @@ dist-ssr
 *.local
 
 # Rust workspace build output (vendor/ is intentionally NOT ignored — offline spec)
-target/
+/target/
 
 # local agent-tooling state
 .cortexkit/
