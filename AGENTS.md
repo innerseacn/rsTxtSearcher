@@ -28,6 +28,8 @@ npm run tauri dev       # dev window with live frontend
 npm run tauri build     # → target/release/bundle/{macos/rsTxtSearcher.app, *.dmg}
 ```
 
+CI: `.github/workflows/ci.yml` — every push to `main` runs on `ubuntu-latest`: apt Tauri deps → `npm ci` + `npm run build` → `cargo build/test/clippy --offline` (vendored sources, no crates.io; ubuntu keeps private-repo Actions minutes at 1× vs macOS 10×). Watch with `gh run watch`.
+
 ## Key decisions (locked in PLAN.md — don't relitigate)
 
 - Data dir `~/.rstxt/` (config.toml, index/, meta.db, logs/), override with env **`RSTXT_HOME`**.
