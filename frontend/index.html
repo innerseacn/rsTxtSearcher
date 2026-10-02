@@ -16,21 +16,25 @@
           <button data-mode="precise" type="button"></button>
           <button data-mode="syntax" type="button"></button>
         </div>
-        <button id="nav-settings" type="button" title="settings">⚙</button>
+        <div id="filter-row">
+          <select id="f-category"></select>
+          <input id="f-dir" type="text" autocomplete="off" spellcheck="false" />
+          <select id="f-time">
+            <option value=""></option>
+            <option value="today"></option>
+            <option value="7d"></option>
+            <option value="30d"></option>
+            <option value="365d"></option>
+          </select>
+          <button id="f-reset" type="button"></button>
+        </div>
+        <button id="nav-settings" type="button" title="settings" aria-label="settings" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="12" r="3.2" />
+            <path d="M19.1 14.6a1.5 1.5 0 0 0 .3 1.65l.06.06a1.82 1.82 0 1 1-2.57 2.57l-.06-.06a1.5 1.5 0 0 0-1.65-.3 1.5 1.5 0 0 0-.91 1.37v.17a1.82 1.82 0 1 1-3.64 0v-.09a1.5 1.5 0 0 0-.98-1.37 1.5 1.5 0 0 0-1.65.3l-.06.06A1.82 1.82 0 1 1 4.4 16.4l.06-.06a1.5 1.5 0 0 0 .3-1.65 1.5 1.5 0 0 0-1.37-.91h-.17a1.82 1.82 0 1 1 0-3.64h.09a1.5 1.5 0 0 0 1.37-.98 1.5 1.5 0 0 0-.3-1.65L4.4 7.45A1.82 1.82 0 1 1 6.97 4.88l.06.06a1.5 1.5 0 0 0 1.65.3h.07a1.5 1.5 0 0 0 .91-1.37v-.17a1.82 1.82 0 0 1 3.64 0v.09a1.5 1.5 0 0 0 .91 1.37 1.5 1.5 0 0 0 1.65-.3l.06-.06A1.82 1.82 0 1 1 19.6 7.4l-.06.06a1.5 1.5 0 0 0-.3 1.65v.07a1.5 1.5 0 0 0 1.37.91h.17a1.82 1.82 0 1 1 0 3.64h-.09a1.5 1.5 0 0 0-1.37.91z" />
+          </svg>
+        </button>
       </header>
-
-      <div id="filter-row">
-        <select id="f-category"></select>
-        <input id="f-dir" type="text" autocomplete="off" spellcheck="false" />
-        <select id="f-time">
-          <option value=""></option>
-          <option value="today"></option>
-          <option value="7d"></option>
-          <option value="30d"></option>
-          <option value="365d"></option>
-        </select>
-        <button id="f-reset" type="button"></button>
-      </div>
 
       <div id="progress-bar" hidden><div id="progress-fill"></div><span id="progress-text"></span></div>
 
@@ -63,7 +67,6 @@
 
       <footer id="status-bar">
         <span id="status-state"></span>
-        <span id="status-hits"></span>
       </footer>
     </div>
   </body>

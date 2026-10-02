@@ -60,9 +60,7 @@ function renderMeta(): void {
   const meta = el("result-meta");
   if (state.total === 0) {
     meta.textContent = "";
-    if (!state.loading && (state.query.trim() || hasFilters())) {
-      showTableEmpty(t("noResults"));
-    }
+    if (!state.loading) showTableEmpty(state.query.trim() || hasFilters() ? t("noResults") : t("noQuery"));
     return;
   }
   let s = t("hitsMeta", { n: state.total, ms: state.elapsedMs });
@@ -79,10 +77,21 @@ function renderModeButtons(): void {
   });
 }
 
+function renderSortHeads(): void {
+  const sort = state.sort;
+  document.querySelectorAll<HTMLElement>("#table-head [data-sort]").forEach((head) => {
+    const key = head.dataset.sort;
+    const active = Boolean(key && sort && sort.key === key);
+    head.classList.toggle("sorted", active);
+    head.classList.toggle("asc", active && sort !== null && sort.asc);
+  });
+}
+
 function renderAll(): void {
   table?.render();
   renderMeta();
   renderModeButtons();
+  renderSortHeads();
 }
 
 function wireSearchBar(): void {
@@ -139,20 +148,23 @@ function wireSort(): void {
 }
 
 function wireNav(): void {
-  el("nav-settings").addEventListener("click", () => {
+  const gear = el("nav-settings");
+  const toggle = (): void => {
     const settings = el("settings-view");
-    const main = el("main-view");
-    const previewPane = el("preview-view");
-    const goingSettings = settings.hidden;
+    const goingSettings = settings.hidden === true;
     settings.hidden = !goingSettings;
-    main.hidden = goingSettings;
-    previewPane.hidden = goingSettings;
+    gear.classList.toggle("active", goingSettings);
+    gear.setAttribute("aria-expanded", String(goingSettings));
     patch({ view: goingSettings ? "settings" : "search" });
     if (goingSettings)
       void openSettings(() => {
         renderAll();
         void renderStatus();
       });
+  };
+  gear.addEventListener("click", toggle);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !el("settings-view").hidden) toggle();
   });
 }
 
@@ -181,17 +193,26 @@ async function showPreview(path: string): Promise<void> {
   const pane = el("preview-view");
   document.getElementById("preview-actions")?.remove();
   document.getElementById("preview-body")?.remove();
+  const hint = document.getElementById("preview-empty");
+  if (hint) hint.hidden = true;
 
   const actions = document.createElement("div");
   actions.id = "preview-actions";
+  const top = document.createElement("div");
+  top.className = "preview-top";
+  const meta = document.createElement("div");
+  meta.className = "preview-meta";
+  const nameEl = document.createElement("strong");
+  nameEl.id = "preview-name";
+  nameEl.title = path;
+  nameEl.textContent = path.split("/").pop() || path;
   const pathEl = document.createElement("span");
   pathEl.id = "preview-path";
   pathEl.title = path;
   pathEl.textContent = path;
+  meta.append(nameEl, pathEl);
   const report = document.createElement("span");
   report.id = "preview-action-err";
-  report.style.color = "var(--danger, #c00)";
-  report.style.fontSize = "11px";
   const openBtn = document.createElement("button");
   openBtn.type = "button";
   openBtn.textContent = t("openFile");
@@ -208,7 +229,11 @@ async function showPreview(path: string): Promise<void> {
       report.textContent = t("revealFailed") + JSON.stringify(e);
     });
   });
-  actions.append(pathEl, openBtn, dirBtn, report);
+  const btns = document.createElement("div");
+  btns.className = "preview-btns";
+  btns.append(openBtn, dirBtn);
+  top.append(meta, btns);
+  actions.append(top, report);
   pane.appendChild(actions);
 
   const body = document.createElement("div");

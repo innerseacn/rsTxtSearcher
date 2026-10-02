@@ -91,9 +91,18 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   }
   body.textContent = "";
 
+  const head = document.createElement("div");
+  head.className = "set-head";
   const h1 = document.createElement("h1");
   h1.textContent = t("settingsTitle");
-  body.appendChild(h1);
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "set-close";
+  closeBtn.textContent = "✕";
+  closeBtn.title = t("closeBtn");
+  closeBtn.addEventListener("click", () => document.getElementById("nav-settings")?.click());
+  head.append(h1, closeBtn);
+  body.appendChild(head);
 
   // ---- roots ----
   const roots = [...cfg.include_roots];
@@ -176,8 +185,6 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   dirRow.className = "set-row";
   const dirSpan = document.createElement("span");
   dirSpan.className = "root-path";
-  dirSpan.style.fontFamily = 'ui-monospace, "SF Mono", Menlo, monospace';
-  dirSpan.style.fontSize = "12.5px";
   dirSpan.textContent = t("loading");
   void dataDir()
     .then((d) => {
