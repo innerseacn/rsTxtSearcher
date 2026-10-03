@@ -54,6 +54,20 @@ export interface Progress {
 export interface Status {
   state: "idle" | "scanning" | "watching";
   progress: Progress | null;
+  /** meta.db rows with status=failed — the failure report's headline number (#41) */
+  failed_total: number;
+}
+
+export interface FailedFile {
+  name: string;
+  path: string;
+  ext: string;
+  category: string;
+  /** stable machine token: "too_large" | "timeout" | "parse" */
+  reason: string;
+  detail: string | null;
+  mtime: number;
+  size: number;
 }
 
 export interface Config {
@@ -85,6 +99,10 @@ export const configSet = (cfg: Config): Promise<void> => invoke("config_set", { 
 export const serviceStatus = (): Promise<Status> => invoke("service_status");
 
 export const scanNow = (): Promise<boolean> => invoke("scan_now");
+
+/** Files whose extraction failed, path-ordered (backend caps at 500 per call). */
+export const failedFiles = (limit?: number): Promise<FailedFile[]> =>
+  invoke("failed_files", { limit: limit ?? null });
 
 export const dataDir = (): Promise<string> => invoke("data_dir");
 

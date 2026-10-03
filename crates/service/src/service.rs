@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rstxt_core::indexer::Indexer;
-use rstxt_core::registry::{self, Registry};
+use rstxt_core::registry::{self, FileRecord, Registry};
 use tantivy::Index;
 
 use crate::config::{self, Config};
@@ -179,6 +179,22 @@ impl Service {
         } else {
             ServiceStatus::Idle
         }
+    }
+
+    /// Number of files whose extraction failed and is recorded in meta.db
+    /// (票 #41: the failure count belongs on the status bar).
+    pub fn failed_count(&self) -> Result<usize, ServiceError> {
+        let scanner = self.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(scanner.registry().count_failed()?)
+    }
+
+    /// Rows whose extraction failed, ordered by path, capped at `limit`.
+    /// Feeds the failure panel (path + reason + detail).
+    pub fn failed_files(&self, limit: usize) -> Result<Vec<FileRecord>, ServiceError> {
+        let scanner = self.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rows = scanner.registry().list_failed()?;
+        rows.truncate(limit);
+        Ok(rows)
     }
 
     /// Wait until no scan is running (helper for tests/integrations).

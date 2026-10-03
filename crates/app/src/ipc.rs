@@ -20,6 +20,8 @@ pub struct AppState {
 
 const DEFAULT_LIMIT: usize = 200;
 const PREVIEW_CAP: usize = 50 * 1024;
+/// Failure rows shipped to the UI per request (the count is exact regardless).
+const FAILED_FILES_LIMIT: usize = 500;
 
 // ---- IPC DTOs (service/core types stay serde-free) ----
 
@@ -54,22 +56,44 @@ impl From<&ScanProgress> for ProgressOut {
 pub struct StatusOut {
     pub state: String,
     pub progress: Option<ProgressOut>,
+    /// Rows in meta.db with `status = failed` — the failure pipeline's
+    /// headline number (票 #41); the detail list comes from `failed_files`.
+    pub failed_total: usize,
 }
 
-impl From<&ServiceStatus> for StatusOut {
-    fn from(s: &ServiceStatus) -> Self {
-        match s {
+/// One recorded extraction failure (meta.db `status = failed`). `reason` is a
+/// stable machine token (`too_large` / `timeout` / `parse`) so the UI can map it
+/// to a localized label; `detail` is the human-readable excerpt.
+#[derive(Debug, Clone, Serialize)]
+pub struct FailedFileOut {
+    pub name: String,
+    pub path: String,
+    pub ext: String,
+    pub category: String,
+    pub reason: String,
+    pub detail: Option<String>,
+    pub mtime: i64,
+    pub size: i64,
+}
+impl StatusOut {
+    /// Snapshot needs the failure count, which lives in the registry, not in
+    /// `ServiceStatus` — so the count is injected here instead of faked.
+    pub fn new(status: &ServiceStatus, failed_total: usize) -> Self {
+        match status {
             ServiceStatus::Idle => StatusOut {
                 state: "idle".into(),
                 progress: None,
+                failed_total,
             },
             ServiceStatus::Watching => StatusOut {
                 state: "watching".into(),
                 progress: None,
+                failed_total,
             },
             ServiceStatus::Scanning(p) => StatusOut {
                 state: "scanning".into(),
                 progress: Some(ProgressOut::from(p)),
+                failed_total,
             },
         }
     }
@@ -293,14 +317,48 @@ pub fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config) -> Re
 
 #[tauri::command]
 pub fn service_status(state: State<'_, AppState>) -> Result<StatusOut, String> {
+let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    let (status, failed_total) = match slot.as_ref() {
+        Some(s) => (s.status(), s.failed_count().unwrap_or(0)),
+        None => (ServiceStatus::Idle, 0),
+    };
+    Ok(StatusOut::new(&status, failed_total))
+}
+
+/// Failure report: every file whose extraction failed, path-ordered, capped at
+/// `limit` (default 500 — the panel is a report, not a data dump; the full
+/// count still arrives via `StatusOut::failed_total`).
+#[tauri::command]
+pub fn failed_files(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<FailedFileOut>, String> {
     let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
-    Ok(match slot.as_ref() {
-        Some(s) => StatusOut::from(&s.status()),
-        None => StatusOut {
-            state: "idle".into(),
-            progress: None,
-        },
-    })
+    let Some(s) = slot.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let rows = s
+        .failed_files(limit.unwrap_or(FAILED_FILES_LIMIT))
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let name = std::path::Path::new(&r.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| r.path.clone());
+            FailedFileOut {
+                name,
+                path: r.path,
+                ext: r.ext,
+                category: r.category,
+                reason: match &r.status {
+                    rstxt_core::registry::FileStatus::Failed(reason) => reason.as_str().to_string(),
+                    rstxt_core::registry::FileStatus::Indexed => "indexed".to_string(),
+                },
+                detail: r.fail_detail,
+                mtime: r.mtime_i64,
+                size: r.size,
+            }
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -354,11 +412,19 @@ mod tests {
         assert_eq!(out.elapsed_secs, 3.0);
         assert_eq!(out.eta_secs, Some(9.0));
         assert!(out.done);
-        let st = StatusOut::from(&ServiceStatus::Scanning(p));
+        let st = StatusOut::new(&ServiceStatus::Scanning(p), 3);
         assert_eq!(st.state, "scanning");
         assert!(st.progress.is_some());
-        assert_eq!(StatusOut::from(&ServiceStatus::Watching).state, "watching");
-        assert_eq!(StatusOut::from(&ServiceStatus::Idle).state, "idle");
+        assert_eq!(StatusOut::new(&ServiceStatus::Watching, 0).state, "watching");
+        assert_eq!(StatusOut::new(&ServiceStatus::Idle, 0).state, "idle");
+        // The failure count rides along with the status snapshot (票 #41), and it
+        // must not depend on whether a scan is running.
+        assert_eq!(st.failed_total, 3);
+        assert_eq!(
+            StatusOut::new(&ServiceStatus::Idle, 7).failed_total,
+            7,
+            "idle state still reports failures"
+        );
     }
 
     #[test]

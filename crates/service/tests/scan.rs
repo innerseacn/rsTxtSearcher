@@ -76,6 +76,20 @@ impl World {
         v.sort();
         v
     }
+
+    fn failed(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .scanner
+            .registry()
+            .list_failed()
+            .unwrap()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
 }
 
 fn p(world: &World, rel: impl AsRef<std::path::Path>) -> PathBuf {
@@ -109,6 +123,25 @@ fn first_scan_indexes_only_allowed_files() {
 
     assert!(!w.hits("全文搜索").is_empty(), "a.txt searchable");
     assert!(w.hits("不该入库node").is_empty(), "excluded dir not searchable");
+}
+
+#[test]
+fn csv_and_tsv_files_are_extracted_and_indexed() {
+    let mut w = world("sheets");
+    fs::write(p(&w, "名单.csv"), "姓名,职务\n张三,科长\n李四,主任\n").unwrap();
+    fs::write(p(&w, "staff.tsv"), "name\tduty\nchen\tclerk\n").unwrap();
+    // 白名单未放行的工作簿：无抽取器 → 整条忽略（不入库、不算失败，票 #41 明确不做）
+    fs::write(p(&w, "表.xlsx"), b"PK\x03\x04 fake zip").unwrap();
+
+    let progress = w.scan();
+
+    assert_eq!(progress.files_indexed, 2, "csv + tsv pass the pipeline");
+    assert!(w.failed().is_empty(), "no failures for the csv/tsv pair");
+    assert_eq!(w.registered().len(), 2);
+    assert!(!w.registered().iter().any(|p| p.ends_with(".xlsx")));
+
+    assert!(!w.hits("科长").is_empty(), "csv cell searchable");
+    assert!(!w.hits("clerk").is_empty(), "tsv cell searchable");
 }
 
 #[test]
@@ -161,7 +194,7 @@ fn deleted_file_is_swept() {
 }
 
 #[test]
-fn file_turned_binary_is_removed_from_index() {
+fn file_turned_binary_loses_index_entry_but_is_recorded_failed() {
     let mut w = world("binary");
     fs::write(p(&w, "a.txt"), "原本是文本").unwrap();
     w.scan();
@@ -170,9 +203,49 @@ fn file_turned_binary_is_removed_from_index() {
     fs::write(p(&w, "a.txt"), [0u8, 1, 2, 3, 0, 0, 9]).unwrap();
     let progress = w.scan();
 
-    assert_eq!(progress.files_removed, 1, "extract fails -> double delete");
-    assert!(w.registered().is_empty());
+    // 失败要可上报（票 #41）：行留在 meta.db 里带 status=failed，
+    // 只是旧文本从索引里消失——不能让搜索返回过期内容。
+    assert_eq!(progress.files_failed, 1);
+    assert_eq!(progress.files_removed, 0);
+    assert_eq!(w.registered().len(), 1);
+    assert!(w.failed().len() == 1, "failure recorded for the report");
     assert!(w.hits("原本是文本").is_empty());
+}
+
+#[test]
+fn first_time_failure_is_recorded_and_not_retried_every_pass() {
+    let mut w = world("failfirst");
+    fs::write(p(&w, "bad.txt"), [0u8, 1, 2, 3, 0, 0, 9]).unwrap();
+    fs::write(p(&w, "good.txt"), "正常内容").unwrap();
+
+    let progress = w.scan();
+    assert_eq!(progress.files_failed, 1);
+    assert_eq!(progress.files_indexed, 1);
+    let failed = w.failed();
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].ends_with("bad.txt"), "bad.txt is the failed one");
+    assert_eq!(w.hits("正常内容").len(), 1, "healthy file still indexed");
+
+    // 签名未变的失败文件不再重试（Recoll 先例）：第二轮零动作。
+    let again = w.scan();
+    assert_eq!(again.files_failed, 0);
+    assert_eq!(again.files_indexed, 0);
+    assert_eq!(again.files_skipped, 2);
+    assert_eq!(w.failed().len(), 1, "still exactly one recorded failure");
+}
+
+#[test]
+fn repaired_file_clears_its_failure_row() {
+    let mut w = world("repair");
+    fs::write(p(&w, "a.txt"), [0u8, 1, 2, 3, 0, 0, 9]).unwrap();
+    w.scan();
+    assert_eq!(w.failed().len(), 1);
+
+    fs::write(p(&w, "a.txt"), "修好了").unwrap();
+    w.scan();
+
+    assert!(w.failed().is_empty(), "failure cleared after repair");
+    assert!(!w.hits("修好了").is_empty(), "repaired content is searchable");
 }
 
 #[test]

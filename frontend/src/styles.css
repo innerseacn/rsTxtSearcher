@@ -269,8 +269,9 @@ input:focus-visible,
   background: var(--panel); border-top: 1px solid var(--border);
 }
 
-/* ---- settings drawer ---- */
-#settings-view {
+/* ---- drawers (settings + failure report) ---- */
+#settings-view,
+#failures-view {
   position: absolute; top: 0; right: 0; bottom: 0;
   width: min(520px, 100%);
   background: var(--panel); border-left: 1px solid var(--border);
@@ -337,3 +338,61 @@ input:focus-visible,
 #set-savebar { display: flex; align-items: center; gap: var(--sp-3); }
 #set-saved { color: var(--accent); font-size: var(--fs-md); }
 #set-err { color: var(--danger); font-size: var(--fs-sm); white-space: pre-wrap; }
+
+/* ---- failure report (#41 E1: 失败上报管道) ---- */
+#failed-badge {
+  margin-left: auto;
+  height: 19px; padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+  border-radius: 10px;
+  background: transparent; color: var(--danger);
+  font-size: var(--fs-xs); cursor: pointer;
+  white-space: nowrap;
+}
+#failed-badge:hover { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+#failed-badge.active { background: var(--danger); color: #fff; }
+#failures-body { padding: var(--sp-4) var(--sp-5) var(--sp-5); }
+.fail-head {
+  position: sticky; top: 0; z-index: 1;
+  display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+  background: var(--panel);
+}
+.fail-head h1 { font-size: var(--fs-lg); margin: 0; }
+.fail-hint { color: var(--muted); font-size: var(--fs-sm); margin-bottom: var(--sp-2); }
+.fail-count { color: var(--muted); font-size: var(--fs-sm); margin-bottom: var(--sp-3); }
+.fail-empty { color: var(--muted); font-size: var(--fs-md); padding: var(--sp-4) 0; }
+.fail-row {
+  display: flex; gap: var(--sp-3); align-items: flex-start;
+  border: 1px solid var(--border); border-radius: var(--r-md);
+  background: var(--panel);
+  padding: var(--sp-2) var(--sp-3); margin-bottom: var(--sp-2);
+}
+.fail-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.fail-name { font-size: var(--fs-md); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fail-reason {
+  align-self: flex-start;
+  font-size: var(--fs-xs); line-height: 16px; padding: 0 6px; border-radius: 8px;
+  background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger);
+}
+.fail-reason-timeout { background: #fdf3d8; color: #9a6b00; }
+.fail-reason-parse { background: #ece9fd; color: #5b4bc4; }
+:root[data-theme="dark"] .fail-reason-timeout { background: #4d3d14; color: #e0b341; }
+:root[data-theme="dark"] .fail-reason-parse { background: #2f2a55; color: #a99df0; }
+.fail-path {
+  font-family: var(--mono); font-size: var(--fs-xs); color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.fail-meta { font-size: var(--fs-xs); color: var(--muted); }
+.fail-detail {
+  font-family: var(--mono); font-size: var(--fs-xs); color: var(--fg);
+  background: var(--input); border-radius: var(--r-sm); padding: 2px 6px;
+  max-height: 32px; overflow: hidden;
+}
+.fail-btns { display: flex; gap: var(--sp-1); flex-shrink: 0; }
+.fail-btns button {
+  height: 24px; padding: 0 var(--sp-2);
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--input); color: inherit; font-size: var(--fs-xs); cursor: pointer;
+}
+.fail-btns button:hover { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }

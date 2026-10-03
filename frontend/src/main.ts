@@ -7,6 +7,7 @@ import {
   serviceStatus,
   type Config,
 } from "./ipc";
+import { renderFailures } from "./failures";
 import { applyStaticText, categoryLabel, setLang, t } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
@@ -179,6 +180,26 @@ function wireNav(): void {
   });
 }
 
+function wireFailures(): void {
+  const badge = el("failed-badge");
+  const view = el("failures-view");
+  const close = (): void => {
+    view.hidden = true;
+    badge.classList.remove("active");
+    badge.setAttribute("aria-expanded", "false");
+  };
+  const open = (): void => {
+    view.hidden = false;
+    badge.classList.add("active");
+    badge.setAttribute("aria-expanded", "true");
+    void renderFailures(close);
+  };
+  badge.addEventListener("click", () => (view.hidden ? open() : close()));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !view.hidden) close();
+  });
+}
+
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -340,6 +361,14 @@ async function renderStatus(): Promise<void> {
         : st.state === "watching"
           ? t("stateWatching")
           : t("stateIdle");
+    const badge = el("failed-badge");
+    if (st.failed_total > 0) {
+      badge.hidden = false;
+      badge.setAttribute("aria-expanded", String(!el("failures-view").hidden));
+      badge.textContent = t("failedBadge", { n: st.failed_total });
+    } else {
+      badge.hidden = true;
+    }
   } catch (e) {
     console.error("status failed", e);
   }
@@ -362,6 +391,7 @@ window.addEventListener("DOMContentLoaded", () => {
     wireFilters();
     wireSort();
     wireNav();
+    wireFailures();
     wireTable();
     wireProgress();
     await renderStatus();

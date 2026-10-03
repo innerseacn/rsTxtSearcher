@@ -33,17 +33,31 @@ impl Category {
 /// Dockerfile, …) fall back to well-known names. Single source of truth for
 /// both the registry `category` value and parser dispatch.
 pub fn category_for_path(path: &std::path::Path) -> Category {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase());
-    match ext {
+    match ext_lower(path) {
         Some(e) => category_of_ext(&e),
         None => match path.file_name().and_then(|n| n.to_str()) {
             Some(name) => category_of_file_name(&name.to_lowercase()),
             None => Category::Other,
         },
     }
+}
+
+/// Lowercased extension, or `None` for extension-less files (Makefile, …).
+/// Single place extensions are read so the category table and the
+/// per-format predicates below cannot drift apart.
+fn ext_lower(path: &std::path::Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+}
+
+/// Is this a *delimited* sheet (csv/tsv)? Those are line-oriented text, so they
+/// ride the decode pipeline with txt/code; binary workbooks (xls/xlsx/ods/
+/// numbers) need a real workbook parser and must stay out of the extraction
+/// whitelist until one exists — an "extractable" format without an extractor
+/// would land in the index as an empty shell (票 #41).
+pub fn is_delimited_sheet(path: &std::path::Path) -> bool {
+    matches!(ext_lower(path).as_deref(), Some("csv" | "tsv"))
 }
 
 fn category_of_ext(ext_lower: &str) -> Category {
