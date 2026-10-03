@@ -267,7 +267,7 @@ mod tests {
             pdf.text
         );
 
-        let unsupported = extract_bytes(&bytes, StdPath::new("/t/a.docx")).unwrap_err();
+        let unsupported = extract_bytes(&bytes, StdPath::new("/t/a.xlsx")).unwrap_err();
         assert_eq!(unsupported, ExtractError::Unsupported);
     }
 
@@ -276,9 +276,11 @@ mod tests {
         for p in ["/t/a.txt", "/t/a.rs", "/t/a.pdf"] {
             assert!(is_extractable(StdPath::new(p)), "{p} must be extractable");
         }
-        for p in ["/t/a.docx", "/t/a.xlsx", "/t/a.png", "/t/a.zip"] {
+        for p in ["/t/a.xlsx", "/t/a.png", "/t/a.zip"] {
             assert!(!is_extractable(StdPath::new(p)), "{p} must not be");
         }
+        assert!(is_extractable(StdPath::new("/t/a.docx")));
+        assert!(is_extractable(StdPath::new("/t/a.pptx")));
     }
 
     #[test]

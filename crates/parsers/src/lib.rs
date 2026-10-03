@@ -15,12 +15,13 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-use rstxt_core::category::{category_for_path, is_delimited_sheet, Category};
+use rstxt_core::category::{category_for_path, is_delimited_sheet, is_docx, is_pptx, Category};
 use rstxt_core::registry::FailReason;
 
 /// Longest failure detail kept for the registry + failure panel (chars).
 const DETAIL_CAP: usize = 200;
 
+mod office;
 mod pdf;
 
 /// Hard cap on bytes read from a file (10 MiB); longer files are truncated.
@@ -128,6 +129,8 @@ pub fn extract(path: &Path) -> Result<Extracted, ExtractError> {
         // csv/tsv are delimited text; binary workbooks stay Unsupported until
         // their extractor lands (票 #41 keeps them out of the index)
         Category::Sheet if is_delimited_sheet(path) => extract_text_file(path),
+        Category::Word if is_docx(path) => office::extract_word_file(path),
+        Category::Slides if is_pptx(path) => office::extract_slides_file(path),
         _ => Err(ExtractError::Unsupported),
     }
 }
@@ -143,17 +146,21 @@ pub fn extract_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractErro
         }
         Category::Text | Category::Code => decode(bytes),
         Category::Sheet if is_delimited_sheet(path) => decode(bytes),
+        Category::Word if is_docx(path) => office::extract_word_bytes(bytes),
+        Category::Slides if is_pptx(path) => office::extract_slides_bytes(bytes),
         _ => Err(ExtractError::Unsupported),
     }
 }
 
 /// Does this file have an extraction path? The single source of truth for
 /// "should the scanner bother" — dispatch lives here, not in each caller.
-/// csv/tsv count; xls/xlsx/ods/docx/pptx do not (no extractor yet, 票 #41).
+/// csv/tsv and OOXML (docx/pptx) count; xls/xlsx/ods/ppt do not (no extractor yet, 票 #41).
 pub fn is_extractable(path: &Path) -> bool {
     match category_for_path(path) {
         Category::Text | Category::Code | Category::Pdf => true,
         Category::Sheet => is_delimited_sheet(path),
+        Category::Word => is_docx(path),
+        Category::Slides => is_pptx(path),
         _ => false,
     }
 }
@@ -266,7 +273,7 @@ mod tests {
     #[test]
     fn unsupported_categories_are_rejected_without_reading() {
         // file does not exist — Unsupported must win over Io
-        let err = extract(Path::new("/nonexistent/report.docx")).unwrap_err();
+        let err = extract(Path::new("/nonexistent/report.eml")).unwrap_err();
         assert_eq!(err, ExtractError::Unsupported);
         let err = extract(Path::new("/nonexistent/photo.png")).unwrap_err();
         assert_eq!(err, ExtractError::Unsupported);
@@ -323,7 +330,7 @@ mod tests {
         assert_eq!(category_for_path(Path::new("/t/a.docx")), Category::Word);
         let bytes = b"stub";
         assert!(extract_bytes(bytes, Path::new("/t/a.md")).is_ok());
-        assert!(extract_bytes(bytes, Path::new("/t/a.docx")).is_err());
+        assert!(matches!(extract_bytes(bytes, Path::new("/t/a.docx")), Err(ExtractError::Parse(_))));
     }
 #[test]
     fn delimited_sheets_ride_the_decode_pipeline() {
@@ -344,9 +351,11 @@ mod tests {
             assert_eq!(extract_bytes(b"stub", p), Err(ExtractError::Unsupported));
         }
         // …and so do the other formats without an extractor
-        for name in ["/t/a.docx", "/t/a.doc", "/t/a.pptx", "/t/a.eml", "/t/a.zip"] {
+        for name in ["/t/a.doc", "/t/a.eml", "/t/a.zip"] {
             assert!(!is_extractable(Path::new(name)));
         }
+        assert!(is_extractable(Path::new("/t/a.docx")));
+        assert!(is_extractable(Path::new("/t/a.pptx")));
         assert!(is_extractable(Path::new("/t/a.csv")));
         assert!(is_extractable(Path::new("/t/a.txt")));
         assert!(is_extractable(Path::new("/t/a.pdf")));
