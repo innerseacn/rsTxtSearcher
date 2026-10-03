@@ -106,6 +106,22 @@ export const failedFiles = (limit?: number): Promise<FailedFile[]> =>
 
 export const dataDir = (): Promise<string> => invoke("data_dir");
 
+/** Pointer slots behind the storage rows (票 #52). Both null = no usable
+ *  pointer (none yet, or unreadable) → the UI shows neither row. A `previous`
+ *  with `previous_reachable: true` is a live fallback, not residue. */
+export interface PointerStatus {
+  current: string | null;
+  previous: string | null;
+  previous_reachable: boolean;
+}
+
+export const pointerStatus = (): Promise<PointerStatus> => invoke("pointer_status");
+
+/** Drops the stale `previous=` slot only — "cleared" or "nothing". Never
+ *  deletes a directory or the pointer file. */
+export const clearPointerPrevious = (): Promise<string> =>
+  invoke("clear_pointer_previous");
+
 export const relocateStorage = (path: string): Promise<string> =>
   invoke("relocate_storage", { path });
 

@@ -102,6 +102,15 @@ const zh = {
   reasonTimeout: "解析超时",
   reasonParse: "解析失败",
   openFailed: "打开失败：",
+  labelOldDataDir: "旧数据目录",
+  revealOldDir: "在访达中显示",
+  labelPointerResidue: "指针残留（已忽略，可清除）",
+  clearPointer: "清除",
+  clearPointerConfirmTitle: "清除指针残留",
+  clearPointerConfirm: "清除后下次启动不再回退到该目录。该目录已不可达，清除只是忘掉这条指针记录，不会删除任何文件，也无需重启。",
+  clearPointerDone: "已清除指针残留。",
+  clearPointerFailed: "清除失败：",
+  cancelBtn: "取消",
   revealFailed: "定位失败：",
 } as const;
 
@@ -209,6 +218,16 @@ const en: Record<TKey, string> = {
   reasonTimeout: "Timed out",
   reasonParse: "Parse error",
   openFailed: "Open failed: ",
+  labelOldDataDir: "Previous data directory",
+  revealOldDir: "Reveal in Finder",
+  labelPointerResidue: "Pointer residue (ignored, can be cleared)",
+  clearPointer: "Clear",
+  clearPointerConfirmTitle: "Clear pointer residue",
+  clearPointerConfirm:
+    "After clearing, the next start will no longer fall back to that directory. It is already unreachable — clearing only forgets this pointer entry, deletes nothing, and needs no restart.",
+  clearPointerDone: "Pointer residue cleared.",
+  clearPointerFailed: "Clear failed: ",
+  cancelBtn: "Cancel",
   revealFailed: "Reveal failed: ",
 };
 

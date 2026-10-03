@@ -23,6 +23,20 @@ pub enum PointerFile {
     Has(Relocation),
 }
 
+/// Pointer state as the settings page sees it (票 #52, #50 decision a). Both
+/// paths `None` means "nothing to show": no pointer file, or one that could not
+/// be parsed — the resolution chain already handles those cases and the UI has
+/// nothing honest to say about a pointer it could not read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PointerStatus {
+    pub current: Option<PathBuf>,
+    pub previous: Option<PathBuf>,
+    /// Whether `previous` still resolves to a directory. A reachable
+    /// `previous` is a *working* fallback (the safety net ADR-0002 step 5 is
+    /// for), not a problem — callers only surface it as residue when false.
+    pub previous_reachable: bool,
+}
+
 /// Resolve the data directory: `$RSTXT_HOME` when set and non-empty, else the
 /// pointer file (`current`, then `previous`), else `~/.rstxt`.
 pub fn data_dir() -> PathBuf {
@@ -158,6 +172,53 @@ pub fn write_pointer(path: &Path, relocation: &Relocation) -> std::io::Result<()
         return Err(e);
     }
     Ok(())
+}
+
+/// Read the pointer file into UI-facing state (票 #52). `Missing` and `Corrupt`
+/// both collapse to the empty status — see [`PointerStatus`].
+pub fn pointer_status(path: &Path) -> PointerStatus {
+    match read_pointer(path) {
+        PointerFile::Has(relocation) => PointerStatus {
+            previous_reachable: relocation.previous.as_ref().is_some_and(|p| p.is_dir()),
+            current: Some(relocation.current),
+            previous: relocation.previous,
+        },
+        PointerFile::Missing | PointerFile::Corrupt => PointerStatus::default(),
+    }
+}
+
+/// Forget a stale `previous=` slot by rewriting the pointer with `current=`
+/// alone (tmp + rename, reusing [`write_pointer`]).
+///
+/// Deliberately **not** "delete the pointer file": a missing pointer resolves
+/// to the default `~/.rstxt`, so removing it would silently move storage back
+/// to the default behind a button labelled "clear residue". Rewriting keeps
+/// `current` — next start still resolves to the same directory, with one less
+/// fallback level if `current` itself is unreachable.
+///
+/// No user bytes are touched: the directory this forgets about is already
+/// unreachable, so falling back to it could never have worked. Pointers are
+/// read once per process, so the new value takes effect on the next start
+/// without a restart.
+///
+/// Returns whether anything was rewritten. A missing, corrupt, or
+/// `previous`-less pointer is a no-op (`Ok(false)`) — never an error, so the
+/// UI button is idempotent.
+pub fn clear_previous(path: &Path) -> std::io::Result<bool> {
+    let PointerFile::Has(relocation) = read_pointer(path) else {
+        return Ok(false);
+    };
+    if relocation.previous.is_none() {
+        return Ok(false);
+    }
+    write_pointer(
+        path,
+        &Relocation {
+            current: relocation.current,
+            previous: None,
+        },
+    )?;
+    Ok(true)
 }
 
 /// Append one line to `<data dir>/logs/data-dir.log` recording why the chain
@@ -323,6 +384,127 @@ mod tests {
         assert_eq!(
             read_pointer(&pointer_of(&home)),
             PointerFile::Has(relocation)
+        );
+        let leftovers: Vec<String> = fs::read_dir(&home)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "tmp file leaked: {leftovers:?}");
+        let _ = fs::remove_dir_all(&home);
+}
+
+    #[test]
+    fn pointer_status_reports_both_slots_and_reachability() {
+        let home = tmp_home("status-both");
+        let current = home.join("new");
+        let previous = home.join("old");
+        fs::create_dir_all(&current).unwrap();
+        fs::create_dir_all(&previous).unwrap();
+        set_pointer(
+            &home,
+            current.to_str().unwrap(),
+            Some(previous.to_str().unwrap()),
+        );
+        assert_eq!(
+            pointer_status(&pointer_of(&home)),
+            PointerStatus {
+                current: Some(current),
+                previous: Some(previous),
+                previous_reachable: true,
+            },
+            "a reachable previous is a live fallback, not residue"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn pointer_status_flags_unreachable_previous() {
+        let home = tmp_home("status-stale");
+        let current = home.join("new");
+        fs::create_dir_all(&current).unwrap();
+        // the old dir was removed by hand → the slot survives, the dir does not
+        set_pointer(&home, current.to_str().unwrap(), Some("/nowhere/at/all"));
+        let status = pointer_status(&pointer_of(&home));
+        assert_eq!(status.previous, Some(PathBuf::from("/nowhere/at/all")));
+        assert!(!status.previous_reachable, "missing dir → residue");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn pointer_status_is_empty_without_a_usable_pointer() {
+        let home = tmp_home("status-empty");
+        assert_eq!(pointer_status(&pointer_of(&home)), PointerStatus::default());
+        fs::write(pointer_of(&home), b"not a pointer line").unwrap();
+        assert_eq!(
+            pointer_status(&pointer_of(&home)),
+            PointerStatus::default(),
+            "a corrupt pointer has nothing to show — never a row about a path"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn clear_previous_drops_only_that_slot_and_keeps_resolution() {
+        let home = tmp_home("clear-prev");
+        let current = home.join("new");
+        let previous = home.join("old");
+        fs::create_dir_all(&current).unwrap();
+        fs::create_dir_all(&previous).unwrap();
+        set_pointer(
+            &home,
+            current.to_str().unwrap(),
+            Some(previous.to_str().unwrap()),
+        );
+
+        assert!(clear_previous(&pointer_of(&home)).expect("clear"));
+        assert_eq!(
+            read_pointer(&pointer_of(&home)),
+            PointerFile::Has(Relocation {
+                current: current.clone(),
+                previous: None,
+            }),
+            "current survives, previous slot gone"
+        );
+        assert_eq!(
+            fs::read_to_string(pointer_of(&home)).unwrap(),
+            format!("current={}\n", current.display()),
+            "the file keeps exactly one line"
+        );
+        assert_eq!(
+            data_dir_at(None, &pointer_of(&home)),
+            current,
+            "next start still resolves to current, not ~/.rstxt"
+        );
+        assert!(
+            previous.exists(),
+            "clearing metadata must not touch user bytes"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn clear_previous_is_idempotent_and_leaves_no_tmp() {
+        let home = tmp_home("clear-idem");
+        let pointer = pointer_of(&home);
+        assert!(
+            !clear_previous(&pointer).expect("no pointer is not an error"),
+            "nothing to clear without a pointer"
+        );
+        fs::write(&pointer, b"garbage\n").unwrap();
+        assert!(!clear_previous(&pointer).expect("corrupt is not an error"));
+        set_pointer(&home, "/some/where", None);
+        assert!(
+            !clear_previous(&pointer).expect("no previous slot is not an error"),
+            "idempotent: the button may be pressed twice"
+        );
+        assert_eq!(
+            read_pointer(&pointer),
+            PointerFile::Has(Relocation {
+                current: PathBuf::from("/some/where"),
+                previous: None,
+            })
         );
         let leftovers: Vec<String> = fs::read_dir(&home)
             .unwrap()

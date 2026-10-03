@@ -22,6 +22,8 @@ pub fn run() {
             ipc::failed_files,
             ipc::scan_now,
             ipc::data_dir,
+            ipc::pointer_status,
+            ipc::clear_pointer_previous,
             ipc::relocate_storage,
             ipc::restart_app
         ])
