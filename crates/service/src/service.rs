@@ -108,7 +108,14 @@ impl Service {
         let index = open_or_create_index(&data_dir.join("index"))?;
         let registry = Registry::open(&data_dir.join("meta.db"))?;
         let indexer = Indexer::new(index, 1, 15_000_000)?;
-        let scanner = Arc::new(Mutex::new(Scanner::new(registry, indexer, cfg.clone())));
+        // Declined files are written here so a scan never loses a file without a
+        // trace (the meta.db status column follows with #26 E1).
+        let scanner = Arc::new(Mutex::new(Scanner::new(
+            registry,
+            indexer,
+            cfg.clone(),
+            data_dir.join("logs").join("scan-failures.log"),
+        )));
         let scanning = Arc::new(AtomicBool::new(false));
         let last_progress = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));

@@ -23,7 +23,10 @@ const SNIFF_WINDOW: usize = 8192;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extracted {
     pub text: String,
-    /// True when the source file exceeded [`MAX_BYTES`] and was cut.
+    /// True when the source file exceeded [`MAX_BYTES`] and was cut. Only the
+    /// text/code path ever sets it: the PDF path declines a file past its
+    /// ceiling rather than shortening it (#51), because a truncated PDF is
+    /// indistinguishable from a complete one once it sits in the index.
     pub truncated: bool,
 }
 

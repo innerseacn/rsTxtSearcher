@@ -29,8 +29,8 @@
   期望：全角算符等价于半角；语法错误有反馈行；正则按钮 disabled 并提示二期。
 - [ ] **office 抽取链（#41→#46）** — 放入 docx/pptx/xlsx（含 CJK、含多 sheet/多页）后全量扫描并搜索正文。
   期望：能搜到正文；超限文件**失败上报**而不是静默丢弃；百万行 xlsx 不卡死（有闸门）。
-- [ ] **PDF 去静默截断（#51）** — 放一个 >2M 字符的 PDF（如 `scripts/` 生成器产的大文件）。
-  期望：全文入库可搜；超 64MiB/超 5s 的文件**明确失败**（日志/计数可见），不部分入库。
+- [ ] **PDF 去静默截断（#51）** — 生成大文件并加入扫描目录：`python3 scripts/generate-pdf-fixtures.py --stress /tmp/rstxt-stress --pages 1000`（产出 `stress_latin.pdf`≈2.3M 字符 / `stress_cjk.pdf`≈80 万汉字），把该目录设为根目录做全量扫描；再单独放一个坏掉的 `.pdf`（内容写成 `not a pdf at all`）。
+  期望：① 拉丁大文件**末尾**的 `tail marker on the final page` 能被搜到（不再被 2M 截断）；② 中文大文件末尾的 `尾部标记在最后一页` 能搜到、中文无乱码；③ 坏 PDF 搜不到，且 `<数据目录>/logs/scan-failures.log` 有一行含该路径与原因，扫描进度 `files_failed` 计 1（目前只有日志与计数可见，逐文件状态列随 #26）；④ 坏 PDF**不进**索引/注册表，无半截内容可搜。
 
 ## C. 待办（暂缓，等条件）
 

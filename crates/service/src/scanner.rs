@@ -59,7 +59,10 @@ pub enum UpdateOutcome {
     Removed,
     /// Nothing to do (unsupported category / vanished before registration).
     Ignored,
-    /// Extract failed for a file that was never indexed: not registered.
+    /// Extract failed for a file that was never indexed: not registered, not
+    /// indexed, recorded in the scanner's failure log and counted in
+    /// `ScanProgress::files_failed`. Not silent by design (#51): a declined
+    /// file must be findable as declined, not as "nothing searchable in it".
     FailedNew,
 }
 
@@ -100,15 +103,27 @@ pub struct Scanner {
     indexer: Indexer,
     config: Config,
     pending_ops: u64,
+    /// Where a declined file is written down: `<data dir>/logs/scan-failures.log`
+    /// in production, a temp path in tests. Required rather than optional — a
+    /// failure nobody can find afterwards is the same as a silent failure (#51).
+    failures_log: PathBuf,
 }
 
 impl Scanner {
-    pub fn new(registry: Registry, indexer: Indexer, config: Config) -> Self {
+    /// `failures_log` receives one line per file whose extraction failed; see
+    /// [`Scanner::failures_log`].
+    pub fn new(
+        registry: Registry,
+        indexer: Indexer,
+        config: Config,
+        failures_log: PathBuf,
+    ) -> Self {
         Scanner {
             registry,
             indexer,
             config,
             pending_ops: 0,
+            failures_log,
         }
     }
 
@@ -159,7 +174,12 @@ impl Scanner {
                 self.maybe_commit()?;
                 Ok(UpdateOutcome::Indexed)
             }
-            Err(_) => {
+            Err(e) => {
+                // Never silent, and never partial: a declined file is not
+                // registered or indexed at all, and the reason is written down
+                // so "this file has no searchable text" can be told apart from
+                // "this file was never accepted" (#51).
+                self.log_failure(path, &e);
                 if previous.is_some() {
                     self.remove_file(path)?;
                     Ok(UpdateOutcome::Removed)
@@ -167,6 +187,24 @@ impl Scanner {
                     Ok(UpdateOutcome::FailedNew)
                 }
             }
+        }
+    }
+
+    /// Append one line per declined file to the failure log. Best-effort: a
+    /// logging failure must not turn an extraction failure into a scan error,
+    /// and must never be the reason a scan stops.
+    fn log_failure(&self, path: &Path, err: &rstxt_parsers::ExtractError) {
+        use std::io::Write as _;
+        if let Some(parent) = self.failures_log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let line = format!("[{}] {}: {err}\n", now_unix(), path.to_string_lossy());
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.failures_log)
+        {
+            let _ = file.write_all(line.as_bytes());
         }
     }
 
@@ -218,7 +256,10 @@ impl Scanner {
                     Ok(UpdateOutcome::Indexed) => progress.files_indexed += 1,
                     Ok(UpdateOutcome::Unchanged) => progress.files_skipped += 1,
                     Ok(UpdateOutcome::Removed) => progress.files_removed += 1,
-                    Ok(UpdateOutcome::Ignored) | Ok(UpdateOutcome::FailedNew) => {}
+                    // A declined file is a failure the user needs to see, not a neutral
+                    // no-op: it counts here and its reason is in the failure log.
+                    Ok(UpdateOutcome::FailedNew) => progress.files_failed += 1,
+                    Ok(UpdateOutcome::Ignored) => {}
                     Err(_) => progress.files_failed += 1,
                 }
                 if last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {

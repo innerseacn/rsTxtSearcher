@@ -28,7 +28,12 @@ fn world(tag: &str) -> World {
     register_tokenizers(&index);
     let reader = index.reader().unwrap();
     let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
-    let scanner = Scanner::new(registry, indexer, Config::default());
+    let scanner = Scanner::new(
+        registry,
+        indexer,
+        Config::default(),
+        root.join("logs").join("scan-failures.log"),
+    );
     World {
         root,
         reader,
@@ -221,4 +226,60 @@ fn pdf_text_layer_is_indexed_and_searchable() {
         !w.hits("北京地铁四号线").is_empty(),
         "second line of the same pdf"
     );
+}
+
+/// A declined file must be visible twice over — counted in the scan summary and
+/// named with its reason in the failure log — and must leave nothing behind:
+/// no registry row, no index entry. All-or-nothing is the contract (#51).
+#[test]
+fn a_declined_pdf_is_counted_logged_and_never_partially_indexed() {
+    let mut w = world("declined");
+    fs::write(p(&w, "good.txt"), "正常内容").unwrap();
+    fs::write(p(&w, "broken.pdf"), "not a pdf at all").unwrap();
+
+    let progress = w.scan();
+
+    assert_eq!(progress.files_indexed, 1, "only the good file lands");
+    assert_eq!(
+        progress.files_failed, 1,
+        "a declined file must be counted, not dropped: {progress:?}"
+    );
+    assert!(
+        w.registered().iter().all(|p| !p.ends_with("broken.pdf")),
+        "nothing half-written for a declined file: {:?}",
+        w.registered()
+    );
+    assert!(
+        w.hits("not a pdf at all").is_empty(),
+        "declined file has no content"
+    );
+    let log = fs::read_to_string(w.root.join("logs").join("scan-failures.log"))
+        .expect("the failure log must exist");
+    assert!(log.contains("broken.pdf"), "log names the file: {log}");
+    assert!(log.contains("parse:"), "log carries the reason: {log}");
+}
+
+/// A file that indexed fine and then stops extracting must be pulled *and*
+/// recorded: an index row whose content silently went stale is worse than none.
+#[test]
+fn a_pdf_that_stops_extracting_is_removed_and_logged() {
+    let mut w = world("decayed");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/corpus/pdf/cjk_predefined.pdf");
+    fs::copy(&fixture, p(&w, "paper.pdf")).unwrap();
+    w.scan();
+    assert_eq!(w.registered().len(), 1);
+
+    fs::write(p(&w, "paper.pdf"), "not a pdf any more").unwrap();
+    let progress = w.scan();
+
+    assert_eq!(progress.files_removed, 1);
+    assert!(w.registered().is_empty(), "stale content must not linger");
+    assert!(
+        w.hits("全文搜索引擎原理").is_empty(),
+        "old text unsearchable"
+    );
+    let log = fs::read_to_string(w.root.join("logs").join("scan-failures.log"))
+        .expect("the failure log must exist");
+    assert!(log.contains("paper.pdf"), "log names the file: {log}");
 }
