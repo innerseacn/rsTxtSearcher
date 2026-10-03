@@ -17,6 +17,7 @@ export interface SearchOut {
   hits: Hit[];
   total: number;
   elapsed_ms: number;
+  terms: string[];
 }
 
 export interface Filters {

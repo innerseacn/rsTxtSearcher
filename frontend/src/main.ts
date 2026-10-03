@@ -100,6 +100,8 @@ function renderAll(): void {
   renderMeta();
   renderModeButtons();
   renderSortHeads();
+  // keep the preview highlight in sync with the semantic terms of new results
+  refreshPreviewHighlight();
 }
 
 function wireSearchBar(): void {
@@ -181,13 +183,6 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function queryTerms(q: string): string[] {
-  return q
-    .split(/\s+|(?=[&|!()])/)
-    .map((w) => w.replace(/^\\W+|\\W+$/g, ""))
-    .filter((w) => w.length > 0);
-}
-
 function highlightLine(line: string, terms: string[]): string {
   let html = line
     .replace(/&/g, "&amp;")
@@ -198,7 +193,36 @@ function highlightLine(line: string, terms: string[]): string {
   return html.replace(re, "<mark>$1</mark>");
 }
 
+/** Full text shown in the preview; null when there is nothing to re-render. */
+let previewText: string | null = null;
+/** `state.terms` reference used for the last preview render (change = new results). */
+let renderedTerms: string[] | null = null;
+
+function renderPreviewBody(text: string): void {
+  const body = document.getElementById("preview-body");
+  if (!body) return;
+  const terms = state.terms;
+  body.innerHTML = text
+    .split(/\r?\n/)
+    .map(
+      (line, i) =>
+        `<div class="pl"><span class="ln">${i + 1}</span><span class="lt">${highlightLine(line, terms)}</span></div>`,
+    )
+    .join("");
+  renderedTerms = terms;
+}
+
+/** Re-highlight the open preview when a new search response carries new terms. */
+function refreshPreviewHighlight(): void {
+  if (previewText !== null && renderedTerms !== state.terms) {
+    renderPreviewBody(previewText);
+  }
+}
+
 async function showPreview(path: string, ext: string): Promise<void> {
+  // a new preview takes over: drop the re-render cache until it resolves
+  previewText = null;
+  renderedTerms = null;
   const pane = el("preview-view");
   document.getElementById("preview-actions")?.remove();
   document.getElementById("preview-body")?.remove();
@@ -257,6 +281,7 @@ async function showPreview(path: string, ext: string): Promise<void> {
   pane.appendChild(body);
   try {
     const res = await preview(path);
+    if (document.getElementById("preview-body") !== body) return; // a newer preview superseded this one
     if (res.truncated) {
       const note = document.createElement("span");
       note.className = "preview-note";
@@ -267,14 +292,8 @@ async function showPreview(path: string, ext: string): Promise<void> {
       body.textContent = t("previewEmpty");
       return;
     }
-    const terms = queryTerms(state.query);
-    const lines = res.text.split(/\r?\n/);
-    body.innerHTML = lines
-      .map(
-        (line, i) =>
-          `<div class="pl"><span class="ln">${i + 1}</span><span class="lt">${highlightLine(line, terms)}</span></div>`,
-      )
-      .join("");
+    previewText = res.text;
+    renderPreviewBody(res.text);
   } catch (e) {
     body.textContent = String(e);
   }

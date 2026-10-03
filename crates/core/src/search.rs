@@ -305,6 +305,63 @@ fn compose_query(query_str: &str, opts: &SearchOptions) -> Result<Box<dyn Query>
     ))
 }
 
+/// Export the semantic highlight terms of `query_str` for `mode`.
+///
+/// Shares the parse with `compose_query` so the preview highlight tracks search
+/// semantics exactly. One entry per highlightable unit, in query order:
+///
+/// - bare term → its content tokens (jieba in precise, ngrams in fuzzy);
+/// - precise phrase → the phrase text as ONE ordered-adjacency unit (fuzzy
+///   degrades phrases to unordered grams, mirroring `phrase_atom`);
+/// - operators, `ext:` field words and `!`-negated subtrees never enter terms.
+///
+/// Empty or unparseable queries yield no terms (the search itself errors).
+pub fn export_terms(query_str: &str, mode: Mode) -> Vec<String> {
+    let Ok(node) = query::parse(query_str.trim()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_terms(&node, mode, &mut out);
+    out
+}
+
+fn push_term(out: &mut Vec<String>, term: String) {
+    if !term.is_empty() && !out.contains(&term) {
+        out.push(term);
+    }
+}
+
+fn collect_terms(node: &Node, mode: Mode, out: &mut Vec<String>) {
+    match node {
+        Node::Term(text) => {
+            let cut = match mode {
+                Mode::Precise => cut_precise(text),
+                Mode::Fuzzy => cut_fuzzy(text),
+            };
+            for term in cut {
+                push_term(out, term);
+            }
+        }
+        Node::Phrase(text) => match mode {
+            // ordered adjacency: the whole phrase highlights as one unit
+            Mode::Precise => push_term(out, text.clone()),
+            // fuzzy degrades phrases to unordered AND (mirrors `phrase_atom`)
+            Mode::Fuzzy => {
+                for term in cut_fuzzy(text) {
+                    push_term(out, term);
+                }
+            }
+        },
+        // field words and negated subtrees never highlight
+        Node::Ext(_) | Node::Not(_) => {}
+        Node::And(children) | Node::Or(children) => {
+            for child in children {
+                collect_terms(child, mode, out);
+            }
+        }
+    }
+}
+
 /// Total matching documents (ignores `limit`) — drives the UI hit counter.
 pub fn count(reader: &IndexReader, query_str: &str, opts: &SearchOptions) -> Result<usize, SearchError> {
     let query = compose_query(query_str, opts)?;
@@ -836,5 +893,52 @@ mod tests {
         .unwrap();
         let rel_mtimes: Vec<i64> = rel.iter().map(|h| h.mtime_i64).collect();
         assert_eq!(rel_mtimes, vec![2_099, 2_098, 2_097], "score tie → mtime desc");
+    }
+
+
+    #[test]
+    fn export_terms_precise_uses_jieba_content_tokens() {
+        let terms = export_terms("北京天安门", Mode::Precise);
+        assert_eq!(terms, vec!["北京", "天安门"]);
+        // empty / unparseable input yields nothing to highlight
+        assert!(export_terms("", Mode::Precise).is_empty());
+        assert!(export_terms("\"未闭合", Mode::Precise).is_empty());
+    }
+
+    #[test]
+    fn export_terms_phrase_stays_one_ordered_unit() {
+        // quoted phrase → one ordered-adjacency unit, not loose tokens
+        let phrase = export_terms("\"北京天安门\"", Mode::Precise);
+        assert_eq!(phrase, vec!["北京天安门"]);
+        // the same words bare → loose unordered tokens (phrase ≠ term)
+        let bare = export_terms("北京天安门", Mode::Precise);
+        assert_eq!(bare, vec!["北京", "天安门"]);
+        assert_ne!(phrase, bare);
+    }
+
+    #[test]
+    fn export_terms_fuzzy_uses_ngram_tokens() {
+        let terms = export_terms("京天", Mode::Fuzzy);
+        for gram in ["京", "京天", "天"] {
+            assert!(terms.contains(&gram.to_string()), "missing {gram}, got {terms:?}");
+        }
+        // fuzzy degrades phrases to unordered grams (mirrors `phrase_atom`)
+        let phrase = export_terms("\"京天\"", Mode::Fuzzy);
+        assert_ne!(phrase, vec!["京天"], "fuzzy phrase must not stay one unit");
+        for gram in ["京", "京天", "天"] {
+            assert!(phrase.contains(&gram.to_string()), "missing {gram}, got {phrase:?}");
+        }
+    }
+
+    #[test]
+    fn export_terms_syntax_excludes_ext_operators_and_not() {
+        let terms = export_terms("ext:md & (搜索 | 检索) & !旧版", Mode::Precise);
+        assert_eq!(terms, vec!["搜索", "检索"], "no ext word, operators, parens or NOT");
+        assert!(export_terms("ext:md", Mode::Precise).is_empty(), "ext field word never highlights");
+        assert!(export_terms("!旧版", Mode::Precise).is_empty(), "negated word must not leak");
+        assert!(
+            export_terms("北京 & !上海", Mode::Precise).iter().all(|t| t != "上海"),
+            "NOT subtree must not leak into terms"
+        );
     }
 }
