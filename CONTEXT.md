@@ -42,6 +42,9 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 **数据目录（DataDir）**
 `$RSTXT_HOME`（非空时整路径覆盖），否则 `~/.rstxt`；index/、meta.db、logs/、config.toml 都在其下。
 
+**指针层（#31/#37，ADR-0002）**
+指针文件 `~/.rstxt-location`（与默认目录同级、位于**数据目录之外**——否则 config.toml 的存放位置就成了先有鸡还是先有蛋；不用平台配置目录是因为 paths.rs 的 home 解析已跨平台统一且零新依赖）。格式 `current=` / `previous=` 两行 UTF-8，tmp+rename 原子写。解析顺序：`$RSTXT_HOME`(非空) > 指针 current > previous > `~/.rstxt`，逐级回退；回退与损坏写入 `<最终数据目录>/logs/data-dir.log`（健康路径不写日志）。改址（relocate）= ADR-0002 五步事务：预检(建目录+试写，失败=就地报错不翻转) → 复制 config.toml(tmp+rename) → 翻指针(唯一提交点) → 确认弹窗(明示重启后从头重建) → 重启；重启后 `setup_state` 重走解析链 + `Service` 初始全量扫描在新位置重建索引。不做索引/meta.db 迁移（派生数据，迁移只增加 GB 级失败面）；旧数据目录**不自动删除**（留给后续增量票）。
+
 ## PDF 抽取（Step 5 之后的增量，2026-10-02）
 
 - 类目 `pdf` 从"只登记不抽取"转为**真抽取**：扫描器对 `.pdf` 不再 Ignored，走 `rstxt_parsers` 的 PDF 路径。
