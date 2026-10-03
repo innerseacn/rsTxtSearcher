@@ -251,13 +251,19 @@ async function showPreview(path: string, ext: string): Promise<void> {
   body.textContent = t("loading");
   pane.appendChild(body);
   try {
-    const text = await preview(path);
-    if (text == null) {
-      body.textContent = t("noResults");
+    const res = await preview(path);
+    if (res.truncated) {
+      const note = document.createElement("span");
+      note.className = "preview-note";
+      note.textContent = t("previewTruncated");
+      meta.appendChild(note);
+    }
+    if (res.text == null) {
+      body.textContent = t("previewEmpty");
       return;
     }
     const terms = queryTerms(state.query);
-    const lines = text.split(/\r?\n/);
+    const lines = res.text.split(/\r?\n/);
     body.innerHTML = lines
       .map(
         (line, i) =>

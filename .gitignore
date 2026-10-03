@@ -27,6 +27,9 @@ dist-ssr
 *.ntvs*
 *.njsproj
 *.sln
+# …but NOT vendored files: an unanchored *.sln here made `vendor/unpdf/bindings/csharp/Unpdf.sln` untracked,
+# so fresh checkouts (and CI) failed cargo's vendor checksum (AGENTS.md trap: check every new ignore rule against vendor/)
+!vendor/**/*.sln
 *.sw?
 
 # Orca per-ticket worktrees (nested in repo root; anchored rule — `target`/vendor 不受影响)
