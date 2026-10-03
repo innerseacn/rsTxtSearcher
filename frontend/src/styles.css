@@ -54,6 +54,25 @@
   --mark-fg: #ffe9b3;
 }
 
+
+/* system theme: OS dark shares the exact palette above; explicit light opts
+   out via :not, explicit dark ([data-theme="dark"]) already matches. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color: #e7e9ee;
+    --bg: #1b1d22;
+    --panel: #23262d;
+    --input: #1f2229;
+    --border: #3a3f49;
+    --accent: #6ea0ff;
+    --accent-soft: #2a3550;
+    --muted: #9aa3b2;
+    --sel: #2c3a57;
+    --danger: #f14c4c;
+    --mark-bg: #7a5d00;
+    --mark-fg: #ffe9b3;
+  }
+}
 html, body { margin: 0; height: 100%; }
 body { overflow: hidden; }
 
@@ -124,6 +143,13 @@ input:focus-visible,
 :root[data-theme="dark"] #filter-row select,
 :root[data-theme="dark"] .set-select {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239aa3b2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) #filter-row select,
+  :root:not([data-theme="light"]) .set-select {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239aa3b2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  }
 }
 
 #nav-settings {
@@ -304,6 +330,7 @@ input:focus-visible,
 .set-section .set-inner { padding: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-2); }
 .set-row { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
 .set-row label.lbl { min-width: 88px; color: var(--muted); font-size: var(--fs-md); }
+input[type="checkbox"] { accent-color: var(--accent); }
 .set-inner > label.lbl { color: var(--muted); font-size: var(--fs-sm); font-weight: 600; }
 .set-hint { font-size: var(--fs-sm); color: var(--muted); }
 .root-path { font-family: var(--mono); font-size: var(--fs-sm); }

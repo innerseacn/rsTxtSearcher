@@ -18,9 +18,8 @@ const zh = {
   dirPlaceholder: "目录前缀，如 /Users/me/docs",
   timeAll: "全部时间",
   timeToday: "今天",
-  time7d: "近 7 天",
-  time30d: "近 30 天",
-  time365d: "近一年",
+  timeYesterday: "昨天",
+  time60d: "近 60 天",
   resetFilters: "重置",
   colName: "名称",
   colDir: "目录",
@@ -52,6 +51,7 @@ const zh = {
   secExclude: "排除规则",
   excludeDirsLabel: "目录名（精确匹配，每行一个）",
   excludePatternsLabel: "文件名模式（前后缀匹配，每行一个）",
+  labelSkipHidden: "跳过隐藏文件",
   secInterval: "扫描间隔",
   iv30m: "30 分钟",
   iv1h: "1 小时",
@@ -98,9 +98,8 @@ const en: Record<TKey, string> = {
   dirPlaceholder: "Directory prefix, e.g. /Users/me/docs",
   timeAll: "Any time",
   timeToday: "Today",
-  time7d: "Last 7 days",
-  time30d: "Last 30 days",
-  time365d: "Last year",
+  timeYesterday: "Yesterday",
+  time60d: "Last 60 days",
   resetFilters: "Reset",
   colName: "Name",
   colDir: "Directory",
@@ -132,6 +131,7 @@ const en: Record<TKey, string> = {
   secExclude: "Exclusion rules",
   excludeDirsLabel: "Directory names (exact, one per line)",
   excludePatternsLabel: "Filename patterns (prefix/suffix, one per line)",
+  labelSkipHidden: "Skip hidden files",
   secInterval: "Scan interval",
   iv30m: "30 minutes",
   iv1h: "1 hour",
@@ -218,7 +218,7 @@ export function applyStaticText(): void {
   const time = document.getElementById("f-time");
   if (time) {
     const opts = time.querySelectorAll("option");
-    const keys: TKey[] = ["timeAll", "timeToday", "time7d", "time30d", "time365d"];
+    const keys: TKey[] = ["timeAll", "timeToday", "timeYesterday", "time60d"];
     opts.forEach((o, i) => (o.textContent = t(keys[i] ?? "timeAll")));
   }
   const reset = document.getElementById("f-reset");
