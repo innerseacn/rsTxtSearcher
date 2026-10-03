@@ -115,7 +115,21 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 
 **界面（Step 5）**
 - 类目显示标签：registry/index 存英文 key（`text`…），UI 经 `categoryLabel()` 映射 zh/en（下拉选项与表格类型列共用；语言切换后 `applyStaticText` 重标选项、`renderAll` 重渲表格行）。
-- 结果加载：首屏 200 + 滚到底追加 200（`onNearEnd` 距底 240px 触发）；**排序仅对已加载批次生效**（提示"排序在已加载的 N 条内生效"，`total>hits` 才显示）；排序态下 loadMore 一次取 `SORT_CAP` 上限。
+- 结果加载：首屏 200 + 滚到底追加 200（`onNearEnd` 距底 240px 触发）；**排序仅对已加载批次生效**（提示"排序在已加载的 N 条内生效"，`total>hits` 才显示）；排序态下 loadMore 一次取 `SORT_CAP` 上限。（票 #28 已决策改为 mtime/size 下推全结果集正确、仅字符串列受此提示约束——待执行票落地）
 - 预览 = Tantivy store 快照（索引时点），行号/高亮在前端按 snippet 偏移切分；打开文件/所在目录走 opener 插件（`open_path` 需 `/**` scope）。
 - 设置保存分级：`scan_relevant`（roots/excludes/interval…）触发 保存→服务重启→状态轮询联动；theme/language/hotkey 即时生效。
 - 状态双轮询：footer 与设置页各自 3s `service_status` 轮询；进度走 `scan_progress` 事件（200ms 节流，`done` 即隐藏进度条）。
+
+## 排序（票 #28 决策，2026-10-03）
+
+**相关度（Relevance）**
+结果与查询的匹配强度，值为后端评分（score）；默认排序依据，经表头三态循环（降序→升序→清回）会话内永远可回。同一次查询内可跨结果比较、跨查询不可比，数值不上屏。_Avoid_: 相似度（AnyTXT 文案用语，仅对标引用时保留）
+
+**默认序（Default order）**
+相关度降序为主、最近修改时间为平分次键——对标 AnyTXT「相似度+最近修改」（ini:1236）。
+
+**排序封顶（Sort cap）**
+名称/目录/类型三列的排序只在「相关度召回的前 N 条」窗口内正确（客户端排序的召回边界），UI 必须以提示明示；修改时间/大小两列不受封顶（走排序下推）。
+
+**排序下推（Sort pushdown）**
+修改时间/大小由检索引擎在全结果集上排序（相关度即引擎默认序），三个字符串列留客户端窗口排序；边界与被否选项见 `docs/adr/0001-sort-pushdown-boundary.md`。
