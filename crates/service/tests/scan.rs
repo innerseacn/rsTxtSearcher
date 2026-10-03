@@ -126,6 +126,25 @@ fn first_scan_indexes_only_allowed_files() {
 }
 
 #[test]
+fn csv_and_tsv_files_are_extracted_and_indexed() {
+    let mut w = world("sheets");
+    fs::write(p(&w, "名单.csv"), "姓名,职务\n张三,科长\n李四,主任\n").unwrap();
+    fs::write(p(&w, "staff.tsv"), "name\tduty\nchen\tclerk\n").unwrap();
+    // 白名单未放行的工作簿：无抽取器 → 整条忽略（不入库、不算失败，票 #41 明确不做）
+    fs::write(p(&w, "表.xlsx"), b"PK\x03\x04 fake zip").unwrap();
+
+    let progress = w.scan();
+
+    assert_eq!(progress.files_indexed, 2, "csv + tsv pass the pipeline");
+    assert!(w.failed().is_empty(), "no failures for the csv/tsv pair");
+    assert_eq!(w.registered().len(), 2);
+    assert!(!w.registered().iter().any(|p| p.ends_with(".xlsx")));
+
+    assert!(!w.hits("科长").is_empty(), "csv cell searchable");
+    assert!(!w.hits("clerk").is_empty(), "tsv cell searchable");
+}
+
+#[test]
 fn second_scan_skips_unchanged() {
     let mut w = world("rescan");
     fs::write(p(&w, "a.txt"), "内容甲").unwrap();
