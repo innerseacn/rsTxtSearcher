@@ -45,6 +45,7 @@ CI: `.github/workflows/ci.yml` — every push to `main` runs on `ubuntu-latest`:
 - Extension→category mapping lives only in `rstxt-core::category_for_path` (Step 4 registry and parsers dispatch from it); unsupported formats are skipped entirely — never indexed by filename.
 - Frontend coupling: `.row` height in `frontend/src/styles.css` must equal `ROW_H = 32` at `frontend/src/table.ts:5` (change both together); ~25 DOM ids in `frontend/index.html` are referenced from TS — don't rename them.
 - PDF fixtures: the deterministic generator stays at `scripts/generate-pdf-fixtures.py` — never move it beside its output in `fixtures/corpus/pdf/` (it would self-index and pollute its own search results). Any PDF extraction change must re-verify CJK against poppler `pdftotext`; unreadable CJK = stop, don't merge.
+- Office fixtures (#26 E5 / #45): same rule — the generator is `scripts/generate-office-fixtures.py`, output in `fixtures/corpus/office/`. Never move the generator next to its output. `python3 scripts/generate-office-fixtures.py --verify` must stay green (37 checks: byte-level determinism + CJK ground truth). The docx baseline `docx/cjk_doc.txt` comes from macOS `textutil`, not from the generator: if you change the docx fixture text, re-run `--refresh-textutil` and commit the refreshed baseline. Any office extraction change must re-verify CJK against these fixtures; unreadable CJK = stop, don't merge.
 
 ## Agent skills
 
