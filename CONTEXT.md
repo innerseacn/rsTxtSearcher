@@ -89,6 +89,7 @@ PDF 预览里的"行"= 抽取器按文本块切出的行（通常由字形 y 坐
 
 **验证语料（fixtures/corpus/）**
 Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的真 GBK 字节）/ `utf16_bom.txt`（UTF-16BE + BOM）/ `sample.rs`。每个文件带可断言的唯一关键词；单元测试用内嵌字节字面量，真文件只给端到端冒烟用。**PDF 语料是例外**：`scripts/generate-pdf-fixtures.py` 确定性生成（无时间戳、固定对象号，产物可 byte 级复现并入库），判定基准是 **poppler `pdftotext`**——与应用实现完全独立的对照物。PDF 体积大、CJK PDF 还需内嵌字体，单元测试改用"读入库产物"而非内嵌字节字面量；断言用 `contains` 而非全等（unpdf 拥有自己的块/空白排布，但**字符**才是契约）。其中 `cjk_predefined.pdf`（Type0 + `/UniGB-UCS2-H`、**无** `/ToUnicode`）是整个 PDF 增量的试金石。
+**Office 语料**（`fixtures/corpus/office/`，#26 E5 / 票 #45）同理由 `scripts/generate-office-fixtures.py` 确定性生成（zip 成员时间戳钉在 DOS 纪元、BIFF8 定长记录、纯标准库），`--verify` 自证"重生成同字节 + 基准一致"。docx 基准由 macOS **`textutil -convert txt`** 产出并入库（与 PDF 基准同思路：**与应用实现独立的对照物**；仅空白排布归一，字符全等），改 fixture 文本后必须跑 `--refresh-textutil` 同步基准。xlsx/xls/pptx 用手工 `contains` 断言 + 锚点文件，docx/pptx 另备失败样本（截断 zip、错误魔数）；超闸值（64/128 MiB）与"合法但慢"的 Timeout 样本**只在测试运行时生成**，不入库（`fixtures/corpus/office/generated/` 已 gitignore）。xls 覆盖 BIFF8 的 65,536 行物理上限——自造 65536 行而非第三方真实样本，正是为了避开许可与出处问题。
 
 ## 扫描服务（Step 4）
 

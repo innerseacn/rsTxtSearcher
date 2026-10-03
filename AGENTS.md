@@ -48,6 +48,8 @@ CI: `.github/workflows/ci.yml` — every push to `main` runs on `ubuntu-latest`:
 - Ticket close = work landed: never `gh issue close` before `git status --short` is empty (including untracked new files) **and** `git log main..HEAD --oneline` shows your commits. A session closed #37 with an unreported "gates green" while its whole implementation sat uncommitted in the worktree; the coordinator had to commit it after the fact.
 - Manual verification items live in `docs/manual-test-checklist.md` (A merged / B in-dev / C deferred). Add a checkbox there when a change needs hands-on testing instead of burying it in an issue comment.
 
+- Office fixtures (#26 E5 / #45): same rule — the generator is `scripts/generate-office-fixtures.py`, output in `fixtures/corpus/office/`. Never move the generator next to its output. `python3 scripts/generate-office-fixtures.py --verify` must stay green (37 checks: byte-level determinism + CJK ground truth). The docx baseline `docx/cjk_doc.txt` comes from macOS `textutil`, not from the generator: if you change the docx fixture text, re-run `--refresh-textutil` and commit the refreshed baseline. Any office extraction change must re-verify CJK against these fixtures; unreadable CJK = stop, don't merge.
+
 ## Agent skills
 
 ### Issue tracker

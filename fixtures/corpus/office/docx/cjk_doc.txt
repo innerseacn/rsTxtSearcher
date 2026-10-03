@@ -1,0 +1,4 @@
+rsTxtSearcher 办公室文档对拍样本
+第一段：本文件用于验证 docx 抽取的字符级正确性。
+第二段：中文分词由 jieba-rs 承担，模糊检索使用 Tantivy 的 cjk 分词器。
+第三段：若抽取结果与 textutil 基准不一致，测试必须失败。

@@ -1,0 +1,2 @@
+This file is named .docx but is not a zip container.
+It exists so the extractor reports Parse instead of silently indexing the filename.
