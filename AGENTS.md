@@ -10,20 +10,22 @@
 ## Environment (verified 2026-10-01)
 
 - macOS 26.7.1 (Apple Silicon) + Xcode CLT; node 26.9.0 / npm 11.19.1 (Homebrew); rustup stable `1.98.1` (minimal + rustfmt + clippy). Exact versions, tarball fallbacks, vendor/npm rules: `scripts/offline-setup.md`.
-- UI smoke tooling (macOS/orca): window-scoped `scroll --x/--y` does NOT reach WKWebView inner divs — use a phased CGEvent wheel (scrollPhase field 123) posted at table coordinates; NSPopUpButton (theme/language/interval dropdowns) rejects orca click/type → native dropdown interactions stay manual (checklist in T22).
-- Offline-first: crates are **vendored** — root `.cargo/config.toml` replaces crates-io with `vendor/`, so every `cargo build` is offline by construction. Refresh `vendor/` only when deps change (move config aside → `cargo add` → `cargo vendor` → restore; then verify `--offline`) or at checkpoint/release, then commit it. npm deps: `package-lock.json` in git, offline via `npm ci --offline` (cache snapshot). Prefer the crate choices already decided in PLAN.md (all cross-platform, pure-Rust where possible) — alternatives were vetted.
+- UI smoke tooling (macOS/orca): window-scoped `scroll --x/--y` does NOT reach WKWebView inner divs — use a phased CGEvent wheel (scrollPhase field 123) posted at table coordinates; NSPopUpButton (theme/language/interval dropdowns) rejects orca click/type → native dropdown interactions stay manual (checklist in T22). WKWebView *buttons*: orca `click` only focuses — follow with `press-key Return`; `set-value`/`cmd+a` never reach the webview (click field → Backspace × N → `type-text`); `click --x/--y` land ~0.873× too far right/down (aim x/0.873); an absolutely-positioned row container clicks at its centre — narrow to one row first.
+- Offline-first: crates are **vendored** — root `.cargo/config.toml` replaces crates-io with `vendor/`, so every `cargo build` is offline by construction. Refresh `vendor/` only when deps change (move config aside → `cargo add` → `cargo vendor` → restore; then verify `--offline`) or at checkpoint/release, then commit it. npm deps: `package-lock.json` in git, offline via `npm ci --offline` (cache snapshot). Prefer the crate choices already decided in PLAN.md (all cross-platform, pure-Rust where possible) — alternatives were vetted. Two traps: `.gitignore`'s rust rule is anchored `/target/` — any new ignore rule must be checked against `comm -23 <(find vendor -type f|sort) <(git ls-files vendor|sort)` (an unanchored `target/` once swallowed `vendor/cc/src/target/*` and broke CI); `.opencode/opencode.json` sets `"snapshot": false` on purpose (vendor/ >50MB — re-enabling it bloats the OpenCode db with diff snapshots).
 
 ## Layout (exists since Step 1)
 
-Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: schema/tokenizers, meta.db registry, indexer, query parser, search+snippets, category table — TDD'd, 61 tests), `crates/parsers` (`rstxt-parsers`: text/code extraction with chardetng+encoding_rs — 12 unit + 1 e2e tests; other formats deferred), `crates/service` (`rstxt-service`: config/walkdir scanner/notify watcher/scheduler/Service handle — 9 config + 7 scan + 3 notify + 2 e2e integration tests); frontend in `frontend/` (Vite + TypeScript, no UI framework).
+Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: schema/tokenizers, meta.db registry, indexer, query parser, search+snippets, category table — `category_for_path` lives here), `crates/parsers` (`rstxt-parsers`: text/code extraction via chardetng+encoding_rs, PDF text layer via `unpdf`; `is_extractable` is what the scanner consults), `crates/service` (`rstxt-service`: config/walkdir scanner/notify watcher/scheduler/Service handle); frontend in `frontend/` (Vite + vanilla TypeScript, no UI framework, no test runner — the `tsc` inside `npm run build` is the typecheck). Workspace tests: 123 green as of 2026-10-02 (recount with `cargo test --offline`).
 
 Verified commands:
 
 ```sh
 npm install             # first time; npm registry flaky → retry with ally tunnel env (see Network)
+npm run build           # tsc typecheck + vite → frontend/dist
 cargo build --offline   # all cargo builds are offline via vendored sources
-cargo test --offline
-npm run build           # tsc + vite → frontend/dist
+cargo test --offline                        # whole workspace (123 tests)
+cargo test --offline -p rstxt-core <substr> # one crate, or one test by name substring
+cargo clippy --offline --all-targets -- -D warnings  # lint gate = CI (warnings are errors; rustfmt not in CI)
 npm run tauri dev       # dev window with live frontend
 npm run tauri build     # → target/release/bundle/{macos/rsTxtSearcher.app, *.dmg}
 ```
@@ -35,7 +37,14 @@ CI: `.github/workflows/ci.yml` — every push to `main` runs on `ubuntu-latest`:
 - Data dir `~/.rstxt/` (config.toml, index/, meta.db, logs/), override with env **`RSTXT_HOME`**.
 - Same-process indexing in the Tauri app (no separate daemon/FFI layer yet; daemon is a later split).
 - Tokenizers: `jieba-rs` for precise/whole-word search, Tantivy built-in `cjk` for fuzzy. Traditional/simplified mixing is phase 2.
+- PDF extraction = `unpdf` (pure-Rust, Adobe CJK predefined CMaps) — vetted replacement for pdf-extract (silently drops CJK without /ToUnicode); mupdf is AGPL, pdfium-render breaks offline. No-text-layer PDFs are indexed with an empty body (no OCR); guards: 2M chars / 64MiB / 5s timeout.
 - v1 scope excludes: rar (no pure-Rust reader), OCR, old OLE doc/ppt, paid licensing. Don't add these unprompted.
+
+## Repo conventions
+
+- Extension→category mapping lives only in `rstxt-core::category_for_path` (Step 4 registry and parsers dispatch from it); unsupported formats are skipped entirely — never indexed by filename.
+- Frontend coupling: `.row` height in `frontend/src/styles.css` must equal `ROW_H = 32` at `frontend/src/table.ts:5` (change both together); ~25 DOM ids in `frontend/index.html` are referenced from TS — don't rename them.
+- PDF fixtures: the deterministic generator stays at `scripts/generate-pdf-fixtures.py` — never move it beside its output in `fixtures/corpus/pdf/` (it would self-index and pollute its own search results). Any PDF extraction change must re-verify CJK against poppler `pdftotext`; unreadable CJK = stop, don't merge.
 
 ## Agent skills
 
