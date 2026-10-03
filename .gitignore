@@ -28,3 +28,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Orca per-ticket worktrees (nested in repo root; anchored rule — `target`/vendor 不受影响)
+/t[0-9]*/
