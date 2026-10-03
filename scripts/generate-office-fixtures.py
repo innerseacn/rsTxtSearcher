@@ -793,10 +793,15 @@ def read_xlsx_cells(path):
 def read_pptx_slides(path):
     """One list of <a:t> strings per slide, in slide order."""
     with zipfile.ZipFile(path) as zf:
+        # Numeric sort, not lexical: this generator numbers slides sequentially, so
+        # slide10.xml must come after slide2.xml (a plain sorted() would invert it).
         names = sorted(
-            n
-            for n in zf.namelist()
-            if n.startswith("ppt/slides/slide") and n.endswith(".xml")
+            (
+                n
+                for n in zf.namelist()
+                if n.startswith("ppt/slides/slide") and n.endswith(".xml")
+            ),
+            key=lambda n: int(n.rsplit("slide", 1)[1][: -len(".xml")]),
         )
         slides = []
         for name in names:
