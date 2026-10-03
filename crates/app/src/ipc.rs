@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use rstxt_core::indexer::get_stored_content;
-use rstxt_core::search::{count as core_count, search as core_search, Hit, Mode, SearchOptions};
+use rstxt_core::search::{count as core_count, search as core_search, Hit, Mode, SearchOptions, SortBy};
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::ScanProgress;
 use rstxt_service::service::{Service, ServiceStatus};
@@ -85,6 +85,15 @@ pub struct SearchReq {
     pub filters: FiltersReq,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// "mtime" | "size" (backend fast-field sort); null/unknown → relevance order
+    #[serde(default)]
+    pub sort: Option<String>,
+    /// sort direction: true = ascending, false = descending (default)
+    #[serde(default)]
+    pub asc: bool,
+    /// offset into the globally ordered result set (backend paging)
+    #[serde(default)]
+    pub offset: usize,
 }
 
 fn default_limit() -> usize {
@@ -149,6 +158,13 @@ fn build_opts(req: &SearchReq) -> SearchOptions {
             .filter(|v| !v.is_empty()),
         dir: req.filters.dir.clone().filter(|d| !d.is_empty()),
         limit: req.limit.max(1),
+        sort: req.sort.as_deref().and_then(|s| match s {
+            "mtime" => Some(SortBy::Mtime),
+            "size" => Some(SortBy::Size),
+            _ => None,
+        }),
+        asc: req.asc,
+        offset: req.offset,
     }
 }
 
@@ -316,6 +332,9 @@ mod tests {
                 time_to: None,
             },
             limit: 0,
+            sort: Some("mtime".into()),
+            asc: true,
+            offset: 42,
         };
         let opts = build_opts(&req);
         assert_eq!(opts.mode, Mode::Fuzzy);
@@ -323,6 +342,9 @@ mod tests {
         assert!(opts.dir.is_none(), "empty dir collapses to no filter");
         assert_eq!(opts.mtime, Some(100..=i64::MAX));
         assert_eq!(opts.limit, 1, "limit floor");
+        assert_eq!(opts.sort, Some(SortBy::Mtime), "sort string maps to fast field");
+        assert!(opts.asc, "direction passes through");
+        assert_eq!(opts.offset, 42, "offset passes through");
     }
 
     #[test]

@@ -31,6 +31,12 @@ export interface SearchReq {
   mode: string;
   filters: Filters;
   limit?: number;
+  /** "mtime" | "size" → backend fast-field order; undefined → relevance */
+  sort?: "mtime" | "size";
+  /** direction for sort (default false = descending) */
+  asc?: boolean;
+  /** offset into the globally ordered result set */
+  offset?: number;
 }
 
 export interface Progress {
