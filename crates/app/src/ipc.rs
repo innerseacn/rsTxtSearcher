@@ -3,7 +3,9 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use rstxt_core::indexer::get_stored_content;
-use rstxt_core::search::{count as core_count, search as core_search, Hit, Mode, SearchOptions};
+use rstxt_core::search::{
+    count as core_count, export_terms, search as core_search, Hit, Mode, SearchOptions,
+};
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::ScanProgress;
 use rstxt_service::service::{Service, ServiceStatus};
@@ -123,6 +125,9 @@ pub struct SearchOut {
     pub hits: Vec<HitOut>,
     pub total: usize,
     pub elapsed_ms: u64,
+    /// Semantic highlight terms of the query under the active mode (preview
+    /// highlight tracks search semantics; operators/ext/NOT excluded).
+    pub terms: Vec<String>,
 }
 
 fn map_mode(m: &str) -> Mode {
@@ -206,6 +211,7 @@ pub fn ping() -> String {
 pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, String> {
     let started = Instant::now();
     let opts = build_opts(&req);
+    let terms = export_terms(&req.query, opts.mode);
     let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
     let _ = reader.reload();
     let hits = core_search(&reader, &req.query, &opts).map_err(|e| e.to_string())?;
@@ -214,6 +220,7 @@ pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, S
         hits: hits.iter().map(HitOut::from).collect(),
         total,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        terms,
     })
 }
 
@@ -347,5 +354,21 @@ mod tests {
             ..Default::default()
         };
         assert!(scan_relevant(&a) != scan_relevant(&b), "interval change restarts scheduler");
+    }
+
+    #[test]
+    fn terms_export_covers_three_ui_modes() {
+        let precise = export_terms("北京天安门", map_mode("precise"));
+        assert!(precise.contains(&"北京".to_string()), "{precise:?}");
+
+        let syntax = export_terms("ext:txt & 北京 | !上海", map_mode("syntax"));
+        assert!(syntax.contains(&"北京".to_string()), "{syntax:?}");
+        assert!(
+            syntax.iter().all(|t| t != "txt" && t != "ext:txt" && t != "上海"),
+            "ext word and NOT must not leak: {syntax:?}"
+        );
+
+        let fuzzy = export_terms("京天", map_mode("fuzzy"));
+        assert!(fuzzy.contains(&"京天".to_string()), "{fuzzy:?}");
     }
 }

@@ -19,6 +19,7 @@ export interface AppState {
   hits: Hit[];
   total: number;
   elapsedMs: number;
+  terms: string[];
   sort: SortSpec | null;
   loading: boolean;
   selectedIndex: number;
@@ -37,6 +38,7 @@ export const state: AppState = {
   hits: [],
   total: 0,
   elapsedMs: 0,
+  terms: [],
   sort: null,
   loading: false,
   selectedIndex: -1,
@@ -102,13 +104,14 @@ export async function runSearch(): Promise<void> {
       hits: sortHits(res.hits, state.sort),
       total: res.total,
       elapsedMs: res.elapsed_ms,
+      terms: res.terms,
       loading: false,
       selectedIndex: -1,
     });
   } catch (e) {
     if (my !== seq) return;
     console.error("search failed", e);
-    patch({ loading: false, hits: [], total: 0 });
+    patch({ loading: false, hits: [], total: 0, terms: [] });
     renderEmpty(String(e));
   }
 }
