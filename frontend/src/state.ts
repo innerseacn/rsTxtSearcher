@@ -191,29 +191,41 @@ export function setDir(dir: string): void {
   void runSearch();
 }
 
-/** Preset ranges → time_from/time_to (unix seconds). */
+/** Local-timezone midnight (unix seconds) of the calendar day containing `d`. */
+function startOfLocalDay(d: Date): number {
+  const midnight = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  return Math.floor(midnight.getTime() / 1000);
+}
+
+/** Preset ranges → time_from/time_to (unix seconds).
+ *
+ * Calendar presets (today/yesterday) anchor to local-timezone midnights — NOT
+ * UTC — so "today" is correct during 0:00–8:00 in UTC+8. "yesterday" is the
+ * closed interval [昨日00:00, 今日00:00−1s], the first preset that makes
+ * `time_to` reachable in the UI. "60d" is a rolling anchor (timezone-free). */
 export function setTimeRange(preset: string): void {
   const now = Math.floor(Date.now() / 1000);
-  let from: number | null = null;
   const day = 86400;
-  const startOfToday = now - (now % day); // UTC-ish, fine for filtering
+  const nowDate = new Date();
+  let from: number | null = null;
+  let to: number | null = null;
   switch (preset) {
     case "today":
-      from = startOfToday;
+      from = startOfLocalDay(nowDate);
       break;
-    case "7d":
-      from = now - 7 * day;
+    case "yesterday":
+      from = startOfLocalDay(
+        new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 1),
+      );
+      to = startOfLocalDay(nowDate) - 1; // closed end: exactly yesterday, all day
       break;
-    case "30d":
-      from = now - 30 * day;
-      break;
-    case "365d":
-      from = now - 365 * day;
+    case "60d":
+      from = now - 60 * day; // rolling: now−60d .. now
       break;
     default:
       from = null;
   }
-  state.filters = { ...state.filters, time_from: from, time_to: null };
+  state.filters = { ...state.filters, time_from: from, time_to: to };
   void runSearch();
 }
 

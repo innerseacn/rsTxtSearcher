@@ -170,7 +170,16 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   const lblPat = rowLabel("excludePatternsLabel");
   lblPat.htmlFor = "ex-pat";
   exPat.id = "ex-pat";
-  innerEx.append(lblDirs, exDirs, lblPat, exPat);
+  const skipRow = document.createElement("div");
+  skipRow.className = "set-row";
+  const skipChk = document.createElement("input");
+  skipChk.type = "checkbox";
+  skipChk.id = "skip-hidden";
+  skipChk.checked = cfg.skip_hidden;
+  const skipLbl = rowLabel("labelSkipHidden");
+  skipLbl.htmlFor = "skip-hidden";
+  skipRow.append(skipChk, skipLbl);
+  innerEx.append(lblDirs, exDirs, lblPat, exPat, skipRow);
   body.appendChild(secEx);
 
   // ---- interval ----
