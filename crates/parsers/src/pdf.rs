@@ -268,15 +268,19 @@ mod tests {
         );
 
         let unsupported = extract_bytes(&bytes, StdPath::new("/t/a.xlsx")).unwrap_err();
-        assert_eq!(unsupported, ExtractError::Unsupported);
+        // #44 added xlsx extractor: PDF bytes are not a valid zip → Parse, not Unsupported
+        assert!(
+            matches!(unsupported, ExtractError::Parse(_)),
+            "xlsx path must try the sheet extractor, got {unsupported:?}"
+        );
     }
 
     #[test]
-    fn is_extractable_covers_text_code_and_pdf() {
-        for p in ["/t/a.txt", "/t/a.rs", "/t/a.pdf"] {
+    fn is_extractable_covers_text_code_pdf_and_sheet() {
+        for p in ["/t/a.txt", "/t/a.rs", "/t/a.pdf", "/t/a.xlsx", "/t/a.xls"] {
             assert!(is_extractable(StdPath::new(p)), "{p} must be extractable");
         }
-        for p in ["/t/a.xlsx", "/t/a.png", "/t/a.zip"] {
+        for p in ["/t/a.png", "/t/a.zip"] {
             assert!(!is_extractable(StdPath::new(p)), "{p} must not be");
         }
         assert!(is_extractable(StdPath::new("/t/a.docx")));

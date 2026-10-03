@@ -23,6 +23,7 @@ const DETAIL_CAP: usize = 200;
 
 mod office;
 mod pdf;
+mod sheet;
 
 /// Hard cap on bytes read from a file (10 MiB); longer files are truncated.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -126,9 +127,8 @@ pub fn extract(path: &Path) -> Result<Extracted, ExtractError> {
     match category_for_path(path) {
         Category::Pdf => pdf::extract_pdf_file(path),
         Category::Text | Category::Code => extract_text_file(path),
-        // csv/tsv are delimited text; binary workbooks stay Unsupported until
-        // their extractor lands (票 #41 keeps them out of the index)
         Category::Sheet if is_delimited_sheet(path) => extract_text_file(path),
+        Category::Sheet => sheet::extract_sheet_file(path),
         Category::Word if is_docx(path) => office::extract_word_file(path),
         Category::Slides if is_pptx(path) => office::extract_slides_file(path),
         _ => Err(ExtractError::Unsupported),
@@ -146,6 +146,7 @@ pub fn extract_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractErro
         }
         Category::Text | Category::Code => decode(bytes),
         Category::Sheet if is_delimited_sheet(path) => decode(bytes),
+        Category::Sheet => sheet::extract_sheet_bytes(bytes, path),
         Category::Word if is_docx(path) => office::extract_word_bytes(bytes),
         Category::Slides if is_pptx(path) => office::extract_slides_bytes(bytes),
         _ => Err(ExtractError::Unsupported),
@@ -154,11 +155,16 @@ pub fn extract_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractErro
 
 /// Does this file have an extraction path? The single source of truth for
 /// "should the scanner bother" — dispatch lives here, not in each caller.
-/// csv/tsv and OOXML (docx/pptx) count; xls/xlsx/ods/ppt do not (no extractor yet, 票 #41).
+/// csv/tsv count; xls/xlsx have an extractor now (票 #44); docx/pptx also count (票 #43); ods/eml/archives do not.
 pub fn is_extractable(path: &Path) -> bool {
     match category_for_path(path) {
         Category::Text | Category::Code | Category::Pdf => true,
-        Category::Sheet => is_delimited_sheet(path),
+        Category::Sheet => is_delimited_sheet(path) || {
+            matches!(
+                path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(),
+                Some("xlsx" | "xls")
+            )
+        },
         Category::Word => is_docx(path),
         Category::Slides => is_pptx(path),
         _ => false,
@@ -277,8 +283,17 @@ mod tests {
         assert_eq!(err, ExtractError::Unsupported);
         let err = extract(Path::new("/nonexistent/photo.png")).unwrap_err();
         assert_eq!(err, ExtractError::Unsupported);
+        // xlsx/xls are now supported (#44): garbage bytes must hit Parse, not Unsupported
         let err = extract_bytes(b"anything", Path::new("/t/sheet.xlsx")).unwrap_err();
-        assert_eq!(err, ExtractError::Unsupported);
+        assert!(
+            matches!(err, ExtractError::Parse(_)),
+            "expected Parse for garbage xlsx, got {err:?}"
+        );
+        let err = extract_bytes(b"anything", Path::new("/t/sheet.xls")).unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Parse(_)),
+            "expected Parse for garbage xls, got {err:?}"
+        );
     }
 
     #[test]
@@ -343,8 +358,18 @@ mod tests {
         let out = extract_bytes(tsv.as_bytes(), Path::new("/t/staff.TSV")).unwrap();
         assert_eq!(out.text, tsv, "extension match is case-insensitive");
 
-        // binary workbooks stay out: no extractor yet, so no empty-shell rows
-        for name in ["/t/book.xlsx", "/t/book.xls", "/t/book.ods", "/t/book.numbers"] {
+        // binary workbooks: xlsx/xls now have an extractor, ods/numbers do not
+        for name in ["/t/book.xlsx", "/t/book.xls"] {
+            let p = Path::new(name);
+            assert_eq!(category_for_path(p), Category::Sheet);
+            assert!(is_extractable(p), "{name} must be extractable now");
+            let err = extract_bytes(b"stub", p).unwrap_err();
+            assert!(
+                matches!(err, ExtractError::Parse(_)),
+                "stub bytes for {name} should be a parse failure, got {err:?}"
+            );
+        }
+        for name in ["/t/book.ods", "/t/book.numbers"] {
             let p = Path::new(name);
             assert_eq!(category_for_path(p), Category::Sheet);
             assert!(!is_extractable(p), "{name} must not be extractable yet");
