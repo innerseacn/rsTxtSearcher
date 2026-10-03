@@ -45,7 +45,7 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 `$RSTXT_HOME`（非空时整路径覆盖），否则 `~/.rstxt`；index/、meta.db、logs/、config.toml 都在其下。
 
 **指针层（#31/#37，ADR-0002）**
-指针文件 `~/.rstxt-location`（与默认目录同级、位于**数据目录之外**——否则 config.toml 的存放位置就成了先有鸡还是先有蛋；不用平台配置目录是因为 paths.rs 的 home 解析已跨平台统一且零新依赖）。格式 `current=` / `previous=` 两行 UTF-8，tmp+rename 原子写。解析顺序：`$RSTXT_HOME`(非空) > 指针 current > previous > `~/.rstxt`，逐级回退；回退与损坏写入 `<最终数据目录>/logs/data-dir.log`（健康路径不写日志）。改址（relocate）= ADR-0002 五步事务：预检(建目录+试写，失败=就地报错不翻转) → 复制 config.toml(tmp+rename) → 翻指针(唯一提交点) → 确认弹窗(明示重启后从头重建) → 重启；重启后 `setup_state` 重走解析链 + `Service` 初始全量扫描在新位置重建索引。不做索引/meta.db 迁移（派生数据，迁移只增加 GB 级失败面）；旧数据目录**不自动删除**（留给后续增量票）。
+指针文件 `~/.rstxt-location`（与默认目录同级、位于**数据目录之外**——否则 config.toml 的存放位置就成了先有鸡还是先有蛋；不用平台配置目录是因为 paths.rs 的 home 解析已跨平台统一且零新依赖）。格式 `current=` / `previous=` 两行 UTF-8，tmp+rename 原子写。解析顺序：`$RSTXT_HOME`(非空) > 指针 current > previous > `~/.rstxt`，逐级回退；回退与损坏写入 `<最终数据目录>/logs/data-dir.log`（健康路径不写日志）。改址（relocate）= ADR-0002 五步事务：预检(建目录+试写，失败=就地报错不翻转) → 复制 config.toml(tmp+rename) → 翻指针(唯一提交点) → 确认弹窗(明示重启后从头重建) → 重启；重启后 `setup_state` 重走解析链 + `Service` 初始全量扫描在新位置重建索引。不做索引/meta.db 迁移（派生数据，迁移只增加 GB 级失败面）；旧数据目录**不自动删除**（留给后续增量票）。**旧目录清理（#50 决策）：只显示、不删除、不算体积**——设置页显示旧目录路径 + 「在访达中显示」（复用已 vendored 的 opener，`revealDir` 封装已在用），删除判断与执行全在访达里由用户自己完成；应用内无任何删用户目录的路径。旧目录（不再被读写的索引）与指针 `previous`（current 不可达时的兜底目录）语义相反，UI 分开建模，残留指针只在 `previous` 不可达时露出，清除动作只清 `previous` 槽位（保留 `current=`）、不删整个指针文件——后者等于隐式改址回默认。指针只有**一个** `previous` 槽位，更早的孤儿目录应用不记录（接受）。
 
 ## PDF 抽取（Step 5 之后的增量，2026-10-02）
 
