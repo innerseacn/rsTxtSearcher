@@ -5,4 +5,5 @@ pub mod query;
 pub mod registry;
 pub mod schema;
 pub mod search;
+pub mod shards;
 pub mod tokenizer;

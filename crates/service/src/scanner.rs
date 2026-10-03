@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rstxt_core::category::category_for_path;
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{FailReason, FileRecord, FileStatus, Registry};
+use rstxt_core::shards::FileShard;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::config::Config;
@@ -175,7 +176,12 @@ impl Scanner {
         match rstxt_parsers::extract(path) {
             Ok(ext) => {
                 let rec = Self::record_for(path, mtime, size);
-                self.indexer.upsert(&rec, &ext.text)?;
+                // E3/E4 office extractors will return `Vec<FileShard>`; today
+                // every extractor yields one body, so we write a single shard.
+                // The multi-shard path is `Indexer::upsert_shards` — no other
+                // change needed in the scanner.
+                let shards = vec![FileShard::single(&ext.text)];
+                self.indexer.upsert_shards(&rec, &shards)?;
                 self.registry.upsert(&rec)?;
                 self.pending_ops += 1;
                 self.maybe_commit()?;

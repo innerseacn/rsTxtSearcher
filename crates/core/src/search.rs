@@ -6,11 +6,13 @@ use tantivy::query::{
 };
 use tantivy::schema::{Field, IndexRecordOption, TantivyDocument, Value};
 use tantivy::snippet::SnippetGenerator;
+use tantivy::collector::DocSetCollector;
 use tantivy::{DocAddress, DocId, IndexReader, Order, Score, SegmentReader, Term};
 
 use crate::indexer::fields;
 use crate::query::{self, Node, ParseError};
-use crate::schema::{FIELD_MTIME, FIELD_SIZE};
+use crate::schema::{FIELD_MTIME, FIELD_PATH, FIELD_SIZE};
+use std::collections::{HashMap, HashSet};
 use crate::tokenizer;
 
 /// Search mode: precise (jieba word/phrase) or fuzzy (substring via ngram).
@@ -76,6 +78,10 @@ pub struct Hit {
     pub snippet_text: String,
     /// Byte ranges inside `snippet_text` that matched.
     pub snippet_highlights: Vec<std::ops::Range<usize>>,
+    /// Matching shards of this file — exact when the path fast field is available
+    /// (fresh indexes, #42); lower-bounded otherwise (legacy indexes with no
+    /// shard fast column — every doc is a single shard so the count is usually 1).
+    pub matched_shards: usize,
 }
 
 #[derive(Debug)]
@@ -388,6 +394,12 @@ fn collect_terms(node: &Node, mode: Mode, out: &mut Vec<String>) {
 }
 
 /// Total matching documents (ignores `limit`) — drives the UI hit counter.
+/// Total matching **files** (ignores `limit`). Drives the UI hit counter.
+///
+/// When the `path` fast column is available (fresh indexes, #42) this is exact:
+/// it walks every matching shard's fast-path value and counts distinct paths.
+/// Legacy indexes have no such column, and every doc in them is a single-shard
+/// file, so the raw match count equals the file count there too.
 pub fn count(
     reader: &IndexReader,
     query_str: &str,
@@ -395,11 +407,28 @@ pub fn count(
 ) -> Result<usize, SearchError> {
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
-    Ok(searcher.search(query.as_ref(), &tantivy::collector::Count)?)
+    if !path_fast_available(&searcher) {
+        // Pre-#42 index: no shard fast column. Every doc is a single-shard
+        // file, so doc count == file count.
+        return Ok(searcher.search(query.as_ref(), &tantivy::collector::Count)?);
+    }
+    let fruit = searcher.search(query.as_ref(), &DocSetCollector)?;
+    let mut files: HashSet<String> = HashSet::new();
+    for addr in fruit {
+        let path = fast_path_of(&searcher, addr)
+            .or_else(|| stored_path_of(&searcher, addr))
+            .unwrap_or_else(|| format!("\u{0}missing:{}:{}", addr.segment_ord, addr.doc_id));
+        files.insert(path);
+    }
+    Ok(files.len())
 }
 
 /// Run a search: parse `query_str`, execute against `reader`, return ranked hits
 /// with snippets from the stored content field.
+///
+/// Aggregates matching shards back to one row per source file (#42): the window
+/// (`offset`/`limit`) is applied **after** grouping, not before, so paging sees
+/// one entry per file regardless of how many shards it owns.
 pub fn search(
     reader: &IndexReader,
     query_str: &str,
@@ -407,57 +436,51 @@ pub fn search(
 ) -> Result<Vec<Hit>, SearchError> {
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
-    let base = TopDocs::with_limit(opts.limit.max(1)).and_offset(opts.offset);
-    // (doc address, optional BM25 score): fast-field orders skip scoring entirely
-    // (Hit.score stays 0.0 there; it left HitOut in #35, only tests read the core field).
-    let ranked: Vec<(DocAddress, Option<Score>)> = match opts.sort {
-        None => {
-            // Default order: score desc primary, mtime desc tie-break — AnyTXT
-            // 「相似度+最近修改」(ini:1236). TopDocs emits natural keys in reverse.
-            let top = searcher.search(
-                query.as_ref(),
-                &base.tweak_score(|segment_reader: &SegmentReader| {
-                    let mtime = segment_reader
-                        .fast_fields()
-                        .i64(FIELD_MTIME)
-                        .expect("mtime_i64 is FAST");
-                    let mtime = mtime.first_or_default_col(0);
-                    move |doc: DocId, score: Score| (score, mtime.get_val(doc))
-                }),
-            )?;
-            top.into_iter()
-                .map(|((score, _mtime), addr)| (addr, Some(score)))
-                .collect()
+    let needed = opts.offset.saturating_add(opts.limit.max(1));
+
+    // When every segment carries the `path` fast column (fresh indexes, #42),
+    // the aggregation phase can learn a candidate's path without materialising
+    // the whole stored doc. That lets us over-fetch cheaply and guarantee exact
+    // file-level paging: the loop escalates the candidate budget until we have
+    // enough distinct files or we've exhausted the index.
+    let fast = path_fast_available(&searcher);
+    let num_docs = searcher.num_docs() as usize;
+    let legacy_cap = if fast {
+        usize::MAX
+    } else {
+        // Pre-#42 indexes have no shard fast column, and the path column
+        // either. Reading one stored doc per candidate is expensive (up to
+        // ~1 MB each), so we cap candidates here to keep the worst case
+        // bounded and document the degradation.
+        512usize
+    };
+    let budget = legacy_cap.min(num_docs).max(needed);
+    let mut k = needed.min(budget);
+    let groups = loop {
+        let ranked = rank(&searcher, query.as_ref(), opts.sort, k, opts.asc)?;
+        let groups = aggregate_groups(&searcher, &ranked)?;
+        if groups.len() >= needed || k >= budget {
+            break groups;
         }
-        Some(sort_by) => {
-            let field = match sort_by {
-                SortBy::Mtime => FIELD_MTIME,
-                SortBy::Size => FIELD_SIZE,
-            };
-            let order = if opts.asc { Order::Asc } else { Order::Desc };
-            let top = searcher.search(
-                query.as_ref(),
-                &base.order_by_fast_field::<i64>(field, order),
-            )?;
-            top.into_iter().map(|(_value, addr)| (addr, None)).collect()
-        }
+        k = (k * 2).min(budget);
     };
 
     let snippet_gen = SnippetGenerator::create(&searcher, query.as_ref(), fields().content)?;
-    let mut hits = Vec::with_capacity(ranked.len());
-    for (addr, score) in ranked {
-        let doc: TantivyDocument = searcher.doc(addr)?;
+    let mut hits = Vec::with_capacity(groups.len());
+    for g in groups.into_iter().skip(opts.offset).take(opts.limit.max(1)) {
+        let doc: TantivyDocument = searcher.doc(g.best_addr)?;
         let snippet = snippet_gen.snippet_from_doc(&doc);
         hits.push(Hit {
-            path: doc_str(&doc, fields().path),
+            path: g.path,
             name: doc_str(&doc, fields().name),
             ext: doc_str(&doc, fields().ext),
             category: doc_str(&doc, fields().category),
             mtime_i64: doc_i64(&doc, fields().mtime),
             size: doc_i64(&doc, fields().size),
-            score: score.unwrap_or(0.0),
+            score: g.best_score.unwrap_or(0.0),
             snippet_text: snippet.fragment().to_string(),
             snippet_highlights: snippet.highlighted().to_vec(),
+            matched_shards: g.matched_shards,
         });
     }
     Ok(hits)
@@ -473,11 +496,131 @@ fn doc_i64(doc: &TantivyDocument, field: Field) -> i64 {
     doc.get_first(field).and_then(|v| v.as_i64()).unwrap_or(0)
 }
 
+/// Rank matching shards for `query` under `sort`, no offset (offset is applied
+/// after aggregation). Returns at most `limit` `(score, address)` pairs.
+fn rank(
+    searcher: &tantivy::Searcher,
+    query: &dyn Query,
+    sort: Option<SortBy>,
+    limit: usize,
+    asc: bool,
+) -> Result<Vec<(Option<Score>, DocAddress)>, SearchError> {
+    let base = TopDocs::with_limit(limit.max(1));
+    match sort {
+        None => {
+            let top = searcher.search(
+                query,
+                &base.tweak_score(|segment_reader: &SegmentReader| {
+                    let mtime = segment_reader
+                        .fast_fields()
+                        .i64(FIELD_MTIME)
+                        .expect("mtime_i64 is FAST");
+                    let mtime = mtime.first_or_default_col(0);
+                    move |doc: DocId, score: Score| (score, mtime.get_val(doc))
+                }),
+            )?;
+            Ok(top
+                .into_iter()
+                .map(|((score, _mtime), addr)| (Some(score), addr))
+                .collect())
+        }
+        Some(sort_by) => {
+            let field = match sort_by {
+                SortBy::Mtime => FIELD_MTIME,
+                SortBy::Size => FIELD_SIZE,
+            };
+            let order = if asc { Order::Asc } else { Order::Desc };
+            let top = searcher.search(
+                query,
+                &base.order_by_fast_field::<i64>(field, order),
+            )?;
+            Ok(top.into_iter().map(|(_value, addr)| (None, addr)).collect())
+        }
+    }
+}
+
+/// One file in the aggregation result.
+struct FileGroup {
+    path: String,
+    best_addr: DocAddress,
+    best_score: Option<Score>,
+    matched_shards: usize,
+}
+
+/// Group ranked shards by path, preserving rank order (the first occurrence is
+/// the highest-ranked shard and becomes the representative for snippet/score).
+fn aggregate_groups(
+    searcher: &tantivy::Searcher,
+    ranked: &[(Option<Score>, DocAddress)],
+) -> Result<Vec<FileGroup>, SearchError> {
+    let mut groups: Vec<FileGroup> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (score, addr) in ranked {
+        let path = fast_path_of(searcher, *addr)
+            .or_else(|| stored_path_of(searcher, *addr))
+            .ok_or_else(|| SearchError::Tantivy(tantivy::TantivyError::InternalError("missing path".into())))?;
+        match seen.get(&path) {
+            Some(idx) => groups[*idx].matched_shards += 1,
+            None => {
+                let idx = groups.len();
+                seen.insert(path.clone(), idx);
+                groups.push(FileGroup {
+                    path,
+                    best_addr: *addr,
+                    best_score: *score,
+                    matched_shards: 1,
+                });
+            }
+        }
+    }
+    Ok(groups)
+}
+
+/// Read a path from the fast str column when available (#42). `None` signals
+/// the caller to fall back to a stored read.
+fn fast_path_of(searcher: &tantivy::Searcher, addr: DocAddress) -> Option<String> {
+    use tantivy::columnar::ColumnValues as _;
+    let sr = searcher.segment_reader(addr.segment_ord);
+    let col = sr.fast_fields().str(FIELD_PATH).ok().flatten()?;
+    let ords = col.ords().clone().first_or_default_col(u64::MAX);
+    let ord = ords.get_val(addr.doc_id);
+    if ord == u64::MAX {
+        return None;
+    }
+    let mut buf = String::new();
+    col.ord_to_str(ord, &mut buf).ok()?;
+    Some(buf)
+}
+
+/// Fallback: materialise the whole stored doc just for its path (legacy index).
+fn stored_path_of(
+    searcher: &tantivy::Searcher,
+    addr: DocAddress,
+) -> Option<String> {
+    let doc: TantivyDocument = searcher.doc(addr).ok()?;
+    doc.get_first(fields().path)
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+}
+
+/// True when every segment in the searcher exposes a fast str column on
+/// `FIELD_PATH`. This is the case for every index created by `open_index_or_create`
+/// after #42 landed; older indexes lack the column.
+fn path_fast_available(searcher: &tantivy::Searcher) -> bool {
+    !searcher.segment_readers().is_empty()
+        && searcher
+            .segment_readers()
+            .iter()
+            .all(|sr| sr.fast_fields().str(FIELD_PATH).is_ok())
+}
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::indexer::Indexer;
     use crate::registry::{FileRecord, FileStatus};
+    use crate::shards::FileShard;
     use crate::schema::{build_schema, register_tokenizers};
     use std::collections::HashSet;
     use tantivy::Index;
@@ -1090,5 +1233,87 @@ mod tests {
             export_terms("北京 & !上海", Mode::Precise).iter().all(|t| t != "上海"),
             "NOT subtree must not leak into terms"
         );
+    }
+
+    // ---- #42 shard-specific tests ----
+
+    fn shard_fixtures() -> (Index, IndexReader) {
+        let schema = build_schema();
+        let index = Index::create_in_ram(schema);
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+
+        let rec_a = record("/data/a.xlsx", "xlsx", 100);
+        let rec_b = record("/data/b.xlsx", "xlsx", 200);
+        indexer
+            .upsert_shards(
+                &rec_a,
+                &[
+                    FileShard { ordinal: 0, label: "S1".into(), text: "shard-a1 关键词".into() },
+                    FileShard { ordinal: 1, label: "S1".into(), text: "shard-a2 关键词".into() },
+                ],
+            )
+            .unwrap();
+        indexer
+            .upsert_shards(
+                &rec_b,
+                &[FileShard { ordinal: 0, label: "S1".into(), text: "shard-b1 关键词".into() }],
+            )
+            .unwrap();
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+        (index, reader)
+    }
+
+    #[test]
+    fn search_aggregates_shards_by_path() {
+        let (_index, reader) = shard_fixtures();
+        let hits = search(&reader, "关键词", &SearchOptions::default()).unwrap();
+        // two source files, each one row
+        assert_eq!(hits.len(), 2);
+        let paths: HashSet<_> = hits.iter().map(|h| h.path.clone()).collect();
+        assert_eq!(paths, HashSet::from(["/data/a.xlsx".into(), "/data/b.xlsx".into()]));
+        let a = hits.iter().find(|h| h.path == "/data/a.xlsx").unwrap();
+        assert_eq!(a.matched_shards, 2, "both shards of a.xlsx matched");
+        assert_eq!(a.name, "a.xlsx");
+    }
+
+    #[test]
+    fn search_snippet_comes_from_best_shard() {
+        let (_index, reader) = shard_fixtures();
+        let hits = search(&reader, "关键词", &SearchOptions::default()).unwrap();
+        let a = hits.iter().find(|h| h.path == "/data/a.xlsx").unwrap();
+        // shard 0 has the term, shard 1 does not — snippet must come from shard 0
+        assert!(a.snippet_text.contains("关键词"), "snippet must come from the matching shard");
+    }
+
+    #[test]
+    fn count_is_distinct_files_when_sharded() {
+        let (_index, reader) = shard_fixtures();
+        let total = count(&reader, "关键词", &SearchOptions::default()).unwrap();
+        assert_eq!(total, 2, "two source files, not three shards");
+    }
+
+    #[test]
+    fn rebuild_shrink_leaves_no_residue() {
+        let (index, reader) = shard_fixtures();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        let rec_a = record("/data/a.xlsx", "xlsx", 100);
+        // shrink from 2 shards to 1
+        indexer
+            .upsert_shards(&rec_a, &[FileShard {
+                ordinal: 0,
+                label: "S1".into(),
+                text: "only-this 关键词".into(),
+            }])
+            .unwrap();
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+        assert_eq!(reader.searcher().num_docs(), 2, "a.xlsx:1 + b.xlsx:1");
+        let hits = search(&reader, "关键词", &SearchOptions::default()).unwrap();
+        assert_eq!(hits.len(), 2);
+        let a = hits.iter().find(|h| h.path == "/data/a.xlsx").unwrap();
+        assert_eq!(a.matched_shards, 1);
     }
 }

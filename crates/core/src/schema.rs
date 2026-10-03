@@ -9,6 +9,11 @@ pub const FIELD_EXT: &str = "ext";
 pub const FIELD_CATEGORY: &str = "category";
 pub const FIELD_MTIME: &str = "mtime_i64";
 pub const FIELD_SIZE: &str = "size";
+/// Shard ordinal inside its source file (0-based; 0 for single-shard files).
+/// Present since #42 — an index written before it reports every doc as 0.
+pub const FIELD_SHARD: &str = "shard";
+/// Sheet name / section heading of the shard (display only, see `shards::FileShard`).
+pub const FIELD_LABEL: &str = "label";
 pub const FIELD_CONTENT: &str = "content";
 pub const FIELD_CONTENT_FUZZY: &str = "content_fuzzy";
 
@@ -25,7 +30,11 @@ pub fn build_schema() -> Schema {
         .set_tokenizer(TOKENIZER_FUZZY)
         .set_index_option(IndexRecordOption::WithFreqsAndPositions);
 
-    builder.add_text_field(FIELD_PATH, STRING | STORED);
+// FAST (new indexes only, #42): the result layer groups shards by path while
+    // ranking candidates, and a stored read per candidate would drag a whole
+    // ~1M-char shard into memory just to learn its file. Indexes created before
+    // this field had no fast column — callers must fall back (see search.rs).
+    builder.add_text_field(FIELD_PATH, STRING | STORED | FAST);
     builder.add_text_field(
         FIELD_NAME,
         TextOptions::default()
@@ -36,6 +45,9 @@ pub fn build_schema() -> Schema {
     builder.add_text_field(FIELD_CATEGORY, STRING | STORED);
     builder.add_i64_field(FIELD_MTIME, INDEXED | STORED | FAST);
     builder.add_i64_field(FIELD_SIZE, INDEXED | STORED | FAST);
+    // Shard bookkeeping (#42): ordinal within the file + sheet/section label.
+    builder.add_i64_field(FIELD_SHARD, INDEXED | STORED | FAST);
+    builder.add_text_field(FIELD_LABEL, STRING | STORED);
     builder.add_text_field(
         FIELD_CONTENT,
         TextOptions::default()
@@ -97,6 +109,8 @@ mod tests {
             FIELD_CATEGORY,
             FIELD_MTIME,
             FIELD_SIZE,
+            FIELD_SHARD,
+            FIELD_LABEL,
             FIELD_CONTENT,
             FIELD_CONTENT_FUZZY,
         ] {
@@ -141,12 +155,13 @@ mod tests {
         let entry = schema.get_field_entry(path);
         assert!(entry.is_indexed(), "path must be indexed so we can delete/update by path");
         assert!(entry.is_stored());
+        assert!(entry.is_fast(), "path fast (shard grouping without stored reads, #42)");
     }
 
     #[test]
     fn mtime_and_size_are_indexed_stored_fast() {
         let schema = build_schema();
-        for name in [FIELD_MTIME, FIELD_SIZE] {
+        for name in [FIELD_MTIME, FIELD_SIZE, FIELD_SHARD] {
             let field = schema.get_field(name).unwrap();
             let entry = schema.get_field_entry(field);
             assert!(entry.is_indexed(), "{name} indexed (range filter)");
