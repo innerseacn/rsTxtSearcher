@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rstxt_core::category::category_for_path;
 use rstxt_core::indexer::Indexer;
-use rstxt_core::registry::{FileRecord, Registry};
+use rstxt_core::registry::{FailReason, FileRecord, FileStatus, Registry};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::config::Config;
@@ -55,12 +55,16 @@ pub enum UpdateOutcome {
     Indexed,
     /// Registry mtime+size already match the file on disk.
     Unchanged,
+    /// Signature (mtime+size) unchanged since a recorded failure → skipped
+    /// without retrying (Recoll 先例, #26 Q14). The registry row is the trace.
+    UnchangedFailed,
     /// Previously indexed file removed from registry + index.
     Removed,
     /// Nothing to do (unsupported category / vanished before registration).
     Ignored,
-    /// Extract failed for a file that was never indexed: not registered.
-    FailedNew,
+    /// Extraction failed: recorded as `status = Failed(reason)` in meta.db,
+    /// absent from the index. Retried only when the signature changes.
+    Failed,
 }
 
 #[derive(Debug)]
@@ -146,7 +150,13 @@ impl Scanner {
         let previous = self.registry.get(&path_str)?;
         if let Some(old) = &previous {
             if old.mtime_i64 == mtime && old.size == size {
-                return Ok(UpdateOutcome::Unchanged);
+                // signature unchanged → no work. A recorded failure stays
+                // failed instead of being retried every pass (Recoll 先例).
+                return Ok(if old.status.is_failed() {
+                    UpdateOutcome::UnchangedFailed
+                } else {
+                    UpdateOutcome::Unchanged
+                });
             }
         }
 
@@ -159,13 +169,20 @@ impl Scanner {
                 self.maybe_commit()?;
                 Ok(UpdateOutcome::Indexed)
             }
-            Err(_) => {
-                if previous.is_some() {
-                    self.remove_file(path)?;
-                    Ok(UpdateOutcome::Removed)
-                } else {
-                    Ok(UpdateOutcome::FailedNew)
-                }
+            Err(e) => {
+                let Some(reason) = e.fail_reason() else {
+                    // Not a recordable per-file content failure (the file
+                    // vanished / cannot be read, or has no extractor yet):
+                    // drop any stale row and let the next pass retry.
+                    if previous.is_some() {
+                        self.remove_file(path)?;
+                        return Ok(UpdateOutcome::Removed);
+                    }
+                    return Ok(UpdateOutcome::Ignored);
+                };
+                let rec = Self::record_for(path, mtime, size);
+                self.record_failure(rec, reason, e.fail_detail(), previous.as_ref())?;
+                Ok(UpdateOutcome::Failed)
             }
         }
     }
@@ -214,11 +231,14 @@ impl Scanner {
                 }
                 seen.insert(path.to_string_lossy().into_owned());
                 progress.files_seen += 1;
-                match self.update_if_changed(path) {
+match self.update_if_changed(path) {
                     Ok(UpdateOutcome::Indexed) => progress.files_indexed += 1,
-                    Ok(UpdateOutcome::Unchanged) => progress.files_skipped += 1,
+                    Ok(UpdateOutcome::Unchanged) | Ok(UpdateOutcome::UnchangedFailed) => {
+                        progress.files_skipped += 1
+                    }
                     Ok(UpdateOutcome::Removed) => progress.files_removed += 1,
-                    Ok(UpdateOutcome::Ignored) | Ok(UpdateOutcome::FailedNew) => {}
+                    Ok(UpdateOutcome::Failed) => progress.files_failed += 1,
+                    Ok(UpdateOutcome::Ignored) => {}
                     Err(_) => progress.files_failed += 1,
                 }
                 if last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
@@ -289,22 +309,47 @@ impl Scanner {
         Ok(())
     }
 
-    fn record_for(path: &Path, mtime: i64, size: i64) -> FileRecord {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase())
-            .unwrap_or_default();
-        let category = category_for_path(path).as_str().to_string();
-        FileRecord {
-            path: path.to_string_lossy().into_owned(),
-            ext,
-            category,
-            mtime_i64: mtime,
-            size,
-            indexed_at: Some(now_unix()),
+fn record_for(path: &Path, mtime: i64, size: i64) -> FileRecord {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_lowercase())
+                .unwrap_or_default();
+            let category = category_for_path(path).as_str().to_string();
+            FileRecord {
+                path: path.to_string_lossy().into_owned(),
+                ext,
+                category,
+                mtime_i64: mtime,
+                size,
+                indexed_at: Some(now_unix()),
+                status: FileStatus::Indexed,
+                fail_detail: None,
+            }
         }
-    }
+
+        /// Record a failed extraction: the row lands in meta.db with
+        /// `status = Failed(reason)` (never in the index — completeness beats
+        /// partial data, #26 Q14), and a file that *was* indexed before loses its
+        /// index entry so a search cannot return stale text.
+        fn record_failure(
+            &mut self,
+            mut rec: FileRecord,
+            reason: FailReason,
+            detail: Option<String>,
+            previous: Option<&FileRecord>,
+        ) -> Result<(), ScanError> {
+            rec.status = FileStatus::Failed(reason);
+            rec.fail_detail = detail;
+            rec.indexed_at = None; // never indexed → no "indexed at" to report
+            if previous.is_some_and(|p| !p.status.is_failed()) {
+                self.indexer.remove(&rec.path)?;
+                self.pending_ops += 1;
+            }
+            self.registry.upsert(&rec)?;
+            self.pending_ops += 1;
+            self.maybe_commit()
+        }
 }
 
 fn should_descend(cfg: &Config, entry: &DirEntry) -> bool {

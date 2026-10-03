@@ -18,6 +18,7 @@ pub fn run() {
             ipc::config_get,
             ipc::config_set,
             ipc::service_status,
+            ipc::failed_files,
             ipc::scan_now,
             ipc::data_dir
         ])

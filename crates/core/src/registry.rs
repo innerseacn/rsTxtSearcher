@@ -242,6 +242,16 @@ impl Registry {
             "SELECT {COLUMNS} FROM files WHERE status = 'failed' ORDER BY path ASC"
         ))
     }
+/// How many rows are currently in a failed state — the number the status
+    /// bar shows without shipping every row to the UI.
+    pub fn count_failed(&self) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM files WHERE status = 'failed'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
 
     /// Delete one record; returns whether a row was removed.
     pub fn remove(&self, path: &str) -> Result<bool> {
@@ -439,6 +449,7 @@ mod tests {
         assert!(reg.list_failed().unwrap().is_empty());
         let _ = std::fs::remove_file(&p);
     }
+
 
     #[test]
     fn a_version_1_database_gains_the_failure_columns() {
