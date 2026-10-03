@@ -121,7 +121,7 @@ rsTxtSearcher/
 - [x] **Step 3 parsers 文本提取**(2026-10-01 范围修订,用户批准:先纯文本/代码跑通全流程):编码检测(chardetng+encoding_rs,BOM 优先)+二进制嗅探+10MiB 截断;ext/特殊名→category 表(text/code)入 rstxt-core 作单一事实源;**后置到后续增量票**:docx/pptx(quick-xml)、xlsx+xls(calamine)、eml(eml-parser)、zip/7z/tar 归档(解压后递归解析)（2026-10-01 完成:12 单元测试红→绿 + fixtures/corpus 四文件端到端冒烟;解码语义见 `CONTEXT.md`）
 - [x] **Step 5.5 pdf 抽取**(2026-10-02,Step 5 UI 改版后追加):类目 `pdf` 从"只登记不抽取"转为真抽取;页间空行拼接不插页码标记;护栏 = 字符上限 2,000,000(截断)+ 文件上限 64MiB(拒收,PDF 不可截半)+ 墙钟 5s(放弃入库);无文本层扫描件**入库但正文为空**(静默跳过=告诉用户"文件不存在"),不做 OCR;预览标注行号来自文本层;`ExtractError` 增 `Parse`/`TooLarge`/`Timeout`;抽取可行性收敛到 parsers 的 `is_extractable`,扫描器不再自带 Text|Code 副本;语料 = `scripts/generate-pdf-fixtures.py` 确定性生成并入库,以 poppler `pdftotext` 对拍（术语与理由见 `CONTEXT.md`;库改判见上方"跨平台选型"）
 - [x] **Step 4 service 扫描/增量**:walkdir 遍历(默认排除目录规则,仿原版)+ notify 监控事件队列 + 工作线程池解析 + 增量更新(新增/变更/删除)+ 进度/ETA + 定时扫描(30分/1/2/4小时/每天)（2026-10-01 完成:config/扫描器/watcher/scheduler/Service 句柄;PLAN:131 增删改验证测试 3 跑稳定;语义细节见 `CONTEXT.md`）
-- [x] **Step 5 前端 UI**:搜索栏(模糊/精准/高级语法切换)+ 结果表格(名称/目录/类型/修改时间/大小,虚拟化滚动,排序)+ 过滤(类型分类/目录/时间段)+ 预览面板(高亮+行号)+ 设置页(索引管理/包含排除规则/存储路径/热键/主题)+ 中英文
+- [x] **Step 5 前端 UI**:搜索栏(模糊/精准切换+「正则」预留按钮)+ 结果表格(名称/目录/类型/修改时间/大小,虚拟化滚动,排序)+ 过滤(类型分类/目录/时间段)+ 预览面板(高亮+行号)+ 设置页(索引管理/包含排除规则/存储路径/热键/主题)+ 中英文
 - [ ] **Step 6 系统集成**:托盘图标(含索引状态✓)、全局热键唤出、开机自启、目录右键"在此搜索"(macOS:Finder 扩展可选)、命令行参数(`--search 关键词 --ext xxx`)
 - [ ] **Step 7 打包/i18n**:tauri bundle(.app/.dmg/.msi/.deb),图标,版本号
 

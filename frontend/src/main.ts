@@ -8,7 +8,7 @@ import {
   type Config,
 } from "./ipc";
 import { renderFailures } from "./failures";
-import { applyStaticText, categoryLabel, setLang, t } from "./i18n";
+import { applyStaticText, categoryLabel, feedbackText, setLang, t } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
   loadMore,
@@ -96,6 +96,14 @@ function renderSortHeads(): void {
   });
 }
 
+function renderFeedback(): void {
+  const fb = el("query-feedback");
+  const f = state.feedback;
+  fb.hidden = f === null;
+  fb.classList.toggle("error", f !== null && f.kind === "error");
+  fb.textContent = f ? feedbackText(f) : "";
+}
+
 function renderAll(): void {
   table?.render();
   renderMeta();
@@ -103,6 +111,7 @@ function renderAll(): void {
   renderSortHeads();
   // keep the preview highlight in sync with the semantic terms of new results
   refreshPreviewHighlight();
+  renderFeedback();
 }
 
 function wireSearchBar(): void {

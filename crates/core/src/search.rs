@@ -9,8 +9,8 @@ use tantivy::snippet::SnippetGenerator;
 use tantivy::{DocAddress, DocId, IndexReader, Order, Score, SegmentReader, Term};
 
 use crate::indexer::fields;
-use crate::schema::{FIELD_MTIME, FIELD_SIZE};
 use crate::query::{self, Node, ParseError};
+use crate::schema::{FIELD_MTIME, FIELD_SIZE};
 use crate::tokenizer;
 
 /// Search mode: precise (jieba word/phrase) or fuzzy (substring via ngram).
@@ -83,6 +83,19 @@ pub enum SearchError {
     Parse(ParseError),
     Tantivy(tantivy::TantivyError),
     EmptyQuery,
+}
+
+impl SearchError {
+    /// Stable machine code for the frontend i18n map (#30 decision 2b). `None`
+    /// means "no code" — the caller sends the `Display` text and the UI shows it
+    /// verbatim (tantivy / lock errors are not localized, decision 2d).
+    pub fn code(&self) -> Option<String> {
+        match self {
+            SearchError::Parse(e) => Some(e.code()),
+            SearchError::EmptyQuery => Some("empty_query".to_string()),
+            SearchError::Tantivy(_) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for SearchError {
@@ -241,7 +254,12 @@ fn build_top(
         if !cats.is_empty() {
             let sub: Vec<(Occur, Box<dyn Query>)> = cats
                 .iter()
-                .map(|c| (Occur::Should, Box::new(term_q(fields().category, c)) as Box<dyn Query>))
+                .map(|c| {
+                    (
+                        Occur::Should,
+                        Box::new(term_q(fields().category, c)) as Box<dyn Query>,
+                    )
+                })
                 .collect();
             clauses.push((Occur::Must, Box::new(BooleanQuery::new(sub))));
         }
@@ -249,14 +267,21 @@ fn build_top(
     if let Some(dir) = dir {
         if !dir.is_empty() {
             // separator boundary: "/base" must not match "/baseball"
-            let prefix = format!("{}{}", dir.trim_end_matches(['/', '\\']), std::path::MAIN_SEPARATOR);
+            let prefix = format!(
+                "{}{}",
+                dir.trim_end_matches(['/', '\\']),
+                std::path::MAIN_SEPARATOR
+            );
             let start = Term::from_field_text(fields().path, &prefix);
             let mut end_text = prefix.clone();
             end_text.push(char::MAX);
             let end = Term::from_field_text(fields().path, &end_text);
             clauses.push((
                 Occur::Must,
-                Box::new(RangeQuery::new(Bound::Included(start), Bound::Excluded(end))),
+                Box::new(RangeQuery::new(
+                    Bound::Included(start),
+                    Bound::Excluded(end),
+                )),
             ));
         }
     }
@@ -363,7 +388,11 @@ fn collect_terms(node: &Node, mode: Mode, out: &mut Vec<String>) {
 }
 
 /// Total matching documents (ignores `limit`) — drives the UI hit counter.
-pub fn count(reader: &IndexReader, query_str: &str, opts: &SearchOptions) -> Result<usize, SearchError> {
+pub fn count(
+    reader: &IndexReader,
+    query_str: &str,
+    opts: &SearchOptions,
+) -> Result<usize, SearchError> {
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
     Ok(searcher.search(query.as_ref(), &tantivy::collector::Count)?)
@@ -476,9 +505,15 @@ mod tests {
 
         let docs = [
             (record("/lib/a.md", "md", 1_700_000_000), "我爱北京天安门"),
-            (record("/lib/b.txt", "txt", 1_700_000_500), "我喜欢吃苹果香蕉"),
+            (
+                record("/lib/b.txt", "txt", 1_700_000_500),
+                "我喜欢吃苹果香蕉",
+            ),
             (record("/doc/c.md", "md", 1_600_000_000), "北极熊爱吃鱼"),
-            (record("/doc/关于年会的纪要.md", "md", 1_700_000_800), "无关内容"),
+            (
+                record("/doc/关于年会的纪要.md", "md", 1_700_000_800),
+                "无关内容",
+            ),
         ];
         for (rec, content) in docs {
             indexer.upsert(&rec, content).unwrap();
@@ -507,12 +542,18 @@ mod tests {
     fn fuzzy_substring_hits_where_precise_misses() {
         let fuzzy = run(
             "京天",
-            SearchOptions { mode: Mode::Fuzzy, ..Default::default() },
+            SearchOptions {
+                mode: Mode::Fuzzy,
+                ..Default::default()
+            },
         );
         assert_eq!(paths(&fuzzy), HashSet::from(["/lib/a.md".to_string()]));
 
         let precise = run("京天", SearchOptions::default());
-        assert!(precise.is_empty(), "precise must not match across word boundary");
+        assert!(
+            precise.is_empty(),
+            "precise must not match across word boundary"
+        );
     }
 
     #[test]
@@ -564,6 +605,47 @@ mod tests {
     }
 
     #[test]
+    fn search_error_codes_are_stable() {
+        let (_index, reader) = fixtures();
+        let opts = SearchOptions::default();
+        // empty_query is its own code — no "parse:" prefix, unlike parse:empty
+        assert_eq!(
+            search(&reader, "  ", &opts).unwrap_err().code().unwrap(),
+            "empty_query"
+        );
+        assert_eq!(
+            count(&reader, "  ", &opts).unwrap_err().code().unwrap(),
+            "empty_query"
+        );
+        assert_eq!(
+            search(&reader, "“未闭合", &opts)
+                .unwrap_err()
+                .code()
+                .unwrap(),
+            "parse:unterminated_quote"
+        );
+        assert_eq!(
+            search(&reader, "a)", &opts).unwrap_err().code().unwrap(),
+            "parse:unbalanced_paren"
+        );
+        assert_eq!(
+            search(&reader, "北京 &", &opts)
+                .unwrap_err()
+                .code()
+                .unwrap(),
+            "parse:unexpected_token:&"
+        );
+        // tantivy failures have no code: the UI shows the Display text verbatim
+        assert_eq!(SearchError::EmptyQuery.to_string(), "empty query");
+        assert_eq!(
+            SearchError::Parse(ParseError::UnterminatedQuote)
+                .code()
+                .unwrap(),
+            "parse:unterminated_quote"
+        );
+    }
+
+    #[test]
     fn not_only_query_matches_complement() {
         let hits = run("!(苹果)", SearchOptions::default());
         assert_eq!(
@@ -588,16 +670,25 @@ mod tests {
     #[test]
     fn name_field_matches_even_when_content_does_not() {
         let hits = run("纪要", SearchOptions::default());
-        assert_eq!(paths(&hits), HashSet::from(["/doc/关于年会的纪要.md".to_string()]));
+        assert_eq!(
+            paths(&hits),
+            HashSet::from(["/doc/关于年会的纪要.md".to_string()])
+        );
     }
 
     #[test]
     fn fuzzy_still_finds_name_via_precise_tokens() {
         let hits = run(
             "纪要",
-            SearchOptions { mode: Mode::Fuzzy, ..Default::default() },
+            SearchOptions {
+                mode: Mode::Fuzzy,
+                ..Default::default()
+            },
         );
-        assert_eq!(paths(&hits), HashSet::from(["/doc/关于年会的纪要.md".to_string()]));
+        assert_eq!(
+            paths(&hits),
+            HashSet::from(["/doc/关于年会的纪要.md".to_string()])
+        );
     }
 
     #[test]
@@ -615,7 +706,10 @@ mod tests {
             "snippet: {:?}",
             hit.snippet_text
         );
-        assert!(!hit.snippet_highlights.is_empty(), "expected highlight ranges");
+        assert!(
+            !hit.snippet_highlights.is_empty(),
+            "expected highlight ranges"
+        );
         let highlighted: Vec<&str> = hit
             .snippet_highlights
             .iter()
@@ -631,7 +725,10 @@ mod tests {
     fn limit_is_respected() {
         let hits = run(
             "ext:md",
-            SearchOptions { limit: 2, ..Default::default() },
+            SearchOptions {
+                limit: 2,
+                ..Default::default()
+            },
         );
         assert_eq!(hits.len(), 2);
     }
@@ -675,20 +772,32 @@ mod tests {
             categories: Some(vec!["text".to_string(), "code".to_string()]),
             ..Default::default()
         };
-        assert_eq!(search(&reader, "共享词", &opts).unwrap().len(), 2, "multi = OR");
+        assert_eq!(
+            search(&reader, "共享词", &opts).unwrap().len(),
+            2,
+            "multi = OR"
+        );
 
         let opts = SearchOptions {
             categories: Some(Vec::new()),
             ..Default::default()
         };
-        assert_eq!(search(&reader, "共享词", &opts).unwrap().len(), 2, "empty vec = no filter");
+        assert_eq!(
+            search(&reader, "共享词", &opts).unwrap().len(),
+            2,
+            "empty vec = no filter"
+        );
 
         // categories alone is a positive filter: empty query allowed
         let opts = SearchOptions {
             categories: Some(vec!["text".to_string()]),
             ..Default::default()
         };
-        assert_eq!(search(&reader, "", &opts).unwrap().len(), 1, "filter-only search");
+        assert_eq!(
+            search(&reader, "", &opts).unwrap().len(),
+            1,
+            "filter-only search"
+        );
     }
 
     #[test]
@@ -748,11 +857,17 @@ mod tests {
     #[test]
     fn count_reports_total_beyond_limit() {
         let (_index, reader) = fixtures();
-        let opts = SearchOptions { limit: 1, ..Default::default() };
+        let opts = SearchOptions {
+            limit: 1,
+            ..Default::default()
+        };
         let hits = search(&reader, "我", &opts).unwrap();
         assert_eq!(hits.len(), 1, "limit caps hits");
         let total = count(&reader, "我", &opts).unwrap();
-        assert!(total >= 2, "total must exceed the limited hits, got {total}");
+        assert!(
+            total >= 2,
+            "total must exceed the limited hits, got {total}"
+        );
     }
 
     #[test]
@@ -771,7 +886,11 @@ mod tests {
             categories: Some(vec!["code".to_string()]),
             ..Default::default()
         };
-        assert_eq!(count(&reader, "我", &opts).unwrap(), 0, "no code docs in fixtures");
+        assert_eq!(
+            count(&reader, "我", &opts).unwrap(),
+            0,
+            "no code docs in fixtures"
+        );
     }
     /// In-ram fixture from raw tuples: (path, mtime, size, content); one commit, one segment.
     fn fixture_docs(docs: &[(&str, i64, i64, &str)]) -> (Index, IndexReader) {
@@ -796,7 +915,12 @@ mod tests {
             ("/d/b.txt", 2_000, 10, "排序窗口"),
             ("/d/c.txt", 3_000, 10, "排序窗口"),
             // long unrelated filler → longer field → lower BM25, despite newest mtime
-            ("/d/d.txt", 9_999, 90, "排序窗口 苹果香蕉葡萄西瓜橘子菠萝草莓芒果石榴枣桃杏李柠檬柚蓝莓桑葚樱桃枇杷"),
+            (
+                "/d/d.txt",
+                9_999,
+                90,
+                "排序窗口 苹果香蕉葡萄西瓜橘子菠萝草莓芒果石榴枣桃杏李柠檬柚蓝莓桑葚樱桃枇杷",
+            ),
         ]);
         let hits = search(&reader, "排序窗口", &SearchOptions::default()).unwrap();
         let order: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
@@ -812,10 +936,13 @@ mod tests {
     #[test]
     fn mtime_sort_full_set_beyond_2000_with_offset_pages() {
         const N: i64 = 2_100;
-        let owned: Vec<(String, i64, i64, &str)> =
-            (0..N).map(|i| (format!("/big/f{i}.txt"), i, i + 1, "排序窗口样本")).collect();
-        let docs: Vec<(&str, i64, i64, &str)> =
-            owned.iter().map(|(p, m, s, c)| (p.as_str(), *m, *s, *c)).collect();
+        let owned: Vec<(String, i64, i64, &str)> = (0..N)
+            .map(|i| (format!("/big/f{i}.txt"), i, i + 1, "排序窗口样本"))
+            .collect();
+        let docs: Vec<(&str, i64, i64, &str)> = owned
+            .iter()
+            .map(|(p, m, s, c)| (p.as_str(), *m, *s, *c))
+            .collect();
         let (_index, reader) = fixture_docs(&docs);
 
         let opts = SearchOptions {
@@ -864,7 +991,11 @@ mod tests {
         let sizes = search(
             &reader,
             "排序窗口样本",
-            &SearchOptions { sort: Some(SortBy::Size), limit: 5, ..Default::default() },
+            &SearchOptions {
+                sort: Some(SortBy::Size),
+                limit: 5,
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(sizes[0].size, 2_100);
@@ -873,14 +1004,24 @@ mod tests {
         let size_tail = search(
             &reader,
             "排序窗口样本",
-            &SearchOptions { sort: Some(SortBy::Size), limit: 5, offset: 2_000, ..Default::default() },
+            &SearchOptions {
+                sort: Some(SortBy::Size),
+                limit: 5,
+                offset: 2_000,
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(size_tail[0].size, 100, "size rank 2001 reachable");
         let asc = search(
             &reader,
             "排序窗口样本",
-            &SearchOptions { sort: Some(SortBy::Mtime), asc: true, limit: 3, ..Default::default() },
+            &SearchOptions {
+                sort: Some(SortBy::Mtime),
+                asc: true,
+                limit: 3,
+                ..Default::default()
+            },
         )
         .unwrap();
         let asc_mtimes: Vec<i64> = asc.iter().map(|h| h.mtime_i64).collect();
@@ -890,11 +1031,18 @@ mod tests {
         let rel = search(
             &reader,
             "排序窗口样本",
-            &SearchOptions { limit: 3, ..Default::default() },
+            &SearchOptions {
+                limit: 3,
+                ..Default::default()
+            },
         )
         .unwrap();
         let rel_mtimes: Vec<i64> = rel.iter().map(|h| h.mtime_i64).collect();
-        assert_eq!(rel_mtimes, vec![2_099, 2_098, 2_097], "score tie → mtime desc");
+        assert_eq!(
+            rel_mtimes,
+            vec![2_099, 2_098, 2_097],
+            "score tie → mtime desc"
+        );
     }
 
 

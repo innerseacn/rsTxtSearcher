@@ -1,7 +1,7 @@
 import { search, type Filters, type Hit, type SearchOut } from "./ipc";
-import { t } from "./i18n";
+import { t, type Feedback } from "./i18n";
 
-export type Mode = "fuzzy" | "precise" | "syntax";
+export type Mode = "fuzzy" | "precise";
 export type View = "search" | "settings";
 export type SortKey = "name" | "dir" | "type" | "mtime" | "size";
 
@@ -24,6 +24,8 @@ export interface AppState {
   loading: boolean;
   selectedIndex: number;
   view: View;
+  /** 查询反馈行 content; null = nothing to say */
+  feedback: Feedback | null;
 }
 
 const PAGE = 200;
@@ -43,6 +45,7 @@ export const state: AppState = {
   loading: false,
   selectedIndex: -1,
   view: "search",
+  feedback: null,
 };
 
 type Listener = () => void;
@@ -118,11 +121,18 @@ export async function runSearch(): Promise<void> {
       terms: res.terms,
       loading: false,
       selectedIndex: -1,
+      feedback: hintFor(state.query, state.mode),
     });
   } catch (e) {
     if (my !== seq) return;
     console.error("search failed", e);
-    patch({ loading: false, hits: [], total: 0, terms: [] });
+    patch({
+      loading: false,
+      hits: [],
+      total: 0,
+      terms: [],
+      feedback: { kind: "error", code: String(e) },
+    });
     renderEmpty(String(e));
   }
 }
@@ -225,6 +235,14 @@ function renderEmpty(msg: string): void {
     el.hidden = false;
     el.textContent = msg;
   }
+}
+
+/** Fuzzy mode drops phrase adjacency, so a quoted query gets a quiet reminder.
+ *  Runs only after a successful search — a query that failed to parse reports its
+ *  error instead. */
+function hintFor(query: string, mode: Mode): Feedback | null {
+  const quoted = query.includes('"') || query.includes("“") || query.includes("”");
+  return mode === "fuzzy" && quoted ? { kind: "hint", key: "phraseFuzzyNote" } : null;
 }
 
 export function emptyMessage(): string {

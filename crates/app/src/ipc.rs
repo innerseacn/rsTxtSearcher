@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use rstxt_core::indexer::get_stored_content;
 use rstxt_core::search::{
-    count as core_count, export_terms, search as core_search, Hit, Mode, SearchOptions, SortBy,
+    count as core_count, export_terms, search as core_search, Hit, Mode, SearchError, SearchOptions, SortBy,
 };
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::ScanProgress;
@@ -110,8 +110,8 @@ pub struct FiltersReq {
 #[derive(Debug, Deserialize)]
 pub struct SearchReq {
     pub query: String,
-    /// "fuzzy" | "precise" | "syntax" (syntax = precise: the boolean parser
-    /// is always active, the mode only picks the tokenizer)
+    /// "fuzzy" | "precise" — the mode only picks the matching strategy; the
+    /// boolean/phrase/ext parser is always active (see CONTEXT.md「查询语法」)
     pub mode: String,
     #[serde(default)]
     pub filters: FiltersReq,
@@ -176,10 +176,16 @@ pub struct SearchOut {
 fn map_mode(m: &str) -> Mode {
     match m {
         "fuzzy" => Mode::Fuzzy,
-        // "precise" and "syntax" share the precise tokenizer; syntax queries
-        // (& | ! ( ) "\u{2026}") parse identically in either mode
+        // no third mode: 「正则」 is a reserved button until #33 lands, so unknown
+        // strings fall back to precise
         _ => Mode::Precise,
     }
+}
+
+/// What the IPC layer sends for a failed search: the stable machine code when the
+/// error has one (the UI maps it to zh/en), else the raw `Display` text.
+fn err_payload(e: &SearchError) -> String {
+    e.code().unwrap_or_else(|| e.to_string())
 }
 
 fn build_opts(req: &SearchReq) -> SearchOptions {
@@ -260,8 +266,8 @@ pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, S
     let terms = export_terms(&req.query, opts.mode);
     let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
     let _ = reader.reload();
-    let hits = core_search(&reader, &req.query, &opts).map_err(|e| e.to_string())?;
-    let total = core_count(&reader, &req.query, &opts).map_err(|e| e.to_string())?;
+    let hits = core_search(&reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
+    let total = core_count(&reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
     Ok(SearchOut {
         hits: hits.iter().map(HitOut::from).collect(),
         total,
@@ -281,16 +287,25 @@ pub fn preview(state: State<'_, AppState>, path: String) -> Result<PreviewOut, S
     let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
     let _ = reader.reload();
     let Some(text) = get_stored_content(&reader, &path) else {
-        return Ok(PreviewOut { text: None, truncated: false });
+        return Ok(PreviewOut {
+            text: None,
+            truncated: false,
+        });
     };
     if text.len() <= PREVIEW_CAP {
-        return Ok(PreviewOut { text: Some(text), truncated: false });
+        return Ok(PreviewOut {
+            text: Some(text),
+            truncated: false,
+        });
     }
     let mut end = PREVIEW_CAP;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    Ok(PreviewOut { text: Some(text[..end].to_string()), truncated: true })
+    Ok(PreviewOut {
+        text: Some(text[..end].to_string()),
+        truncated: true,
+    })
 }
 
 #[tauri::command]
@@ -431,7 +446,7 @@ mod tests {
     fn mode_mapping_and_filters() {
         assert_eq!(map_mode("fuzzy"), Mode::Fuzzy);
         assert_eq!(map_mode("precise"), Mode::Precise);
-        assert_eq!(map_mode("syntax"), Mode::Precise);
+        // no "syntax" mode any more (#48): unknown strings still land on precise
         assert_eq!(map_mode("anything-else"), Mode::Precise);
 
         let req = SearchReq {
@@ -457,7 +472,11 @@ mod tests {
         assert!(opts.dir.is_none(), "empty dir collapses to no filter");
         assert_eq!(opts.mtime, Some(100..=i64::MAX));
         assert_eq!(opts.limit, 1, "limit floor");
-        assert_eq!(opts.sort, Some(SortBy::Mtime), "sort string maps to fast field");
+        assert_eq!(
+            opts.sort,
+            Some(SortBy::Mtime),
+            "sort string maps to fast field"
+        );
         assert!(opts.asc, "direction passes through");
         assert_eq!(opts.offset, 42, "offset passes through");
     }
@@ -509,5 +528,25 @@ mod tests {
 
         let fuzzy = export_terms("京天", map_mode("fuzzy"));
         assert!(fuzzy.contains(&"京天".to_string()), "{fuzzy:?}");
+    }
+    #[test]
+    fn error_payload_sends_codes_and_raw_text() {
+        use rstxt_core::query::ParseError;
+        assert_eq!(
+            err_payload(&SearchError::Parse(ParseError::UnterminatedQuote)),
+            "parse:unterminated_quote"
+        );
+        assert_eq!(
+            err_payload(&SearchError::Parse(ParseError::UnexpectedToken("&".into()))),
+            "parse:unexpected_token:&"
+        );
+        assert_eq!(err_payload(&SearchError::EmptyQuery), "empty_query");
+        // no code → the UI prints the Display text as-is
+        assert_eq!(
+            err_payload(&SearchError::Tantivy(
+                tantivy::TantivyError::InvalidArgument("boom".into())
+            )),
+            "tantivy: An invalid argument was passed: 'boom'"
+        );
     }
 }
