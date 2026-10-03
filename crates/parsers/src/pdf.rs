@@ -272,11 +272,11 @@ mod tests {
     }
 
     #[test]
-    fn is_extractable_covers_text_code_and_pdf() {
-        for p in ["/t/a.txt", "/t/a.rs", "/t/a.pdf"] {
+    fn is_extractable_covers_text_code_pdf_and_sheet() {
+        for p in ["/t/a.txt", "/t/a.rs", "/t/a.pdf", "/t/a.xlsx", "/t/a.xls"] {
             assert!(is_extractable(StdPath::new(p)), "{p} must be extractable");
         }
-        for p in ["/t/a.docx", "/t/a.xlsx", "/t/a.png", "/t/a.zip"] {
+        for p in ["/t/a.docx", "/t/a.png", "/t/a.zip"] {
             assert!(!is_extractable(StdPath::new(p)), "{p} must not be");
         }
     }

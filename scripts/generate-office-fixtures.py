@@ -546,11 +546,116 @@ def workbook_stream(sheet_name):
 
 
 
+# ------------------------------------------------------------------- cfb layout
+CFB_SECTOR = 512
+CFB_ENTRIES_PER_FAT_SECTOR = CFB_SECTOR // 4
+CFB_FATSECT = 0xFFFFFFFD
+CFB_FREESECT = 0xFFFFFFFF
+CFB_ENDOFCHAIN = 0xFFFFFFFE
+CFB_NOSTREAM = 0xFFFFFFFF
+CFB_DIFAT_SLOTS = 109  # FAT-sector locations the 512-byte header can hold inline
+def _cfb_dir_entry(name, obj_type, start, size, left=CFB_NOSTREAM, right=CFB_NOSTREAM, child=CFB_NOSTREAM):
+    raw_name = name.encode("utf-16-le") + b"\x00\x00"
+    assert len(raw_name) <= 64, "directory entry name too long"
+    entry = bytearray(128)
+    entry[0 : len(raw_name)] = raw_name
+    struct.pack_into("<H", entry, 64, len(raw_name))
+    entry[66] = obj_type
+    entry[67] = 1  # black
+    struct.pack_into("<III", entry, 68, left, right, child)
+    struct.pack_into("<I", entry, 116, start)
+    struct.pack_into("<Q", entry, 120, size)
+    return bytes(entry)
+
+
+def write_cfb(path, streams):
+    """Write a minimal CFB (OLE2) container holding `streams`.
+
+    A real .xls is a BIFF8 record stream *inside* this container — every reader,
+    calamine included, parses the container first, so the container is part of the
+    fixture rather than decoration. Hand-rolled for the same reason the BIFF8
+    records are: stdlib only, byte-stable, no third-party workbook in git.
+
+    Only whole-sector streams are supported (every stream here clears the 4096-byte
+    mini-stream cutoff), so there is no MiniFAT and no mini stream to get wrong.
+    """
+    data = bytearray()
+    starts = {}
+    for name, payload in streams:
+        assert len(payload) >= 4096, f"{name}: expected a whole-sector stream"
+        starts[name] = (len(data) // CFB_SECTOR, len(payload))
+        data += payload
+        data += b"\x00" * (-len(data) % CFB_SECTOR)
+    data_sectors = len(data) // CFB_SECTOR
+
+    # The FAT must describe the FAT itself, so its own width is a fixed point.
+    fat_sectors = 1
+    while True:
+        need = -(-(fat_sectors + 1 + data_sectors) // CFB_ENTRIES_PER_FAT_SECTOR)
+        if need == fat_sectors:
+            break
+        fat_sectors = need
+    assert fat_sectors <= CFB_DIFAT_SLOTS, "container would need DIFAT sectors"
+
+    dir_sector = fat_sectors
+    data_start = fat_sectors + 1
+
+    fat = [CFB_FREESECT] * (fat_sectors * CFB_ENTRIES_PER_FAT_SECTOR)
+    for i in range(fat_sectors):
+        fat[i] = CFB_FATSECT
+    fat[dir_sector] = CFB_ENDOFCHAIN
+    offset = 0
+    for _name, payload in streams:
+        _first, size = starts[_name]
+        count = -(-size // CFB_SECTOR)
+        for i in range(count):
+            sector = data_start + offset + i
+            fat[sector] = CFB_ENDOFCHAIN if i == count - 1 else sector + 1
+        offset += count
+
+    names = [n for n, _ in streams]
+    directory = _cfb_dir_entry(
+        "Root Entry",
+        5,
+        CFB_ENDOFCHAIN,
+        0,
+        child=1 if names else CFB_NOSTREAM,
+    )
+    for i, name in enumerate(names, start=1):
+        first, size = starts[name]
+        directory += _cfb_dir_entry(
+            name,
+            2,
+            data_start + first,
+            size,
+            right=(i + 1) if i < len(names) else CFB_NOSTREAM,
+        )
+    directory += b"\x00" * (CFB_SECTOR - len(directory))
+
+    header = bytearray(CFB_SECTOR)
+    header[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    # minor, major, byte order, sector shift (9 = 512 B), mini sector shift (6 = 64 B)
+    struct.pack_into("<HHHHH", header, 24, 0x003E, 0x0003, 0xFFFE, 9, 6)
+    struct.pack_into("<I", header, 40, 0)  # directory sector count: always 0 in v3
+    struct.pack_into("<I", header, 44, fat_sectors)
+    struct.pack_into("<I", header, 48, dir_sector)
+    struct.pack_into("<I", header, 52, 0)  # transaction signature
+    struct.pack_into("<I", header, 56, 4096)  # mini stream cutoff
+    struct.pack_into("<I", header, 60, CFB_ENDOFCHAIN)  # first mini FAT sector
+    struct.pack_into("<I", header, 64, 0)  # mini FAT sector count
+    struct.pack_into("<I", header, 68, CFB_ENDOFCHAIN)  # first DIFAT sector
+    struct.pack_into("<I", header, 72, 0)  # DIFAT sector count
+    for i in range(CFB_DIFAT_SLOTS):
+        struct.pack_into("<I", header, 76 + i * 4, i if i < fat_sectors else CFB_FREESECT)
+
+    fat_bytes = b"".join(struct.pack("<I", entry) for entry in fat)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(header) + fat_bytes + directory + bytes(data))
+
+
 def build_xls(path, nrows=XLS_ROWS, sheet_name="Sheet1"):
     globals_stream, _sheet_at = workbook_stream(sheet_name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(globals_stream + sheet_stream(nrows))
-
+    write_cfb(path, [("Workbook", globals_stream + sheet_stream(nrows))])
 
 # ------------------------------------------------------------- failure samples
 
@@ -810,9 +915,48 @@ def read_pptx_slides(path):
     return slides
 
 
+
+def read_cfb_stream(path, name):
+    """Unwrap the named stream from a CFB container written by `write_cfb`."""
+    raw = path.read_bytes()
+    assert raw[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "not a CFB container"
+    sector_size = 2 ** struct.unpack_from("<H", raw, 30)[0]
+    fat_sectors = struct.unpack_from("<I", raw, 44)[0]
+    dir_sector = struct.unpack_from("<I", raw, 48)[0]
+
+    def sector_bytes(n):
+        start = CFB_SECTOR + n * sector_size
+        return raw[start : start + sector_size]
+
+    fat = []
+    for i in range(fat_sectors):
+        loc = struct.unpack_from("<I", raw, 76 + i * 4)[0]
+        block = sector_bytes(loc)
+        fat += [struct.unpack_from("<I", block, off)[0] for off in range(0, len(block), 4)]
+
+    def chain(first):
+        out = bytearray()
+        node = first
+        while node not in (CFB_ENDOFCHAIN, CFB_FREESECT):
+            out += sector_bytes(node)
+            node = fat[node]
+        return bytes(out)
+
+    directory = chain(dir_sector)
+    for i in range(len(directory) // 128):
+        entry = directory[i * 128 : (i + 1) * 128]
+        if entry[66] != 2:
+            continue
+        name_len = struct.unpack_from("<H", entry, 64)[0]
+        if entry[: name_len - 2].decode("utf-16-le") != name:
+            continue
+        start = struct.unpack_from("<I", entry, 116)[0]
+        size = struct.unpack_from("<Q", entry, 120)[0]
+        return chain(start)[:size]
+    raise KeyError(f"stream {name!r} not found")
 def read_xls(path):
     """Minimal BIFF8 reader: {1-based row: {0-based col: value}}."""
-    raw = path.read_bytes()
+    raw = read_cfb_stream(path, "Workbook")
     sheets = []
     pos = 0
 
