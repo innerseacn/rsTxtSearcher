@@ -391,7 +391,7 @@ fn doc_i64(doc: &TantivyDocument, field: Field) -> i64 {
 mod tests {
     use super::*;
     use crate::indexer::Indexer;
-    use crate::registry::FileRecord;
+    use crate::registry::{FileRecord, FileStatus};
     use crate::schema::{build_schema, register_tokenizers};
     use std::collections::HashSet;
     use tantivy::Index;
@@ -404,6 +404,8 @@ mod tests {
             mtime_i64: mtime,
             size: 1024,
             indexed_at: Some(mtime),
+            status: FileStatus::Indexed,
+            fail_detail: None,
         }
     }
 
