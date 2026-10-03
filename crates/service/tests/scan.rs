@@ -202,14 +202,12 @@ fn first_time_failure_is_recorded_and_not_retried_every_pass() {
     let progress = w.scan();
     assert_eq!(progress.files_failed, 1);
     assert_eq!(progress.files_indexed, 1);
-    assert_eq!(w.failed().len(), 1);
-    assert_eq!(w.failed().len(), 1);
     let failed = w.failed();
-    let failed = w.failed();
+    assert_eq!(failed.len(), 1);
     assert!(failed[0].ends_with("bad.txt"), "bad.txt is the failed one");
-    assert!(w.hits("正常内容").len() == 1, "healthy file still indexed");
+    assert_eq!(w.hits("正常内容").len(), 1, "healthy file still indexed");
 
-    // 签名未变的失败文件不再重试（Recoll 先例）：第二次扫描零动作。
+    // 签名未变的失败文件不再重试（Recoll 先例）：第二轮零动作。
     let again = w.scan();
     assert_eq!(again.files_failed, 0);
     assert_eq!(again.files_indexed, 0);
