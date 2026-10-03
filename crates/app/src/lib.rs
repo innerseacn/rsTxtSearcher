@@ -1,4 +1,5 @@
 mod ipc;
+mod relocate;
 
 /// App entry: wires plugins, service state, and the IPC surface.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -18,8 +19,13 @@ pub fn run() {
             ipc::config_get,
             ipc::config_set,
             ipc::service_status,
+            ipc::failed_files,
             ipc::scan_now,
-            ipc::data_dir
+            ipc::data_dir,
+            ipc::pointer_status,
+            ipc::clear_pointer_previous,
+            ipc::relocate_storage,
+            ipc::restart_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

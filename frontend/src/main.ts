@@ -7,7 +7,8 @@ import {
   serviceStatus,
   type Config,
 } from "./ipc";
-import { applyStaticText, categoryLabel, setLang, t } from "./i18n";
+import { renderFailures } from "./failures";
+import { applyStaticText, categoryLabel, feedbackText, setLang, t } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
   loadMore,
@@ -67,7 +68,12 @@ function renderMeta(): void {
   let s = t("hitsMeta", { n: state.total, ms: state.elapsedMs });
   if (!state.sort) {
     s += ` · ${t("relevanceNote")}`;
-  } else if (state.total > state.hits.length) {
+  } else if (
+    state.sort.key !== "mtime" &&
+    state.sort.key !== "size" &&
+    state.total > state.hits.length
+  ) {
+    // backend orders page past 2000; only client-side window sorts cap out
     s += ` · ${t("sortedCapNote", { n: state.hits.length })}`;
   }
   if (state.loading) s += ` · ${t("loading")}`;
@@ -90,11 +96,22 @@ function renderSortHeads(): void {
   });
 }
 
+function renderFeedback(): void {
+  const fb = el("query-feedback");
+  const f = state.feedback;
+  fb.hidden = f === null;
+  fb.classList.toggle("error", f !== null && f.kind === "error");
+  fb.textContent = f ? feedbackText(f) : "";
+}
+
 function renderAll(): void {
   table?.render();
   renderMeta();
   renderModeButtons();
   renderSortHeads();
+  // keep the preview highlight in sync with the semantic terms of new results
+  refreshPreviewHighlight();
+  renderFeedback();
 }
 
 function wireSearchBar(): void {
@@ -146,7 +163,7 @@ function wireSort(): void {
       const next =
         cur && cur.key === k ? (cur.asc ? null : { key: k, asc: true }) : { key: k, asc: false };
       patch({ sort: next });
-      void runSearch(); // re-fetch: sorting applies to a capped batch client-side
+      void runSearch(); // re-fetch: mtime/size go to the backend; name/dir/type re-sort the window
     });
   });
 }
@@ -172,15 +189,28 @@ function wireNav(): void {
   });
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function wireFailures(): void {
+  const badge = el("failed-badge");
+  const view = el("failures-view");
+  const close = (): void => {
+    view.hidden = true;
+    badge.classList.remove("active");
+    badge.setAttribute("aria-expanded", "false");
+  };
+  const open = (): void => {
+    view.hidden = false;
+    badge.classList.add("active");
+    badge.setAttribute("aria-expanded", "true");
+    void renderFailures(close);
+  };
+  badge.addEventListener("click", () => (view.hidden ? open() : close()));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !view.hidden) close();
+  });
 }
 
-function queryTerms(q: string): string[] {
-  return q
-    .split(/\s+|(?=[&|!()])/)
-    .map((w) => w.replace(/^\\W+|\\W+$/g, ""))
-    .filter((w) => w.length > 0);
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function highlightLine(line: string, terms: string[]): string {
@@ -193,7 +223,36 @@ function highlightLine(line: string, terms: string[]): string {
   return html.replace(re, "<mark>$1</mark>");
 }
 
+/** Full text shown in the preview; null when there is nothing to re-render. */
+let previewText: string | null = null;
+/** `state.terms` reference used for the last preview render (change = new results). */
+let renderedTerms: string[] | null = null;
+
+function renderPreviewBody(text: string): void {
+  const body = document.getElementById("preview-body");
+  if (!body) return;
+  const terms = state.terms;
+  body.innerHTML = text
+    .split(/\r?\n/)
+    .map(
+      (line, i) =>
+        `<div class="pl"><span class="ln">${i + 1}</span><span class="lt">${highlightLine(line, terms)}</span></div>`,
+    )
+    .join("");
+  renderedTerms = terms;
+}
+
+/** Re-highlight the open preview when a new search response carries new terms. */
+function refreshPreviewHighlight(): void {
+  if (previewText !== null && renderedTerms !== state.terms) {
+    renderPreviewBody(previewText);
+  }
+}
+
 async function showPreview(path: string, ext: string): Promise<void> {
+  // a new preview takes over: drop the re-render cache until it resolves
+  previewText = null;
+  renderedTerms = null;
   const pane = el("preview-view");
   document.getElementById("preview-actions")?.remove();
   document.getElementById("preview-body")?.remove();
@@ -251,19 +310,20 @@ async function showPreview(path: string, ext: string): Promise<void> {
   body.textContent = t("loading");
   pane.appendChild(body);
   try {
-    const text = await preview(path);
-    if (text == null) {
-      body.textContent = t("noResults");
+    const res = await preview(path);
+    if (document.getElementById("preview-body") !== body) return; // a newer preview superseded this one
+    if (res.truncated) {
+      const note = document.createElement("span");
+      note.className = "preview-note";
+      note.textContent = t("previewTruncated");
+      meta.appendChild(note);
+    }
+    if (res.text == null) {
+      body.textContent = t("previewEmpty");
       return;
     }
-    const terms = queryTerms(state.query);
-    const lines = text.split(/\r?\n/);
-    body.innerHTML = lines
-      .map(
-        (line, i) =>
-          `<div class="pl"><span class="ln">${i + 1}</span><span class="lt">${highlightLine(line, terms)}</span></div>`,
-      )
-      .join("");
+    previewText = res.text;
+    renderPreviewBody(res.text);
   } catch (e) {
     body.textContent = String(e);
   }
@@ -310,6 +370,14 @@ async function renderStatus(): Promise<void> {
         : st.state === "watching"
           ? t("stateWatching")
           : t("stateIdle");
+    const badge = el("failed-badge");
+    if (st.failed_total > 0) {
+      badge.hidden = false;
+      badge.setAttribute("aria-expanded", String(!el("failures-view").hidden));
+      badge.textContent = t("failedBadge", { n: st.failed_total });
+    } else {
+      badge.hidden = true;
+    }
   } catch (e) {
     console.error("status failed", e);
   }
@@ -332,6 +400,7 @@ window.addEventListener("DOMContentLoaded", () => {
     wireFilters();
     wireSort();
     wireNav();
+    wireFailures();
     wireTable();
     wireProgress();
     await renderStatus();

@@ -115,7 +115,7 @@ pub fn get_stored_content(reader: &tantivy::IndexReader, path: &str) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::FileRecord;
+    use crate::registry::{FileRecord, FileStatus};
     use crate::schema::{build_schema, register_tokenizers, FIELD_CONTENT, FIELD_NAME};
     use tantivy::collector::TopDocs;
     use tantivy::query::AllQuery;
@@ -130,6 +130,8 @@ mod tests {
             mtime_i64: 1_700_000_000,
             size: 4096,
             indexed_at: Some(1_700_000_100),
+            status: FileStatus::Indexed,
+            fail_detail: None,
         }
     }
 
@@ -251,6 +253,8 @@ mod tests {
             mtime_i64: 1,
             size: 3,
             indexed_at: None,
+            status: FileStatus::Indexed,
+            fail_detail: None,
         };
         indexer.upsert(&rec, "正文 ABC").unwrap();
         indexer.commit().unwrap();

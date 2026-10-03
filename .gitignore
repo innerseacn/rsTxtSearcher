@@ -27,7 +27,17 @@ dist-ssr
 *.ntvs*
 *.njsproj
 *.sln
+# …but NOT vendored files: an unanchored *.sln here made `vendor/unpdf/bindings/csharp/Unpdf.sln` untracked,
+# so fresh checkouts (and CI) failed cargo's vendor checksum (AGENTS.md trap: check every new ignore rule against vendor/)
+!vendor/**/*.sln
 *.sw?
 
 # Orca per-ticket worktrees (nested in repo root; anchored rule — `target`/vendor 不受影响)
 /t[0-9]*/
+# Generated-at-test-time office fixtures (scripts/generate-office-fixtures.py --rows/--oversize):
+# megabyte-scale, never committed. Anchored under the corpus dir so the rule cannot
+# swallow anything in vendor/ (AGENTS.md trap: unanchored rules have bitten us).
+fixtures/corpus/office/generated/
+
+# Python bytecode from tooling scripts
+__pycache__/

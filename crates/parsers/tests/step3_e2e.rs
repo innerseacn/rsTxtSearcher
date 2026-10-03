@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rstxt_core::indexer::Indexer;
-use rstxt_core::registry::FileRecord;
+use rstxt_core::registry::{FileRecord, FileStatus};
 use rstxt_core::schema::{build_schema, register_tokenizers};
 use rstxt_core::search::{search, Mode, SearchOptions};
 use rstxt_parsers::extract;
@@ -32,6 +32,8 @@ fn record_for(path: &Path) -> FileRecord {
         mtime_i64: 1_700_000_000,
         size: meta.len() as i64,
         indexed_at: None,
+        status: FileStatus::Indexed,
+        fail_detail: None,
     }
 }
 

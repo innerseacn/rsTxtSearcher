@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use rstxt_core::indexer::Indexer;
-use rstxt_core::registry::{FileRecord, Registry};
+use rstxt_core::registry::{FileRecord, FileStatus, Registry};
 use rstxt_core::schema::{build_schema, register_tokenizers};
 use rstxt_core::search::{search, Mode, SearchOptions};
 use tantivy::Index;
@@ -43,6 +43,8 @@ fn record_for(path: &Path, mtime_override: Option<i64>) -> FileRecord {
         mtime_i64: mtime,
         size: meta.len() as i64,
         indexed_at: Some(mtime),
+        status: FileStatus::Indexed,
+        fail_detail: None,
     }
 }
 

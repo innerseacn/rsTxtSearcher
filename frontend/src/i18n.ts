@@ -4,7 +4,14 @@ const zh = {
   searchPlaceholder: "搜索文件内容…",
   modeFuzzy: "模糊",
   modePrecise: "精准",
-  modeSyntax: "语法",
+  modeRegex: "正则",
+  modeRegexTip: "正则检索（预留）",
+  phraseFuzzyNote: "模糊模式下短语按无序匹配",
+  errUnterminatedQuote: "引号没有闭合",
+  errUnbalancedParen: "括号没有闭合",
+  errUnexpectedToken: "无法解析 “{tok}”",
+  errEmpty: "查询为空",
+  errEmptyQuery: "查询为空（没有关键词）",
   categoryAll: "全部类型",
   catText: "文本",
   catCode: "代码",
@@ -42,8 +49,10 @@ const zh = {
   relevanceNote: "按相关度排序",
   loading: "加载中…",
   openFile: "打开文件",
+  close: "关闭",
   openDir: "打开所在目录",
-  previewLines: "{n} 行",
+  previewEmpty: "无法读取文件内容",
+  previewTruncated: "文件超过 50KB，仅显示前 50KB 内容",
   secRoots: "扫描根目录",
   addRoot: "添加目录…",
   removeRoot: "移除",
@@ -60,6 +69,15 @@ const zh = {
   ivDaily: "每天",
   secStorage: "存储位置",
   openStorage: "打开",
+  changeStorage: "更改…",
+  storageRelocHint: "更改存储位置需重启应用，重启后索引将从头重建；旧数据目录不会被自动删除。",
+  relocNoop: "所选目录与当前存储位置相同。",
+  relocConfirmTitle: "更改存储位置",
+  relocConfirm: "确认更改？更改后将立即重启应用，重启后索引将从头重建（扫描根目录、主题、语言等设置会保留；旧数据目录不会被删除）。",
+  relocRestartNow: "立即重启",
+  relocRestartLater: "稍后",
+  relocDeferred: "已改址，重启应用后生效。",
+  relocFailed: "改址失败：",
   secAppearance: "界面",
   labelTheme: "主题",
   themeSystem: "跟随系统",
@@ -74,7 +92,25 @@ const zh = {
   closeBtn: "关闭",
   saveFailed: "保存失败：",
   statusUnknown: "未知",
+  failuresTitle: "抽取失败",
+  failuresEmpty: "没有失败的文件",
+  failuresHint: "失败的文件不进索引；修好源文件后自动恢复",
+  failuresCount: "共 {n} 个失败文件",
+  failedBadge: "失败 {n}",
+  failuresTruncated: "只列出前 {n} 条",
+  reasonTooLarge: "文件过大",
+  reasonTimeout: "解析超时",
+  reasonParse: "解析失败",
   openFailed: "打开失败：",
+  labelOldDataDir: "旧数据目录",
+  revealOldDir: "在访达中显示",
+  labelPointerResidue: "指针残留（已忽略，可清除）",
+  clearPointer: "清除",
+  clearPointerConfirmTitle: "清除指针残留",
+  clearPointerConfirm: "清除后下次启动不再回退到该目录。该目录已不可达，清除只是忘掉这条指针记录，不会删除任何文件，也无需重启。",
+  clearPointerDone: "已清除指针残留。",
+  clearPointerFailed: "清除失败：",
+  cancelBtn: "取消",
   revealFailed: "定位失败：",
 } as const;
 
@@ -84,7 +120,14 @@ const en: Record<TKey, string> = {
   searchPlaceholder: "Search file contents…",
   modeFuzzy: "Fuzzy",
   modePrecise: "Precise",
-  modeSyntax: "Syntax",
+  modeRegex: "Regex",
+  modeRegexTip: "Regex search (reserved)",
+  phraseFuzzyNote: "In fuzzy mode a quoted phrase matches its words in any order",
+  errUnterminatedQuote: "Unclosed quote",
+  errUnbalancedParen: "Unclosed parenthesis",
+  errUnexpectedToken: "Can't parse “{tok}”",
+  errEmpty: "Empty query",
+  errEmptyQuery: "Empty query (no search term)",
   categoryAll: "All types",
   catText: "Text",
   catCode: "Code",
@@ -122,8 +165,10 @@ const en: Record<TKey, string> = {
   relevanceNote: "Sorted by relevance",
   loading: "Loading…",
   openFile: "Open file",
+  close: "Close",
   openDir: "Open containing folder",
-  previewLines: "{n} lines",
+  previewEmpty: "Couldn't read file content",
+  previewTruncated: "File exceeds 50KB — showing the first 50KB only",
   secRoots: "Scan roots",
   addRoot: "Add folder…",
   removeRoot: "Remove",
@@ -140,6 +185,15 @@ const en: Record<TKey, string> = {
   ivDaily: "Daily",
   secStorage: "Storage location",
   openStorage: "Open",
+  changeStorage: "Change…",
+  storageRelocHint: "Changing the storage location requires an app restart; the index is then rebuilt from scratch. The old data folder is not deleted automatically.",
+  relocNoop: "The selected folder is the same as the current storage location.",
+  relocConfirmTitle: "Change storage location",
+  relocConfirm: "Change now? The app will restart immediately and the index will be rebuilt from scratch (scan roots, theme and language are kept; the old data folder is not deleted).",
+  relocRestartNow: "Restart now",
+  relocRestartLater: "Later",
+  relocDeferred: "Relocation saved; it takes effect after an app restart.",
+  relocFailed: "Relocation failed: ",
   secAppearance: "Appearance",
   labelTheme: "Theme",
   themeSystem: "System",
@@ -154,7 +208,26 @@ const en: Record<TKey, string> = {
   closeBtn: "Close",
   saveFailed: "Save failed: ",
   statusUnknown: "Unknown",
+  failuresTitle: "Extraction failures",
+  failuresEmpty: "No failed files",
+  failuresHint: "Failed files stay out of the index; fixing the source file recovers them",
+  failuresCount: "{n} failed files",
+  failedBadge: "Failed {n}",
+  failuresTruncated: "showing the first {n}",
+  reasonTooLarge: "File too large",
+  reasonTimeout: "Timed out",
+  reasonParse: "Parse error",
   openFailed: "Open failed: ",
+  labelOldDataDir: "Previous data directory",
+  revealOldDir: "Reveal in Finder",
+  labelPointerResidue: "Pointer residue (ignored, can be cleared)",
+  clearPointer: "Clear",
+  clearPointerConfirmTitle: "Clear pointer residue",
+  clearPointerConfirm:
+    "After clearing, the next start will no longer fall back to that directory. It is already unreachable — clearing only forgets this pointer entry, deletes nothing, and needs no restart.",
+  clearPointerDone: "Pointer residue cleared.",
+  clearPointerFailed: "Clear failed: ",
+  cancelBtn: "Cancel",
   revealFailed: "Reveal failed: ",
 };
 
@@ -196,6 +269,30 @@ export function categoryLabel(cat: string): string {
   return k ? t(k) : cat;
 }
 
+/** What the 查询反馈行 shows: a parse error (machine code from the backend) or a
+ *  hint. Codes come from `ParseError::code` / `SearchError::code` (#30). */
+export type Feedback = { kind: "error"; code: string } | { kind: "hint"; key: TKey };
+
+const UNEXPECTED_PREFIX = "parse:unexpected_token:";
+const ERR_KEYS: Record<string, TKey> = {
+  "parse:unterminated_quote": "errUnterminatedQuote",
+  "parse:unbalanced_paren": "errUnbalancedParen",
+  "parse:empty": "errEmpty",
+  empty_query: "errEmptyQuery",
+};
+
+/** Parse errors get a localized sentence; everything else (tantivy failures, a
+ *  poisoned lock, a JS exception) is shown verbatim — no i18n for those (#30). */
+export function feedbackText(f: Feedback): string {
+  if (f.kind === "hint") return t(f.key);
+  const key = ERR_KEYS[f.code];
+  if (key) return t(key);
+  if (f.code.startsWith(UNEXPECTED_PREFIX)) {
+    return t("errUnexpectedToken", { tok: f.code.slice(UNEXPECTED_PREFIX.length) });
+  }
+  return f.code;
+}
+
 export function applyStaticText(): void {
   const q = document.getElementById("q") as HTMLInputElement | null;
   if (q) q.placeholder = t("searchPlaceholder");
@@ -205,7 +302,9 @@ export function applyStaticText(): void {
   };
   btn("fuzzy", "modeFuzzy");
   btn("precise", "modePrecise");
-  btn("syntax", "modeSyntax");
+  btn("regex", "modeRegex");
+  const regexBtn = document.querySelector<HTMLButtonElement>('[data-mode="regex"]');
+  if (regexBtn) regexBtn.title = t("modeRegexTip");
   const cat = document.getElementById("f-category") as HTMLSelectElement | null;
   if (cat) {
     const opts = cat.querySelectorAll("option");

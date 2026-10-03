@@ -18,6 +18,12 @@ struct World {
     scanner: Scanner,
 }
 
+/// Where the scanner writes its failure log. Deliberately outside the scan root
+/// (see `world`): in tests the data dir IS the scan root.
+fn failure_log(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("rstxt-scan-log-{}-{tag}.log", std::process::id()))
+}
+
 fn world(tag: &str) -> World {
     let root = std::env::temp_dir().join(format!("rstxt-scan-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -28,7 +34,14 @@ fn world(tag: &str) -> World {
     register_tokenizers(&index);
     let reader = index.reader().unwrap();
     let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
-    let scanner = Scanner::new(registry, indexer, Config::default());
+    // The failure log lives *outside* the scan root: here the data dir IS the
+    // scan root, so a log inside it would be picked up as a scanned file (#51).
+    let scanner = Scanner::new(
+        registry,
+        indexer,
+        Config::default(),
+        failure_log(tag),
+    );
     World {
         root,
         reader,
@@ -76,6 +89,20 @@ impl World {
         v.sort();
         v
     }
+
+    fn failed(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .scanner
+            .registry()
+            .list_failed()
+            .unwrap()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
 }
 
 fn p(world: &World, rel: impl AsRef<std::path::Path>) -> PathBuf {
@@ -109,6 +136,25 @@ fn first_scan_indexes_only_allowed_files() {
 
     assert!(!w.hits("全文搜索").is_empty(), "a.txt searchable");
     assert!(w.hits("不该入库node").is_empty(), "excluded dir not searchable");
+}
+
+#[test]
+fn csv_and_tsv_files_are_extracted_and_indexed() {
+    let mut w = world("sheets");
+    fs::write(p(&w, "名单.csv"), "姓名,职务\n张三,科长\n李四,主任\n").unwrap();
+    fs::write(p(&w, "staff.tsv"), "name\tduty\nchen\tclerk\n").unwrap();
+    // 白名单未放行的工作簿：无抽取器 → 整条忽略（不入库、不算失败，票 #41 明确不做）
+    fs::write(p(&w, "表.xlsx"), b"PK\x03\x04 fake zip").unwrap();
+
+    let progress = w.scan();
+
+    assert_eq!(progress.files_indexed, 2, "csv + tsv pass the pipeline");
+    assert!(w.failed().is_empty(), "no failures for the csv/tsv pair");
+    assert_eq!(w.registered().len(), 2);
+    assert!(!w.registered().iter().any(|p| p.ends_with(".xlsx")));
+
+    assert!(!w.hits("科长").is_empty(), "csv cell searchable");
+    assert!(!w.hits("clerk").is_empty(), "tsv cell searchable");
 }
 
 #[test]
@@ -161,7 +207,7 @@ fn deleted_file_is_swept() {
 }
 
 #[test]
-fn file_turned_binary_is_removed_from_index() {
+fn file_turned_binary_loses_index_entry_but_is_recorded_failed() {
     let mut w = world("binary");
     fs::write(p(&w, "a.txt"), "原本是文本").unwrap();
     w.scan();
@@ -170,9 +216,49 @@ fn file_turned_binary_is_removed_from_index() {
     fs::write(p(&w, "a.txt"), [0u8, 1, 2, 3, 0, 0, 9]).unwrap();
     let progress = w.scan();
 
-    assert_eq!(progress.files_removed, 1, "extract fails -> double delete");
-    assert!(w.registered().is_empty());
+    // 失败要可上报（票 #41）：行留在 meta.db 里带 status=failed，
+    // 只是旧文本从索引里消失——不能让搜索返回过期内容。
+    assert_eq!(progress.files_failed, 1);
+    assert_eq!(progress.files_removed, 0);
+    assert_eq!(w.registered().len(), 1);
+    assert!(w.failed().len() == 1, "failure recorded for the report");
     assert!(w.hits("原本是文本").is_empty());
+}
+
+#[test]
+fn first_time_failure_is_recorded_and_not_retried_every_pass() {
+    let mut w = world("failfirst");
+    fs::write(p(&w, "bad.txt"), [0u8, 1, 2, 3, 0, 0, 9]).unwrap();
+    fs::write(p(&w, "good.txt"), "正常内容").unwrap();
+
+    let progress = w.scan();
+    assert_eq!(progress.files_failed, 1);
+    assert_eq!(progress.files_indexed, 1);
+    let failed = w.failed();
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].ends_with("bad.txt"), "bad.txt is the failed one");
+    assert_eq!(w.hits("正常内容").len(), 1, "healthy file still indexed");
+
+    // 签名未变的失败文件不再重试（Recoll 先例）：第二轮零动作。
+    let again = w.scan();
+    assert_eq!(again.files_failed, 0);
+    assert_eq!(again.files_indexed, 0);
+    assert_eq!(again.files_skipped, 2);
+    assert_eq!(w.failed().len(), 1, "still exactly one recorded failure");
+}
+
+#[test]
+fn repaired_file_clears_its_failure_row() {
+    let mut w = world("repair");
+    fs::write(p(&w, "a.txt"), [0u8, 1, 2, 3, 0, 0, 9]).unwrap();
+    w.scan();
+    assert_eq!(w.failed().len(), 1);
+
+    fs::write(p(&w, "a.txt"), "修好了").unwrap();
+    w.scan();
+
+    assert!(w.failed().is_empty(), "failure cleared after repair");
+    assert!(!w.hits("修好了").is_empty(), "repaired content is searchable");
 }
 
 #[test]
@@ -221,4 +307,73 @@ fn pdf_text_layer_is_indexed_and_searchable() {
         !w.hits("北京地铁四号线").is_empty(),
         "second line of the same pdf"
     );
+}
+
+/// A declined file must be visible three ways — counted in the scan summary,
+/// named with its reason in the failure log, and recorded in meta.db as
+/// status=failed (#41) — and must leave no content behind in the index (#51).
+/// All-or-nothing on content, never silent on the refusal.
+#[test]
+fn a_declined_pdf_is_counted_logged_and_never_partially_indexed() {
+    let mut w = world("declined");
+    fs::write(p(&w, "good.txt"), "正常内容").unwrap();
+    fs::write(p(&w, "broken.pdf"), "not a pdf at all").unwrap();
+
+    let progress = w.scan();
+
+    assert_eq!(progress.files_indexed, 1, "only the good file lands");
+    assert_eq!(
+        progress.files_failed, 1,
+        "a declined file must be counted, not dropped: {progress:?}"
+    );
+    // Contract after merging #41 (registry-recorded failures) with #51 (never
+    // silent): the declined file gets a meta.db row with status=failed — that
+    // row is the queryable "this was declined" record the UI failure panel
+    // lists (#41) — and no half-written content reaches the index.
+    assert!(
+        w.failed().iter().any(|p| p.ends_with("broken.pdf")),
+        "a declined file is recorded as declined: {:?}",
+        w.failed()
+    );
+    assert!(
+        w.hits("not a pdf at all").is_empty(),
+        "declined file has no content"
+    );
+    let log = fs::read_to_string(failure_log("declined")).expect("the failure log must exist");
+    assert!(log.contains("broken.pdf"), "log names the file: {log}");
+    assert!(log.contains("parse:"), "log carries the reason: {log}");
+}
+
+/// A file that indexed fine and then stops extracting must lose its stale
+/// content *and* stay recorded as failed: an index row whose content silently
+/// went stale is worse than none, and a vanished row hides the breakage.
+#[test]
+fn a_pdf_that_stops_extracting_is_removed_and_logged() {
+    let mut w = world("decayed");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/corpus/pdf/cjk_predefined.pdf");
+    fs::copy(&fixture, p(&w, "paper.pdf")).unwrap();
+    w.scan();
+    assert_eq!(w.registered().len(), 1);
+
+    fs::write(p(&w, "paper.pdf"), "not a pdf any more").unwrap();
+    let progress = w.scan();
+
+    // Decay of a previously indexed file is recorded as a failure rather than a
+    // plain removal (#41): the row survives with status=failed so the user can
+    // see it, while the stale text leaves the index (files_removed stays 0 —
+    // that's the same contract as file_turned_binary_loses_index_entry_but_is_recorded_failed).
+    assert_eq!(progress.files_removed, 0);
+    assert_eq!(progress.files_failed, 1);
+    assert!(
+        w.failed().iter().any(|p| p.ends_with("paper.pdf")),
+        "decayed file stays visible as failed: {:?}",
+        w.failed()
+    );
+    assert!(
+        w.hits("全文搜索引擎原理").is_empty(),
+        "old text unsearchable"
+    );
+    let log = fs::read_to_string(failure_log("decayed")).expect("the failure log must exist");
+    assert!(log.contains("paper.pdf"), "log names the file: {log}");
 }

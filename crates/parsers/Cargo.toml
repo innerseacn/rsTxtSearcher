@@ -5,10 +5,13 @@ description = "Text extraction for txt/code, Office, PDF, eml, archives"
 edition.workspace = true
 
 [dependencies]
+calamine = "0.36.1"
 chardetng = "1.0.0"
 encoding_rs = "0.8.42"
+quick-xml = "0.41"
 rstxt-core = { path = "../core" }
 unpdf = { version = "0.23.0", default-features = false }
+zip = "8.6.0"
 
 [dev-dependencies]
 tantivy = "0.26.2"

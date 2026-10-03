@@ -6,10 +6,11 @@ use tantivy::query::{
 };
 use tantivy::schema::{Field, IndexRecordOption, TantivyDocument, Value};
 use tantivy::snippet::SnippetGenerator;
-use tantivy::{IndexReader, Term};
+use tantivy::{DocAddress, DocId, IndexReader, Order, Score, SegmentReader, Term};
 
 use crate::indexer::fields;
 use crate::query::{self, Node, ParseError};
+use crate::schema::{FIELD_MTIME, FIELD_SIZE};
 use crate::tokenizer;
 
 /// Search mode: precise (jieba word/phrase) or fuzzy (substring via ngram).
@@ -18,6 +19,14 @@ pub enum Mode {
     #[default]
     Precise,
     Fuzzy,
+}
+
+/// Backend sortable fields — fast fields only (see ADR-0001: name/dir/type
+/// would need a schema change + full reindex, so they stay client-side).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortBy {
+    Mtime,
+    Size,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +39,13 @@ pub struct SearchOptions {
     /// Directory prefix filter on the path field (separator-boundary safe).
     pub dir: Option<String>,
     pub limit: usize,
+    /// Backend sort key (None = relevance default order). Fast fields only.
+    pub sort: Option<SortBy>,
+    /// Direction for `sort`: false = descending (default). Relevance order is
+    /// always score desc + mtime desc tie-break regardless of this flag.
+    pub asc: bool,
+    /// Offset into the globally ordered result set (backend paging).
+    pub offset: usize,
 }
 
 impl Default for SearchOptions {
@@ -40,6 +56,9 @@ impl Default for SearchOptions {
             categories: None,
             dir: None,
             limit: 20,
+            sort: None,
+            asc: false,
+            offset: 0,
         }
     }
 }
@@ -64,6 +83,19 @@ pub enum SearchError {
     Parse(ParseError),
     Tantivy(tantivy::TantivyError),
     EmptyQuery,
+}
+
+impl SearchError {
+    /// Stable machine code for the frontend i18n map (#30 decision 2b). `None`
+    /// means "no code" — the caller sends the `Display` text and the UI shows it
+    /// verbatim (tantivy / lock errors are not localized, decision 2d).
+    pub fn code(&self) -> Option<String> {
+        match self {
+            SearchError::Parse(e) => Some(e.code()),
+            SearchError::EmptyQuery => Some("empty_query".to_string()),
+            SearchError::Tantivy(_) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for SearchError {
@@ -222,7 +254,12 @@ fn build_top(
         if !cats.is_empty() {
             let sub: Vec<(Occur, Box<dyn Query>)> = cats
                 .iter()
-                .map(|c| (Occur::Should, Box::new(term_q(fields().category, c)) as Box<dyn Query>))
+                .map(|c| {
+                    (
+                        Occur::Should,
+                        Box::new(term_q(fields().category, c)) as Box<dyn Query>,
+                    )
+                })
                 .collect();
             clauses.push((Occur::Must, Box::new(BooleanQuery::new(sub))));
         }
@@ -230,14 +267,21 @@ fn build_top(
     if let Some(dir) = dir {
         if !dir.is_empty() {
             // separator boundary: "/base" must not match "/baseball"
-            let prefix = format!("{}{}", dir.trim_end_matches(['/', '\\']), std::path::MAIN_SEPARATOR);
+            let prefix = format!(
+                "{}{}",
+                dir.trim_end_matches(['/', '\\']),
+                std::path::MAIN_SEPARATOR
+            );
             let start = Term::from_field_text(fields().path, &prefix);
             let mut end_text = prefix.clone();
             end_text.push(char::MAX);
             let end = Term::from_field_text(fields().path, &end_text);
             clauses.push((
                 Occur::Must,
-                Box::new(RangeQuery::new(Bound::Included(start), Bound::Excluded(end))),
+                Box::new(RangeQuery::new(
+                    Bound::Included(start),
+                    Bound::Excluded(end),
+                )),
             ));
         }
     }
@@ -286,8 +330,69 @@ fn compose_query(query_str: &str, opts: &SearchOptions) -> Result<Box<dyn Query>
     ))
 }
 
+/// Export the semantic highlight terms of `query_str` for `mode`.
+///
+/// Shares the parse with `compose_query` so the preview highlight tracks search
+/// semantics exactly. One entry per highlightable unit, in query order:
+///
+/// - bare term → its content tokens (jieba in precise, ngrams in fuzzy);
+/// - precise phrase → the phrase text as ONE ordered-adjacency unit (fuzzy
+///   degrades phrases to unordered grams, mirroring `phrase_atom`);
+/// - operators, `ext:` field words and `!`-negated subtrees never enter terms.
+///
+/// Empty or unparseable queries yield no terms (the search itself errors).
+pub fn export_terms(query_str: &str, mode: Mode) -> Vec<String> {
+    let Ok(node) = query::parse(query_str.trim()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_terms(&node, mode, &mut out);
+    out
+}
+
+fn push_term(out: &mut Vec<String>, term: String) {
+    if !term.is_empty() && !out.contains(&term) {
+        out.push(term);
+    }
+}
+
+fn collect_terms(node: &Node, mode: Mode, out: &mut Vec<String>) {
+    match node {
+        Node::Term(text) => {
+            let cut = match mode {
+                Mode::Precise => cut_precise(text),
+                Mode::Fuzzy => cut_fuzzy(text),
+            };
+            for term in cut {
+                push_term(out, term);
+            }
+        }
+        Node::Phrase(text) => match mode {
+            // ordered adjacency: the whole phrase highlights as one unit
+            Mode::Precise => push_term(out, text.clone()),
+            // fuzzy degrades phrases to unordered AND (mirrors `phrase_atom`)
+            Mode::Fuzzy => {
+                for term in cut_fuzzy(text) {
+                    push_term(out, term);
+                }
+            }
+        },
+        // field words and negated subtrees never highlight
+        Node::Ext(_) | Node::Not(_) => {}
+        Node::And(children) | Node::Or(children) => {
+            for child in children {
+                collect_terms(child, mode, out);
+            }
+        }
+    }
+}
+
 /// Total matching documents (ignores `limit`) — drives the UI hit counter.
-pub fn count(reader: &IndexReader, query_str: &str, opts: &SearchOptions) -> Result<usize, SearchError> {
+pub fn count(
+    reader: &IndexReader,
+    query_str: &str,
+    opts: &SearchOptions,
+) -> Result<usize, SearchError> {
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
     Ok(searcher.search(query.as_ref(), &tantivy::collector::Count)?)
@@ -302,14 +407,45 @@ pub fn search(
 ) -> Result<Vec<Hit>, SearchError> {
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
-    let top = searcher.search(
-        query.as_ref(),
-        &TopDocs::with_limit(opts.limit).order_by_score(),
-    )?;
+    let base = TopDocs::with_limit(opts.limit.max(1)).and_offset(opts.offset);
+    // (doc address, optional BM25 score): fast-field orders skip scoring entirely
+    // (Hit.score stays 0.0 there; it left HitOut in #35, only tests read the core field).
+    let ranked: Vec<(DocAddress, Option<Score>)> = match opts.sort {
+        None => {
+            // Default order: score desc primary, mtime desc tie-break — AnyTXT
+            // 「相似度+最近修改」(ini:1236). TopDocs emits natural keys in reverse.
+            let top = searcher.search(
+                query.as_ref(),
+                &base.tweak_score(|segment_reader: &SegmentReader| {
+                    let mtime = segment_reader
+                        .fast_fields()
+                        .i64(FIELD_MTIME)
+                        .expect("mtime_i64 is FAST");
+                    let mtime = mtime.first_or_default_col(0);
+                    move |doc: DocId, score: Score| (score, mtime.get_val(doc))
+                }),
+            )?;
+            top.into_iter()
+                .map(|((score, _mtime), addr)| (addr, Some(score)))
+                .collect()
+        }
+        Some(sort_by) => {
+            let field = match sort_by {
+                SortBy::Mtime => FIELD_MTIME,
+                SortBy::Size => FIELD_SIZE,
+            };
+            let order = if opts.asc { Order::Asc } else { Order::Desc };
+            let top = searcher.search(
+                query.as_ref(),
+                &base.order_by_fast_field::<i64>(field, order),
+            )?;
+            top.into_iter().map(|(_value, addr)| (addr, None)).collect()
+        }
+    };
 
     let snippet_gen = SnippetGenerator::create(&searcher, query.as_ref(), fields().content)?;
-    let mut hits = Vec::with_capacity(top.len());
-    for (score, addr) in top {
+    let mut hits = Vec::with_capacity(ranked.len());
+    for (addr, score) in ranked {
         let doc: TantivyDocument = searcher.doc(addr)?;
         let snippet = snippet_gen.snippet_from_doc(&doc);
         hits.push(Hit {
@@ -319,7 +455,7 @@ pub fn search(
             category: doc_str(&doc, fields().category),
             mtime_i64: doc_i64(&doc, fields().mtime),
             size: doc_i64(&doc, fields().size),
-            score,
+            score: score.unwrap_or(0.0),
             snippet_text: snippet.fragment().to_string(),
             snippet_highlights: snippet.highlighted().to_vec(),
         });
@@ -341,7 +477,7 @@ fn doc_i64(doc: &TantivyDocument, field: Field) -> i64 {
 mod tests {
     use super::*;
     use crate::indexer::Indexer;
-    use crate::registry::FileRecord;
+    use crate::registry::{FileRecord, FileStatus};
     use crate::schema::{build_schema, register_tokenizers};
     use std::collections::HashSet;
     use tantivy::Index;
@@ -354,6 +490,8 @@ mod tests {
             mtime_i64: mtime,
             size: 1024,
             indexed_at: Some(mtime),
+            status: FileStatus::Indexed,
+            fail_detail: None,
         }
     }
 
@@ -367,9 +505,15 @@ mod tests {
 
         let docs = [
             (record("/lib/a.md", "md", 1_700_000_000), "我爱北京天安门"),
-            (record("/lib/b.txt", "txt", 1_700_000_500), "我喜欢吃苹果香蕉"),
+            (
+                record("/lib/b.txt", "txt", 1_700_000_500),
+                "我喜欢吃苹果香蕉",
+            ),
             (record("/doc/c.md", "md", 1_600_000_000), "北极熊爱吃鱼"),
-            (record("/doc/关于年会的纪要.md", "md", 1_700_000_800), "无关内容"),
+            (
+                record("/doc/关于年会的纪要.md", "md", 1_700_000_800),
+                "无关内容",
+            ),
         ];
         for (rec, content) in docs {
             indexer.upsert(&rec, content).unwrap();
@@ -398,12 +542,18 @@ mod tests {
     fn fuzzy_substring_hits_where_precise_misses() {
         let fuzzy = run(
             "京天",
-            SearchOptions { mode: Mode::Fuzzy, ..Default::default() },
+            SearchOptions {
+                mode: Mode::Fuzzy,
+                ..Default::default()
+            },
         );
         assert_eq!(paths(&fuzzy), HashSet::from(["/lib/a.md".to_string()]));
 
         let precise = run("京天", SearchOptions::default());
-        assert!(precise.is_empty(), "precise must not match across word boundary");
+        assert!(
+            precise.is_empty(),
+            "precise must not match across word boundary"
+        );
     }
 
     #[test]
@@ -455,6 +605,47 @@ mod tests {
     }
 
     #[test]
+    fn search_error_codes_are_stable() {
+        let (_index, reader) = fixtures();
+        let opts = SearchOptions::default();
+        // empty_query is its own code — no "parse:" prefix, unlike parse:empty
+        assert_eq!(
+            search(&reader, "  ", &opts).unwrap_err().code().unwrap(),
+            "empty_query"
+        );
+        assert_eq!(
+            count(&reader, "  ", &opts).unwrap_err().code().unwrap(),
+            "empty_query"
+        );
+        assert_eq!(
+            search(&reader, "“未闭合", &opts)
+                .unwrap_err()
+                .code()
+                .unwrap(),
+            "parse:unterminated_quote"
+        );
+        assert_eq!(
+            search(&reader, "a)", &opts).unwrap_err().code().unwrap(),
+            "parse:unbalanced_paren"
+        );
+        assert_eq!(
+            search(&reader, "北京 &", &opts)
+                .unwrap_err()
+                .code()
+                .unwrap(),
+            "parse:unexpected_token:&"
+        );
+        // tantivy failures have no code: the UI shows the Display text verbatim
+        assert_eq!(SearchError::EmptyQuery.to_string(), "empty query");
+        assert_eq!(
+            SearchError::Parse(ParseError::UnterminatedQuote)
+                .code()
+                .unwrap(),
+            "parse:unterminated_quote"
+        );
+    }
+
+    #[test]
     fn not_only_query_matches_complement() {
         let hits = run("!(苹果)", SearchOptions::default());
         assert_eq!(
@@ -479,16 +670,25 @@ mod tests {
     #[test]
     fn name_field_matches_even_when_content_does_not() {
         let hits = run("纪要", SearchOptions::default());
-        assert_eq!(paths(&hits), HashSet::from(["/doc/关于年会的纪要.md".to_string()]));
+        assert_eq!(
+            paths(&hits),
+            HashSet::from(["/doc/关于年会的纪要.md".to_string()])
+        );
     }
 
     #[test]
     fn fuzzy_still_finds_name_via_precise_tokens() {
         let hits = run(
             "纪要",
-            SearchOptions { mode: Mode::Fuzzy, ..Default::default() },
+            SearchOptions {
+                mode: Mode::Fuzzy,
+                ..Default::default()
+            },
         );
-        assert_eq!(paths(&hits), HashSet::from(["/doc/关于年会的纪要.md".to_string()]));
+        assert_eq!(
+            paths(&hits),
+            HashSet::from(["/doc/关于年会的纪要.md".to_string()])
+        );
     }
 
     #[test]
@@ -506,7 +706,10 @@ mod tests {
             "snippet: {:?}",
             hit.snippet_text
         );
-        assert!(!hit.snippet_highlights.is_empty(), "expected highlight ranges");
+        assert!(
+            !hit.snippet_highlights.is_empty(),
+            "expected highlight ranges"
+        );
         let highlighted: Vec<&str> = hit
             .snippet_highlights
             .iter()
@@ -522,7 +725,10 @@ mod tests {
     fn limit_is_respected() {
         let hits = run(
             "ext:md",
-            SearchOptions { limit: 2, ..Default::default() },
+            SearchOptions {
+                limit: 2,
+                ..Default::default()
+            },
         );
         assert_eq!(hits.len(), 2);
     }
@@ -566,20 +772,32 @@ mod tests {
             categories: Some(vec!["text".to_string(), "code".to_string()]),
             ..Default::default()
         };
-        assert_eq!(search(&reader, "共享词", &opts).unwrap().len(), 2, "multi = OR");
+        assert_eq!(
+            search(&reader, "共享词", &opts).unwrap().len(),
+            2,
+            "multi = OR"
+        );
 
         let opts = SearchOptions {
             categories: Some(Vec::new()),
             ..Default::default()
         };
-        assert_eq!(search(&reader, "共享词", &opts).unwrap().len(), 2, "empty vec = no filter");
+        assert_eq!(
+            search(&reader, "共享词", &opts).unwrap().len(),
+            2,
+            "empty vec = no filter"
+        );
 
         // categories alone is a positive filter: empty query allowed
         let opts = SearchOptions {
             categories: Some(vec!["text".to_string()]),
             ..Default::default()
         };
-        assert_eq!(search(&reader, "", &opts).unwrap().len(), 1, "filter-only search");
+        assert_eq!(
+            search(&reader, "", &opts).unwrap().len(),
+            1,
+            "filter-only search"
+        );
     }
 
     #[test]
@@ -639,11 +857,17 @@ mod tests {
     #[test]
     fn count_reports_total_beyond_limit() {
         let (_index, reader) = fixtures();
-        let opts = SearchOptions { limit: 1, ..Default::default() };
+        let opts = SearchOptions {
+            limit: 1,
+            ..Default::default()
+        };
         let hits = search(&reader, "我", &opts).unwrap();
         assert_eq!(hits.len(), 1, "limit caps hits");
         let total = count(&reader, "我", &opts).unwrap();
-        assert!(total >= 2, "total must exceed the limited hits, got {total}");
+        assert!(
+            total >= 2,
+            "total must exceed the limited hits, got {total}"
+        );
     }
 
     #[test]
@@ -662,6 +886,209 @@ mod tests {
             categories: Some(vec!["code".to_string()]),
             ..Default::default()
         };
-        assert_eq!(count(&reader, "我", &opts).unwrap(), 0, "no code docs in fixtures");
+        assert_eq!(
+            count(&reader, "我", &opts).unwrap(),
+            0,
+            "no code docs in fixtures"
+        );
+    }
+    /// In-ram fixture from raw tuples: (path, mtime, size, content); one commit, one segment.
+    fn fixture_docs(docs: &[(&str, i64, i64, &str)]) -> (Index, IndexReader) {
+        let index = Index::create_in_ram(build_schema());
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        for &(path, mtime, size, content) in docs {
+            let mut rec = record(path, "txt", mtime);
+            rec.size = size;
+            indexer.upsert(&rec, content).unwrap();
+        }
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+        (index, reader)
+    }
+
+    #[test]
+    fn default_order_score_primary_mtime_secondary() {
+        let (_index, reader) = fixture_docs(&[
+            ("/d/a.txt", 1_000, 10, "排序窗口"),
+            ("/d/b.txt", 2_000, 10, "排序窗口"),
+            ("/d/c.txt", 3_000, 10, "排序窗口"),
+            // long unrelated filler → longer field → lower BM25, despite newest mtime
+            (
+                "/d/d.txt",
+                9_999,
+                90,
+                "排序窗口 苹果香蕉葡萄西瓜橘子菠萝草莓芒果石榴枣桃杏李柠檬柚蓝莓桑葚樱桃枇杷",
+            ),
+        ]);
+        let hits = search(&reader, "排序窗口", &SearchOptions::default()).unwrap();
+        let order: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(order, ["/d/c.txt", "/d/b.txt", "/d/a.txt", "/d/d.txt"]);
+        assert_eq!(hits[0].score, hits[1].score, "a/b/c tie on score");
+        assert_eq!(hits[1].score, hits[2].score);
+        assert!(
+            hits[3].score < hits[0].score,
+            "filler doc loses on score despite newest mtime"
+        );
+    }
+
+    #[test]
+    fn mtime_sort_full_set_beyond_2000_with_offset_pages() {
+        const N: i64 = 2_100;
+        let owned: Vec<(String, i64, i64, &str)> = (0..N)
+            .map(|i| (format!("/big/f{i}.txt"), i, i + 1, "排序窗口样本"))
+            .collect();
+        let docs: Vec<(&str, i64, i64, &str)> = owned
+            .iter()
+            .map(|(p, m, s, c)| (p.as_str(), *m, *s, *c))
+            .collect();
+        let (_index, reader) = fixture_docs(&docs);
+
+        let opts = SearchOptions {
+            sort: Some(SortBy::Mtime),
+            asc: false,
+            limit: 200,
+            ..Default::default()
+        };
+        let page1 = search(&reader, "排序窗口样本", &opts).unwrap();
+        assert_eq!(page1.len(), 200);
+        assert_eq!(page1[0].mtime_i64, 2_099, "globally newest first");
+        assert_eq!(page1[199].mtime_i64, 1_900);
+        assert!(page1.windows(2).all(|w| w[0].mtime_i64 > w[1].mtime_i64));
+
+        // rank 2001+ enters the result set: offset past the old 2000 window
+        let tail_opts = SearchOptions {
+            sort: Some(SortBy::Mtime),
+            asc: false,
+            limit: 200,
+            offset: 2_000,
+            ..Default::default()
+        };
+        let tail = search(&reader, "排序窗口样本", &tail_opts).unwrap();
+        assert_eq!(tail.len(), 100, "2100 matches - 2000 offset");
+        assert_eq!(tail[0].mtime_i64, 99, "the 2001st-ranked doc is reachable");
+        assert!(tail.windows(2).all(|w| w[0].mtime_i64 > w[1].mtime_i64));
+
+        // offset paging == one bigger fetch (same path sequence)
+        let mk = |limit, offset| SearchOptions {
+            sort: Some(SortBy::Mtime),
+            asc: false,
+            limit,
+            offset,
+            ..Default::default()
+        };
+        let single = search(&reader, "排序窗口样本", &mk(60, 0)).unwrap();
+        let paged: Vec<String> = [mk(30, 0), mk(30, 30)]
+            .iter()
+            .flat_map(|o| search(&reader, "排序窗口样本", o).unwrap())
+            .map(|h| h.path)
+            .collect();
+        let single_paths: Vec<String> = single.into_iter().map(|h| h.path).collect();
+        assert_eq!(paged, single_paths);
+
+        // size pushdown and the ascending direction order the global set too
+        let sizes = search(
+            &reader,
+            "排序窗口样本",
+            &SearchOptions {
+                sort: Some(SortBy::Size),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sizes[0].size, 2_100);
+        assert!(sizes.windows(2).all(|w| w[0].size > w[1].size));
+        // size order reaches rank 2001+ as well (sizes are 1..=2100, desc)
+        let size_tail = search(
+            &reader,
+            "排序窗口样本",
+            &SearchOptions {
+                sort: Some(SortBy::Size),
+                limit: 5,
+                offset: 2_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(size_tail[0].size, 100, "size rank 2001 reachable");
+        let asc = search(
+            &reader,
+            "排序窗口样本",
+            &SearchOptions {
+                sort: Some(SortBy::Mtime),
+                asc: true,
+                limit: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let asc_mtimes: Vec<i64> = asc.iter().map(|h| h.mtime_i64).collect();
+        assert_eq!(asc_mtimes, vec![0, 1, 2]);
+
+        // default (relevance) order over identical docs = composite key: mtime desc
+        let rel = search(
+            &reader,
+            "排序窗口样本",
+            &SearchOptions {
+                limit: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rel_mtimes: Vec<i64> = rel.iter().map(|h| h.mtime_i64).collect();
+        assert_eq!(
+            rel_mtimes,
+            vec![2_099, 2_098, 2_097],
+            "score tie → mtime desc"
+        );
+    }
+
+
+    #[test]
+    fn export_terms_precise_uses_jieba_content_tokens() {
+        let terms = export_terms("北京天安门", Mode::Precise);
+        assert_eq!(terms, vec!["北京", "天安门"]);
+        // empty / unparseable input yields nothing to highlight
+        assert!(export_terms("", Mode::Precise).is_empty());
+        assert!(export_terms("\"未闭合", Mode::Precise).is_empty());
+    }
+
+    #[test]
+    fn export_terms_phrase_stays_one_ordered_unit() {
+        // quoted phrase → one ordered-adjacency unit, not loose tokens
+        let phrase = export_terms("\"北京天安门\"", Mode::Precise);
+        assert_eq!(phrase, vec!["北京天安门"]);
+        // the same words bare → loose unordered tokens (phrase ≠ term)
+        let bare = export_terms("北京天安门", Mode::Precise);
+        assert_eq!(bare, vec!["北京", "天安门"]);
+        assert_ne!(phrase, bare);
+    }
+
+    #[test]
+    fn export_terms_fuzzy_uses_ngram_tokens() {
+        let terms = export_terms("京天", Mode::Fuzzy);
+        for gram in ["京", "京天", "天"] {
+            assert!(terms.contains(&gram.to_string()), "missing {gram}, got {terms:?}");
+        }
+        // fuzzy degrades phrases to unordered grams (mirrors `phrase_atom`)
+        let phrase = export_terms("\"京天\"", Mode::Fuzzy);
+        assert_ne!(phrase, vec!["京天"], "fuzzy phrase must not stay one unit");
+        for gram in ["京", "京天", "天"] {
+            assert!(phrase.contains(&gram.to_string()), "missing {gram}, got {phrase:?}");
+        }
+    }
+
+    #[test]
+    fn export_terms_syntax_excludes_ext_operators_and_not() {
+        let terms = export_terms("ext:md & (搜索 | 检索) & !旧版", Mode::Precise);
+        assert_eq!(terms, vec!["搜索", "检索"], "no ext word, operators, parens or NOT");
+        assert!(export_terms("ext:md", Mode::Precise).is_empty(), "ext field word never highlights");
+        assert!(export_terms("!旧版", Mode::Precise).is_empty(), "negated word must not leak");
+        assert!(
+            export_terms("北京 & !上海", Mode::Precise).iter().all(|t| t != "上海"),
+            "NOT subtree must not leak into terms"
+        );
     }
 }

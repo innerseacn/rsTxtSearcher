@@ -1,0 +1,69 @@
+{
+  "docx_paragraphs": 4,
+  "files": [
+    {
+      "bytes": 1512,
+      "path": "docx/cjk_doc.docx",
+      "role": "docx 正文抽取对拍（基准 = macOS textutil）",
+      "sha256": "77cdf1464a1debfd6bc9753adf9b0c717fbc31c79cbea7775b2302e9e65212f4"
+    },
+    {
+      "bytes": 180,
+      "path": "docx/truncated.docx",
+      "role": "失败样本：截断 zip（期望 Parse）",
+      "sha256": "3a7b79d94dbfae4dd4fcb95995b4924265c3908ce1d90e5ec579bb009c1679b0"
+    },
+    {
+      "bytes": 137,
+      "path": "docx/garbage.docx",
+      "role": "失败样本：错误魔数（期望 Parse）",
+      "sha256": "96f6ae56c3cec3992d97a969d499e5ce6230f951147b125802649a6f839d2804"
+    },
+    {
+      "bytes": 3718,
+      "path": "pptx/cjk_slides.pptx",
+      "role": "pptx 按 slide 顺序 contains 断言",
+      "sha256": "1e74f1bf8eec785baadc703403be2d9d63944a4778df0811e7b670f5750484fe"
+    },
+    {
+      "bytes": 2446,
+      "path": "xlsx/cjk_rows10.xlsx",
+      "role": "10 行 CJK 工作表（共享字符串表）",
+      "sha256": "75f6f5b46bd565409a988db3201526e7d9798443c51c501a3a6dc7cf73e315ce"
+    },
+    {
+      "bytes": 2097740,
+      "path": "xls/rows_65536.xls",
+      "role": "BIFF8 65536 行上限样本",
+      "sha256": "1ae42cc7801cd60ee374de227fcc1337681bd8a98441847ab48f0ca8077b97c4"
+    },
+    {
+      "bytes": 286,
+      "path": "docx/cjk_doc.txt",
+      "role": "textutil 字符级基准（人/工具生成，改内容须同步）",
+      "sha256": "f36ea29499da9a6029c951bf82498063cca01fd10c5e02b9fd9823ed3d2abf39"
+    },
+    {
+      "bytes": 141,
+      "path": "pptx/cjk_slides.contains.txt",
+      "role": "每行 = 一条期望子串，按 slide 顺序",
+      "sha256": "5f3198b78b9c1dcbb4b05d4e4940d0d6a5d779d74c4dfb77b6b96878cd12fc22"
+    },
+    {
+      "bytes": 371,
+      "path": "xlsx/cjk_rows10.contains.txt",
+      "role": "每行 = 一条期望子串，按行列顺序",
+      "sha256": "52fbb7828cf3373678833be5438afaa5f05d4165eff23c8b01809179b6982053"
+    },
+    {
+      "bytes": 68,
+      "path": "xls/rows_65536.anchors.txt",
+      "role": "行号<TAB>锚点文本",
+      "sha256": "aba7e3137a858128911a2eb1825c3a0568c028ac9ff7bbdef3b281de4b927f03"
+    }
+  ],
+  "generator": "scripts/generate-office-fixtures.py",
+  "pptx_slides": 3,
+  "xls_rows": 65536,
+  "xlsx_data_rows": 10
+}

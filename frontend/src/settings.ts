@@ -1,8 +1,12 @@
-import { open as pickDirectory } from "@tauri-apps/plugin-dialog";
+import { ask, open as pickDirectory } from "@tauri-apps/plugin-dialog";
 import {
   configGet,
   configSet,
   dataDir,
+  clearPointerPrevious,
+  pointerStatus,
+  relocateStorage,
+  restartApp,
   revealDir,
   scanNow,
   serviceStatus,
@@ -201,8 +205,85 @@ export async function openSettings(onSaved: () => void): Promise<void> {
       .then((d) => revealDir(d))
       .catch(() => undefined);
   });
-  dirRow.append(dirSpan, openDirBtn);
-  innerSt.appendChild(dirRow);
+  const changeBtn = document.createElement("button");
+  changeBtn.type = "button";
+  changeBtn.className = "set-btn";
+  changeBtn.textContent = t("changeStorage");
+  const relocMsg = document.createElement("div");
+  relocMsg.className = "set-hint";
+  relocMsg.textContent = t("storageRelocHint");
+  dirRow.append(dirSpan, openDirBtn, changeBtn);
+  innerSt.append(dirRow, relocMsg);
+  // ---- old data dir / pointer residue (票 #52, #50 decision a) ----
+  // Two concepts, deliberately two rows (CONTEXT.md "旧目录清理"): the old
+  // data dir is the abandoned home (its index is garbage), while pointer
+  // `previous` is ADR-0002's fallback slot (a lifeline). Merge them and users
+  // delete the straw they may need; hide the pointer and it becomes state
+  // nobody can explain. So: the old-dir row appears only while `previous` is
+  // reachable, the residue row only once it is not.
+  //
+  // Reveal only — the app has no code path that deletes a user directory, and
+  // nothing here computes a size. Judging what may disappear from a directory
+  // the app never validated belongs to the user, in the Finder.
+  const residueMsg = document.createElement("div");
+  residueMsg.className = "set-hint";
+  innerSt.insertBefore(residueMsg, relocMsg);
+  void pointerStatus()
+    .then((st) => {
+      if (!st.previous) return; // no pointer yet, or unreadable → neither row
+      const oldPath = st.previous;
+      const row = document.createElement("div");
+      row.className = "set-row";
+      const lbl = rowLabel(
+        st.previous_reachable ? "labelOldDataDir" : "labelPointerResidue",
+      );
+      const pathSpan = document.createElement("span");
+      pathSpan.className = "root-path";
+      pathSpan.textContent = oldPath;
+      pathSpan.title = oldPath;
+
+      if (st.previous_reachable) {
+        const revealBtn = document.createElement("button");
+        revealBtn.type = "button";
+        revealBtn.className = "set-btn";
+        revealBtn.textContent = t("revealOldDir");
+        revealBtn.addEventListener("click", () => {
+          void revealDir(oldPath).catch(() => {
+            residueMsg.textContent = t("revealFailed") + oldPath;
+          });
+        });
+        row.append(lbl, pathSpan, revealBtn);
+      } else {
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "set-btn";
+        clearBtn.textContent = t("clearPointer");
+        clearBtn.addEventListener("click", () => {
+          void (async () => {
+            // Plain info confirm, not a warning: this forgets one slot that is
+            // already dead, deletes nothing, and needs no restart (pointers
+            // are read once at startup, so the next start reads the new value).
+            const ok = await ask(t("clearPointerConfirm"), {
+              title: t("clearPointerConfirmTitle"),
+              kind: "info",
+              okLabel: t("clearPointer"),
+              cancelLabel: t("cancelBtn"),
+            });
+            if (!ok) return;
+            try {
+              await clearPointerPrevious();
+              row.remove();
+              residueMsg.textContent = t("clearPointerDone");
+            } catch (e) {
+              residueMsg.textContent = t("clearPointerFailed") + String(e);
+            }
+          })();
+        });
+        row.append(lbl, pathSpan, clearBtn);
+      }
+      innerSt.insertBefore(row, relocMsg);
+    })
+    .catch(() => undefined);
   body.appendChild(secSt);
 
   // ---- appearance ----
@@ -280,35 +361,93 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   saveBar.append(saveBtn, savedSpan, errSpan);
   body.appendChild(saveBar);
 
+  const buildNext = (): Config => ({
+    include_roots: [...roots],
+    exclude_dirs: splitLines(exDirs.value),
+    exclude_patterns: splitLines(exPat.value),
+    skip_hidden: cfg.skip_hidden,
+    scan_interval: ivSel.value,
+    theme: themeSel.value as Config["theme"],
+    language: langSel.value as Config["language"],
+    hotkey: cfg.hotkey,
+  });
+
+  const applyUi = (next: Config): void => {
+    // apply language/theme immediately, then rebuild with new strings
+    setLang(next.language);
+    if (next.theme !== "system") {
+      document.documentElement.dataset.theme = next.theme;
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+    applyStaticText();
+  };
+
+  const saveForm = async (): Promise<void> => {
+    errSpan.textContent = "";
+    savedSpan.textContent = "";
+    const next = buildNext();
+    await configSet(next);
+    savedSpan.textContent = t("savedTip");
+    applyUi(next);
+    onSaved();
+  };
+
   saveBtn.addEventListener("click", () => {
     void (async () => {
-      errSpan.textContent = "";
-      savedSpan.textContent = "";
-      const next: Config = {
-        include_roots: [...roots],
-        exclude_dirs: splitLines(exDirs.value),
-        exclude_patterns: splitLines(exPat.value),
-        skip_hidden: cfg.skip_hidden,
-        scan_interval: ivSel.value,
-        theme: themeSel.value as Config["theme"],
-        language: langSel.value as Config["language"],
-        hotkey: cfg.hotkey,
-      };
       try {
-        await configSet(next);
-        savedSpan.textContent = t("savedTip");
-        // apply language/theme immediately, then rebuild with new strings
-        setLang(next.language);
-        if (next.theme !== "system") {
-          document.documentElement.dataset.theme = next.theme;
-        } else {
-          delete document.documentElement.dataset.theme;
-        }
-        applyStaticText();
-        onSaved();
+        await saveForm();
         await openSettings(onSaved);
       } catch (e) {
         errSpan.textContent = t("saveFailed") + String(e);
+      }
+    })();
+  });
+
+  // ---- change storage path (ADR-0002: preflight → copy → flip → restart) ----
+  changeBtn.addEventListener("click", () => {
+    void (async () => {
+      relocMsg.textContent = t("storageRelocHint");
+      try {
+        const cur = await dataDir();
+        const picked = await pickDirectory({
+          directory: true,
+          multiple: false,
+          defaultPath: cur,
+        });
+        if (typeof picked !== "string" || picked.length === 0) return;
+        const norm = (p: string): string => p.replace(/\/+$/, "");
+        if (norm(picked) === norm(cur)) {
+          relocMsg.textContent = t("relocNoop");
+          return;
+        }
+        try {
+          await saveForm(); // pending edits ride the config.toml copy
+        } catch (e) {
+          relocMsg.textContent = t("saveFailed") + String(e);
+          return;
+        }
+        const outcome = await relocateStorage(picked);
+        if (outcome === "already") {
+          relocMsg.textContent = t("relocNoop");
+          return;
+        }
+        const restart = await ask(t("relocConfirm"), {
+          title: t("relocConfirmTitle"),
+          kind: "warning",
+          okLabel: t("relocRestartNow"),
+          cancelLabel: t("relocRestartLater"),
+        });
+        if (restart) {
+          await restartApp(); // never resolves; the process restarts in place
+        } else {
+          // config_path still points at the old dir — further saves would be lost
+          relocMsg.textContent = t("relocDeferred");
+          saveBtn.disabled = true;
+          changeBtn.disabled = true;
+        }
+      } catch (e) {
+        relocMsg.textContent = t("relocFailed") + String(e);
       }
     })();
   });

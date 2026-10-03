@@ -30,6 +30,8 @@ jieba 分词后**全词 AND**（无序）；`"引号短语"` = jieba token 序�
 **查询语法（Query syntax）**
 手写 parser：`&` 与（默认，空格并列同义）、`|` 或、`!` 非、`()` 分组、`"…"` 短语、`ext:值` 扩展名精确过滤。优先级 `|` < `&`/并列 < `!`。**mtime 范围不走文本语法**，是 `SearchOptions.mtime` 结构化参数（供 Step 5 UI 筛选器）。NOT-only 查询带自锚定（tantivy 纯 MustNot 匹配不到任何文档）。**语法与模式无关**（#30 定案）：布尔/短语/`ext:` 解析在任何模式下生效，模式只选匹配策略（模糊 ngram / 精准 jieba）；「正则」是预留的第三匹配策略（独立功能票）。算符位的全角 `＆｜！（）` 与 ASCII `& | ! ( )` 等价，`“”` 与 `""` 同为短语定界符（引号内的全角字符保持字面量）。
 
+**查询反馈行（Query feedback line）**
+搜索栏下方的一行 `aria-live="polite"` 通道（#30/#48），只承载两类信息：**解析错误**（红色）与**提示**（弱化色，如模糊态输短语提醒短语降级为无序匹配）。解析错误以稳定机器码过 IPC：`parse:unterminated_quote` / `parse:unbalanced_paren` / `parse:unexpected_token:<tok>` / `parse:empty` / `empty_query`（`ParseError::code` / `SearchError::code`），前端 i18n 表映射成中/英句子；**非解析类错误（tantivy/锁/JS 异常）没有机器码，原文上屏**。表格空态只归 `noQuery`/`noResults`，不再被错误文案劫持。
 **时间档位（Time preset）**
 Step 5 时间过滤的预设档，落到 `SearchOptions.mtime` 结构化区间（承接上条，不走文本语法）。v1 定为 **4 档：全部时间 / 今天 / 昨天 / 近60天**（2026-10-02 #32 定案，替换原 today/7d/30d/365d；近7/30/365天砍掉是已知取舍）。两类锚定语义：**日历锚定**（今天/昨天）按**本地时区**切日——昨天是闭区间 `[昨日00:00, 今日00:00)`，因此 `time_to` 上界在 UI 首次可达；**滚动锚定**（近60天）= `now−60d..now`，与时区无关。曾用 UTC 切日，属口径错误已修（北京时间每日 0:00–8:00「今天」错位）。
 
@@ -41,6 +43,9 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 
 **数据目录（DataDir）**
 `$RSTXT_HOME`（非空时整路径覆盖），否则 `~/.rstxt`；index/、meta.db、logs/、config.toml 都在其下。
+
+**指针层（#31/#37，ADR-0002）**
+指针文件 `~/.rstxt-location`（与默认目录同级、位于**数据目录之外**——否则 config.toml 的存放位置就成了先有鸡还是先有蛋；不用平台配置目录是因为 paths.rs 的 home 解析已跨平台统一且零新依赖）。格式 `current=` / `previous=` 两行 UTF-8，tmp+rename 原子写。解析顺序：`$RSTXT_HOME`(非空) > 指针 current > previous > `~/.rstxt`，逐级回退；回退与损坏写入 `<最终数据目录>/logs/data-dir.log`（健康路径不写日志）。改址（relocate）= ADR-0002 五步事务：预检(建目录+试写，失败=就地报错不翻转) → 复制 config.toml(tmp+rename) → 翻指针(唯一提交点) → 确认弹窗(明示重启后从头重建) → 重启；重启后 `setup_state` 重走解析链 + `Service` 初始全量扫描在新位置重建索引。不做索引/meta.db 迁移（派生数据，迁移只增加 GB 级失败面）；旧数据目录**不自动删除**（留给后续增量票）。**旧目录清理（#50 决策）：只显示、不删除、不算体积**——设置页显示旧目录路径 + 「在访达中显示」（复用已 vendored 的 opener，`revealDir` 封装已在用），删除判断与执行全在访达里由用户自己完成；应用内无任何删用户目录的路径。旧目录（不再被读写的索引）与指针 `previous`（current 不可达时的兜底目录）语义相反，UI 分开建模，残留指针只在 `previous` 不可达时露出，清除动作只清 `previous` 槽位（保留 `current=`）、不删整个指针文件——后者等于隐式改址回默认。指针只有**一个** `previous` 槽位，更早的孤儿目录应用不记录（接受）。
 
 ## PDF 抽取（Step 5 之后的增量，2026-10-02）
 
@@ -82,10 +87,11 @@ PDF 预览里的"行"= 抽取器按文本块切出的行（通常由字形 y 坐
 **抽取护栏（Extraction guards）**
 护栏按各格式自己的失败模式设，不共用一个数字：
 - text/code：**字节**上限 10 MiB → 截断（尾部残缺字符由解码器容错），`truncated=true`。
-- PDF：**字符**上限 2,000,000 → 截断（同 `truncated=true`），因为 PDF 的字节数与文本量不成比例（2 MiB 可抽出 50 万字）；**文件**上限 64 MiB → 拒收（`TooLarge`，PDF 截半即损坏，不能像文本那样截）；**墙钟**上限 5s → 放弃入库（`Timeout`；PDF 解析没有我们够得着的取消点，只能把解析丢到独立线程后走人——被放弃的线程仍会跑完再死，期间占着那份 PDF 的内存）。
+- PDF：**只失败，不截断**（#47/#51 定案）。原先的「**字符**上限 2,000,000 → 截断」已删除：截断发生在 `unpdf` **完整解析之后**，峰值内存早已是全文，它不降低任何内存峰值，只丢掉尾部，而被截断的 PDF 在注册表里与正常文件一模一样——尾部不可搜且无任何提示。现行三条闸一律**拒收**、绝不部分入库：**文件**上限 64 MiB → `TooLarge`；**抽出字符**上限 20,000,000 → `TooLarge`（唯一真正约束峰值内存的一条，量级远高于现实：实测 64 MiB 级 PDF 约 16M 字符，只留给病态文件；PDF 的字节数与文本量不成比例，这也是它按字符而不按字节设闸的原因）；**墙钟**上限 5s → `Timeout`（PDF 解析没有我们够得着的取消点，只能把解析丢到独立线程后走人——被放弃的线程仍会跑完再死，期间占着那份 PDF 的内存）。失败经扫描器写入 `<数据目录>/logs/scan-failures.log` 并计入 `files_failed`；逐文件状态列随 #26 E1 落地。
 
 **验证语料（fixtures/corpus/）**
 Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的真 GBK 字节）/ `utf16_bom.txt`（UTF-16BE + BOM）/ `sample.rs`。每个文件带可断言的唯一关键词；单元测试用内嵌字节字面量，真文件只给端到端冒烟用。**PDF 语料是例外**：`scripts/generate-pdf-fixtures.py` 确定性生成（无时间戳、固定对象号，产物可 byte 级复现并入库），判定基准是 **poppler `pdftotext`**——与应用实现完全独立的对照物。PDF 体积大、CJK PDF 还需内嵌字体，单元测试改用"读入库产物"而非内嵌字节字面量；断言用 `contains` 而非全等（unpdf 拥有自己的块/空白排布，但**字符**才是契约）。其中 `cjk_predefined.pdf`（Type0 + `/UniGB-UCS2-H`、**无** `/ToUnicode`）是整个 PDF 增量的试金石。
+**Office 语料**（`fixtures/corpus/office/`，#26 E5 / 票 #45）同理由 `scripts/generate-office-fixtures.py` 确定性生成（zip 成员时间戳钉在 DOS 纪元、BIFF8 定长记录、纯标准库），`--verify` 自证"重生成同字节 + 基准一致"。docx 基准由 macOS **`textutil -convert txt`** 产出并入库（与 PDF 基准同思路：**与应用实现独立的对照物**；仅空白排布归一，字符全等），改 fixture 文本后必须跑 `--refresh-textutil` 同步基准。xlsx/xls/pptx 用手工 `contains` 断言 + 锚点文件，docx/pptx 另备失败样本（截断 zip、错误魔数）；超闸值（64/128 MiB）与"合法但慢"的 Timeout 样本**只在测试运行时生成**，不入库（`fixtures/corpus/office/generated/` 已 gitignore）。xls 覆盖 BIFF8 的 65,536 行物理上限——自造 65536 行而非第三方真实样本，正是为了避开许可与出处问题。
 
 ## 扫描服务（Step 4）
 

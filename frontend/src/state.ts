@@ -1,7 +1,7 @@
 import { search, type Filters, type Hit, type SearchOut } from "./ipc";
-import { t } from "./i18n";
+import { t, type Feedback } from "./i18n";
 
-export type Mode = "fuzzy" | "precise" | "syntax";
+export type Mode = "fuzzy" | "precise";
 export type View = "search" | "settings";
 export type SortKey = "name" | "dir" | "type" | "mtime" | "size";
 
@@ -19,10 +19,13 @@ export interface AppState {
   hits: Hit[];
   total: number;
   elapsedMs: number;
+  terms: string[];
   sort: SortSpec | null;
   loading: boolean;
   selectedIndex: number;
   view: View;
+  /** 查询反馈行 content; null = nothing to say */
+  feedback: Feedback | null;
 }
 
 const PAGE = 200;
@@ -37,10 +40,12 @@ export const state: AppState = {
   hits: [],
   total: 0,
   elapsedMs: 0,
+  terms: [],
   sort: null,
   loading: false,
   selectedIndex: -1,
   view: "search",
+  feedback: null,
 };
 
 type Listener = () => void;
@@ -82,13 +87,24 @@ function sortHits(hits: Hit[], sort: SortSpec | null): Hit[] {
   return out;
 }
 
-async function invokeSearch(limit: number): Promise<SearchOut> {
+async function invokeSearch(
+  limit: number,
+  opts?: { sort?: "mtime" | "size"; asc?: boolean; offset?: number },
+): Promise<SearchOut> {
   return search({
     query: state.query,
     mode: state.mode,
     filters: state.filters,
     limit,
+    ...opts,
   });
+}
+
+/** mtime/size ride down to the backend (fast fields); name/dir/type stay client-side. */
+function backendSortParam(): { sort?: "mtime" | "size"; asc?: boolean } | undefined {
+  const s = state.sort;
+  if (s && (s.key === "mtime" || s.key === "size")) return { sort: s.key, asc: s.asc };
+  return undefined;
 }
 
 /** Fresh search (filters/mode/query change): resets hits. */
@@ -96,38 +112,63 @@ export async function runSearch(): Promise<void> {
   const my = ++seq;
   patch({ loading: true });
   try {
-    const res = await invokeSearch(PAGE);
+    const res = await invokeSearch(PAGE, backendSortParam());
     if (my !== seq) return;
     patch({
       hits: sortHits(res.hits, state.sort),
       total: res.total,
       elapsedMs: res.elapsed_ms,
+      terms: res.terms,
       loading: false,
       selectedIndex: -1,
+      feedback: hintFor(state.query, state.mode),
     });
   } catch (e) {
     if (my !== seq) return;
     console.error("search failed", e);
-    patch({ loading: false, hits: [], total: 0 });
+    patch({
+      loading: false,
+      hits: [],
+      total: 0,
+      terms: [],
+      feedback: { kind: "error", code: String(e) },
+    });
     renderEmpty(String(e));
   }
 }
 
 /** Infinite scroll: fetch the next window (or a big batch when sorting). */
 export async function loadMore(): Promise<void> {
-  if (state.loading || state.hits.length >= state.total) return;
+  if (state.loading) return;
   const my = seq;
+  const sort = state.sort;
+  const backend = Boolean(sort && (sort.key === "mtime" || sort.key === "size"));
+  // string columns (name/dir/type) sort one capped window client-side (ADR-0001)
+  const clientWindow = sort && !backend ? Math.min(state.total, SORT_CAP) : 0;
+  if (state.hits.length >= state.total) return;
+  if (clientWindow > 0 && state.hits.length >= clientWindow) return;
   patch({ loading: true });
   try {
-    const wantSort = state.sort !== null;
-    const limit = wantSort
-      ? Math.min(state.total, SORT_CAP)
-      : state.hits.length + PAGE;
-    const res = await invokeSearch(limit);
+    let res: SearchOut;
+    let next: Hit[];
+    if (backend) {
+      // mtime/size: backend global order — append the next page at its offset
+      res = await invokeSearch(PAGE, { ...backendSortParam(), offset: state.hits.length });
+      const seen = new Set(state.hits.map((h) => h.path));
+      next = [...state.hits, ...res.hits.filter((h) => !seen.has(h.path))];
+    } else if (sort) {
+      // replace with the whole capped window — the old append duplicated rows
+      res = await invokeSearch(clientWindow);
+      next = sortHits(res.hits, sort);
+    } else {
+      // relevance: backend offset paging (uncapped) — deduped against index shifts
+      res = await invokeSearch(PAGE, { offset: state.hits.length });
+      const seen = new Set(state.hits.map((h) => h.path));
+      next = [...state.hits, ...res.hits.filter((h) => !seen.has(h.path))];
+    }
     if (my !== seq) return;
-    const fresh = wantSort ? res.hits : res.hits.slice(state.hits.length);
     patch({
-      hits: sortHits([...state.hits, ...fresh], state.sort),
+      hits: next,
       total: res.total,
       elapsedMs: res.elapsed_ms,
       loading: false,
@@ -194,6 +235,14 @@ function renderEmpty(msg: string): void {
     el.hidden = false;
     el.textContent = msg;
   }
+}
+
+/** Fuzzy mode drops phrase adjacency, so a quoted query gets a quiet reminder.
+ *  Runs only after a successful search — a query that failed to parse reports its
+ *  error instead. */
+function hintFor(query: string, mode: Mode): Feedback | null {
+  const quoted = query.includes('"') || query.includes("“") || query.includes("”");
+  return mode === "fuzzy" && quoted ? { kind: "hint", key: "phraseFuzzyNote" } : null;
 }
 
 export function emptyMessage(): string {

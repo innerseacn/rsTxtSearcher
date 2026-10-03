@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rstxt_core::indexer::Indexer;
-use rstxt_core::registry::{self, Registry};
+use rstxt_core::registry::{self, FileRecord, Registry};
 use tantivy::Index;
 
 use crate::config::{self, Config};
@@ -108,7 +108,14 @@ impl Service {
         let index = open_or_create_index(&data_dir.join("index"))?;
         let registry = Registry::open(&data_dir.join("meta.db"))?;
         let indexer = Indexer::new(index, 1, 15_000_000)?;
-        let scanner = Arc::new(Mutex::new(Scanner::new(registry, indexer, cfg.clone())));
+        // Declined files are written here so a scan never loses a file without a
+        // trace (the meta.db status column follows with #26 E1).
+        let scanner = Arc::new(Mutex::new(Scanner::new(
+            registry,
+            indexer,
+            cfg.clone(),
+            data_dir.join("logs").join("scan-failures.log"),
+        )));
         let scanning = Arc::new(AtomicBool::new(false));
         let last_progress = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
@@ -179,6 +186,22 @@ impl Service {
         } else {
             ServiceStatus::Idle
         }
+    }
+
+    /// Number of files whose extraction failed and is recorded in meta.db
+    /// (票 #41: the failure count belongs on the status bar).
+    pub fn failed_count(&self) -> Result<usize, ServiceError> {
+        let scanner = self.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(scanner.registry().count_failed()?)
+    }
+
+    /// Rows whose extraction failed, ordered by path, capped at `limit`.
+    /// Feeds the failure panel (path + reason + detail).
+    pub fn failed_files(&self, limit: usize) -> Result<Vec<FileRecord>, ServiceError> {
+        let scanner = self.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rows = scanner.registry().list_failed()?;
+        rows.truncate(limit);
+        Ok(rows)
     }
 
     /// Wait until no scan is running (helper for tests/integrations).

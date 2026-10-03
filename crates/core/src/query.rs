@@ -23,6 +23,19 @@ pub enum ParseError {
     UnexpectedToken(String),
 }
 
+impl ParseError {
+    /// Stable machine code for the frontend i18n map (#30 decision 2b). `Display`
+    /// stays human-readable for logs; this is the contract the UI maps to zh/en.
+    pub fn code(&self) -> String {
+        match self {
+            ParseError::EmptyInput => "parse:empty".to_string(),
+            ParseError::UnterminatedQuote => "parse:unterminated_quote".to_string(),
+            ParseError::UnbalancedParen => "parse:unbalanced_paren".to_string(),
+            ParseError::UnexpectedToken(tok) => format!("parse:unexpected_token:{tok}"),
+        }
+    }
+}
+
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -50,7 +63,7 @@ pub fn parse(input: &str) -> Result<Node, ParseError> {
     if parser.pos != parser.tokens.len() {
         return match parser.tokens[parser.pos] {
             Tok::RParen => Err(ParseError::UnbalancedParen),
-            ref other => Err(ParseError::UnexpectedToken(format!("{other:?}"))),
+            ref other => Err(ParseError::UnexpectedToken(tok_text(other))),
         };
     }
     Ok(node)
@@ -67,55 +80,82 @@ enum Tok {
     Phrase(String),
 }
 
+/// Operator characters accepted at operator position. Full-width forms are the
+/// IME-typed equivalents and mean exactly the same thing (#30 decision 3) —
+/// only at operator positions; inside a phrase every character stays literal.
+fn is_op(c: char) -> bool {
+    matches!(
+        c,
+        '&' | '|' | '!' | '(' | ')' | '＆' | '｜' | '！' | '（' | '）'
+    )
+}
+
+/// Phrase openers: ASCII `"` and the CJK `“`. The matching close is `closing_for`.
+/// A lone `”` is ordinary text — pasted Chinese prose must not become an error.
+fn is_open_quote(c: char) -> bool {
+    matches!(c, '"' | '\u{201C}')
+}
+
+/// Closing delimiter of an opener. `“` pairs with `”` only; mixing the two
+/// families (`“abc"`) is an unterminated quote, not a match.
+fn closing_for(open: char) -> char {
+    match open {
+        '\u{201C}' => '\u{201D}',
+        _ => '"',
+    }
+}
+
+/// Token text for error messages (never the `Debug` form — it reaches the UI).
+fn tok_text(t: &Tok) -> String {
+    match t {
+        Tok::And => "&".to_string(),
+        Tok::Or => "|".to_string(),
+        Tok::Not => "!".to_string(),
+        Tok::LParen => "(".to_string(),
+        Tok::RParen => ")".to_string(),
+        Tok::Word(w) | Tok::Phrase(w) => w.clone(),
+    }
+}
+
 fn tokenize(input: &str) -> Result<Vec<Tok>, ParseError> {
     let mut out = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        match chars[i] {
-            c if c.is_whitespace() => i += 1,
-            '&' => {
-                out.push(Tok::And);
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if is_op(c) {
+            out.push(match c {
+                '&' | '＆' => Tok::And,
+                '|' | '｜' => Tok::Or,
+                '!' | '！' => Tok::Not,
+                '(' | '（' => Tok::LParen,
+                _ => Tok::RParen,
+            });
+            i += 1;
+        } else if is_open_quote(c) {
+            let close = closing_for(c);
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j] != close {
+                j += 1;
+            }
+            if j >= chars.len() {
+                return Err(ParseError::UnterminatedQuote);
+            }
+            out.push(Tok::Phrase(chars[start..j].iter().collect()));
+            i = j + 1;
+        } else {
+            let start = i;
+            while i < chars.len()
+                && !chars[i].is_whitespace()
+                && !is_op(chars[i])
+                && !is_open_quote(chars[i])
+            {
                 i += 1;
             }
-            '|' => {
-                out.push(Tok::Or);
-                i += 1;
-            }
-            '!' => {
-                out.push(Tok::Not);
-                i += 1;
-            }
-            '(' => {
-                out.push(Tok::LParen);
-                i += 1;
-            }
-            ')' => {
-                out.push(Tok::RParen);
-                i += 1;
-            }
-            '"' => {
-                let start = i + 1;
-                let mut j = start;
-                while j < chars.len() && chars[j] != '"' {
-                    j += 1;
-                }
-                if j >= chars.len() {
-                    return Err(ParseError::UnterminatedQuote);
-                }
-                out.push(Tok::Phrase(chars[start..j].iter().collect()));
-                i = j + 1;
-            }
-            _ => {
-                let start = i;
-                while i < chars.len()
-                    && !chars[i].is_whitespace()
-                    && !matches!(chars[i], '&' | '|' | '!' | '(' | ')')
-                {
-                    i += 1;
-                }
-                out.push(Tok::Word(chars[start..i].iter().collect()));
-            }
+            out.push(Tok::Word(chars[start..i].iter().collect()));
         }
     }
     Ok(out)
@@ -217,7 +257,7 @@ impl Parser {
                     Ok(Node::Term(w))
                 }
             }
-            Some(other) => Err(ParseError::UnexpectedToken(format!("{other:?}"))),
+            Some(other) => Err(ParseError::UnexpectedToken(tok_text(&other))),
             None => Err(ParseError::UnexpectedToken("unexpected end".into())),
         }
     }
@@ -308,8 +348,14 @@ mod tests {
 
     #[test]
     fn unbalanced_paren_errors() {
-        assert!(matches!(parse("(a | b").unwrap_err(), ParseError::UnbalancedParen));
-        assert!(matches!(parse("a)").unwrap_err(), ParseError::UnbalancedParen));
+        assert!(matches!(
+            parse("(a | b").unwrap_err(),
+            ParseError::UnbalancedParen
+        ));
+        assert!(matches!(
+            parse("a)").unwrap_err(),
+            ParseError::UnbalancedParen
+        ));
     }
 
     #[test]
@@ -330,5 +376,97 @@ mod tests {
                 Node::Not(Box::new(Node::Term("旧版".into()))),
             ])
         );
+    }
+    // ---- full-width operators / curly quotes (#30 decision 3) ----
+
+    #[test]
+    fn full_width_operators_equal_ascii_ones() {
+        assert_eq!(parse("报告＆备忘").unwrap(), parse("报告 & 备忘").unwrap());
+        assert_eq!(
+            parse("苹果｜香蕉").unwrap(),
+            Node::Or(vec![Node::Term("苹果".into()), Node::Term("香蕉".into())])
+        );
+        assert_eq!(
+            parse("！旧版").unwrap(),
+            Node::Not(Box::new(Node::Term("旧版".into())))
+        );
+    }
+
+    #[test]
+    fn full_width_operators_keep_precedence() {
+        assert_eq!(parse("a ｜ b ＆ c").unwrap(), parse("a | b & c").unwrap());
+        assert_eq!(
+            parse("（a ｜ b）＆ c").unwrap(),
+            Node::And(vec![
+                Node::Or(vec![Node::Term("a".into()), Node::Term("b".into())]),
+                Node::Term("c".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn operators_inside_phrase_stay_literal() {
+        assert_eq!(
+            parse("\"全文 ＆ 搜索 ｜ ！ （ ）\"").unwrap(),
+            Node::Phrase("全文 ＆ 搜索 ｜ ！ （ ）".into())
+        );
+        assert_eq!(
+            parse("“报告＆备忘”").unwrap(),
+            Node::Phrase("报告＆备忘".into())
+        );
+    }
+
+    #[test]
+    fn curly_quotes_delimit_a_phrase() {
+        assert_eq!(
+            parse("“北京 天安门”").unwrap(),
+            Node::Phrase("北京 天安门".into())
+        );
+        // a quoted run splits the surrounding words — `报告“年”会` is not one term
+        assert_eq!(
+            parse("报告“年”会").unwrap(),
+            Node::And(vec![
+                Node::Term("报告".into()),
+                Node::Phrase("年".into()),
+                Node::Term("会".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn mixed_quote_families_are_unterminated() {
+        assert_eq!(parse("“abc\""), Err(ParseError::UnterminatedQuote));
+        assert_eq!(parse("\"abc”"), Err(ParseError::UnterminatedQuote));
+    }
+
+    #[test]
+    fn lone_closing_quote_stays_ordinary_text() {
+        // pasted prose with a `”` must still search as one term, not error out
+        assert_eq!(parse("他说”好").unwrap(), Node::Term("他说”好".into()));
+    }
+
+    #[test]
+    fn error_codes_are_stable() {
+        assert_eq!(ParseError::EmptyInput.code(), "parse:empty");
+        assert_eq!(
+            ParseError::UnterminatedQuote.code(),
+            "parse:unterminated_quote"
+        );
+        assert_eq!(ParseError::UnbalancedParen.code(), "parse:unbalanced_paren");
+        assert_eq!(
+            ParseError::UnexpectedToken("&".into()).code(),
+            "parse:unexpected_token:&"
+        );
+        // Display stays human-readable for logs
+        assert_eq!(
+            ParseError::UnterminatedQuote.to_string(),
+            "unterminated quote"
+        );
+    }
+
+    #[test]
+    fn dangling_full_width_operator_reports_its_symbol() {
+        let err = parse("北京 ＆").unwrap_err();
+        assert_eq!(err.code(), "parse:unexpected_token:&");
     }
 }

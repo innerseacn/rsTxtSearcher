@@ -17,6 +17,7 @@ export interface SearchOut {
   hits: Hit[];
   total: number;
   elapsed_ms: number;
+  terms: string[];
 }
 
 export interface Filters {
@@ -31,6 +32,12 @@ export interface SearchReq {
   mode: string;
   filters: Filters;
   limit?: number;
+  /** "mtime" | "size" → backend fast-field order; undefined → relevance */
+  sort?: "mtime" | "size";
+  /** direction for sort (default false = descending) */
+  asc?: boolean;
+  /** offset into the globally ordered result set */
+  offset?: number;
 }
 
 export interface Progress {
@@ -47,6 +54,20 @@ export interface Progress {
 export interface Status {
   state: "idle" | "scanning" | "watching";
   progress: Progress | null;
+  /** meta.db rows with status=failed — the failure report's headline number (#41) */
+  failed_total: number;
+}
+
+export interface FailedFile {
+  name: string;
+  path: string;
+  ext: string;
+  category: string;
+  /** stable machine token: "too_large" | "timeout" | "parse" */
+  reason: string;
+  detail: string | null;
+  mtime: number;
+  size: number;
 }
 
 export interface Config {
@@ -63,7 +84,12 @@ export interface Config {
 export const search = (req: SearchReq): Promise<SearchOut> =>
   invoke("search", { req });
 
-export const preview = (path: string): Promise<string | null> =>
+export interface PreviewOut {
+  text: string | null;
+  truncated: boolean;
+}
+
+export const preview = (path: string): Promise<PreviewOut> =>
   invoke("preview", { path });
 
 export const configGet = (): Promise<Config> => invoke("config_get");
@@ -74,7 +100,33 @@ export const serviceStatus = (): Promise<Status> => invoke("service_status");
 
 export const scanNow = (): Promise<boolean> => invoke("scan_now");
 
+/** Files whose extraction failed, path-ordered (backend caps at 500 per call). */
+export const failedFiles = (limit?: number): Promise<FailedFile[]> =>
+  invoke("failed_files", { limit: limit ?? null });
+
 export const dataDir = (): Promise<string> => invoke("data_dir");
+
+/** Pointer slots behind the storage rows (票 #52). Both null = no usable
+ *  pointer (none yet, or unreadable) → the UI shows neither row. A `previous`
+ *  with `previous_reachable: true` is a live fallback, not residue. */
+export interface PointerStatus {
+  current: string | null;
+  previous: string | null;
+  previous_reachable: boolean;
+}
+
+export const pointerStatus = (): Promise<PointerStatus> => invoke("pointer_status");
+
+/** Drops the stale `previous=` slot only — "cleared" or "nothing". Never
+ *  deletes a directory or the pointer file. */
+export const clearPointerPrevious = (): Promise<string> =>
+  invoke("clear_pointer_previous");
+
+export const relocateStorage = (path: string): Promise<string> =>
+  invoke("relocate_storage", { path });
+
+// never resolves: the app restarts in place
+export const restartApp = (): Promise<void> => invoke("restart_app");
 
 export const onProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("scan_progress", (e) => cb(e.payload));

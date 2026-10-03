@@ -3,7 +3,9 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use rstxt_core::indexer::get_stored_content;
-use rstxt_core::search::{count as core_count, search as core_search, Hit, Mode, SearchOptions};
+use rstxt_core::search::{
+    count as core_count, export_terms, search as core_search, Hit, Mode, SearchError, SearchOptions, SortBy,
+};
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::ScanProgress;
 use rstxt_service::service::{Service, ServiceStatus};
@@ -18,6 +20,8 @@ pub struct AppState {
 
 const DEFAULT_LIMIT: usize = 200;
 const PREVIEW_CAP: usize = 50 * 1024;
+/// Failure rows shipped to the UI per request (the count is exact regardless).
+const FAILED_FILES_LIMIT: usize = 500;
 
 // ---- IPC DTOs (service/core types stay serde-free) ----
 
@@ -52,16 +56,44 @@ impl From<&ScanProgress> for ProgressOut {
 pub struct StatusOut {
     pub state: String,
     pub progress: Option<ProgressOut>,
+    /// Rows in meta.db with `status = failed` — the failure pipeline's
+    /// headline number (票 #41); the detail list comes from `failed_files`.
+    pub failed_total: usize,
 }
 
-impl From<&ServiceStatus> for StatusOut {
-    fn from(s: &ServiceStatus) -> Self {
-        match s {
-            ServiceStatus::Idle => StatusOut { state: "idle".into(), progress: None },
-            ServiceStatus::Watching => StatusOut { state: "watching".into(), progress: None },
+/// One recorded extraction failure (meta.db `status = failed`). `reason` is a
+/// stable machine token (`too_large` / `timeout` / `parse`) so the UI can map it
+/// to a localized label; `detail` is the human-readable excerpt.
+#[derive(Debug, Clone, Serialize)]
+pub struct FailedFileOut {
+    pub name: String,
+    pub path: String,
+    pub ext: String,
+    pub category: String,
+    pub reason: String,
+    pub detail: Option<String>,
+    pub mtime: i64,
+    pub size: i64,
+}
+impl StatusOut {
+    /// Snapshot needs the failure count, which lives in the registry, not in
+    /// `ServiceStatus` — so the count is injected here instead of faked.
+    pub fn new(status: &ServiceStatus, failed_total: usize) -> Self {
+        match status {
+            ServiceStatus::Idle => StatusOut {
+                state: "idle".into(),
+                progress: None,
+                failed_total,
+            },
+            ServiceStatus::Watching => StatusOut {
+                state: "watching".into(),
+                progress: None,
+                failed_total,
+            },
             ServiceStatus::Scanning(p) => StatusOut {
                 state: "scanning".into(),
                 progress: Some(ProgressOut::from(p)),
+                failed_total,
             },
         }
     }
@@ -78,13 +110,22 @@ pub struct FiltersReq {
 #[derive(Debug, Deserialize)]
 pub struct SearchReq {
     pub query: String,
-    /// "fuzzy" | "precise" | "syntax" (syntax = precise: the boolean parser
-    /// is always active, the mode only picks the tokenizer)
+    /// "fuzzy" | "precise" — the mode only picks the matching strategy; the
+    /// boolean/phrase/ext parser is always active (see CONTEXT.md「查询语法」)
     pub mode: String,
     #[serde(default)]
     pub filters: FiltersReq,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// "mtime" | "size" (backend fast-field sort); null/unknown → relevance order
+    #[serde(default)]
+    pub sort: Option<String>,
+    /// sort direction: true = ascending, false = descending (default)
+    #[serde(default)]
+    pub asc: bool,
+    /// offset into the globally ordered result set (backend paging)
+    #[serde(default)]
+    pub offset: usize,
 }
 
 fn default_limit() -> usize {
@@ -113,7 +154,11 @@ impl From<&Hit> for HitOut {
             mtime: h.mtime_i64,
             size: h.size,
             snippet: h.snippet_text.clone(),
-            highlights: h.snippet_highlights.iter().map(|r| [r.start, r.end]).collect(),
+            highlights: h
+                .snippet_highlights
+                .iter()
+                .map(|r| [r.start, r.end])
+                .collect(),
         }
     }
 }
@@ -123,15 +168,24 @@ pub struct SearchOut {
     pub hits: Vec<HitOut>,
     pub total: usize,
     pub elapsed_ms: u64,
+    /// Semantic highlight terms of the query under the active mode (preview
+    /// highlight tracks search semantics; operators/ext/NOT excluded).
+    pub terms: Vec<String>,
 }
 
 fn map_mode(m: &str) -> Mode {
     match m {
         "fuzzy" => Mode::Fuzzy,
-        // "precise" and "syntax" share the precise tokenizer; syntax queries
-        // (& | ! ( ) "\u{2026}") parse identically in either mode
+        // no third mode: 「正则」 is a reserved button until #33 lands, so unknown
+        // strings fall back to precise
         _ => Mode::Precise,
     }
+}
+
+/// What the IPC layer sends for a failed search: the stable machine code when the
+/// error has one (the UI maps it to zh/en), else the raw `Display` text.
+fn err_payload(e: &SearchError) -> String {
+    e.code().unwrap_or_else(|| e.to_string())
 }
 
 fn build_opts(req: &SearchReq) -> SearchOptions {
@@ -142,13 +196,16 @@ fn build_opts(req: &SearchReq) -> SearchOptions {
     SearchOptions {
         mode: map_mode(&req.mode),
         mtime,
-        categories: req
-            .filters
-            .categories
-            .clone()
-            .filter(|v| !v.is_empty()),
+        categories: req.filters.categories.clone().filter(|v| !v.is_empty()),
         dir: req.filters.dir.clone().filter(|d| !d.is_empty()),
         limit: req.limit.max(1),
+        sort: req.sort.as_deref().and_then(|s| match s {
+            "mtime" => Some(SortBy::Mtime),
+            "size" => Some(SortBy::Size),
+            _ => None,
+        }),
+        asc: req.asc,
+        offset: req.offset,
     }
 }
 
@@ -206,32 +263,49 @@ pub fn ping() -> String {
 pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, String> {
     let started = Instant::now();
     let opts = build_opts(&req);
+    let terms = export_terms(&req.query, opts.mode);
     let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
     let _ = reader.reload();
-    let hits = core_search(&reader, &req.query, &opts).map_err(|e| e.to_string())?;
-    let total = core_count(&reader, &req.query, &opts).map_err(|e| e.to_string())?;
+    let hits = core_search(&reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
+    let total = core_count(&reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
     Ok(SearchOut {
         hits: hits.iter().map(HitOut::from).collect(),
         total,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        terms,
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewOut {
+    pub text: Option<String>,
+    pub truncated: bool,
+}
+
 #[tauri::command]
-pub fn preview(state: State<'_, AppState>, path: String) -> Result<Option<String>, String> {
+pub fn preview(state: State<'_, AppState>, path: String) -> Result<PreviewOut, String> {
     let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
     let _ = reader.reload();
     let Some(text) = get_stored_content(&reader, &path) else {
-        return Ok(None);
+        return Ok(PreviewOut {
+            text: None,
+            truncated: false,
+        });
     };
     if text.len() <= PREVIEW_CAP {
-        return Ok(Some(text));
+        return Ok(PreviewOut {
+            text: Some(text),
+            truncated: false,
+        });
     }
     let mut end = PREVIEW_CAP;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    Ok(Some(text[..end].to_string()))
+    Ok(PreviewOut {
+        text: Some(text[..end].to_string()),
+        truncated: true,
+    })
 }
 
 #[tauri::command]
@@ -240,15 +314,15 @@ pub fn config_get(state: State<'_, AppState>) -> Result<Config, String> {
 }
 
 #[tauri::command]
-pub fn config_set(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    cfg: Config,
-) -> Result<(), String> {
+pub fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config) -> Result<(), String> {
     let old = config::load(&state.config_path).unwrap_or_default();
     config::save(&cfg, &state.config_path).map_err(|e| e.to_string())?;
     if scan_relevant(&old) != scan_relevant(&cfg) {
-        let data_dir = state.config_path.parent().ok_or("config has no parent")?.to_path_buf();
+        let data_dir = state
+            .config_path
+            .parent()
+            .ok_or("config has no parent")?
+            .to_path_buf();
         let mut slot = state.service.lock().map_err(|_| "service lock poisoned")?;
         *slot = None; // drop → stop() → joins watcher/scheduler/scan threads
         *slot = Some(start_service(&app, &cfg, &data_dir)?);
@@ -258,22 +332,122 @@ pub fn config_set(
 
 #[tauri::command]
 pub fn service_status(state: State<'_, AppState>) -> Result<StatusOut, String> {
+let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    let (status, failed_total) = match slot.as_ref() {
+        Some(s) => (s.status(), s.failed_count().unwrap_or(0)),
+        None => (ServiceStatus::Idle, 0),
+    };
+    Ok(StatusOut::new(&status, failed_total))
+}
+
+/// Failure report: every file whose extraction failed, path-ordered, capped at
+/// `limit` (default 500 — the panel is a report, not a data dump; the full
+/// count still arrives via `StatusOut::failed_total`).
+#[tauri::command]
+pub fn failed_files(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<FailedFileOut>, String> {
     let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
-    Ok(match slot.as_ref() {
-        Some(s) => StatusOut::from(&s.status()),
-        None => StatusOut { state: "idle".into(), progress: None },
-    })
+    let Some(s) = slot.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let rows = s
+        .failed_files(limit.unwrap_or(FAILED_FILES_LIMIT))
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let name = std::path::Path::new(&r.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| r.path.clone());
+            FailedFileOut {
+                name,
+                path: r.path,
+                ext: r.ext,
+                category: r.category,
+                reason: match &r.status {
+                    rstxt_core::registry::FileStatus::Failed(reason) => reason.as_str().to_string(),
+                    rstxt_core::registry::FileStatus::Indexed => "indexed".to_string(),
+                },
+                detail: r.fail_detail,
+                mtime: r.mtime_i64,
+                size: r.size,
+            }
+        })
+        .collect())
 }
 
 #[tauri::command]
-pub fn data_dir() -> String {
-    rstxt_core::paths::data_dir().display().to_string()
+pub fn data_dir(state: State<'_, AppState>) -> Result<String, String> {
+    // the session's active dir (set at setup), not a fresh chain resolution:
+    // after a relocation the running app still works against the old dir
+    // until the restart, and the UI must show what is actually in use.
+    let dir = state.config_path.parent().ok_or("config has no parent")?;
+    Ok(dir.display().to_string())
+}
+
+/// Pointer state for the settings page (票 #52, #50 decision a). Serialized in
+/// the same snake_case style as the other DTOs; both paths are `null` when
+/// there is no usable pointer, and the UI then shows neither row.
+#[derive(Debug, Clone, Serialize)]
+pub struct PointerStatusOut {
+    pub current: Option<String>,
+    pub previous: Option<String>,
+    pub previous_reachable: bool,
+}
+
+impl From<rstxt_core::paths::PointerStatus> for PointerStatusOut {
+    fn from(s: rstxt_core::paths::PointerStatus) -> Self {
+        Self {
+            current: s.current.map(|p| p.display().to_string()),
+            previous: s.previous.map(|p| p.display().to_string()),
+            previous_reachable: s.previous_reachable,
+        }
+    }
+}
+
+/// Read-only pointer state. Never deletes anything — the app has no code path
+/// that removes a user directory or the pointer file (#50 red line).
+#[tauri::command]
+pub fn pointer_status() -> Result<PointerStatusOut, String> {
+    let status = rstxt_core::paths::pointer_status(&rstxt_core::paths::pointer_path());
+    Ok(status.into())
+}
+
+/// Forget the stale `previous=` slot: rewrites the pointer with `current=`
+/// alone. Returns "cleared" or "nothing" (no stale slot — not an error, so a
+/// second press is harmless). No restart needed: pointers are read once per
+/// process, so the next start simply reads the shorter chain.
+#[tauri::command]
+pub fn clear_pointer_previous() -> Result<String, String> {
+    let cleared = rstxt_core::paths::clear_previous(&rstxt_core::paths::pointer_path())
+        .map_err(|e| e.to_string())?;
+    Ok(if cleared { "cleared" } else { "nothing" }.to_string())
 }
 
 #[tauri::command]
 pub fn scan_now(state: State<'_, AppState>) -> Result<bool, String> {
     let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
     Ok(slot.as_ref().map(|s| s.scan_now()).unwrap_or(false))
+}
+
+/// ADR-0002 relocation: preflight → copy config → flip pointer. Returns
+/// "relocated" or "already"; a restart is required for it to take effect.
+#[tauri::command]
+pub fn relocate_storage(path: String) -> Result<String, String> {
+    let outcome = crate::relocate::relocate(std::path::Path::new(&path))?;
+    Ok(match outcome {
+        crate::relocate::RelocateOutcome::Relocated => "relocated",
+        crate::relocate::RelocateOutcome::AlreadyCurrent => "already",
+    }
+    .to_string())
+}
+
+/// Restart the process so `setup_state` re-resolves the data dir chain
+/// (ADR-0002 step 5). Never returns, so the invoke promise stays pending
+/// by design — the frontend must not treat that as an error.
+#[tauri::command]
+pub fn restart_app(app: AppHandle) {
+    app.restart();
 }
 
 #[cfg(test)]
@@ -292,18 +466,26 @@ mod tests {
         assert_eq!(out.elapsed_secs, 3.0);
         assert_eq!(out.eta_secs, Some(9.0));
         assert!(out.done);
-        let st = StatusOut::from(&ServiceStatus::Scanning(p));
+        let st = StatusOut::new(&ServiceStatus::Scanning(p), 3);
         assert_eq!(st.state, "scanning");
         assert!(st.progress.is_some());
-        assert_eq!(StatusOut::from(&ServiceStatus::Watching).state, "watching");
-        assert_eq!(StatusOut::from(&ServiceStatus::Idle).state, "idle");
+        assert_eq!(StatusOut::new(&ServiceStatus::Watching, 0).state, "watching");
+        assert_eq!(StatusOut::new(&ServiceStatus::Idle, 0).state, "idle");
+        // The failure count rides along with the status snapshot (票 #41), and it
+        // must not depend on whether a scan is running.
+        assert_eq!(st.failed_total, 3);
+        assert_eq!(
+            StatusOut::new(&ServiceStatus::Idle, 7).failed_total,
+            7,
+            "idle state still reports failures"
+        );
     }
 
     #[test]
     fn mode_mapping_and_filters() {
         assert_eq!(map_mode("fuzzy"), Mode::Fuzzy);
         assert_eq!(map_mode("precise"), Mode::Precise);
-        assert_eq!(map_mode("syntax"), Mode::Precise);
+        // no "syntax" mode any more (#48): unknown strings still land on precise
         assert_eq!(map_mode("anything-else"), Mode::Precise);
 
         let req = SearchReq {
@@ -316,13 +498,26 @@ mod tests {
                 time_to: None,
             },
             limit: 0,
+            sort: Some("mtime".into()),
+            asc: true,
+            offset: 42,
         };
         let opts = build_opts(&req);
         assert_eq!(opts.mode, Mode::Fuzzy);
-        assert!(opts.categories.is_none(), "empty vec collapses to no filter");
+        assert!(
+            opts.categories.is_none(),
+            "empty vec collapses to no filter"
+        );
         assert!(opts.dir.is_none(), "empty dir collapses to no filter");
         assert_eq!(opts.mtime, Some(100..=i64::MAX));
         assert_eq!(opts.limit, 1, "limit floor");
+        assert_eq!(
+            opts.sort,
+            Some(SortBy::Mtime),
+            "sort string maps to fast field"
+        );
+        assert!(opts.asc, "direction passes through");
+        assert_eq!(opts.offset, 42, "offset passes through");
     }
 
     #[test]
@@ -334,18 +529,63 @@ mod tests {
             hotkey: "Cmd+K".into(),
             ..Default::default()
         };
-        assert!(scan_relevant(&a) == scan_relevant(&b), "UI fields must not restart service");
+        assert!(
+            scan_relevant(&a) == scan_relevant(&b),
+            "UI fields must not restart service"
+        );
 
         let b = Config {
             include_roots: vec![PathBuf::from("/x")],
             ..b
         };
-        assert!(scan_relevant(&a) != scan_relevant(&b), "roots change must restart");
+        assert!(
+            scan_relevant(&a) != scan_relevant(&b),
+            "roots change must restart"
+        );
 
         let b = Config {
             scan_interval: rstxt_service::config::ScanInterval::TwoHours,
             ..Default::default()
         };
-        assert!(scan_relevant(&a) != scan_relevant(&b), "interval change restarts scheduler");
+        assert!(
+            scan_relevant(&a) != scan_relevant(&b),
+            "interval change restarts scheduler"
+        );
+    }
+
+    #[test]
+    fn terms_export_covers_three_ui_modes() {
+        let precise = export_terms("北京天安门", map_mode("precise"));
+        assert!(precise.contains(&"北京".to_string()), "{precise:?}");
+
+        let syntax = export_terms("ext:txt & 北京 | !上海", map_mode("syntax"));
+        assert!(syntax.contains(&"北京".to_string()), "{syntax:?}");
+        assert!(
+            syntax.iter().all(|t| t != "txt" && t != "ext:txt" && t != "上海"),
+            "ext word and NOT must not leak: {syntax:?}"
+        );
+
+        let fuzzy = export_terms("京天", map_mode("fuzzy"));
+        assert!(fuzzy.contains(&"京天".to_string()), "{fuzzy:?}");
+    }
+    #[test]
+    fn error_payload_sends_codes_and_raw_text() {
+        use rstxt_core::query::ParseError;
+        assert_eq!(
+            err_payload(&SearchError::Parse(ParseError::UnterminatedQuote)),
+            "parse:unterminated_quote"
+        );
+        assert_eq!(
+            err_payload(&SearchError::Parse(ParseError::UnexpectedToken("&".into()))),
+            "parse:unexpected_token:&"
+        );
+        assert_eq!(err_payload(&SearchError::EmptyQuery), "empty_query");
+        // no code → the UI prints the Display text as-is
+        assert_eq!(
+            err_payload(&SearchError::Tantivy(
+                tantivy::TantivyError::InvalidArgument("boom".into())
+            )),
+            "tantivy: An invalid argument was passed: 'boom'"
+        );
     }
 }
