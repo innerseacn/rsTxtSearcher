@@ -67,7 +67,12 @@ function renderMeta(): void {
   let s = t("hitsMeta", { n: state.total, ms: state.elapsedMs });
   if (!state.sort) {
     s += ` · ${t("relevanceNote")}`;
-  } else if (state.total > state.hits.length) {
+  } else if (
+    state.sort.key !== "mtime" &&
+    state.sort.key !== "size" &&
+    state.total > state.hits.length
+  ) {
+    // backend orders page past 2000; only client-side window sorts cap out
     s += ` · ${t("sortedCapNote", { n: state.hits.length })}`;
   }
   if (state.loading) s += ` · ${t("loading")}`;
@@ -146,7 +151,7 @@ function wireSort(): void {
       const next =
         cur && cur.key === k ? (cur.asc ? null : { key: k, asc: true }) : { key: k, asc: false };
       patch({ sort: next });
-      void runSearch(); // re-fetch: sorting applies to a capped batch client-side
+      void runSearch(); // re-fetch: mtime/size go to the backend; name/dir/type re-sort the window
     });
   });
 }
