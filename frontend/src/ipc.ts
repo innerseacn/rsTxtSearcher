@@ -9,7 +9,6 @@ export interface Hit {
   category: string;
   mtime: number;
   size: number;
-  score: number;
   snippet: string;
   highlights: [number, number][];
 }

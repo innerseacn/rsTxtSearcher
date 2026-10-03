@@ -3,7 +3,7 @@ import { t } from "./i18n";
 
 export type Mode = "fuzzy" | "precise" | "syntax";
 export type View = "search" | "settings";
-export type SortKey = "name" | "mtime" | "size";
+export type SortKey = "name" | "dir" | "type" | "mtime" | "size";
 
 export interface SortSpec {
   key: SortKey;
@@ -69,6 +69,10 @@ function sortHits(hits: Hit[], sort: SortSpec | null): Hit[] {
     switch (sort.key) {
       case "name":
         return dir * a.name.localeCompare(b.name);
+      case "dir":
+        return dir * a.path.localeCompare(b.path);
+      case "type":
+        return dir * a.category.localeCompare(b.category);
       case "mtime":
         return dir * (a.mtime - b.mtime);
       case "size":

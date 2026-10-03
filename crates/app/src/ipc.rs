@@ -99,7 +99,6 @@ pub struct HitOut {
     pub category: String,
     pub mtime: i64,
     pub size: i64,
-    pub score: f32,
     pub snippet: String,
     pub highlights: Vec<[usize; 2]>,
 }
@@ -113,7 +112,6 @@ impl From<&Hit> for HitOut {
             category: h.category.clone(),
             mtime: h.mtime_i64,
             size: h.size,
-            score: h.score,
             snippet: h.snippet_text.clone(),
             highlights: h.snippet_highlights.iter().map(|r| [r.start, r.end]).collect(),
         }

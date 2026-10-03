@@ -20,6 +20,7 @@ import {
   state,
   subscribe,
   type Mode,
+  type SortKey,
 } from "./state";
 import { VirtualTable } from "./table";
 
@@ -64,7 +65,9 @@ function renderMeta(): void {
     return;
   }
   let s = t("hitsMeta", { n: state.total, ms: state.elapsedMs });
-  if (state.sort && state.total > state.hits.length) {
+  if (!state.sort) {
+    s += ` · ${t("relevanceNote")}`;
+  } else if (state.total > state.hits.length) {
     s += ` · ${t("sortedCapNote", { n: state.hits.length })}`;
   }
   if (state.loading) s += ` · ${t("loading")}`;
@@ -137,11 +140,12 @@ function wireSort(): void {
     const key = span.dataset.sort;
     if (!key) return;
     span.addEventListener("click", () => {
-      const k = key as "name" | "mtime" | "size";
+      const k = key as SortKey;
       const cur = state.sort;
-      patch({
-        sort: cur && cur.key === k ? { key: k, asc: !cur.asc } : { key: k, asc: false },
-      });
+      // three-state cycle: desc → asc → back to relevance (sort = null)
+      const next =
+        cur && cur.key === k ? (cur.asc ? null : { key: k, asc: true }) : { key: k, asc: false };
+      patch({ sort: next });
       void runSearch(); // re-fetch: sorting applies to a capped batch client-side
     });
   });
