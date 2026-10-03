@@ -113,6 +113,18 @@ input:focus-visible,
 #f-time { flex: none; }
 #f-reset { flex: none; padding: 0 var(--sp-3); color: var(--muted); cursor: pointer; }
 
+/* 「正则」placeholder (#48): same honest look as the reserved hotkey field */
+#mode-switch button:disabled { color: var(--muted); cursor: not-allowed; opacity: 0.6; }
+#mode-switch button:disabled:hover { background: var(--input); }
+
+/* query feedback line — parse errors + fuzzy-phrase hint (#30/#48) */
+#query-feedback {
+  flex: 1 0 100%; min-height: 16px;
+  font-size: var(--fs-sm); line-height: 16px; color: var(--muted);
+}
+#query-feedback.error { color: var(--danger); }
+#query-feedback[hidden] { display: none; }
+
 #filter-row select,
 .set-select {
   -webkit-appearance: none;
@@ -140,6 +152,7 @@ input:focus-visible,
   #mode-switch { order: 1; }
   #filter-row { order: 3; flex: 1 0 100%; }
   #nav-settings { order: 2; }
+  #query-feedback { order: 4; }
 }
 
 /* ---- scan progress ---- */

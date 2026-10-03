@@ -7,7 +7,7 @@ import {
   serviceStatus,
   type Config,
 } from "./ipc";
-import { applyStaticText, categoryLabel, setLang, t } from "./i18n";
+import { applyStaticText, categoryLabel, feedbackText, setLang, t } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
   loadMore,
@@ -95,11 +95,20 @@ function renderSortHeads(): void {
   });
 }
 
+function renderFeedback(): void {
+  const fb = el("query-feedback");
+  const f = state.feedback;
+  fb.hidden = f === null;
+  fb.classList.toggle("error", f !== null && f.kind === "error");
+  fb.textContent = f ? feedbackText(f) : "";
+}
+
 function renderAll(): void {
   table?.render();
   renderMeta();
   renderModeButtons();
   renderSortHeads();
+  renderFeedback();
 }
 
 function wireSearchBar(): void {

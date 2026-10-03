@@ -4,7 +4,14 @@ const zh = {
   searchPlaceholder: "搜索文件内容…",
   modeFuzzy: "模糊",
   modePrecise: "精准",
-  modeSyntax: "语法",
+  modeRegex: "正则",
+  modeRegexTip: "正则检索（预留）",
+  phraseFuzzyNote: "模糊模式下短语按无序匹配",
+  errUnterminatedQuote: "引号没有闭合",
+  errUnbalancedParen: "括号没有闭合",
+  errUnexpectedToken: "无法解析 “{tok}”",
+  errEmpty: "查询为空",
+  errEmptyQuery: "查询为空（没有关键词）",
   categoryAll: "全部类型",
   catText: "文本",
   catCode: "代码",
@@ -85,7 +92,14 @@ const en: Record<TKey, string> = {
   searchPlaceholder: "Search file contents…",
   modeFuzzy: "Fuzzy",
   modePrecise: "Precise",
-  modeSyntax: "Syntax",
+  modeRegex: "Regex",
+  modeRegexTip: "Regex search (reserved)",
+  phraseFuzzyNote: "In fuzzy mode a quoted phrase matches its words in any order",
+  errUnterminatedQuote: "Unclosed quote",
+  errUnbalancedParen: "Unclosed parenthesis",
+  errUnexpectedToken: "Can't parse “{tok}”",
+  errEmpty: "Empty query",
+  errEmptyQuery: "Empty query (no search term)",
   categoryAll: "All types",
   catText: "Text",
   catCode: "Code",
@@ -198,6 +212,30 @@ export function categoryLabel(cat: string): string {
   return k ? t(k) : cat;
 }
 
+/** What the 查询反馈行 shows: a parse error (machine code from the backend) or a
+ *  hint. Codes come from `ParseError::code` / `SearchError::code` (#30). */
+export type Feedback = { kind: "error"; code: string } | { kind: "hint"; key: TKey };
+
+const UNEXPECTED_PREFIX = "parse:unexpected_token:";
+const ERR_KEYS: Record<string, TKey> = {
+  "parse:unterminated_quote": "errUnterminatedQuote",
+  "parse:unbalanced_paren": "errUnbalancedParen",
+  "parse:empty": "errEmpty",
+  empty_query: "errEmptyQuery",
+};
+
+/** Parse errors get a localized sentence; everything else (tantivy failures, a
+ *  poisoned lock, a JS exception) is shown verbatim — no i18n for those (#30). */
+export function feedbackText(f: Feedback): string {
+  if (f.kind === "hint") return t(f.key);
+  const key = ERR_KEYS[f.code];
+  if (key) return t(key);
+  if (f.code.startsWith(UNEXPECTED_PREFIX)) {
+    return t("errUnexpectedToken", { tok: f.code.slice(UNEXPECTED_PREFIX.length) });
+  }
+  return f.code;
+}
+
 export function applyStaticText(): void {
   const q = document.getElementById("q") as HTMLInputElement | null;
   if (q) q.placeholder = t("searchPlaceholder");
@@ -207,7 +245,9 @@ export function applyStaticText(): void {
   };
   btn("fuzzy", "modeFuzzy");
   btn("precise", "modePrecise");
-  btn("syntax", "modeSyntax");
+  btn("regex", "modeRegex");
+  const regexBtn = document.querySelector<HTMLButtonElement>('[data-mode="regex"]');
+  if (regexBtn) regexBtn.title = t("modeRegexTip");
   const cat = document.getElementById("f-category") as HTMLSelectElement | null;
   if (cat) {
     const opts = cat.querySelectorAll("option");
