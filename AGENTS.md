@@ -45,6 +45,8 @@ CI: `.github/workflows/ci.yml` — every push to `main` runs on `ubuntu-latest`:
 - Extension→category mapping lives only in `rstxt-core::category_for_path` (Step 4 registry and parsers dispatch from it); unsupported formats are skipped entirely — never indexed by filename.
 - Frontend coupling: `.row` height in `frontend/src/styles.css` must equal `ROW_H = 32` at `frontend/src/table.ts:5` (change both together); ~25 DOM ids in `frontend/index.html` are referenced from TS — don't rename them.
 - PDF fixtures: the deterministic generator stays at `scripts/generate-pdf-fixtures.py` — never move it beside its output in `fixtures/corpus/pdf/` (it would self-index and pollute its own search results). Any PDF extraction change must re-verify CJK against poppler `pdftotext`; unreadable CJK = stop, don't merge.
+- Ticket close = work landed: never `gh issue close` before `git status --short` is empty (including untracked new files) **and** `git log main..HEAD --oneline` shows your commits. A session closed #37 with an unreported "gates green" while its whole implementation sat uncommitted in the worktree; the coordinator had to commit it after the fact.
+- Manual verification items live in `docs/manual-test-checklist.md` (A merged / B in-dev / C deferred). Add a checkbox there when a change needs hands-on testing instead of burying it in an issue comment.
 
 ## Agent skills
 
