@@ -59,8 +59,14 @@ pub struct StatusOut {
 impl From<&ServiceStatus> for StatusOut {
     fn from(s: &ServiceStatus) -> Self {
         match s {
-            ServiceStatus::Idle => StatusOut { state: "idle".into(), progress: None },
-            ServiceStatus::Watching => StatusOut { state: "watching".into(), progress: None },
+            ServiceStatus::Idle => StatusOut {
+                state: "idle".into(),
+                progress: None,
+            },
+            ServiceStatus::Watching => StatusOut {
+                state: "watching".into(),
+                progress: None,
+            },
             ServiceStatus::Scanning(p) => StatusOut {
                 state: "scanning".into(),
                 progress: Some(ProgressOut::from(p)),
@@ -124,7 +130,11 @@ impl From<&Hit> for HitOut {
             mtime: h.mtime_i64,
             size: h.size,
             snippet: h.snippet_text.clone(),
-            highlights: h.snippet_highlights.iter().map(|r| [r.start, r.end]).collect(),
+            highlights: h
+                .snippet_highlights
+                .iter()
+                .map(|r| [r.start, r.end])
+                .collect(),
         }
     }
 }
@@ -156,11 +166,7 @@ fn build_opts(req: &SearchReq) -> SearchOptions {
     SearchOptions {
         mode: map_mode(&req.mode),
         mtime,
-        categories: req
-            .filters
-            .categories
-            .clone()
-            .filter(|v| !v.is_empty()),
+        categories: req.filters.categories.clone().filter(|v| !v.is_empty()),
         dir: req.filters.dir.clone().filter(|d| !d.is_empty()),
         limit: req.limit.max(1),
         sort: req.sort.as_deref().and_then(|s| match s {
@@ -269,15 +275,15 @@ pub fn config_get(state: State<'_, AppState>) -> Result<Config, String> {
 }
 
 #[tauri::command]
-pub fn config_set(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    cfg: Config,
-) -> Result<(), String> {
+pub fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config) -> Result<(), String> {
     let old = config::load(&state.config_path).unwrap_or_default();
     config::save(&cfg, &state.config_path).map_err(|e| e.to_string())?;
     if scan_relevant(&old) != scan_relevant(&cfg) {
-        let data_dir = state.config_path.parent().ok_or("config has no parent")?.to_path_buf();
+        let data_dir = state
+            .config_path
+            .parent()
+            .ok_or("config has no parent")?
+            .to_path_buf();
         let mut slot = state.service.lock().map_err(|_| "service lock poisoned")?;
         *slot = None; // drop → stop() → joins watcher/scheduler/scan threads
         *slot = Some(start_service(&app, &cfg, &data_dir)?);
@@ -290,19 +296,46 @@ pub fn service_status(state: State<'_, AppState>) -> Result<StatusOut, String> {
     let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
     Ok(match slot.as_ref() {
         Some(s) => StatusOut::from(&s.status()),
-        None => StatusOut { state: "idle".into(), progress: None },
+        None => StatusOut {
+            state: "idle".into(),
+            progress: None,
+        },
     })
 }
 
 #[tauri::command]
-pub fn data_dir() -> String {
-    rstxt_core::paths::data_dir().display().to_string()
+pub fn data_dir(state: State<'_, AppState>) -> Result<String, String> {
+    // the session's active dir (set at setup), not a fresh chain resolution:
+    // after a relocation the running app still works against the old dir
+    // until the restart, and the UI must show what is actually in use.
+    let dir = state.config_path.parent().ok_or("config has no parent")?;
+    Ok(dir.display().to_string())
 }
 
 #[tauri::command]
 pub fn scan_now(state: State<'_, AppState>) -> Result<bool, String> {
     let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
     Ok(slot.as_ref().map(|s| s.scan_now()).unwrap_or(false))
+}
+
+/// ADR-0002 relocation: preflight → copy config → flip pointer. Returns
+/// "relocated" or "already"; a restart is required for it to take effect.
+#[tauri::command]
+pub fn relocate_storage(path: String) -> Result<String, String> {
+    let outcome = crate::relocate::relocate(std::path::Path::new(&path))?;
+    Ok(match outcome {
+        crate::relocate::RelocateOutcome::Relocated => "relocated",
+        crate::relocate::RelocateOutcome::AlreadyCurrent => "already",
+    }
+    .to_string())
+}
+
+/// Restart the process so `setup_state` re-resolves the data dir chain
+/// (ADR-0002 step 5). Never returns, so the invoke promise stays pending
+/// by design — the frontend must not treat that as an error.
+#[tauri::command]
+pub fn restart_app(app: AppHandle) {
+    app.restart();
 }
 
 #[cfg(test)]
@@ -351,7 +384,10 @@ mod tests {
         };
         let opts = build_opts(&req);
         assert_eq!(opts.mode, Mode::Fuzzy);
-        assert!(opts.categories.is_none(), "empty vec collapses to no filter");
+        assert!(
+            opts.categories.is_none(),
+            "empty vec collapses to no filter"
+        );
         assert!(opts.dir.is_none(), "empty dir collapses to no filter");
         assert_eq!(opts.mtime, Some(100..=i64::MAX));
         assert_eq!(opts.limit, 1, "limit floor");
@@ -369,19 +405,28 @@ mod tests {
             hotkey: "Cmd+K".into(),
             ..Default::default()
         };
-        assert!(scan_relevant(&a) == scan_relevant(&b), "UI fields must not restart service");
+        assert!(
+            scan_relevant(&a) == scan_relevant(&b),
+            "UI fields must not restart service"
+        );
 
         let b = Config {
             include_roots: vec![PathBuf::from("/x")],
             ..b
         };
-        assert!(scan_relevant(&a) != scan_relevant(&b), "roots change must restart");
+        assert!(
+            scan_relevant(&a) != scan_relevant(&b),
+            "roots change must restart"
+        );
 
         let b = Config {
             scan_interval: rstxt_service::config::ScanInterval::TwoHours,
             ..Default::default()
         };
-        assert!(scan_relevant(&a) != scan_relevant(&b), "interval change restarts scheduler");
+        assert!(
+            scan_relevant(&a) != scan_relevant(&b),
+            "interval change restarts scheduler"
+        );
     }
 
     #[test]

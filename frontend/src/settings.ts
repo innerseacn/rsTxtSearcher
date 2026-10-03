@@ -1,8 +1,10 @@
-import { open as pickDirectory } from "@tauri-apps/plugin-dialog";
+import { ask, open as pickDirectory } from "@tauri-apps/plugin-dialog";
 import {
   configGet,
   configSet,
   dataDir,
+  relocateStorage,
+  restartApp,
   revealDir,
   scanNow,
   serviceStatus,
@@ -201,8 +203,15 @@ export async function openSettings(onSaved: () => void): Promise<void> {
       .then((d) => revealDir(d))
       .catch(() => undefined);
   });
-  dirRow.append(dirSpan, openDirBtn);
-  innerSt.appendChild(dirRow);
+  const changeBtn = document.createElement("button");
+  changeBtn.type = "button";
+  changeBtn.className = "set-btn";
+  changeBtn.textContent = t("changeStorage");
+  const relocMsg = document.createElement("div");
+  relocMsg.className = "set-hint";
+  relocMsg.textContent = t("storageRelocHint");
+  dirRow.append(dirSpan, openDirBtn, changeBtn);
+  innerSt.append(dirRow, relocMsg);
   body.appendChild(secSt);
 
   // ---- appearance ----
@@ -280,35 +289,93 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   saveBar.append(saveBtn, savedSpan, errSpan);
   body.appendChild(saveBar);
 
+  const buildNext = (): Config => ({
+    include_roots: [...roots],
+    exclude_dirs: splitLines(exDirs.value),
+    exclude_patterns: splitLines(exPat.value),
+    skip_hidden: cfg.skip_hidden,
+    scan_interval: ivSel.value,
+    theme: themeSel.value as Config["theme"],
+    language: langSel.value as Config["language"],
+    hotkey: cfg.hotkey,
+  });
+
+  const applyUi = (next: Config): void => {
+    // apply language/theme immediately, then rebuild with new strings
+    setLang(next.language);
+    if (next.theme !== "system") {
+      document.documentElement.dataset.theme = next.theme;
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+    applyStaticText();
+  };
+
+  const saveForm = async (): Promise<void> => {
+    errSpan.textContent = "";
+    savedSpan.textContent = "";
+    const next = buildNext();
+    await configSet(next);
+    savedSpan.textContent = t("savedTip");
+    applyUi(next);
+    onSaved();
+  };
+
   saveBtn.addEventListener("click", () => {
     void (async () => {
-      errSpan.textContent = "";
-      savedSpan.textContent = "";
-      const next: Config = {
-        include_roots: [...roots],
-        exclude_dirs: splitLines(exDirs.value),
-        exclude_patterns: splitLines(exPat.value),
-        skip_hidden: cfg.skip_hidden,
-        scan_interval: ivSel.value,
-        theme: themeSel.value as Config["theme"],
-        language: langSel.value as Config["language"],
-        hotkey: cfg.hotkey,
-      };
       try {
-        await configSet(next);
-        savedSpan.textContent = t("savedTip");
-        // apply language/theme immediately, then rebuild with new strings
-        setLang(next.language);
-        if (next.theme !== "system") {
-          document.documentElement.dataset.theme = next.theme;
-        } else {
-          delete document.documentElement.dataset.theme;
-        }
-        applyStaticText();
-        onSaved();
+        await saveForm();
         await openSettings(onSaved);
       } catch (e) {
         errSpan.textContent = t("saveFailed") + String(e);
+      }
+    })();
+  });
+
+  // ---- change storage path (ADR-0002: preflight → copy → flip → restart) ----
+  changeBtn.addEventListener("click", () => {
+    void (async () => {
+      relocMsg.textContent = t("storageRelocHint");
+      try {
+        const cur = await dataDir();
+        const picked = await pickDirectory({
+          directory: true,
+          multiple: false,
+          defaultPath: cur,
+        });
+        if (typeof picked !== "string" || picked.length === 0) return;
+        const norm = (p: string): string => p.replace(/\/+$/, "");
+        if (norm(picked) === norm(cur)) {
+          relocMsg.textContent = t("relocNoop");
+          return;
+        }
+        try {
+          await saveForm(); // pending edits ride the config.toml copy
+        } catch (e) {
+          relocMsg.textContent = t("saveFailed") + String(e);
+          return;
+        }
+        const outcome = await relocateStorage(picked);
+        if (outcome === "already") {
+          relocMsg.textContent = t("relocNoop");
+          return;
+        }
+        const restart = await ask(t("relocConfirm"), {
+          title: t("relocConfirmTitle"),
+          kind: "warning",
+          okLabel: t("relocRestartNow"),
+          cancelLabel: t("relocRestartLater"),
+        });
+        if (restart) {
+          await restartApp(); // never resolves; the process restarts in place
+        } else {
+          // config_path still points at the old dir — further saves would be lost
+          relocMsg.textContent = t("relocDeferred");
+          saveBtn.disabled = true;
+          changeBtn.disabled = true;
+        }
+      } catch (e) {
+        relocMsg.textContent = t("relocFailed") + String(e);
       }
     })();
   });
