@@ -1,16 +1,25 @@
-//! Text extraction for text/code files and PDFs.
+//! Text extraction for text/code files, delimited tables (csv/tsv) and PDFs.
 //!
 //! Dispatch is driven by `rstxt_core::category_for_path`: `Category::Text |
-//! Category::Code` go through the decode pipeline, `Category::Pdf` through the
+//! Category::Code` go through the decode pipeline, delimited
+//! `Category::Sheet` files (csv/tsv) join them, `Category::Pdf` through the
 //! PDF text-layer path, every other category returns [`ExtractError::Unsupported`]
-//! without touching the filesystem. Future extractors (docx/eml/archives) plug
-//! in as new dispatch arms behind [`is_extractable`].
+//! without touching the filesystem. Future extractors (docx/xlsx/pptx/eml/
+//! archives) plug in as new dispatch arms behind [`is_extractable`] — they stay
+//! out of the whitelist until they can produce full text, so no file is ever
+//! indexed as an empty shell.
+//!
+//! The category is a *label*; the dispatch decision lives here.
 
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-use rstxt_core::category::{category_for_path, Category};
+use rstxt_core::category::{category_for_path, is_delimited_sheet, Category};
+use rstxt_core::registry::FailReason;
+
+/// Longest failure detail kept for the registry + failure panel (chars).
+const DETAIL_CAP: usize = 200;
 
 mod pdf;
 
@@ -79,12 +88,43 @@ impl From<std::io::Error> for ExtractError {
     }
 }
 
+impl ExtractError {
+    /// Failure class for the meta.db `status` column / failure report, or
+    /// `None` when the error is not a per-file content failure worth recording
+    /// (`Unsupported` = no extractor yet, `Io` = the file vanished or cannot be
+    /// read right now — the scanner retries those on the next pass).
+    pub fn fail_reason(&self) -> Option<FailReason> {
+        match self {
+            ExtractError::TooLarge => Some(FailReason::TooLarge),
+            ExtractError::Timeout => Some(FailReason::Timeout),
+            // bytes that do not decode as text are a content mismatch, i.e. parse
+            ExtractError::Parse(_) | ExtractError::Binary => Some(FailReason::Parse),
+            ExtractError::Unsupported | ExtractError::Io(_) => None,
+        }
+    }
+
+    /// Short human-readable detail stored next to the reason; `None` for the
+    /// non-reportable kinds above.
+    pub fn fail_detail(&self) -> Option<String> {
+        self.fail_reason()?;
+        let msg = self.to_string();
+        let mut detail: String = msg.chars().take(DETAIL_CAP).collect();
+        if msg.chars().count() > DETAIL_CAP {
+            detail.push('…');
+        }
+        Some(detail)
+    }
+}
+
 /// Extract text from a file on disk (category-checked, capped read).
 pub fn extract(path: &Path) -> Result<Extracted, ExtractError> {
     // category check first: Unsupported must win over Io (no file touched)
     match category_for_path(path) {
         Category::Pdf => pdf::extract_pdf_file(path),
         Category::Text | Category::Code => extract_text_file(path),
+        // csv/tsv are delimited text; binary workbooks stay Unsupported until
+        // their extractor lands (票 #41 keeps them out of the index)
+        Category::Sheet if is_delimited_sheet(path) => extract_text_file(path),
         _ => Err(ExtractError::Unsupported),
     }
 }
@@ -99,17 +139,20 @@ pub fn extract_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractErro
             pdf::extract_pdf_bytes(bytes)
         }
         Category::Text | Category::Code => decode(bytes),
+        Category::Sheet if is_delimited_sheet(path) => decode(bytes),
         _ => Err(ExtractError::Unsupported),
     }
 }
 
 /// Does this file have an extraction path? The single source of truth for
 /// "should the scanner bother" — dispatch lives here, not in each caller.
+/// csv/tsv count; xls/xlsx/ods/docx/pptx do not (no extractor yet, 票 #41).
 pub fn is_extractable(path: &Path) -> bool {
-    matches!(
-        category_for_path(path),
-        Category::Text | Category::Code | Category::Pdf
-    )
+    match category_for_path(path) {
+        Category::Text | Category::Code | Category::Pdf => true,
+        Category::Sheet => is_delimited_sheet(path),
+        _ => false,
+    }
 }
 
 fn extract_text_file(path: &Path) -> Result<Extracted, ExtractError> {
@@ -278,5 +321,77 @@ mod tests {
         let bytes = b"stub";
         assert!(extract_bytes(bytes, Path::new("/t/a.md")).is_ok());
         assert!(extract_bytes(bytes, Path::new("/t/a.docx")).is_err());
+    }
+#[test]
+    fn delimited_sheets_ride_the_decode_pipeline() {
+        let csv = "姓名,职务\n张三,科长\n李四,主任\n";
+        let out = extract_bytes(csv.as_bytes(), Path::new("/t/名单.csv")).unwrap();
+        assert_eq!(out.text, csv, "csv text survives verbatim");
+        assert!(!out.truncated);
+
+        let tsv = "name\tduty\n";
+        let out = extract_bytes(tsv.as_bytes(), Path::new("/t/staff.TSV")).unwrap();
+        assert_eq!(out.text, tsv, "extension match is case-insensitive");
+
+        // binary workbooks stay out: no extractor yet, so no empty-shell rows
+        for name in ["/t/book.xlsx", "/t/book.xls", "/t/book.ods", "/t/book.numbers"] {
+            let p = Path::new(name);
+            assert_eq!(category_for_path(p), Category::Sheet);
+            assert!(!is_extractable(p), "{name} must not be extractable yet");
+            assert_eq!(extract_bytes(b"stub", p), Err(ExtractError::Unsupported));
+        }
+        // …and so do the other formats without an extractor
+        for name in ["/t/a.docx", "/t/a.doc", "/t/a.pptx", "/t/a.eml", "/t/a.zip"] {
+            assert!(!is_extractable(Path::new(name)));
+        }
+        assert!(is_extractable(Path::new("/t/a.csv")));
+        assert!(is_extractable(Path::new("/t/a.txt")));
+        assert!(is_extractable(Path::new("/t/a.pdf")));
+    }
+
+    #[test]
+    fn csv_files_are_read_from_disk_and_bom_stripped() {
+        let dir = std::env::temp_dir().join(format!("rstxt-csv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("表.csv");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("列一,列二\n值一,值二\n".as_bytes());
+        std::fs::write(&file, &bytes).unwrap();
+
+        let out = extract(&file).unwrap();
+        assert!(!out.text.starts_with('\u{FEFF}'));
+        assert!(out.text.contains("列一"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_reasons_map_to_registry_classes() {
+        assert_eq!(ExtractError::TooLarge.fail_reason(), Some(FailReason::TooLarge));
+        assert_eq!(ExtractError::Timeout.fail_reason(), Some(FailReason::Timeout));
+        assert_eq!(
+            ExtractError::Parse("bad xref".into()).fail_reason(),
+            Some(FailReason::Parse)
+        );
+        assert_eq!(
+            ExtractError::Binary.fail_reason(),
+            Some(FailReason::Parse),
+            "binary bytes inside the whitelist are a parse mismatch"
+        );
+        // not per-file content failures → nothing to record
+        assert_eq!(ExtractError::Unsupported.fail_reason(), None);
+        assert_eq!(ExtractError::Unsupported.fail_detail(), None);
+        assert_eq!(
+            ExtractError::Io(std::io::Error::other("gone")).fail_reason(),
+            None
+        );
+
+        let detail = ExtractError::Parse("x".repeat(500)).fail_detail().unwrap();
+        assert!(
+            detail.ends_with('…'),
+            "long details are capped, got {} chars",
+            detail.chars().count()
+        );
+        assert!(detail.chars().count() <= DETAIL_CAP + 1);
+        assert_eq!(ExtractError::TooLarge.fail_detail().unwrap(), "too large");
     }
 }
