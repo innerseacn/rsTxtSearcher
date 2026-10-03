@@ -385,6 +385,45 @@ pub fn data_dir(state: State<'_, AppState>) -> Result<String, String> {
     Ok(dir.display().to_string())
 }
 
+/// Pointer state for the settings page (票 #52, #50 decision a). Serialized in
+/// the same snake_case style as the other DTOs; both paths are `null` when
+/// there is no usable pointer, and the UI then shows neither row.
+#[derive(Debug, Clone, Serialize)]
+pub struct PointerStatusOut {
+    pub current: Option<String>,
+    pub previous: Option<String>,
+    pub previous_reachable: bool,
+}
+
+impl From<rstxt_core::paths::PointerStatus> for PointerStatusOut {
+    fn from(s: rstxt_core::paths::PointerStatus) -> Self {
+        Self {
+            current: s.current.map(|p| p.display().to_string()),
+            previous: s.previous.map(|p| p.display().to_string()),
+            previous_reachable: s.previous_reachable,
+        }
+    }
+}
+
+/// Read-only pointer state. Never deletes anything — the app has no code path
+/// that removes a user directory or the pointer file (#50 red line).
+#[tauri::command]
+pub fn pointer_status() -> Result<PointerStatusOut, String> {
+    let status = rstxt_core::paths::pointer_status(&rstxt_core::paths::pointer_path());
+    Ok(status.into())
+}
+
+/// Forget the stale `previous=` slot: rewrites the pointer with `current=`
+/// alone. Returns "cleared" or "nothing" (no stale slot — not an error, so a
+/// second press is harmless). No restart needed: pointers are read once per
+/// process, so the next start simply reads the shorter chain.
+#[tauri::command]
+pub fn clear_pointer_previous() -> Result<String, String> {
+    let cleared = rstxt_core::paths::clear_previous(&rstxt_core::paths::pointer_path())
+        .map_err(|e| e.to_string())?;
+    Ok(if cleared { "cleared" } else { "nothing" }.to_string())
+}
+
 #[tauri::command]
 pub fn scan_now(state: State<'_, AppState>) -> Result<bool, String> {
     let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
