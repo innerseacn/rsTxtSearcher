@@ -18,6 +18,12 @@ struct World {
     scanner: Scanner,
 }
 
+/// Where the scanner writes its failure log. Deliberately outside the scan root
+/// (see `world`): in tests the data dir IS the scan root.
+fn failure_log(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("rstxt-scan-log-{}-{tag}.log", std::process::id()))
+}
+
 fn world(tag: &str) -> World {
     let root = std::env::temp_dir().join(format!("rstxt-scan-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -28,7 +34,14 @@ fn world(tag: &str) -> World {
     register_tokenizers(&index);
     let reader = index.reader().unwrap();
     let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
-    let scanner = Scanner::new(registry, indexer, Config::default());
+    // The failure log lives *outside* the scan root: here the data dir IS the
+    // scan root, so a log inside it would be picked up as a scanned file (#51).
+    let scanner = Scanner::new(
+        registry,
+        indexer,
+        Config::default(),
+        failure_log(tag),
+    );
     World {
         root,
         reader,
@@ -294,4 +307,73 @@ fn pdf_text_layer_is_indexed_and_searchable() {
         !w.hits("北京地铁四号线").is_empty(),
         "second line of the same pdf"
     );
+}
+
+/// A declined file must be visible three ways — counted in the scan summary,
+/// named with its reason in the failure log, and recorded in meta.db as
+/// status=failed (#41) — and must leave no content behind in the index (#51).
+/// All-or-nothing on content, never silent on the refusal.
+#[test]
+fn a_declined_pdf_is_counted_logged_and_never_partially_indexed() {
+    let mut w = world("declined");
+    fs::write(p(&w, "good.txt"), "正常内容").unwrap();
+    fs::write(p(&w, "broken.pdf"), "not a pdf at all").unwrap();
+
+    let progress = w.scan();
+
+    assert_eq!(progress.files_indexed, 1, "only the good file lands");
+    assert_eq!(
+        progress.files_failed, 1,
+        "a declined file must be counted, not dropped: {progress:?}"
+    );
+    // Contract after merging #41 (registry-recorded failures) with #51 (never
+    // silent): the declined file gets a meta.db row with status=failed — that
+    // row is the queryable "this was declined" record the UI failure panel
+    // lists (#41) — and no half-written content reaches the index.
+    assert!(
+        w.failed().iter().any(|p| p.ends_with("broken.pdf")),
+        "a declined file is recorded as declined: {:?}",
+        w.failed()
+    );
+    assert!(
+        w.hits("not a pdf at all").is_empty(),
+        "declined file has no content"
+    );
+    let log = fs::read_to_string(failure_log("declined")).expect("the failure log must exist");
+    assert!(log.contains("broken.pdf"), "log names the file: {log}");
+    assert!(log.contains("parse:"), "log carries the reason: {log}");
+}
+
+/// A file that indexed fine and then stops extracting must lose its stale
+/// content *and* stay recorded as failed: an index row whose content silently
+/// went stale is worse than none, and a vanished row hides the breakage.
+#[test]
+fn a_pdf_that_stops_extracting_is_removed_and_logged() {
+    let mut w = world("decayed");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/corpus/pdf/cjk_predefined.pdf");
+    fs::copy(&fixture, p(&w, "paper.pdf")).unwrap();
+    w.scan();
+    assert_eq!(w.registered().len(), 1);
+
+    fs::write(p(&w, "paper.pdf"), "not a pdf any more").unwrap();
+    let progress = w.scan();
+
+    // Decay of a previously indexed file is recorded as a failure rather than a
+    // plain removal (#41): the row survives with status=failed so the user can
+    // see it, while the stale text leaves the index (files_removed stays 0 —
+    // that's the same contract as file_turned_binary_loses_index_entry_but_is_recorded_failed).
+    assert_eq!(progress.files_removed, 0);
+    assert_eq!(progress.files_failed, 1);
+    assert!(
+        w.failed().iter().any(|p| p.ends_with("paper.pdf")),
+        "decayed file stays visible as failed: {:?}",
+        w.failed()
+    );
+    assert!(
+        w.hits("全文搜索引擎原理").is_empty(),
+        "old text unsearchable"
+    );
+    let log = fs::read_to_string(failure_log("decayed")).expect("the failure log must exist");
+    assert!(log.contains("paper.pdf"), "log names the file: {log}");
 }

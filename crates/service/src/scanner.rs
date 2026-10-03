@@ -104,15 +104,27 @@ pub struct Scanner {
     indexer: Indexer,
     config: Config,
     pending_ops: u64,
+    /// Where a declined file is written down: `<data dir>/logs/scan-failures.log`
+    /// in production, a temp path in tests. Required rather than optional — a
+    /// failure nobody can find afterwards is the same as a silent failure (#51).
+    failures_log: PathBuf,
 }
 
 impl Scanner {
-    pub fn new(registry: Registry, indexer: Indexer, config: Config) -> Self {
+    /// `failures_log` receives one line per file whose extraction failed; see
+    /// [`Scanner::failures_log`].
+    pub fn new(
+        registry: Registry,
+        indexer: Indexer,
+        config: Config,
+        failures_log: PathBuf,
+    ) -> Self {
         Scanner {
             registry,
             indexer,
             config,
             pending_ops: 0,
+            failures_log,
         }
     }
 
@@ -182,8 +194,29 @@ impl Scanner {
                 };
                 let rec = Self::record_for(path, mtime, size);
                 self.record_failure(rec, reason, e.fail_detail(), previous.as_ref())?;
+                // #51: never silent — the registry row is the queryable record, and the
+                // scanner failure log is the human-readable one (manual checklist ③).
+                self.log_failure(path, &e);
                 Ok(UpdateOutcome::Failed)
             }
+        }
+    }
+
+    /// Append one line per declined file to the failure log. Best-effort: a
+    /// logging failure must not turn an extraction failure into a scan error,
+    /// and must never be the reason a scan stops.
+    fn log_failure(&self, path: &Path, err: &rstxt_parsers::ExtractError) {
+        use std::io::Write as _;
+        if let Some(parent) = self.failures_log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let line = format!("[{}] {}: {err}\n", now_unix(), path.to_string_lossy());
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.failures_log)
+        {
+            let _ = file.write_all(line.as_bytes());
         }
     }
 

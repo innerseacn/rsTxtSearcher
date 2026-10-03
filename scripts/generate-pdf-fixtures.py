@@ -12,6 +12,10 @@ and `git diff` stays meaningful.
 
     python3 scripts/generate-pdf-fixtures.py
 
+Stress samples (multi-megabyte, NOT committed — they exist to be measured):
+
+    python3 scripts/generate-pdf-fixtures.py --stress /tmp/rstxt-stress --pages 1000
+
 Generated files:
 
   latin_plain.pdf      Standard-14 Helvetica, WinAnsiEncoding. The easy case.
@@ -25,6 +29,7 @@ Generated files:
 """
 
 import pathlib
+import sys
 import zlib
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "fixtures" / "corpus" / "pdf"
@@ -140,11 +145,17 @@ end"""
     ).encode("latin-1") + compressed + b"\nendstream"
 
 
-def content_stream(lines, latin):
-    """A content stream drawing each line of `lines` down the page."""
+def content_stream(lines, latin, top=780, step=24):
+    """A content stream drawing each line of `lines` down the page.
+
+    `top`/`step` exist for the stress mode: the default spacing leaves only
+    33 lines above the page bottom, and anything below y=0 is clipped by
+    poppler (unpdf, which reads the stream rather than rendering it, would
+    still see it) — so the stress samples need every line on the page.
+    """
     parts = ["BT"]
     for i, line in enumerate(lines):
-        y = 780 - i * 24
+        y = top - i * step
         parts.append("/F1 12 Tf")
         parts.append(f"1 0 0 1 72 {y} Tm")
         if latin:
@@ -156,9 +167,13 @@ def content_stream(lines, latin):
 
 
 def build(path, objects):
-    OUT.mkdir(parents=True, exist_ok=True)
+    build_at(path, objects)
+
+
+def build_at(path, objects):
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(objects_to_pdf(objects))
-    print(f"wrote {path.name} ({path.stat().st_size} bytes)")
+    print(f"wrote {path} ({path.stat().st_size} bytes)")
 
 
 def make_latin():
@@ -262,7 +277,77 @@ def make_many_pages(count=40):
     build(OUT / "many_pages.pdf", objects)
 
 
+STRESS_TAIL_MARKER = "tail marker on the final page"
+STRESS_NEAR_TAIL_MARKER = "near tail marker on the second to last line"
+STRESS_LINES_PER_PAGE = 40
+
+
+def stress_lines(page, cjk):
+    """Lines for one stress page; the last page carries the tail marker so a
+    test can assert the *end* of the document survived extraction."""
+    lines = []
+    for j in range(STRESS_LINES_PER_PAGE):
+        if cjk:
+            lines.append(f"第{page}页第{j}行压力测试内容用于验证尾部不被截断")
+        else:
+            lines.append(f"page {page} line {j} stress content for the pdf ceiling guard")
+    if page == -1:
+        # Chinese markers in the CJK sample: latin words drawn with a CID font
+        # are exactly what the predefined-CMap path cannot be asked to recover,
+        # and the poppler cross-check needs a tail both sides can read.
+        lines[-1] = "尾部标记在最后一页" if cjk else STRESS_TAIL_MARKER
+        lines[-2] = "倒数第二行的标记" if cjk else STRESS_NEAR_TAIL_MARKER
+    return lines
+
+
+def make_stress(out_dir, pages, cjk):
+    """A document far past the old 2M character cap, for measurement only.
+
+    Deliberately built with the same helpers as the corpus so it exercises the
+    same extraction paths — the CJK variant uses the predefined /UniGB-UCS2-H
+    encoding with no /ToUnicode, so it doubles as the poppler cross-check for
+    the big-file case.
+    """
+    page_nums = list(range(3, 3 + pages))
+    stream_nums = [n + pages for n in page_nums]
+    objects = {
+        1: "<< /Type /Catalog /Pages 2 0 R >>",
+        2: "<< /Type /Pages /Kids [%s] /Count %d >>"
+        % (" ".join(f"{n} 0 R" for n in page_nums), pages),
+    }
+    font_num = stream_nums[-1] + 1
+    for page_num, stream_num, i in zip(page_nums, stream_nums, range(pages)):
+        objects[page_num] = (
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 {font_num} 0 R >> >> "
+            f"/Contents {stream_num} 0 R >>"
+        )
+        stream = content_stream(
+            stress_lines(i if i < pages - 1 else -1, cjk), latin=not cjk, top=800, step=20
+        )
+        objects[stream_num] = (
+            f"<< /Length {len(stream)} >>\nstream\n".encode("latin-1")
+            + stream
+            + b"\nendstream"
+        )
+    objects.update(cjk_font((font_num, font_num + 1, font_num + 2), with_tounicode=False)
+                   if cjk else latin_font(font_num))
+    name = "stress_cjk.pdf" if cjk else "stress_latin.pdf"
+    build_at(out_dir / name, objects)
+    drawn = sum(len("".join(stress_lines(i if i < pages - 1 else -1, cjk)))
+                for i in range(pages))
+    print(f"  ~{drawn} characters drawn across {pages} pages")
+
+
 if __name__ == "__main__":
+    args = sys.argv[1:]
+    if "--stress" in args:
+        i = args.index("--stress")
+        out_dir = pathlib.Path(args[i + 1])
+        pages = int(args[args.index("--pages") + 1]) if "--pages" in args else 1000
+        make_stress(out_dir, pages, cjk=False)
+        make_stress(out_dir, pages, cjk=True)
+        sys.exit(0)
     make_latin()
     make_cjk("cjk_tounicode.pdf", with_tounicode=True)
     make_cjk("cjk_predefined.pdf", with_tounicode=False)

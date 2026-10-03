@@ -33,7 +33,12 @@ fn world(tag: &str) -> World {
     register_tokenizers(&index);
     let reader = index.reader().unwrap();
     let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
-    let scanner = Scanner::new(registry, indexer, Config::default());
+    let scanner = Scanner::new(
+        registry,
+        indexer,
+        Config::default(),
+        root.join("logs").join("scan-failures.log"),
+    );
     World {
         root,
         reader,
