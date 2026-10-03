@@ -28,7 +28,7 @@ jieba 分词后**全词 AND**（无序）；`"引号短语"` = jieba token 序�
 - `cjk_ngram`：Tantivy NgramTokenizer(1,2) + LowerCaser（PLAN 原文"内置 cjk tokenizer" 实为此实现）。
 
 **查询语法（Query syntax）**
-手写 parser：`&` 与（默认，空格并列同义）、`|` 或、`!` 非、`()` 分组、`"…"` 短语、`ext:值` 扩展名精确过滤。优先级 `|` < `&`/并列 < `!`。**mtime 范围不走文本语法**，是 `SearchOptions.mtime` 结构化参数（供 Step 5 UI 筛选器）。NOT-only 查询带自锚定（tantivy 纯 MustNot 匹配不到任何文档）。
+手写 parser：`&` 与（默认，空格并列同义）、`|` 或、`!` 非、`()` 分组、`"…"` 短语、`ext:值` 扩展名精确过滤。优先级 `|` < `&`/并列 < `!`。**mtime 范围不走文本语法**，是 `SearchOptions.mtime` 结构化参数（供 Step 5 UI 筛选器）。NOT-only 查询带自锚定（tantivy 纯 MustNot 匹配不到任何文档）。**语法与模式无关**（#30 定案）：布尔/短语/`ext:` 解析在任何模式下生效，模式只选匹配策略（模糊 ngram / 精准 jieba）；「正则」是预留的第三匹配策略（独立功能票）。算符位的全角 `＆｜！（）` 与 ASCII `& | ! ( )` 等价，`“”` 与 `""` 同为短语定界符（引号内的全角字符保持字面量）。
 
 **类目（Category）**
 ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code · word · sheet · slides · pdf · email · archive · other`。存英文 key，中文标签由 Step 5 UI 映射；图片/电子书等属二期。
