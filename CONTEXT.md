@@ -21,7 +21,7 @@ PLAN 中 "external content 模式" 一词歧义，经 grill 定为：**正文副
 jieba 分词后**全词 AND**（无序）；`"引号短语"` = jieba token 序列**有序**匹配（PhraseQuery）。name 字段同规则参与匹配。
 
 **模糊模式（Fuzzy）**
-`content_fuzzy` 字段 ngram(1–2) 索引，查询同样 ngram 化 → **子串/任意位置**匹配（"京的" 命中 "北京的"）。name 字段仍按精准规则匹配（Q2 决策：模糊对文件名效果打折，v1 可接受）；引号短语在模糊模式退化为无序 AND。已知限制：模糊查询的 snippet 高亮为空（高亮词表取自 content 字段术语）。
+`content_fuzzy` 字段 ngram(1–2) 索引，查询同样 ngram 化 → **子串/任意位置**匹配（"京的" 命中 "北京的"）。name 字段仍按精准规则匹配（Q2 决策：模糊对文件名效果打折，v1 可接受）；引号短语在模糊模式退化为无序 AND。已知限制：模糊查询的**摘要数据为空**——snippet 空串、highlighted 空区间（高亮词表取自 content 字段术语，模糊查询只产 content_fuzzy 术语，片段无候选），故模糊模式无悬停片段可弹（#29）。
 
 **分词器（Tokenizer）**
 - `jieba`：jieba-rs `cut(hmm=true)`，精确成词；LowerCaser 在 filter 阶段生效（**偏移不移动**，token 文本可与原文大小写不同——tokenizer 契约）。
@@ -133,3 +133,8 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 
 **排序下推（Sort pushdown）**
 修改时间/大小由检索引擎在全结果集上排序（相关度即引擎默认序），三个字符串列留客户端窗口排序；边界与被否选项见 `docs/adr/0001-sort-pushdown-boundary.md`。
+
+## 高亮与预览（#29 决策，2026-10-03）
+
+**预览高亮（Preview highlight）**
+前端在预览**全文**中标记命中的渲染，词元须对齐检索语义（随模式变化）；与**摘要（Snippet）**的 `highlighted()` 相对——后者是单个 ~150 字符 fragment 的**片段内**字节区间，定位不了整篇预览，两条数据链路不可互喂。
