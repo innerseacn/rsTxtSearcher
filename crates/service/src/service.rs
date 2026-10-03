@@ -181,7 +181,7 @@ impl Service {
         }
     }
 
-/// Number of files whose extraction failed and is recorded in meta.db
+    /// Number of files whose extraction failed and is recorded in meta.db
     /// (票 #41: the failure count belongs on the status bar).
     pub fn failed_count(&self) -> Result<usize, ServiceError> {
         let scanner = self.scanner.lock().unwrap_or_else(PoisonError::into_inner);

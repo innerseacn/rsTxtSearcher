@@ -231,7 +231,7 @@ impl Scanner {
                 }
                 seen.insert(path.to_string_lossy().into_owned());
                 progress.files_seen += 1;
-match self.update_if_changed(path) {
+                match self.update_if_changed(path) {
                     Ok(UpdateOutcome::Indexed) => progress.files_indexed += 1,
                     Ok(UpdateOutcome::Unchanged) | Ok(UpdateOutcome::UnchangedFailed) => {
                         progress.files_skipped += 1
@@ -309,47 +309,47 @@ match self.update_if_changed(path) {
         Ok(())
     }
 
-fn record_for(path: &Path, mtime: i64, size: i64) -> FileRecord {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_lowercase())
-                .unwrap_or_default();
-            let category = category_for_path(path).as_str().to_string();
-            FileRecord {
-                path: path.to_string_lossy().into_owned(),
-                ext,
-                category,
-                mtime_i64: mtime,
-                size,
-                indexed_at: Some(now_unix()),
-                status: FileStatus::Indexed,
-                fail_detail: None,
-            }
+    fn record_for(path: &Path, mtime: i64, size: i64) -> FileRecord {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .unwrap_or_default();
+        let category = category_for_path(path).as_str().to_string();
+        FileRecord {
+            path: path.to_string_lossy().into_owned(),
+            ext,
+            category,
+            mtime_i64: mtime,
+            size,
+            indexed_at: Some(now_unix()),
+            status: FileStatus::Indexed,
+            fail_detail: None,
         }
+    }
 
-        /// Record a failed extraction: the row lands in meta.db with
-        /// `status = Failed(reason)` (never in the index — completeness beats
-        /// partial data, #26 Q14), and a file that *was* indexed before loses its
-        /// index entry so a search cannot return stale text.
-        fn record_failure(
-            &mut self,
-            mut rec: FileRecord,
-            reason: FailReason,
-            detail: Option<String>,
-            previous: Option<&FileRecord>,
-        ) -> Result<(), ScanError> {
-            rec.status = FileStatus::Failed(reason);
-            rec.fail_detail = detail;
-            rec.indexed_at = None; // never indexed → no "indexed at" to report
-            if previous.is_some_and(|p| !p.status.is_failed()) {
-                self.indexer.remove(&rec.path)?;
-                self.pending_ops += 1;
-            }
-            self.registry.upsert(&rec)?;
+    /// Record a failed extraction: the row lands in meta.db with
+    /// `status = Failed(reason)` (never in the index — completeness beats
+    /// partial data, #26 Q14), and a file that *was* indexed before loses its
+    /// index entry so a search cannot return stale text.
+    fn record_failure(
+        &mut self,
+        mut rec: FileRecord,
+        reason: FailReason,
+        detail: Option<String>,
+        previous: Option<&FileRecord>,
+    ) -> Result<(), ScanError> {
+        rec.status = FileStatus::Failed(reason);
+        rec.fail_detail = detail;
+        rec.indexed_at = None; // never indexed → no "indexed at" to report
+        if previous.is_some_and(|p| !p.status.is_failed()) {
+            self.indexer.remove(&rec.path)?;
             self.pending_ops += 1;
-            self.maybe_commit()
         }
+        self.registry.upsert(&rec)?;
+        self.pending_ops += 1;
+        self.maybe_commit()
+    }
 }
 
 fn should_descend(cfg: &Config, entry: &DirEntry) -> bool {
