@@ -233,21 +233,27 @@ pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, S
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewOut {
+    pub text: Option<String>,
+    pub truncated: bool,
+}
+
 #[tauri::command]
-pub fn preview(state: State<'_, AppState>, path: String) -> Result<Option<String>, String> {
+pub fn preview(state: State<'_, AppState>, path: String) -> Result<PreviewOut, String> {
     let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
     let _ = reader.reload();
     let Some(text) = get_stored_content(&reader, &path) else {
-        return Ok(None);
+        return Ok(PreviewOut { text: None, truncated: false });
     };
     if text.len() <= PREVIEW_CAP {
-        return Ok(Some(text));
+        return Ok(PreviewOut { text: Some(text), truncated: false });
     }
     let mut end = PREVIEW_CAP;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    Ok(Some(text[..end].to_string()))
+    Ok(PreviewOut { text: Some(text[..end].to_string()), truncated: true })
 }
 
 #[tauri::command]

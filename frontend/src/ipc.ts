@@ -69,7 +69,12 @@ export interface Config {
 export const search = (req: SearchReq): Promise<SearchOut> =>
   invoke("search", { req });
 
-export const preview = (path: string): Promise<string | null> =>
+export interface PreviewOut {
+  text: string | null;
+  truncated: boolean;
+}
+
+export const preview = (path: string): Promise<PreviewOut> =>
   invoke("preview", { path });
 
 export const configGet = (): Promise<Config> => invoke("config_get");
