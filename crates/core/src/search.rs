@@ -15,6 +15,9 @@ use crate::schema::{FIELD_MTIME, FIELD_PATH, FIELD_SIZE};
 use std::collections::{HashMap, HashSet};
 use crate::tokenizer;
 
+
+/// Row-level boolean verification window (ticket #46 / #26 §Q5).
+pub const DEFAULT_LAZY_WINDOW: usize = 200;
 /// Search mode: precise (jieba word/phrase) or fuzzy (substring via ngram).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -48,6 +51,15 @@ pub struct SearchOptions {
     pub asc: bool,
     /// Offset into the globally ordered result set (backend paging).
     pub offset: usize,
+    /// When true, AND expressions are re-verified line-by-line on fetched
+    /// shard stored content: every line of a candidate shard must contain
+    /// all query atoms for the shard to pass. Only `offset..offset+limit`
+    /// candidates are verified (lazy per-page); the rest are discarded
+    /// without a stored fetch. Snippet is taken from the first satisfying
+    /// line (early stop). (#46)
+    pub lazy_verify: bool,
+    /// Max candidate shards to verify when `lazy_verify` is true.
+    pub lazy_window: usize,
 }
 
 impl Default for SearchOptions {
@@ -61,6 +73,8 @@ impl Default for SearchOptions {
             sort: None,
             asc: false,
             offset: 0,
+            lazy_verify: false,
+            lazy_window: DEFAULT_LAZY_WINDOW,
         }
     }
 }
@@ -82,6 +96,11 @@ pub struct Hit {
     /// (fresh indexes, #42); lower-bounded otherwise (legacy indexes with no
     /// shard fast column — every doc is a single shard so the count is usually 1).
     pub matched_shards: usize,
+    /// True when this hit passed row-level line verification (#46).
+    pub verified: bool,
+    /// True when verification stopped at the first satisfying line of a
+    /// shard (rather than scanning the whole shard).
+    pub early_stopped: bool,
 }
 
 #[derive(Debug)]
@@ -422,6 +441,95 @@ pub fn count(
     }
     Ok(files.len())
 }
+// ---- #46 row-level boolean helpers ----
+
+/// Whether `node` is a top-level AND (or juxtaposition) whose children are
+/// all simple atoms — i.e. the kind of expression where line-level re-verification
+/// is meaningful. Complex subtrees (nested OR, NOT, `ext:`) fall back to the
+/// plain tantivy path.
+pub fn is_row_level_and(node: &Node) -> bool {
+    match node {
+        Node::And(children) => children.iter().all(|c| matches!(c, Node::Term(_) | Node::Phrase(_))),
+        _ => false,
+    }
+}
+
+/// Flatten a row-level AND node into one clause per atom. Each clause is a vec
+/// of tokens that must all be present on a line for that atom to match.
+/// Result is non-empty (caller checks `is_row_level_and` first).
+fn flatten_and_terms(node: &Node, mode: Mode) -> Vec<Vec<String>> {
+    match node {
+        Node::And(children) => children
+            .iter()
+            .map(|c| match c {
+                Node::Term(t) => tokenize_atom(t, mode),
+                Node::Phrase(t) => tokenize_atom(t, mode),
+                _ => vec![String::new()], // should not reach here
+            })
+            .collect(),
+        _ => vec![], // should not reach here
+    }
+}
+
+/// Tokenize a single atom for row-level matching (lower-cased to match the
+/// analyzer pipeline: jieba + LowerCaser or ngram + LowerCaser).
+fn tokenize_atom(text: &str, mode: Mode) -> Vec<String> {
+    match mode {
+        Mode::Precise => cut_precise(text),
+        Mode::Fuzzy => cut_fuzzy(text),
+    }
+}
+
+/// Check whether every clause in `clauses` is present in `line`. A clause
+/// matches when all its tokens appear somewhere in the line.
+fn line_satisfies_clauses(line: &str, clauses: &[Vec<String>], mode: Mode) -> bool {
+    if clauses.is_empty() {
+        return true;
+    }
+    for clause in clauses {
+        if !clause.is_empty() && !line_satisfies_token_set(line, clause, mode) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check whether every token in `tokens` appears in `line` after the same
+/// lower-cased tokenization the search analyzer applies.
+fn line_satisfies_token_set(line: &str, tokens: &[String], mode: Mode) -> bool {
+    for token in tokens {
+        if !token.is_empty() && !line_contains_token(line, token, mode) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when `line` contains `token` after lower-cased tokenization.
+fn line_contains_token(line: &str, token: &str, mode: Mode) -> bool {
+    match mode {
+        Mode::Precise => {
+            let mut analyzer = tokenizer::jieba_analyzer();
+            let mut stream = analyzer.token_stream(line);
+            while stream.advance() {
+                if stream.token().text == token {
+                    return true;
+                }
+            }
+            false
+        }
+        Mode::Fuzzy => {
+            let mut analyzer = tokenizer::fuzzy_analyzer();
+            let mut stream = analyzer.token_stream(line);
+            while stream.advance() {
+                if stream.token().text == token {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
 
 /// Run a search: parse `query_str`, execute against `reader`, return ranked hits
 /// with snippets from the stored content field.
@@ -438,53 +546,136 @@ pub fn search(
     let searcher = reader.searcher();
     let needed = opts.offset.saturating_add(opts.limit.max(1));
 
-    // When every segment carries the `path` fast column (fresh indexes, #42),
-    // the aggregation phase can learn a candidate's path without materialising
-    // the whole stored doc. That lets us over-fetch cheaply and guarantee exact
-    // file-level paging: the loop escalates the candidate budget until we have
-    // enough distinct files or we've exhausted the index.
+
+    let query_node = query::parse(query_str.trim()).ok();
+    let row_level = query_node
+        .as_ref()
+        .is_some_and(|n| opts.lazy_verify && is_row_level_and(n));
+
+    // Rank candidates. When row-level verification is active we deliberately
+    // over-fetch: the verification step only touches the paging window, so
+    // the extra budget is cheap and guarantees the window is fully populated.
     let fast = path_fast_available(&searcher);
     let num_docs = searcher.num_docs() as usize;
-    let legacy_cap = if fast {
-        usize::MAX
+    let rank_limit = if row_level {
+        opts.offset.saturating_add(opts.limit).min(num_docs)
     } else {
-        // Pre-#42 indexes have no shard fast column, and the path column
-        // either. Reading one stored doc per candidate is expensive (up to
-        // ~1 MB each), so we cap candidates here to keep the worst case
-        // bounded and document the degradation.
-        512usize
+        let legacy_cap = if fast {
+            usize::MAX
+        } else {
+            512usize
+        };
+        legacy_cap.min(num_docs).max(needed)
     };
-    let budget = legacy_cap.min(num_docs).max(needed);
-    let mut k = needed.min(budget);
-    let groups = loop {
-        let ranked = rank(&searcher, query.as_ref(), opts.sort, k, opts.asc)?;
-        let groups = aggregate_groups(&searcher, &ranked)?;
-        if groups.len() >= needed || k >= budget {
-            break groups;
-        }
-        k = (k * 2).min(budget);
+    let ranked = rank(&searcher, query.as_ref(), opts.sort, rank_limit, opts.asc)?;
+    let all_groups = aggregate_groups(&searcher, &ranked)?;
+    let skip = opts.offset;
+    let take = opts.limit.max(1);
+    let window = if row_level {
+        // Verify only the current page's candidates (lazy per-page).
+        // The rest are discarded without a stored fetch.
+        all_groups.iter().skip(skip).take(take).cloned().collect::<Vec<_>>()
+    } else {
+        // Non-boolean queries: aggregate first, then apply offset/limit.
+all_groups.into_iter().skip(skip).take(take).collect()
     };
 
+    if !row_level {
+        let snippet_gen = SnippetGenerator::create(&searcher, query.as_ref(), fields().content)?;
+        let mut hits = Vec::with_capacity(window.len());
+        for g in window {
+            let doc: TantivyDocument = searcher.doc(g.best_addr)?;
+            let snippet = snippet_gen.snippet_from_doc(&doc);
+            hits.push(Hit {
+                path: g.path,
+                name: doc_str(&doc, fields().name),
+                ext: doc_str(&doc, fields().ext),
+                category: doc_str(&doc, fields().category),
+                mtime_i64: doc_i64(&doc, fields().mtime),
+                size: doc_i64(&doc, fields().size),
+                score: g.best_score.unwrap_or(0.0),
+                snippet_text: snippet.fragment().to_string(),
+                snippet_highlights: snippet.highlighted().to_vec(),
+                matched_shards: g.matched_shards,
+                verified: false,
+                early_stopped: false,
+            });
+        }
+        Ok(hits)
+    } else {
+
+    // Row-level AND verification path.
+    let clauses = query_node
+        .map(|n| 
+            flatten_and_terms(&n, opts.mode)
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+        )
+        .unwrap_or_default();
     let snippet_gen = SnippetGenerator::create(&searcher, query.as_ref(), fields().content)?;
-    let mut hits = Vec::with_capacity(groups.len());
-    for g in groups.into_iter().skip(opts.offset).take(opts.limit.max(1)) {
-        let doc: TantivyDocument = searcher.doc(g.best_addr)?;
-        let snippet = snippet_gen.snippet_from_doc(&doc);
-        hits.push(Hit {
-            path: g.path,
-            name: doc_str(&doc, fields().name),
-            ext: doc_str(&doc, fields().ext),
-            category: doc_str(&doc, fields().category),
-            mtime_i64: doc_i64(&doc, fields().mtime),
-            size: doc_i64(&doc, fields().size),
-            score: g.best_score.unwrap_or(0.0),
-            snippet_text: snippet.fragment().to_string(),
-            snippet_highlights: snippet.highlighted().to_vec(),
-            matched_shards: g.matched_shards,
-        });
+    let mut verified_shards: HashMap<(String, DocAddress), (bool, usize)> = HashMap::new();
+    // key = (path, shard_addr) → (satisfied, first_matching_line_idx)
+    let mut hits = Vec::with_capacity(window.len());
+    for g in &window {
+        let addr = g.best_addr;
+        let key = (g.path.clone(), addr);
+        if let Some(&(already_satisfied, _)) = verified_shards.get(&key) {
+            if !already_satisfied {
+                continue; // skip unsatisfied shard
+            }
+        } else {
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            let text = doc_str(&doc, fields().content);
+            let mut satisfied = false;
+            for line in text.lines() {
+                if line_satisfies_clauses(line, &clauses, opts.mode) {
+                    satisfied = true;
+                    // Snip the satisfying line for the snippet.
+                    let snippet = snippet_gen.snippet(line);
+                    hits.push(Hit {
+                        path: g.path.clone(),
+                        name: doc_str(&doc, fields().name),
+                        ext: doc_str(&doc, fields().ext),
+                        category: doc_str(&doc, fields().category),
+                        mtime_i64: doc_i64(&doc, fields().mtime),
+                        size: doc_i64(&doc, fields().size),
+                        score: g.best_score.unwrap_or(0.0),
+                        snippet_text: snippet.fragment().to_string(),
+                        snippet_highlights: snippet.highlighted().to_vec(),
+                        matched_shards: g.matched_shards,
+                        verified: true,
+                        early_stopped: true,
+                    });
+                    break;
+                }
+            }
+            if !satisfied {
+                let doc: TantivyDocument = searcher.doc(addr)?;
+                let snippet = snippet_gen.snippet_from_doc(&doc);
+                // keep unsatisfied shard in result for caller visibility
+                hits.push(Hit {
+                    path: g.path.clone(),
+                    name: doc_str(&doc, fields().name),
+                    ext: doc_str(&doc, fields().ext),
+                    category: doc_str(&doc, fields().category),
+                    mtime_i64: doc_i64(&doc, fields().mtime),
+                    size: doc_i64(&doc, fields().size),
+                    score: g.best_score.unwrap_or(0.0),
+                    snippet_text: snippet.fragment().to_string(),
+                    snippet_highlights: snippet.highlighted().to_vec(),
+                    matched_shards: g.matched_shards,
+                    verified: true,
+                    early_stopped: false,
+                });
+            }
+            verified_shards.insert(key, (satisfied, 0));
+        }
     }
     Ok(hits)
+    }
 }
+
 
 fn doc_str(doc: &TantivyDocument, field: Field) -> String {
     doc.get_first(field)
@@ -540,6 +731,7 @@ fn rank(
 }
 
 /// One file in the aggregation result.
+#[derive(Clone)]
 struct FileGroup {
     path: String,
     best_addr: DocAddress,

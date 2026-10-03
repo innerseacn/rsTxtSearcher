@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use rstxt_core::indexer::get_stored_content;
 use rstxt_core::search::{
-    count as core_count, export_terms, search as core_search, Hit, Mode, SearchError, SearchOptions, SortBy,
+    count as core_count, DEFAULT_LAZY_WINDOW, export_terms, search as core_search, Hit, Mode, SearchError, SearchOptions, SortBy,
 };
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::ScanProgress;
@@ -206,6 +206,8 @@ fn build_opts(req: &SearchReq) -> SearchOptions {
         }),
         asc: req.asc,
         offset: req.offset,
+        lazy_verify: false,
+        lazy_window: DEFAULT_LAZY_WINDOW,
     }
 }
 
