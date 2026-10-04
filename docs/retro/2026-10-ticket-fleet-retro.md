@@ -62,3 +62,5 @@ Session: 2026-10, wayfinder map #25, repo `innerseacn/rsTxtSearcher`.
 - **建议**：在 ticket-fleet skill 的 **第一段**（description）里加一句：「Claim = assignee（`gh issue edit N --add-assignee @me`），不是 comment。Comment = resolution 答案。」符合 writing-for-agents 的「front-load the leading word」原则。
 
 Retro applied: e143e632 2026-10-04 #1,#3,#4 (高优先级：空 prompt 校验 scripts/check-prompt.py + 发送后回读 / AGENTS.md 范围分层（Orca 派单教训 全局→repo，全局加 scope 声明）/ sed prompt 模板机械禁令)；#2,#5-#10 中/低优先级只记录不改。
+
+Retro applied: c45c8ac2 2026-10-04 #2,#5,#6,#7,#8,#9,#10 (map validator + append 工具 scripts/wayfinder-map.py / 测试数 baseline 208 warn-only + CI 步骤 / gh issue edit 无 --json 注记 / 手测清单触发词内联 / orca 结构化状态探测流程 / ticket-fleet description 前置认领规则——skill 两文件为本机改动)。此行取代上一行的「#2,#5-#10 只记录不改」。
