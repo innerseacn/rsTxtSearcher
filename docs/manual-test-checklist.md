@@ -24,6 +24,8 @@
   期望：① 访达正确高亮旧目录；② 无删除入口（红线）；③ 清除只动 previous 槽位、current 保留、无需重启即生效于下次启动；④ 可达的 previous 是正常兜底能力，不该打扰用户。
 - [ ] **PDF 去静默截断 + 失败可见（#51）** — 生成大文件并加入扫描目录：`python3 scripts/generate-pdf-fixtures.py --stress /tmp/rstxt-stress --pages 1000`（产出 `stress_latin.pdf`≈2.3M 字符 / `stress_cjk.pdf`≈80 万汉字）；再单独放一个坏掉的 `.pdf`（内容写成 `not a pdf at all`）。
   期望：① 拉丁大文件**末尾**的 `tail marker on the final page` 能被搜到（不再被 2M 截断）；② 中文大文件末尾的 `尾部标记在最后一页` 能搜到、中文无乱码；③ 坏 PDF 搜不到，扫描进度 `files_failed` 计 1，且 `<数据目录>/logs/scan-failures.log` 有一行含该路径与原因；④ 坏 PDF 在失败面板（#41）里能查到、meta.db 里 `status=failed` ——「可被找到为已拒绝」，不是静默消失。
+- [ ] **csv/tsv 进索引（#53 派发收敛顺带）** — 往扫描目录放 `a.csv`（UTF-8 含中文）、`b.csv`（GBK 编码含中文）、`c.tsv`、`d.xlsx`，全量扫描后搜 csv/tsv 里的正文词。
+  期望：① `a.csv`/`c.tsv` 正文**能搜到**（此前 csv/tsv 文件名都不进索引）；② GBK 的 `b.csv` 中文**无乱码、可搜**（与 `.txt` 同一条解码管线）；③ `d.xlsx` 仍走表格抽取路径、两路结果都对；④ 一个无扩展名的非特殊名文本文件（如 `/tmp/foo`）**不进索引**（`other` → 无抽取路径）。
 
 ## B. 正在开发，合并后按此复测
 
