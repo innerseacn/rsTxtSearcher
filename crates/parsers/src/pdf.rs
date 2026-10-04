@@ -11,9 +11,8 @@
 //! pure-Rust option that ships the Adobe CID registry tables — without them a
 //! Type0/CID font without `/ToUnicode` yields nothing but gaps.
 
-
-use std::sync::mpsc;
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::{ExtractError, Extracted};
@@ -46,7 +45,12 @@ pub(crate) fn extract_pdf_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError>
 }
 
 pub(crate) fn extract_pdf_file(path: &Path) -> Result<Extracted, ExtractError> {
-    extract_pdf_file_within(path, PDF_MAX_FILE_BYTES, PDF_MAX_EXTRACTED_CHARS, PDF_TIMEOUT)
+    extract_pdf_file_within(
+        path,
+        PDF_MAX_FILE_BYTES,
+        PDF_MAX_EXTRACTED_CHARS,
+        PDF_TIMEOUT,
+    )
 }
 
 /// Read `path` under explicit ceilings. Parameters exist so the guards can be
@@ -128,8 +132,16 @@ mod tests {
     #[test]
     fn latin_pdf_yields_its_text() {
         let out = extract_fixture("latin_plain.pdf");
-        assert!(out.text.contains("Hello rsTxtSearcher"), "got {:?}", out.text);
-        assert!(out.text.contains("PDF indexing corpus"), "got {:?}", out.text);
+        assert!(
+            out.text.contains("Hello rsTxtSearcher"),
+            "got {:?}",
+            out.text
+        );
+        assert!(
+            out.text.contains("PDF indexing corpus"),
+            "got {:?}",
+            out.text
+        );
         assert!(!out.truncated);
     }
 
@@ -137,7 +149,11 @@ mod tests {
     fn cjk_pdf_with_tounicode_yields_chinese() {
         let out = extract_fixture("cjk_tounicode.pdf");
         assert!(out.text.contains("全文搜索引擎原理"), "got {:?}", out.text);
-        assert!(out.text.contains("北京地铁四号线贯通"), "got {:?}", out.text);
+        assert!(
+            out.text.contains("北京地铁四号线贯通"),
+            "got {:?}",
+            out.text
+        );
     }
 
     /// The gate for this whole increment: a Type0/CID font whose only
@@ -148,7 +164,11 @@ mod tests {
     fn cjk_pdf_without_tounicode_yields_chinese() {
         let out = extract_fixture("cjk_predefined.pdf");
         assert!(out.text.contains("全文搜索引擎原理"), "got {:?}", out.text);
-        assert!(out.text.contains("北京地铁四号线贯通"), "got {:?}", out.text);
+        assert!(
+            out.text.contains("北京地铁四号线贯通"),
+            "got {:?}",
+            out.text
+        );
     }
 
     #[test]
@@ -194,9 +214,16 @@ mod tests {
         assert!(!out.truncated, "the PDF path never truncates");
         for i in (0..40).step_by(7) {
             let marker = format!("page {i} marker");
-            assert!(out.text.contains(&marker), "missing {marker}: {:?}", out.text);
+            assert!(
+                out.text.contains(&marker),
+                "missing {marker}: {:?}",
+                out.text
+            );
         }
-        assert!(out.text.contains("page 39 marker"), "tail page must survive");
+        assert!(
+            out.text.contains("page 39 marker"),
+            "tail page must survive"
+        );
     }
 
     /// The regression this increment exists for (#47): a PDF past the *old* 2M

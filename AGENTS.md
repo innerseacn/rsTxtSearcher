@@ -15,7 +15,7 @@
 
 ## Layout (exists since Step 1)
 
-Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: schema/tokenizers, meta.db registry, indexer, query parser, search+snippets, category table — `category_for_path` lives here), `crates/parsers` (`rstxt-parsers`: text/code extraction via chardetng+encoding_rs, PDF text layer via `unpdf`; `is_extractable` is what the scanner consults), `crates/service` (`rstxt-service`: config/walkdir scanner/notify watcher/scheduler/Service handle); frontend in `frontend/` (Vite + vanilla TypeScript, no UI framework, no test runner — the `tsc` inside `npm run build` is the typecheck). Workspace tests: 123 green as of 2026-10-02 (recount with `cargo test --offline`).
+Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: schema/tokenizers, meta.db registry, indexer, query parser, search+snippets, category table — `category_for_path` lives here), `crates/parsers` (`rstxt-parsers`: registry-based dispatch (`dispatch::ExtractorRegistry` + `Extractor::handles`) covering text/code (chardetng+encoding_rs), csv/tsv, xlsx/xls (calamine), docx/pptx (zip + quick-xml), pdf (`unpdf` text layer); `is_extractable` is what the scanner consults), `crates/service` (`rstxt-service`: config/walkdir scanner/notify watcher/scheduler/Service handle); frontend in `frontend/` (Vite + vanilla TypeScript, no UI framework, no test runner — the `tsc` inside `npm run build` is the typecheck). Workspace tests: 212 green as of 2026-10-04 (recount with `cargo test --offline`).
 
 Verified commands:
 

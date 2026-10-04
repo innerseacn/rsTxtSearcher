@@ -56,10 +56,18 @@ fn step3_corpus_end_to_end() {
 
     let out = extract(&gbk).unwrap();
     assert!(out.text.contains("QW-2024-001"), "gbk ascii: {}", out.text);
-    assert!(out.text.contains("这是一份GBK编码的旧文档"), "gbk cjk: {}", out.text);
+    assert!(
+        out.text.contains("这是一份GBK编码的旧文档"),
+        "gbk cjk: {}",
+        out.text
+    );
 
     let out = extract(&utf16).unwrap();
-    assert!(out.text.contains("UTF16LE") || out.text.contains("UTF16"), "utf16: {}", out.text);
+    assert!(
+        out.text.contains("UTF16LE") || out.text.contains("UTF16"),
+        "utf16: {}",
+        out.text
+    );
     assert!(out.text.contains("样本文件"), "utf16 cjk: {}", out.text);
     assert!(!out.text.starts_with('\u{FEFF}'), "BOM stripped");
 
@@ -99,7 +107,10 @@ fn step3_corpus_end_to_end() {
     let hits = search(
         &reader,
         "旧文",
-        &SearchOptions { mode: Mode::Fuzzy, ..Default::default() },
+        &SearchOptions {
+            mode: Mode::Fuzzy,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(

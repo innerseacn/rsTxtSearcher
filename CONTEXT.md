@@ -58,13 +58,13 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 ## 抽取（Step 3，2026-10-01 范围缩编后 + 2026-10-02 增补 pdf）
 
 **抽取（Extraction）**
-把文件变成 UTF-8 文本交给索引层。v1 覆盖 **text/code 两类**（字节→文本，走解码管线）与 **pdf**（容器→文本层，走 PDF 路径）；docx/pptx/xlsx/xls/eml/zip/7z/tar 仍后置到后续增量票（清单见 PLAN Step 3 行）。派发依据是 **category 而非内容嗅探**：同一段字节挂在 `.txt` 下走解码管线、挂在 `.pdf` 下走 PDF 路径。
+把文件变成 UTF-8 文本交给索引层。覆盖 **text/code**（字节→文本，走解码管线）、**delimited sheet**（csv/tsv，与 text 同一解码管线）、**xlsx/xls**（calamine）、**docx/pptx**（zip + quick-xml）、**pdf**（unpdf 文本层）；eml/zip/7z/tar 与旧 OLE doc/ppt 仍后置到后续增量票（清单见 PLAN Step 3 行）。派发依据是 **category 而非内容嗅探**：同一段字节挂在 `.txt` 下走解码管线、挂在 `.pdf` 下走 PDF 路径。
 
 **抽取可行性（Extractability）**
-"这个文件有没有抽取路径"的**单一事实源**是 `rstxt_parsers::is_extractable(path)`（category ∈ {text, code, pdf}）。调用方（扫描器）只问它，不自己复写一遍类目表——复制品会随每加一种格式而漂移。
+"这个文件有没有抽取路径"的**单一事实源**是 `rstxt_parsers::is_extractable(path)`；它与 `extract` / `extract_bytes` 问同一张格式表（`parsers::dispatch::ExtractorRegistry`），三者不可能各说各话。调用方（扫描器）只问它，不自己复写一遍类目表——复制品会随每加一种格式而漂移。
 
 **类目派发（Category dispatch）**
-`rstxt_core::category::category_for_path(path)` 是**单一事实源**：注册表 `category` 值与 parsers 派发共用同一张表（ext 九类 + 无扩展名特殊名 Makefile/Dockerfile/LICENSE/.gitignore…）。无抽取路径的类目 → `ExtractError::Unsupported`，**不打开文件**（故不存在扩展的误报 Io）。无扩展名且不在特殊名表 → `other` → 不抽取。
+`rstxt_core::category::category_for_path(path)` 是**单一事实源**：注册表 `category` 值与 parsers 派发共用同一张表（ext 九类 + 无扩展名特殊名 Makefile/Dockerfile/LICENSE/.gitignore…）。派发**两步**——category 先筛注册表，再由该 category 下第一个 `handles(path)` 为真的抽取器接手（所以 `Category::Sheet` 里 csv 先于 xlsx、`Category::Word` 只接 docx 不接 doc）；两步都不命中 → `ExtractError::Unsupported`，**全程不打开文件**（故不存在扩展的误报 Io）。无扩展名且不在特殊名表 → `other` → 不抽取。加一种新格式 = 在 `dispatch::default_registry` 加一行注册，不再改三处 `match`。
 
 **解码管线（Decode pipeline）**
 顺序不可换：① BOM 优先（`Encoding::for_bom`，UTF-8/16LE/16BE/32，UTF-16 BOM 含 NUL 必须先于嗅探）→ ② 前 8KB NUL 嗅探（命中且无 BOM → `Binary`）→ ③ chardetng 探测（`Iso2022JpDetection::Allow` + `Utf8Detection::Allow`）→ ④ encoding_rs lossy 解码。v1 政策：**无 BOM 的 UTF-16 视为二进制拒绝**（短文本探测不可靠）；纯 ASCII 判定 UTF-8。
@@ -73,7 +73,7 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 单文件读取上限 10 MiB（`parsers::MAX_BYTES`），超出返回 `Extracted.truncated=true`，截断点按字节切、尾部残缺字符由解码器容错。巨型文件保护，防单文件打爆索引内存。
 
 **解析失败（Parse failure）**
-容器格式（本期只有 PDF）的字节不是合法的该容器：magic 不符、结构损坏、加密无口令 → `ExtractError::Parse`。它与 `Binary`（文本路径的 NUL 嗅探）、`Unsupported`（根本没有抽取路径，读都没读）三者语义不同：**前两者一个在读之后判、一个在读之前判**，混为一谈会让"这个文件坏了"和"这个格式没做"在计数与提示上无法区分。
+容器格式（pdf / docx / pptx / xlsx / xls）的字节不是合法的该容器：magic 不符、结构损坏、加密无口令 → `ExtractError::Parse`。它与 `Binary`（文本路径的 NUL 嗅探）、`Unsupported`（根本没有抽取路径，读都没读）三者语义不同：**前两者一个在读之后判、一个在读之前判**，混为一谈会让"这个文件坏了"和"这个格式没做"在计数与提示上无法区分。
 
 **PDF 文本层（PDF text layer）**
 PDF 页面上的字符本身（由字体与字符映射表描述），与"页面看起来的样子"无关。本期**只索引文本层，不做 OCR**，因此纯扫描件抽出为空。字符映射的可靠性排序：`/ToUnicode` > 预定义 CJK CMap（Type0 + `/UniGB-UCS2-H`，在无 `/ToUnicode` 时是唯一出路）> 字体内置编码。选哪个库等于选这套映射能力，事实与理由记在 PLAN。

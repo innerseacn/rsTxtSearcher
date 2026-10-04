@@ -1,26 +1,24 @@
-//! Text extraction for text/code files, delimited tables (csv/tsv) and PDFs.
+//! Text extraction for text/code files, delimited tables (csv/tsv), spreadsheets
+//! (xlsx/xls), OOXML documents (docx/pptx) and PDFs.
 //!
-//! Dispatch is driven by `rstxt_core::category_for_path`: `Category::Text |
-//! Category::Code` go through the decode pipeline, delimited
-//! `Category::Sheet` files (csv/tsv) join them, `Category::Pdf` through the
-//! PDF text-layer path, every other category returns [`ExtractError::Unsupported`]
-//! without touching the filesystem. Future extractors (docx/xlsx/pptx/eml/
-//! archives) plug in as new dispatch arms behind [`is_extractable`] — they stay
-//! out of the whitelist until they can produce full text, so no file is ever
-//! indexed as an empty shell.
+//! The three public functions here are thin wrappers over the format table in
+//! [`dispatch`]: `extract` / `extract_bytes` / `is_extractable` all ask the
+//! registry which extractor owns the path. Adding a format is one registration
+//! in [`dispatch::default_registry`] — see that module for how category and
+//! extension dispatch combine.
 //!
-//! The category is a *label*; the dispatch decision lives here.
+//! The category is a *label*; the dispatch decision lives in [`dispatch`].
 
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-use rstxt_core::category::{category_for_path, is_delimited_sheet, is_docx, is_pptx, Category};
 use rstxt_core::registry::FailReason;
 
 /// Longest failure detail kept for the registry + failure panel (chars).
 const DETAIL_CAP: usize = 200;
 
+mod dispatch;
 mod office;
 mod pdf;
 mod sheet;
@@ -121,54 +119,30 @@ impl ExtractError {
     }
 }
 
-/// Extract text from a file on disk (category-checked, capped read).
-pub fn extract(path: &Path) -> Result<Extracted, ExtractError> {
-    // category check first: Unsupported must win over Io (no file touched)
-    match category_for_path(path) {
-        Category::Pdf => pdf::extract_pdf_file(path),
-        Category::Text | Category::Code => extract_text_file(path),
-        Category::Sheet if is_delimited_sheet(path) => extract_text_file(path),
-        Category::Sheet => sheet::extract_sheet_file(path),
-        Category::Word if is_docx(path) => office::extract_word_file(path),
-        Category::Slides if is_pptx(path) => office::extract_slides_file(path),
-        _ => Err(ExtractError::Unsupported),
-    }
+/// The process-wide format table. Built once; it is a handful of boxed
+/// zero-sized extractors, so the one-time cost is irrelevant next to the work
+/// each call does.
+fn registry() -> &'static dispatch::ExtractorRegistry {
+    static REGISTRY: std::sync::OnceLock<dispatch::ExtractorRegistry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(dispatch::default_registry)
 }
 
-/// Extract text from in-memory bytes; `path` is only used for category dispatch.
+/// Extract text from a file on disk (category-checked, capped read).
+pub fn extract(path: &Path) -> Result<Extracted, ExtractError> {
+    registry().extract(path)
+}
+
+/// Extract text from in-memory bytes; `path` only steers dispatch.
 pub fn extract_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
-    match category_for_path(path) {
-        Category::Pdf => {
-            if bytes.len() as u64 > pdf::PDF_MAX_FILE_BYTES {
-                return Err(ExtractError::TooLarge);
-            }
-            pdf::extract_pdf_bytes(bytes)
-        }
-        Category::Text | Category::Code => decode(bytes),
-        Category::Sheet if is_delimited_sheet(path) => decode(bytes),
-        Category::Sheet => sheet::extract_sheet_bytes(bytes, path),
-        Category::Word if is_docx(path) => office::extract_word_bytes(bytes),
-        Category::Slides if is_pptx(path) => office::extract_slides_bytes(bytes),
-        _ => Err(ExtractError::Unsupported),
-    }
+    registry().extract_bytes(bytes, path)
 }
 
 /// Does this file have an extraction path? The single source of truth for
-/// "should the scanner bother" — dispatch lives here, not in each caller.
-/// csv/tsv count; xls/xlsx have an extractor now (票 #44); docx/pptx also count (票 #43); ods/eml/archives do not.
+/// "should the scanner bother" — dispatch lives in [`dispatch`], not in each
+/// caller. csv/tsv, xls/xlsx, docx, pptx and pdf count; ods/old-OLE/eml/
+/// archives do not.
 pub fn is_extractable(path: &Path) -> bool {
-    match category_for_path(path) {
-        Category::Text | Category::Code | Category::Pdf => true,
-        Category::Sheet => is_delimited_sheet(path) || {
-            matches!(
-                path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(),
-                Some("xlsx" | "xls")
-            )
-        },
-        Category::Word => is_docx(path),
-        Category::Slides => is_pptx(path),
-        _ => false,
-    }
+    registry().is_extractable(path)
 }
 
 fn extract_text_file(path: &Path) -> Result<Extracted, ExtractError> {
@@ -217,6 +191,7 @@ fn decode(bytes: &[u8]) -> Result<Extracted, ExtractError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstxt_core::category::{category_for_path, Category};
 
     #[test]
     fn plain_utf8_decodes() {
@@ -249,8 +224,7 @@ mod tests {
     #[test]
     fn gbk_content_decodes_to_chinese() {
         // "这是一段用于测试编码检测的中文文本，覆盖常用汉字与标点符号。" encoded as GBK (iconv-generated)
-        let text =
-            "这是一段用于测试编码检测的中文文本，覆盖常用汉字与标点符号。";
+        let text = "这是一段用于测试编码检测的中文文本，覆盖常用汉字与标点符号。";
         let gbk: &[u8] = &[
             0xD5, 0xE2, 0xCA, 0xC7, 0xD2, 0xBB, 0xB6, 0xCE, 0xD3, 0xC3, 0xD3, 0xDA, 0xB2, 0xE2,
             0xCA, 0xD4, 0xB1, 0xE0, 0xC2, 0xEB, 0xBC, 0xEC, 0xB2, 0xE2, 0xB5, 0xC4, 0xD6, 0xD0,
@@ -298,7 +272,13 @@ mod tests {
 
     #[test]
     fn code_and_markdown_are_extracted() {
-        for p in ["/t/main.rs", "/t/app.py", "/t/README.md", "/t/Makefile", "/t/.env"] {
+        for p in [
+            "/t/main.rs",
+            "/t/app.py",
+            "/t/README.md",
+            "/t/Makefile",
+            "/t/.env",
+        ] {
             let out = extract_bytes("fn main() {}".as_bytes(), Path::new(p)).unwrap();
             assert_eq!(out.text, "fn main() {}", "{p} must extract");
         }
@@ -345,9 +325,12 @@ mod tests {
         assert_eq!(category_for_path(Path::new("/t/a.docx")), Category::Word);
         let bytes = b"stub";
         assert!(extract_bytes(bytes, Path::new("/t/a.md")).is_ok());
-        assert!(matches!(extract_bytes(bytes, Path::new("/t/a.docx")), Err(ExtractError::Parse(_))));
+        assert!(matches!(
+            extract_bytes(bytes, Path::new("/t/a.docx")),
+            Err(ExtractError::Parse(_))
+        ));
     }
-#[test]
+    #[test]
     fn delimited_sheets_ride_the_decode_pipeline() {
         let csv = "姓名,职务\n张三,科长\n李四,主任\n";
         let out = extract_bytes(csv.as_bytes(), Path::new("/t/名单.csv")).unwrap();
@@ -403,8 +386,14 @@ mod tests {
 
     #[test]
     fn failure_reasons_map_to_registry_classes() {
-        assert_eq!(ExtractError::TooLarge.fail_reason(), Some(FailReason::TooLarge));
-        assert_eq!(ExtractError::Timeout.fail_reason(), Some(FailReason::Timeout));
+        assert_eq!(
+            ExtractError::TooLarge.fail_reason(),
+            Some(FailReason::TooLarge)
+        );
+        assert_eq!(
+            ExtractError::Timeout.fail_reason(),
+            Some(FailReason::Timeout)
+        );
         assert_eq!(
             ExtractError::Parse("bad xref".into()).fail_reason(),
             Some(FailReason::Parse)

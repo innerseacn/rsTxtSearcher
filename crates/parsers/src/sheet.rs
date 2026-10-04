@@ -34,7 +34,14 @@ const SHEET_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// is declined, never shortened.
 const SHEET_MAX_EXTRACTED_CHARS: usize = 20_000_000;
 
-// ---- public entry points (called from lib.rs) ----
+// ---- public entry points (called from dispatch.rs) ----
+
+/// Does this path name a binary workbook (xlsx/xls)? The registry asks this
+/// before routing a `Category::Sheet` path here — `ods`/`numbers` are the same
+/// category and have no extractor.
+pub(crate) fn is_workbook(path: &Path) -> bool {
+    matches!(ext_lower(path).as_deref(), Some("xlsx" | "xls"))
+}
 
 pub(crate) fn extract_sheet_file(path: &Path) -> Result<Extracted, ExtractError> {
     if std::fs::metadata(path)?.len() > SHEET_MAX_FILE_BYTES {
@@ -237,12 +244,29 @@ mod tests {
 
     #[test]
     fn xlsx_cjk_rows_contain_expected_substrings() {
-        let out = extract_xlsx_file(&fixture("xlsx/cjk_rows10.xlsx")).expect("fixture must extract");
+        let out =
+            extract_xlsx_file(&fixture("xlsx/cjk_rows10.xlsx")).expect("fixture must extract");
         for expected in [
-            "员工", "编号", "姓名", "部门", "备注",
-            "张伟", "李娜", "王芳", "刘洋", "陈静",
-            "工程部", "检索组", "法务部", "财务部", "人事部",
-            "负责索引分片", "负责行级布尔", "合同归档", "季度报表", "员工名册",
+            "员工",
+            "编号",
+            "姓名",
+            "部门",
+            "备注",
+            "张伟",
+            "李娜",
+            "王芳",
+            "刘洋",
+            "陈静",
+            "工程部",
+            "检索组",
+            "法务部",
+            "财务部",
+            "人事部",
+            "负责索引分片",
+            "负责行级布尔",
+            "合同归档",
+            "季度报表",
+            "员工名册",
         ] {
             assert!(
                 out.text.contains(expected),
@@ -283,8 +307,12 @@ mod tests {
 
     #[test]
     fn corrupt_xlsx_reports_parse_failure() {
-        let err = extract_xlsx_within(b"not an xlsx at all", SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT)
-            .unwrap_err();
+        let err = extract_xlsx_within(
+            b"not an xlsx at all",
+            SHEET_MAX_EXTRACTED_CHARS,
+            SHEET_TIMEOUT,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, ExtractError::Parse(_)),
             "expected Parse, got {err:?}"
@@ -341,8 +369,12 @@ mod tests {
 
     #[test]
     fn corrupt_xls_reports_parse_failure() {
-        let err = extract_xls_within(b"not an xls at all", SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT)
-            .unwrap_err();
+        let err = extract_xls_within(
+            b"not an xls at all",
+            SHEET_MAX_EXTRACTED_CHARS,
+            SHEET_TIMEOUT,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, ExtractError::Parse(_)),
             "expected Parse, got {err:?}"

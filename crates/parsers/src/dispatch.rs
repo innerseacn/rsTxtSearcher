@@ -1,0 +1,323 @@
+//! Category → extractor dispatch, in one place.
+//!
+//! Every supported format is registered once, in [`default_registry`]. Adding a
+//! format means adding one line there — not editing three `match` statements over
+//! the same `Category` enum, which is how #43/#44 collided in review.
+//!
+//! Dispatch is two steps, because a category is coarser than a format:
+//! `category_for_path` picks the *category*, then the first extractor registered
+//! for that category whose [`Extractor::handles`] accepts the path owns it
+//! (`csv` before `xlsx` inside `Category::Sheet`, `docx` but not `doc`).
+//! Nothing touches the filesystem while dispatching, so an unroutable path is
+//! [`ExtractError::Unsupported`] without ever being opened — the contract the
+//! scanner relies on.
+
+use std::path::Path;
+
+use rstxt_core::category::{category_for_path, is_delimited_sheet, is_docx, is_pptx, Category};
+
+use crate::{office, pdf, sheet, ExtractError, Extracted};
+
+/// One extraction path for one family of files.
+pub trait Extractor: Send + Sync {
+    /// Finer than the category: does this extractor own *this* path? Only
+    /// consulted for paths whose category already matched the registration.
+    fn handles(&self, path: &Path) -> bool {
+        let _ = path;
+        true
+    }
+
+    /// Extract from a file on disk.
+    fn extract_file(&self, path: &Path) -> Result<Extracted, ExtractError>;
+
+    /// Extract from in-memory bytes; `path` only steers dispatch.
+    fn extract_bytes(&self, bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError>;
+}
+
+/// Format table: category → the extractors registered for it, in priority order.
+pub struct ExtractorRegistry {
+    entries: Vec<(Category, Box<dyn Extractor>)>,
+}
+
+impl ExtractorRegistry {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Add an extractor for `cat`. Later registrations for the same category are
+    /// tried only when the earlier ones decline the path.
+    pub fn register(&mut self, cat: Category, ext: Box<dyn Extractor>) -> &mut Self {
+        self.entries.push((cat, ext));
+        self
+    }
+
+    /// The extractor that owns `path`, if any. Pure path inspection.
+    fn find(&self, path: &Path) -> Option<&dyn Extractor> {
+        let cat = category_for_path(path);
+        self.entries
+            .iter()
+            .find(|(c, ext)| *c == cat && ext.handles(path))
+            .map(|(_, ext)| ext.as_ref())
+    }
+
+    pub fn extract(&self, path: &Path) -> Result<Extracted, ExtractError> {
+        match self.find(path) {
+            Some(ext) => ext.extract_file(path),
+            None => Err(ExtractError::Unsupported),
+        }
+    }
+
+    pub fn extract_bytes(&self, bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
+        match self.find(path) {
+            Some(ext) => ext.extract_bytes(bytes, path),
+            None => Err(ExtractError::Unsupported),
+        }
+    }
+
+    /// Does this file have an extraction path? The single source of truth for
+    /// "should the scanner bother".
+    pub fn is_extractable(&self, path: &Path) -> bool {
+        self.find(path).is_some()
+    }
+}
+
+impl Default for ExtractorRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---- the built-in extractors ---------------------------------------------
+
+/// Text and code: chardetng detection + encoding_rs decode, capped read.
+struct DecodeExtractor;
+
+impl Extractor for DecodeExtractor {
+    fn extract_file(&self, path: &Path) -> Result<Extracted, ExtractError> {
+        crate::extract_text_file(path)
+    }
+
+    fn extract_bytes(&self, bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
+        crate::decode(bytes)
+    }
+}
+
+/// Delimited tables (csv/tsv): same decode path, registered ahead of the
+/// workbook extractor because both live in `Category::Sheet`.
+struct DelimitedSheetExtractor;
+
+impl Extractor for DelimitedSheetExtractor {
+    fn handles(&self, path: &Path) -> bool {
+        is_delimited_sheet(path)
+    }
+
+    fn extract_file(&self, path: &Path) -> Result<Extracted, ExtractError> {
+        crate::extract_text_file(path)
+    }
+
+    fn extract_bytes(&self, bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
+        crate::decode(bytes)
+    }
+}
+
+/// Binary workbooks (xlsx/xls) via calamine.
+struct WorkbookExtractor;
+
+impl Extractor for WorkbookExtractor {
+    fn handles(&self, path: &Path) -> bool {
+        sheet::is_workbook(path)
+    }
+
+    fn extract_file(&self, path: &Path) -> Result<Extracted, ExtractError> {
+        sheet::extract_sheet_file(path)
+    }
+
+    fn extract_bytes(&self, bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
+        sheet::extract_sheet_bytes(bytes, path)
+    }
+}
+
+/// PDF text layer via `unpdf`. Bytes arrive size-checked from `extract_file`;
+/// in-memory callers get the same gate here.
+struct PdfExtractor;
+
+impl Extractor for PdfExtractor {
+    fn extract_file(&self, path: &Path) -> Result<Extracted, ExtractError> {
+        pdf::extract_pdf_file(path)
+    }
+
+    fn extract_bytes(&self, bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
+        if bytes.len() as u64 > pdf::PDF_MAX_FILE_BYTES {
+            return Err(ExtractError::TooLarge);
+        }
+        pdf::extract_pdf_bytes(bytes)
+    }
+}
+
+/// OOXML word documents.
+struct WordExtractor;
+
+impl Extractor for WordExtractor {
+    fn handles(&self, path: &Path) -> bool {
+        is_docx(path)
+    }
+
+    fn extract_file(&self, path: &Path) -> Result<Extracted, ExtractError> {
+        office::extract_word_file(path)
+    }
+
+    fn extract_bytes(&self, bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
+        office::extract_word_bytes(bytes)
+    }
+}
+
+/// OOXML presentations.
+struct SlidesExtractor;
+
+impl Extractor for SlidesExtractor {
+    fn handles(&self, path: &Path) -> bool {
+        is_pptx(path)
+    }
+
+    fn extract_file(&self, path: &Path) -> Result<Extracted, ExtractError> {
+        office::extract_slides_file(path)
+    }
+
+    fn extract_bytes(&self, bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
+        office::extract_slides_bytes(bytes)
+    }
+}
+
+/// The production format table — the one place a new format is registered.
+/// `ods`/`numbers`/old-OLE/email/archives stay out until they can produce full
+/// text, so no file is ever indexed as an empty shell.
+pub fn default_registry() -> ExtractorRegistry {
+    let mut r = ExtractorRegistry::new();
+    r.register(Category::Text, Box::new(DecodeExtractor))
+        .register(Category::Code, Box::new(DecodeExtractor))
+        .register(Category::Sheet, Box::new(DelimitedSheetExtractor))
+        .register(Category::Sheet, Box::new(WorkbookExtractor))
+        .register(Category::Pdf, Box::new(PdfExtractor))
+        .register(Category::Word, Box::new(WordExtractor))
+        .register(Category::Slides, Box::new(SlidesExtractor));
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Yields a fixed body for the listed extensions, declines everything else.
+    struct Mock(&'static str, &'static [&'static str]);
+
+    impl Extractor for Mock {
+        fn handles(&self, path: &Path) -> bool {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default();
+            self.1.contains(&ext)
+        }
+
+        fn extract_file(&self, _path: &Path) -> Result<Extracted, ExtractError> {
+            Ok(Extracted {
+                text: self.0.to_string(),
+                truncated: false,
+            })
+        }
+
+        fn extract_bytes(&self, _bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
+            Ok(Extracted {
+                text: self.0.to_string(),
+                truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn registration_drives_dispatch_without_touching_the_format_table() {
+        let mut r = ExtractorRegistry::new();
+        // `.mock` is `Category::Other`; a new format is one registration line
+        r.register(Category::Other, Box::new(Mock("mocked", &["mock"])));
+
+        let p = Path::new("/t/anything.mock");
+        assert!(r.is_extractable(p));
+        assert_eq!(r.extract(p).unwrap().text, "mocked");
+        assert_eq!(r.extract_bytes(b"", p).unwrap().text, "mocked");
+    }
+
+    #[test]
+    fn category_mismatch_and_declined_paths_stay_unsupported() {
+        let mut r = ExtractorRegistry::new();
+        r.register(Category::Other, Box::new(Mock("mocked", &["mock"])));
+        let other_cat = Path::new("/t/anything.xlsx");
+        assert!(!r.is_extractable(other_cat));
+        assert_eq!(r.extract(other_cat), Err(ExtractError::Unsupported));
+
+        // right category (`Other`), but the extension the extractor declines
+        let declined = Path::new("/t/photo.png");
+        assert_eq!(category_for_path(declined), Category::Other);
+        assert!(!r.is_extractable(declined));
+        assert_eq!(r.extract(declined), Err(ExtractError::Unsupported));
+        // and an empty registry routes nothing at all
+        let empty = ExtractorRegistry::new();
+        assert!(!empty.is_extractable(Path::new("/t/notes.txt")));
+        assert_eq!(
+            empty.extract(Path::new("/t/a.pdf")),
+            Err(ExtractError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn first_matching_registration_wins() {
+        struct Fallback;
+        impl Extractor for Fallback {
+            fn extract_file(&self, _p: &Path) -> Result<Extracted, ExtractError> {
+                Ok(Extracted {
+                    text: "fallback".into(),
+                    truncated: false,
+                })
+            }
+            fn extract_bytes(&self, _b: &[u8], _p: &Path) -> Result<Extracted, ExtractError> {
+                Ok(Extracted {
+                    text: "fallback".into(),
+                    truncated: false,
+                })
+            }
+        }
+
+        let mut r = ExtractorRegistry::new();
+        r.register(Category::Sheet, Box::new(Mock("mocked", &["csv"])))
+            .register(Category::Sheet, Box::new(Fallback));
+
+        // `csv` is claimed by the first registration…
+        assert_eq!(r.extract(Path::new("/t/x.csv")).unwrap().text, "mocked");
+        assert_eq!(
+            r.extract_bytes(b"", Path::new("/t/x.csv")).unwrap().text,
+            "mocked"
+        );
+        // …and everything else in the category falls through to the next, which
+        // is how the real Sheet category routes csv → decode, xlsx → calamine.
+        assert_eq!(r.extract(Path::new("/t/x.xlsx")).unwrap().text, "fallback");
+    }
+
+    #[test]
+    fn unsupported_paths_are_never_opened() {
+        // The file does not exist: Unsupported must win over Io, because
+        // dispatch happens before any filesystem access.
+        let r = default_registry();
+        for p in [
+            "/nonexistent/photo.png",
+            "/nonexistent/report.eml",
+            "/nonexistent/book.ods",
+            "/nonexistent/legacy.doc",
+            "/nonexistent/archive.zip",
+        ] {
+            let path = Path::new(p);
+            assert!(!r.is_extractable(path), "{p} must not be extractable");
+            assert_eq!(r.extract(path), Err(ExtractError::Unsupported), "{p}");
+        }
+    }
+}
