@@ -67,3 +67,11 @@ Single-context: `CONTEXT.md` + `docs/adr/` at the repo root (created lazily by `
 ### Network
 
 GitHub/境外网络不稳定: use the **ally-proxy** skill — SSH SOCKS5 tunnel (ports 10808–10818, `ally` host in `~/.ssh/config`); `gh`/HTTPS commands need `HTTPS_PROXY=socks5h://127.0.0.1:$PORT` env. `git` over SSH already tunnels via `ProxyJump ally`. rustup/npm/crates.io go direct first; retry via tunnel on failure. Never export proxy env for the whole session.
+
+### Session dispatch guardrails (Orca 派单 · 2026-10 retro #1/#3/#4)
+
+Scope rule (retro #3): **项目特定教训写本文件；跨项目教训才进全局 `~/.pi/agent/AGENTS.md`。** 下列教训原在全局 AGENTS.md，因全部来自本项目 2026-10 ticket-fleet 派单实测，移入此处。
+
+- **发送前：空 prompt 机械校验（retro #1）**。任何 `orca worktree create --prompt …` / `orca terminal send --text …` 之前，任务书必须先过 `python3 scripts/check-prompt.py --file <任务书>`（或 `--text "…"`、stdin）。空串 / 去空白后 <10 字符一律拒绝：`--prompt ""` 会成功创建 worktree + 会话，但输入框是空的——会话安静冷启动、永远不跑、也不自报错（实测 20+ 条消息才发现）。
+- **发送后：回读终端验证（retro #1）**。`accepted: true` 不是提交成功的证据（回执可能带 `provider: unsupported`）。每次发送后读一次终端：状态栏 context % 必须在 10 秒内开始增长、出现转轮/Thinking 才算回合在跑；没跑就补发一次 `--text "" --enter`（不带文本的纯回车）再验。长文本的 `--enter` 对 pi TUI 不可靠——文本会卡在输入框，症状：`0.0%/200k` 不动、无 Thinking/Working、启动帮助页挂着、输入尾部偶有残渣字符（如 `.cargo/`，无害）。
+- **prompt 模板禁用 sed/shell 替换（retro #4，机械规则）**。所有 agent prompt 一律用 **python** 生成（`python3 - <<'PY'` heredoc 或独立脚本）；**禁止** `sed 's/{TITLE}/…/'`、`awk`、`${var}` 拼接等 shell 替换生成 prompt。固定句法原因：标题含 `/`（如「4 档时间+本地时区 / system 主题 CSS」）时 sed 报 `bad flag in substitute command: 's'` 并输出**空串**，`worktree create --agent pi --prompt ""` 照样成功 = silent failure。生成后仍须过 `scripts/check-prompt.py` 闸门。
