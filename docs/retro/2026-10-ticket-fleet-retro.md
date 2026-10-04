@@ -60,3 +60,5 @@ Session: 2026-10, wayfinder map #25, repo `innerseacn/rsTxtSearcher`.
 
 - **现象**：用户问「认领 = 评论 issue 吗？」— 说明 wayfinder skill 里 claim 规则不够前置。
 - **建议**：在 ticket-fleet skill 的 **第一段**（description）里加一句：「Claim = assignee（`gh issue edit N --add-assignee @me`），不是 comment。Comment = resolution 答案。」符合 writing-for-agents 的「front-load the leading word」原则。
+
+Retro applied: e143e632 2026-10-04 #1,#3,#4 (高优先级：空 prompt 校验 scripts/check-prompt.py + 发送后回读 / AGENTS.md 范围分层（Orca 派单教训 全局→repo，全局加 scope 声明）/ sed prompt 模板机械禁令)；#2,#5-#10 中/低优先级只记录不改。
