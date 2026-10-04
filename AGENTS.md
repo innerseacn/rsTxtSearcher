@@ -46,7 +46,7 @@ CI: `.github/workflows/ci.yml` — every push to `main` runs on `ubuntu-latest`:
 - Frontend coupling: `.row` height in `frontend/src/styles.css` must equal `ROW_H = 32` at `frontend/src/table.ts:5` (change both together); ~25 DOM ids in `frontend/index.html` are referenced from TS — don't rename them.
 - PDF fixtures: the deterministic generator stays at `scripts/generate-pdf-fixtures.py` — never move it beside its output in `fixtures/corpus/pdf/` (it would self-index and pollute its own search results). Any PDF extraction change must re-verify CJK against poppler `pdftotext`; unreadable CJK = stop, don't merge.
 - Ticket close = work landed: never `gh issue close` before `git status --short` is empty (including untracked new files) **and** `git log main..HEAD --oneline` shows your commits. A session closed #37 with an unreported "gates green" while its whole implementation sat uncommitted in the worktree; the coordinator had to commit it after the fact.
-- Manual verification items live in `docs/manual-test-checklist.md` (A merged / B in-dev / C deferred). Add a checkbox there when a change needs hands-on testing instead of burying it in an issue comment.
+- Manual verification items live in `docs/manual-test-checklist.md` (A merged / B in-dev / C deferred). **Trigger（retro #8）：任何需要 hands-on testing 的变更 → 该清单加 checkbox**（路径 + 触发词都在这一行内联，别再绕 AGENTS.md → 相对路径 → read 两跳），不要把待手测项埋进 issue 评论。
 
 - Office fixtures (#26 E5 / #45): same rule — the generator is `scripts/generate-office-fixtures.py`, output in `fixtures/corpus/office/`. Never move the generator next to its output. `python3 scripts/generate-office-fixtures.py --verify` must stay green (37 checks: byte-level determinism + CJK ground truth). The docx baseline `docx/cjk_doc.txt` comes from macOS `textutil`, not from the generator: if you change the docx fixture text, re-run `--refresh-textutil` and commit the refreshed baseline. Any office extraction change must re-verify CJK against these fixtures; unreadable CJK = stop, don't merge.
 
@@ -55,6 +55,9 @@ CI: `.github/workflows/ci.yml` — every push to `main` runs on `ubuntu-latest`:
 ### Issue tracker
 
 GitHub issues for `innerseacn/rsTxtSearcher`, managed via the `gh` CLI (proxy: see Network below). See `docs/agents/issue-tracker.md`.
+
+- `gh issue edit` 只接受操作标志（`--body-file` / `--title` / `--add-assignee` / `--add-label` …），**不接受 `--json`**——`--json` 是 `gh issue view` 的（2026-10 retro #7）。
+- 改 wayfinder map 正文前先校验；追加走单次读-合-写：`python3 scripts/wayfinder-map.py append --issue <map> --line "…"`（内部 read→merge→validate→write 一轮完成，retro #2/#6；`--dry-run` 先看结果）。单独校验：`python3 scripts/wayfinder-map.py validate --issue <n>`（或 `--file` / stdin），校验不过一律停写。
 
 ### Triage labels
 
@@ -75,3 +78,5 @@ Scope rule (retro #3): **项目特定教训写本文件；跨项目教训才进�
 - **发送前：空 prompt 机械校验（retro #1）**。任何 `orca worktree create --prompt …` / `orca terminal send --text …` 之前，任务书必须先过 `python3 scripts/check-prompt.py --file <任务书>`（或 `--text "…"`、stdin）。空串 / 去空白后 <10 字符一律拒绝：`--prompt ""` 会成功创建 worktree + 会话，但输入框是空的——会话安静冷启动、永远不跑、也不自报错（实测 20+ 条消息才发现）。
 - **发送后：回读终端验证（retro #1）**。`accepted: true` 不是提交成功的证据（回执可能带 `provider: unsupported`）。每次发送后读一次终端：状态栏 context % 必须在 10 秒内开始增长、出现转轮/Thinking 才算回合在跑；没跑就补发一次 `--text "" --enter`（不带文本的纯回车）再验。长文本的 `--enter` 对 pi TUI 不可靠——文本会卡在输入框，症状：`0.0%/200k` 不动、无 Thinking/Working、启动帮助页挂着、输入尾部偶有残渣字符（如 `.cargo/`，无害）。
 - **prompt 模板禁用 sed/shell 替换（retro #4，机械规则）**。所有 agent prompt 一律用 **python** 生成（`python3 - <<'PY'` heredoc 或独立脚本）；**禁止** `sed 's/{TITLE}/…/'`、`awk`、`${var}` 拼接等 shell 替换生成 prompt。固定句法原因：标题含 `/`（如「4 档时间+本地时区 / system 主题 CSS」）时 sed 报 `bad flag in substitute command: 's'` 并输出**空串**，`worktree create --agent pi --prompt ""` 照样成功 = silent failure。生成后仍须过 `scripts/check-prompt.py` 闸门。
+
+- **会话状态探测（retro #9，标准诊断流程）**：优先结构化命令——`orca terminal show --terminal <h> --json`（元数据 + preview）与 `orca terminal wait --terminal <h> --for tui-idle --timeout-ms <ms> --json`（等 TUI 空闲；`--for exit` 等会话结束）。**没有 `orca terminal status` 这个子命令**（实测 `Unknown command: terminal status`，2026-10）；结构化结果拿不到时回退 `orca terminal read` + 读状态栏（context % 增长 = 回合在跑，见上一条）。

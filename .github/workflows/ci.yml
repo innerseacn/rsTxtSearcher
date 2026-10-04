@@ -50,4 +50,7 @@ jobs:
         run: cargo test --offline
 
       - name: Cargo clippy
+      - name: Test count baseline (warn-only, retro #5)
+        run: bash scripts/check-test-count.sh
+
         run: cargo clippy --offline --all-targets -- -D warnings

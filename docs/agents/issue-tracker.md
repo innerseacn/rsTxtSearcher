@@ -43,3 +43,6 @@ Used by `/wayfinder`. The **map** is a single issue with **child** issues as tic
 - **Frontier query**: list the map's open children (`gh issue list --state open`, scoped to the map's sub-issues / task list), drop any with an open blocker (`issue_dependencies_summary.blocked_by > 0`, or an open issue in the `Blocked by` line) or an assignee; first in map order wins.
 - **Claim**: `gh issue edit <n> --add-assignee @me`, the session's first write.
 - **Resolve**: `gh issue comment <n> --body "<answer>"`, then `gh issue close <n>`, then append a context pointer (gist + link) to the map's Decisions-so-far.
+
+- **Map body writes**: validate before every `gh issue edit` on the map, and prefer the repo wrapper `python3 scripts/wayfinder-map.py append --issue <map> --line "…"` — one read → merge → validate → write per call (retro #2/#6; `--dry-run` previews without writing). Standalone check: `… validate --issue <n>` / `--file <path>` / stdin.
+- **`gh issue edit` takes operation flags only** (`--body-file` / `--title` / `--add-assignee` / `--add-label` …) — **no `--json`**; that flag belongs to `gh issue view` (retro #7).
