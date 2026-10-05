@@ -22,7 +22,7 @@ const IV_KEYS: Record<string, TKey> = {
   daily: "ivDaily",
 };
 
-function section(titleKey: TKey): { sec: HTMLElement; inner: HTMLElement } {
+function section(titleKey: TKey): { sec: HTMLElement; inner: HTMLElement; h2: HTMLElement } {
   const sec = document.createElement("div");
   sec.className = "set-section";
   const h2 = document.createElement("h2");
@@ -30,7 +30,7 @@ function section(titleKey: TKey): { sec: HTMLElement; inner: HTMLElement } {
   const inner = document.createElement("div");
   inner.className = "set-inner";
   sec.append(h2, inner);
-  return { sec, inner };
+  return { sec, inner, h2 };
 }
 
 function rowLabel(key: TKey): HTMLLabelElement {
@@ -161,7 +161,33 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   body.appendChild(secRoots);
 
   // ---- excludes ----
-  const { sec: secEx, inner: innerEx } = section("secExclude");
+  // 票 #57: only the two textareas (with their labels) collapse into .set-inner;
+  // skip_hidden stays on the section's first level (#34 discoverability).
+  // Collapsed or not, both textareas stay in the DOM — the global buildNext()
+  // save path reads their values unchanged (no draft state, no persistence:
+  // grilling Q2/Q6 — every settings open starts collapsed, no localStorage).
+  const { sec: secEx, inner: innerEx, h2: exH2 } = section("secExclude");
+  exH2.classList.add("set-collapsible");
+  exH2.setAttribute("role", "button");
+  exH2.setAttribute("aria-expanded", "false");
+  exH2.tabIndex = 0;
+  const exChevron = document.createElement("span");
+  exChevron.className = "set-chevron";
+  exChevron.setAttribute("aria-hidden", "true");
+  exH2.appendChild(exChevron);
+  const toggleEx = (): void => {
+    const open = exH2.getAttribute("aria-expanded") === "true";
+    exH2.setAttribute("aria-expanded", String(!open));
+    innerEx.hidden = open;
+  };
+  exH2.addEventListener("click", toggleEx);
+  exH2.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggleEx();
+    }
+  });
+  innerEx.hidden = true;
   const exDirs = textarea(cfg.exclude_dirs);
   const lblDirs = rowLabel("excludeDirsLabel");
   lblDirs.htmlFor = "ex-dirs";
@@ -179,7 +205,8 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   const skipLbl = rowLabel("labelSkipHidden");
   skipLbl.htmlFor = "skip-hidden";
   skipRow.append(skipChk, skipLbl);
-  innerEx.append(lblDirs, exDirs, lblPat, exPat, skipRow);
+  innerEx.append(lblDirs, exDirs, lblPat, exPat);
+  secEx.appendChild(skipRow); // Q1: skip_hidden stays at the section's first level
   body.appendChild(secEx);
 
   // ---- interval ----
