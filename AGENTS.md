@@ -15,7 +15,7 @@
 
 ## Layout (exists since Step 1)
 
-Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: schema/tokenizers, meta.db registry, indexer, query parser, search+snippets, category table — `category_for_path` lives here), `crates/parsers` (`rstxt-parsers`: registry-based dispatch (`dispatch::ExtractorRegistry` + `Extractor::handles`) covering text/code (chardetng+encoding_rs), csv/tsv, xlsx/xls (calamine), docx/pptx (zip + quick-xml), pdf (`unpdf` text layer); `is_extractable` is what the scanner consults), `crates/service` (`rstxt-service`: config/walkdir scanner/notify watcher/scheduler/Service handle); frontend in `frontend/` (Vite + vanilla TypeScript, no UI framework, no test runner — the `tsc` inside `npm run build` is the typecheck). Workspace tests: 217 green as of 2026-10-05 (recount with `cargo test --offline`).
+Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: schema/tokenizers, meta.db registry, indexer, query parser, search+snippets, category table — `category_for_path` lives here), `crates/parsers` (`rstxt-parsers`: registry-based dispatch (`dispatch::ExtractorRegistry` + `Extractor::handles`) covering text/code (chardetng+encoding_rs), csv/tsv, xlsx/xls (calamine), docx/pptx (zip + quick-xml), pdf (`unpdf` text layer); `is_extractable` is what the scanner consults), `crates/service` (`rstxt-service`: config/walkdir scanner/notify watcher/scheduler/Service handle); frontend in `frontend/` (Vite + vanilla TypeScript, no UI framework, no test runner — the `tsc` inside `npm run build` is the typecheck). Workspace tests: 278 green as of 2026-10-06 (recount with `cargo test --offline --workspace`).
 
 Verified commands:
 
@@ -23,7 +23,7 @@ Verified commands:
 npm install             # first time; npm registry flaky → retry with ally tunnel env (see Network)
 npm run build           # tsc typecheck + vite → frontend/dist
 cargo build --offline   # all cargo builds are offline via vendored sources
-cargo test --offline                        # whole workspace (123 tests)
+cargo test --offline                        # whole workspace (278 tests)
 cargo test --offline -p rstxt-core <substr> # one crate, or one test by name substring
 cargo clippy --offline --all-targets -- -D warnings  # lint gate = CI (warnings are errors; rustfmt not in CI)
 npm run tauri dev       # dev window with live frontend
