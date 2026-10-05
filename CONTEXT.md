@@ -12,7 +12,10 @@
 `~/.rstxt/meta.db`（rusqlite）的 `files` 表：path(主键)、ext、category、mtime_i64、size、indexed_at。职责 = 增量扫描的比对基准（mtime+size 即变更判据，v1 不做内容哈希）。schema 版本用 `PRAGMA user_version` 迁移。
 
 **索引（Index）**
-`~/.rstxt/index` 的 Tantivy 索引。8 字段：`path`(raw,索引+存储，供删除/替换)、`name`(jieba,存储)、`ext`/`category`(raw)、`mtime_i64`/`size`(索引+fast)、`content`(jieba,存储)、`content_fuzzy`(ngram,只索引不存储)。
+`~/.rstxt/index` 的 Tantivy 索引。10 字段（#42 起）：`path`(raw,索引+存储+fast，供删除/替换与分片归组)、`name`(jieba,存储)、`ext`/`category`(raw)、`mtime_i64`/`size`(索引+fast)、`shard`(文件内分片序号)/`label`(分片标签)、`content`(jieba,存储)、`content_fuzzy`(ngram,只索引不存储)。
+
+**Schema 兼容预检（ensure_index_schema）**
+字段句柄按**序号**解析（序号取自编译期 `build_schema()`），磁盘 `meta.json` 携带的是**写入时**的 schema；两者漂移（#42 插入 `shard`/`label`，`content` 从序号 6 变 8）会让搜索在 `Schema::get_field_entry` 越界 panic——同步 Tauri 命令在主线程，整个应用直接 abort（2026-10-05 崩溃报告：`SnippetGenerator::create` → `tokenizer_for_field`）。故任何 `index/` 或 `meta.db` 打开之前必须过 `schema::ensure_index_schema` 预检（两处闸门：`setup_state`、`Service::start_in`）：不一致 → **同时**擦掉 `index/` + `meta.db`（注册表是增量扫描基准，留着旧基准则新索引永不重建），由启动全量扫描重建（ADR-0002：派生数据可丢，config.toml 不动），重建原因写 `<数据目录>/logs/startup.log`；一致 → 严格 no-op（`meta.json` 经 tantivy 序列化往返必须相等，否则每次启动都重建）。
 
 **正文存储（Q1a 决策）**
 PLAN 中 "external content 模式" 一词歧义，经 grill 定为：**正文副本存进 Tantivy store**（预览/snippet 直接读索引，不回源原文件）。回源方案留作二期空间优化。
