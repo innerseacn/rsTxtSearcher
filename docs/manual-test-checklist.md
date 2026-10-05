@@ -4,7 +4,7 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-06
+最后更新：2026-10-06（#61/#63/#64/#65/#66/#67：数据目录/csv-tsv/高亮/预览截断/语法模式/过滤设置 收口为自动化测试）
 
 ## A. 已合入 main，待手测
 
@@ -25,8 +25,15 @@
   期望：① 访达正确高亮旧目录；② 无删除入口（红线）；③ 清除只动 previous 槽位、current 保留、无需重启即生效于下次启动；④ 可达的 previous 是正常兜底能力，不该打扰用户。
 - [ ] **PDF 去静默截断 + 失败可见（#51）** — 生成大文件并加入扫描目录：`python3 scripts/generate-pdf-fixtures.py --stress /tmp/rstxt-stress --pages 1000`（产出 `stress_latin.pdf`≈2.3M 字符 / `stress_cjk.pdf`≈80 万汉字）；再单独放一个坏掉的 `.pdf`（内容写成 `not a pdf at all`）。
   期望：① 拉丁大文件**末尾**的 `tail marker on the final page` 能被搜到（不再被 2M 截断）；② 中文大文件末尾的 `尾部标记在最后一页` 能搜到、中文无乱码；③ 坏 PDF 搜不到，扫描进度 `files_failed` 计 1，且 `<数据目录>/logs/scan-failures.log` 有一行含该路径与原因；④ 坏 PDF 在失败面板（#41）里能查到、meta.db 里 `status=failed` ——「可被找到为已拒绝」，不是静默消失。
-- [ ] **csv/tsv 进索引（#53 派发收敛顺带）** — 往扫描目录放 `a.csv`（UTF-8 含中文）、`b.csv`（GBK 编码含中文）、`c.tsv`、`d.xlsx`，全量扫描后搜 csv/tsv 里的正文词。
-  期望：① `a.csv`/`c.tsv` 正文**能搜到**（此前 csv/tsv 文件名都不进索引）；② GBK 的 `b.csv` 中文**无乱码、可搜**（与 `.txt` 同一条解码管线）；③ `d.xlsx` 仍走表格抽取路径、两路结果都对；④ 一个无扩展名的非特殊名文本文件（如 `/tmp/foo`）**不进索引**（`other` → 无抽取路径）。
+- [x] **csv/tsv 进索引（#53 派发收敛顺带，#63 转自动化）** — 已由 cargo 测试覆盖，不再需要手测：
+  - `crates/service/tests/csv_tsv_indexing.rs::csv_tsv_xlsx_corpus_is_indexed_and_searchable` — 临时扫描根里放 UTF-8 `a.csv` + GBK `b.csv` + `c.tsv` + `d.xlsx` + 无扩展名 `foo`，全量扫描后逐文件搜正文词。
+    覆盖原期望 ①③④：`files_indexed=4` 且四条 meta 记录；每个词只命中自己那个文件（证明是**正文**进索引而非文件名）；`foo` 既不进 meta 也搜不到内容、不计入 `files_failed`（`other` → 无抽取路径属跳过而非失败）。
+  - `…::gbk_csv_hit_snippet_is_readable_chinese_not_mojibake` — 覆盖原期望 ②：GBK 与同内容 UTF-8 对照文件的抽取文本**逐字节相等**（解码管线与 `.txt` 同源）、命中摘要含原中文且无 `\u{FFFD}`、表头/首行/末行各单元格均可搜。
+  - `…::csv_body_text_survives_rescan_incrementally` — 增量重扫不重复不丢正文。
+  - `…::extensionless_file_is_not_indexed` — 无扩展名文件单独复测④，并用 `Makefile` 作对照（证明是类目判定而非目录没扫到）。
+  - `crates/parsers/tests/csv_tsv_extraction.rs`（6 个测试）— 抽取层：csv/tsv 正文按原样读出、csv 与 `.txt` 共用一条解码管线、GBK 无乱码、xlsx 仍走表格抽取、无扩展名文件无抽取路径。
+- [ ] **csv/tsv 搜结果的 UI 呈现（#63 收窄后仅剩 UI）** — 扫描根放一个 GBK 的 `.csv`，搜正文里的中文词。
+  期望：结果行摘要与预览面板里中文**可读**（后端 snippet 文本已由测试断言无乱码，但排版/`<mark>` 高亮/字体回退只能眼看）。
 - [x] **旧 schema 崩溃修复（下拉切换即崩的根因）** — 重启一次 dev 应用后：搜词、切「类目/时间」下拉、设置里改 间隔/主题/语言 并保存。
   期望：① 全程应用不整体崩溃（根因 = 磁盘旧 schema 与代码字段序号漂移，搜索时 `get_field_entry` 越界 abort；已在真实 `~/.rstxt` 上验证过一次：`logs/startup.log` 有 `index schema mismatch: 8 fields on disk, 10 expected…` 且索引已全量重建）；② 重建后**再次启动 `startup.log` 不再新增行**（匹配 schema 严格 no-op）；③ 各下拉切换即时生效、无崩溃。注意：新建临时 `RSTXT_HOME` 不会触发擦除路径（新目录 schema 总是匹配），旧 schema 场景由真实数据 + `ensure_index_schema` 单测覆盖。
 - [x] **空查询不发搜索（类型下拉不再「凭空出结果」）** — 清空搜索框（或从未输入）：切 类型/时间 下拉、输入目录前缀、点表头排序、切 模糊/精准。
