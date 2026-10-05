@@ -241,6 +241,9 @@ pub fn setup_state(app: &AppHandle) -> Result<(), String> {
     let data_dir = rstxt_core::paths::data_dir();
     let config_path = data_dir.join("config.toml");
     let cfg = config::load(&config_path).unwrap_or_default();
+    // Schema pre-flight: an index written by an older build must be wiped
+    // before anything opens it (see `schema::ensure_index_schema`).
+    rstxt_core::schema::ensure_index_schema(&data_dir).map_err(|e| e.to_string())?;
     let index = rstxt_core::schema::open_index_or_create(&data_dir.join("index"))
         .map_err(|e| e.to_string())?;
     let reader = index.reader().map_err(|e| e.to_string())?;

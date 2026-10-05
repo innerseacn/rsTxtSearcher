@@ -12,7 +12,10 @@
 `~/.rstxt/meta.db`（rusqlite）的 `files` 表：path(主键)、ext、category、mtime_i64、size、indexed_at。职责 = 增量扫描的比对基准（mtime+size 即变更判据，v1 不做内容哈希）。schema 版本用 `PRAGMA user_version` 迁移。
 
 **索引（Index）**
-`~/.rstxt/index` 的 Tantivy 索引。8 字段：`path`(raw,索引+存储，供删除/替换)、`name`(jieba,存储)、`ext`/`category`(raw)、`mtime_i64`/`size`(索引+fast)、`content`(jieba,存储)、`content_fuzzy`(ngram,只索引不存储)。
+`~/.rstxt/index` 的 Tantivy 索引。10 字段（#42 起）：`path`(raw,索引+存储+fast，供删除/替换与分片归组)、`name`(jieba,存储)、`ext`/`category`(raw)、`mtime_i64`/`size`(索引+fast)、`shard`(文件内分片序号)/`label`(分片标签)、`content`(jieba,存储)、`content_fuzzy`(ngram,只索引不存储)。
+
+**Schema 兼容预检（ensure_index_schema）**
+字段句柄按**序号**解析（序号取自编译期 `build_schema()`），磁盘 `meta.json` 携带的是**写入时**的 schema；两者漂移（#42 插入 `shard`/`label`，`content` 从序号 6 变 8）会让搜索在 `Schema::get_field_entry` 越界 panic——同步 Tauri 命令在主线程，整个应用直接 abort（2026-10-05 崩溃报告：`SnippetGenerator::create` → `tokenizer_for_field`）。故任何 `index/` 或 `meta.db` 打开之前必须过 `schema::ensure_index_schema` 预检（两处闸门：`setup_state`、`Service::start_in`）：不一致 → **同时**擦掉 `index/` + `meta.db`（注册表是增量扫描基准，留着旧基准则新索引永不重建），由启动全量扫描重建（ADR-0002：派生数据可丢，config.toml 不动），重建原因写 `<数据目录>/logs/startup.log`；一致 → 严格 no-op（`meta.json` 经 tantivy 序列化往返必须相等，否则每次启动都重建）。
 
 **正文存储（Q1a 决策）**
 PLAN 中 "external content 模式" 一词歧义，经 grill 定为：**正文副本存进 Tantivy store**（预览/snippet 直接读索引，不回源原文件）。回源方案留作二期空间优化。
@@ -32,6 +35,10 @@ jieba 分词后**全词 AND**（无序）；`"引号短语"` = jieba token 序�
 
 **查询反馈行（Query feedback line）**
 搜索栏下方的一行 `aria-live="polite"` 通道（#30/#48），只承载两类信息：**解析错误**（红色）与**提示**（弱化色，如模糊态输短语提醒短语降级为无序匹配）。解析错误以稳定机器码过 IPC：`parse:unterminated_quote` / `parse:unbalanced_paren` / `parse:unexpected_token:<tok>` / `parse:empty` / `empty_query`（`ParseError::code` / `SearchError::code`），前端 i18n 表映射成中/英句子；**非解析类错误（tantivy/锁/JS 异常）没有机器码，原文上屏**。表格空态只归 `noQuery`/`noResults`，不再被错误文案劫持。
+
+**过滤（Filter）**
+类目/目录/时间档等结构化条件，**只收窄一次查询，绝不构成查询本身**：空查询 + 任意过滤组合 = 空态 `noQuery`（「输入关键词开始搜索」）。前端 `runSearch` 对空查询直接短路、不发 IPC（表头排序/模式切换/清空输入同走这条闸）。后端 `SearchOptions` 的正向过滤契约保留（`search` 仅在无查询且无过滤时报 `empty_query`，`filter-only` 有测试钉住），但 **UI 没有浏览模式**——2026-10-05 用户实测「什么都没搜、切 类型下拉 就列出文件」判为 bug：PLAN 与 AnyTXT 手册都把过滤定义为对**搜索结果**的收窄，浏览行为是 T18/T19 顺手做出的，从未被规格过。
+
 **时间档位（Time preset）**
 Step 5 时间过滤的预设档，落到 `SearchOptions.mtime` 结构化区间（承接上条，不走文本语法）。v1 定为 **4 档：全部时间 / 今天 / 昨天 / 近60天**（2026-10-02 #32 定案，替换原 today/7d/30d/365d；近7/30/365天砍掉是已知取舍）。两类锚定语义：**日历锚定**（今天/昨天）按**本地时区**切日——昨天是闭区间 `[昨日00:00, 今日00:00)`，因此 `time_to` 上界在 UI 首次可达；**滚动锚定**（近60天）= `now−60d..now`，与时区无关。曾用 UTC 切日，属口径错误已修（北京时间每日 0:00–8:00「今天」错位）。
 

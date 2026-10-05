@@ -105,6 +105,11 @@ impl Service {
     ) -> Result<Service, ServiceError> {
         std::fs::create_dir_all(data_dir)?;
 
+        // Same schema pre-flight as `setup_state`: start_in is also entered
+        // directly (service restart after settings save, tests), and the
+        // registry open below must see a wiped baseline on mismatch.
+        rstxt_core::schema::ensure_index_schema(data_dir)?;
+
         let index = open_or_create_index(&data_dir.join("index"))?;
         let registry = Registry::open(&data_dir.join("meta.db"))?;
         let indexer = Indexer::new(index, 1, 15_000_000)?;

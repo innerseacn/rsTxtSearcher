@@ -82,6 +82,78 @@ pub fn open_index_or_create(index_dir: &std::path::Path) -> tantivy::Result<Inde
     Ok(index)
 }
 
+/// Schema-compatibility pre-flight for the derived data under `data_dir`
+/// (`index/` + `meta.db`). MUST run before anything opens either file — the
+/// two production gates are `setup_state` (app crate) and `Service::start_in`.
+///
+/// Why this exists: field handles are positional ordinals resolved against
+/// `build_schema()` (the schema this binary was compiled with), while an
+/// existing `index/meta.json` carries the schema it was written with. When
+/// the two drift — #42 inserted `shard`/`label`, moving `content` from
+/// ordinal 6 to 8 — every search resolves `content`/`content_fuzzy` one slot
+/// too far and tantivy panics in `Schema::get_field_entry` (index out of
+/// bounds). Sync Tauri commands run on the main thread, so the panic aborts
+/// the whole app (crash reports of 2026-10-05: `SnippetGenerator::create` →
+/// `tokenizer_for_field` → bounds panic).
+///
+/// On mismatch both derived files are wiped and the startup scan rebuilds
+/// them (ADR-0002: derived data is disposable; `config.toml` is never
+/// touched). The registry must go together with the index: its `files` table
+/// is the incremental-scan baseline, and a fresh index kept against a stale
+/// baseline would never reindex unchanged files.
+///
+/// Returns `true` when a rebuild was triggered. A matching schema must stay a
+/// strict no-op — `meta.json` round-trips through tantivy's serialization,
+/// and any false positive here would rescan the whole corpus on every launch.
+pub fn ensure_index_schema(data_dir: &std::path::Path) -> tantivy::Result<bool> {
+    let index_dir = data_dir.join("index");
+    if !index_dir.join("meta.json").exists() {
+        // Fresh data dir: `open_index_or_create` builds a matching one.
+        return Ok(false);
+    }
+    let on_disk = Index::open_in_dir(&index_dir)?.schema();
+    let expected = build_schema();
+    if on_disk == expected {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&index_dir)?;
+    let registry = data_dir.join("meta.db");
+    if registry.exists() {
+        std::fs::remove_file(registry)?;
+    }
+    // Log AFTER the wipe so the line never claims a rebuild that did not happen.
+    log_rebuild(
+        data_dir,
+        &format!(
+            "index schema mismatch: {} fields on disk, {} expected (index written by an older build): wiped index/ + meta.db, the startup scan rebuilds",
+            on_disk.fields().count(),
+            expected.fields().count(),
+        ),
+    );
+    Ok(true)
+}
+
+/// Append one line to `<data dir>/logs/startup.log`. Best-effort: a logging
+/// failure must never block startup (mirrors `paths::log_fallback`).
+fn log_rebuild(data_dir: &std::path::Path, message: &str) {
+    use std::io::Write as _;
+    let logs = data_dir.join("logs");
+    if std::fs::create_dir_all(&logs).is_err() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs.join("startup.log"))
+    {
+        let _ = file.write_all(format!("[{now}] {message}\n").as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,4 +276,87 @@ mod tests {
         assert!(third.tokenizers().get(TOKENIZER_FUZZY).is_some(), "idempotent third open");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Pre-#42 on-disk layout (8 fields, no `shard`/`label`): the exact drift
+    /// `ensure_index_schema` exists for — this is what `~/.rstxt/index`
+    /// written before 2026-10-03 still carries.
+    fn legacy_schema() -> Schema {
+        let mut builder = Schema::builder();
+        let jieba = TextFieldIndexing::default()
+            .set_tokenizer(TOKENIZER_JIEBA)
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let fuzzy = TextFieldIndexing::default()
+            .set_tokenizer(TOKENIZER_FUZZY)
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        builder.add_text_field(FIELD_PATH, STRING | STORED);
+        builder.add_text_field(
+            FIELD_NAME,
+            TextOptions::default().set_stored().set_indexing_options(jieba.clone()),
+        );
+        builder.add_text_field(FIELD_EXT, STRING | STORED);
+        builder.add_text_field(FIELD_CATEGORY, STRING | STORED);
+        builder.add_i64_field(FIELD_MTIME, INDEXED | STORED | FAST);
+        builder.add_i64_field(FIELD_SIZE, INDEXED | STORED | FAST);
+        builder.add_text_field(
+            FIELD_CONTENT,
+            TextOptions::default().set_stored().set_indexing_options(jieba),
+        );
+        builder.add_text_field(
+            FIELD_CONTENT_FUZZY,
+            TextOptions::default().set_indexing_options(fuzzy),
+        );
+        builder.build()
+    }
+
+    fn ensure_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rstxt-eis-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn ensure_wipes_index_written_by_older_schema() {
+        let dir = ensure_dir("a");
+        std::fs::create_dir_all(dir.join("index")).unwrap();
+        Index::create_in_dir(dir.join("index"), legacy_schema()).unwrap();
+        std::fs::write(dir.join("meta.db"), b"registry baseline").unwrap();
+
+        assert!(ensure_index_schema(&dir).unwrap(), "legacy schema must trigger rebuild");
+        assert!(!dir.join("index").exists(), "stale index wiped");
+        assert!(!dir.join("meta.db").exists(), "registry baseline wiped with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_wipes_stale_index_even_without_registry() {
+        let dir = ensure_dir("b");
+        std::fs::create_dir_all(dir.join("index")).unwrap();
+        Index::create_in_dir(dir.join("index"), legacy_schema()).unwrap();
+
+        assert!(ensure_index_schema(&dir).unwrap());
+        assert!(!dir.join("index").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_keeps_matching_index_and_registry() {
+        // Roundtrip guard as well: a schema written by open_index_or_create
+        // must read back equal, or every launch would rebuild the index.
+        let dir = ensure_dir("c");
+        drop(open_index_or_create(&dir.join("index")).unwrap());
+        std::fs::write(dir.join("meta.db"), b"registry baseline").unwrap();
+
+        assert!(!ensure_index_schema(&dir).unwrap(), "current schema must not rebuild");
+        assert!(dir.join("index").join("meta.json").exists(), "index kept");
+        assert!(dir.join("meta.db").exists(), "registry kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_is_noop_without_index() {
+        let dir = ensure_dir("d");
+        assert!(!ensure_index_schema(&dir).unwrap());
+        assert!(!dir.join("index").exists(), "the check itself creates nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

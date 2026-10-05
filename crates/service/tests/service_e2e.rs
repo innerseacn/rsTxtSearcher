@@ -122,3 +122,36 @@ fn empty_roots_service_is_idle_and_stoppable() {
     assert_eq!(service.status(), ServiceStatus::Idle);
     service.stop();
 }
+
+#[test]
+fn stale_schema_is_rebuilt_on_start() {
+    let w = world("stale");
+    fs::write(w.root.join("hello.txt"), "旧schema重建词 丁").unwrap();
+
+    // An index left behind by an older build: a stale field layout in the data dir.
+    let stale = {
+        let mut b = tantivy::schema::Schema::builder();
+        b.add_text_field("path", tantivy::schema::STRING | tantivy::schema::STORED);
+        b.build()
+    };
+    fs::create_dir_all(w.data.join("index")).unwrap();
+    Index::create_in_dir(w.data.join("index"), stale).unwrap();
+
+    let cfg = Config {
+        include_roots: vec![w.root.clone()],
+        scan_interval: ScanInterval::OneHour,
+        ..Default::default()
+    };
+    let service = Service::start_in(cfg.clone(), cfg.include_roots.clone(), &w.data, |_| {})
+        .expect("start with stale index");
+    assert!(service.wait_idle(Duration::from_secs(10)));
+
+    // pre-flight wiped it; open created a current-schema index; the startup
+    // scan repopulated it from scratch
+    let index = Index::open_in_dir(w.data.join("index")).expect("rebuilt index");
+    assert!(index.schema().get_field("shard").is_ok(), "rebuilt with the current schema");
+    drop(index);
+    let hits = external_hits(&w.data, "旧schema重建词");
+    assert_eq!(hits.len(), 1, "startup scan repopulated the fresh index");
+    service.stop();
+}
