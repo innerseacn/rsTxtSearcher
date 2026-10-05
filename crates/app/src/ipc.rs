@@ -291,26 +291,35 @@ pub struct PreviewOut {
 pub fn preview(state: State<'_, AppState>, path: String) -> Result<PreviewOut, String> {
     let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
     let _ = reader.reload();
-    let Some(text) = get_stored_content(&reader, &path) else {
-        return Ok(PreviewOut {
+    Ok(preview_of(get_stored_content(&reader, &path)))
+}
+
+/// Body-only half of [`preview`], split out so the cap/truncation contract is
+/// testable without a Tauri `State` (票 #65). Same rule as the command: no
+/// stored content → `text: None` (the UI renders 「无法读取文件内容」, never
+/// 「无结果」 — 票 #39); a body over [`PREVIEW_CAP`] bytes → the first cap
+/// bytes cut on a char boundary, plus `truncated: true`.
+fn preview_of(text: Option<String>) -> PreviewOut {
+    let Some(text) = text else {
+        return PreviewOut {
             text: None,
             truncated: false,
-        });
+        };
     };
     if text.len() <= PREVIEW_CAP {
-        return Ok(PreviewOut {
+        return PreviewOut {
             text: Some(text),
             truncated: false,
-        });
+        };
     }
     let mut end = PREVIEW_CAP;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    Ok(PreviewOut {
+    PreviewOut {
         text: Some(text[..end].to_string()),
         truncated: true,
-    })
+    }
 }
 
 #[tauri::command]
@@ -592,5 +601,129 @@ mod tests {
             )),
             "tantivy: An invalid argument was passed: 'boom'"
         );
+    }
+// ---- preview cap / truncation (票 #65 = backend half of #39) ----
+    //
+    // These assert the *backend* contract only: the `truncated` flag and the
+    // `text: None` that makes the UI show 「无法读取文件内容」 (i18n key
+    // `previewEmpty`) instead of 「无结果」. Rendering the note itself stays a
+    // manual item — see docs/manual-test-checklist.md.
+
+    /// A real temp index holding `files` (path → body), so the tests run the
+    /// same `get_stored_content` → `preview_of` chain the IPC command runs.
+    /// Never touches the real `~/.rstxt/`.
+    fn preview_reader(tag: &str, files: &[(&str, &str)]) -> tantivy::IndexReader {
+        use rstxt_core::indexer::Indexer;
+        use rstxt_core::registry::{FileRecord, FileStatus};
+        use rstxt_core::schema::{build_schema, register_tokenizers};
+        use tantivy::Index;
+
+        let root = std::env::temp_dir().join(format!("rstxt-preview-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let index_dir = root.join("index");
+        std::fs::create_dir_all(&index_dir).unwrap();
+
+        let index = Index::create_in_dir(index_dir, build_schema()).unwrap();
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        for (path, body) in files {
+            indexer
+                .upsert(
+                    &FileRecord {
+                        path: (*path).to_string(),
+                        ext: "txt".into(),
+                        category: "text".into(),
+                        mtime_i64: 1_700_000_000,
+                        size: body.len() as i64,
+                        indexed_at: Some(1_700_000_000),
+                        status: FileStatus::Indexed,
+                        fail_detail: None,
+                    },
+                    body,
+                )
+                .unwrap();
+        }
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+        reader
+    }
+
+    #[test]
+    fn preview_truncates_body_over_cap_and_sets_truncated_flag() {
+        let body = "a".repeat(PREVIEW_CAP + 4096);
+        let out = preview_of(Some(body.clone()));
+        assert!(out.truncated, "over-cap body must flag truncation");
+        let text = out.text.unwrap();
+        assert_eq!(
+            text.len(),
+            PREVIEW_CAP,
+            "exactly the cap is kept (an ASCII body has no boundary to walk back)"
+        );
+        assert_eq!(text, body[..PREVIEW_CAP], "the head of the file is what's shown");
+    }
+
+    #[test]
+    fn preview_leaves_body_at_or_below_cap_untruncated() {
+        for len in [0usize, 1, PREVIEW_CAP - 1, PREVIEW_CAP] {
+            let out = preview_of(Some("b".repeat(len)));
+            assert!(!out.truncated, "{len} bytes is within the cap");
+            assert_eq!(out.text.unwrap().len(), len);
+        }
+    }
+
+    #[test]
+    fn preview_truncates_cjk_body_on_a_char_boundary() {
+        // 3-byte chars: PREVIEW_CAP isn't a multiple of 3, so a naive cut
+        // slices a char in half and the UI renders U+FFFD.
+        let body = "中".repeat(PREVIEW_CAP); // 3 × cap bytes
+        let out = preview_of(Some(body.clone()));
+        assert!(out.truncated);
+        let text = out.text.unwrap();
+        assert!(text.len() < PREVIEW_CAP, "walked back off the cap");
+        assert!(PREVIEW_CAP - text.len() < 3, "by at most one char");
+        assert!(body.starts_with(&text), "text stays a prefix of the body");
+        assert!(!text.contains('\u{fffd}'), "no replacement char");
+    }
+
+    #[test]
+    fn preview_missing_content_returns_none_so_ui_shows_read_failed_text() {
+        // `text: None` is the only signal the UI has for 「无法读取文件内容」
+        // (票 #39); `truncated` must not piggyback on the empty state.
+        let out = preview_of(None);
+        assert_eq!(out.text, None);
+        assert!(!out.truncated, "no content is not a truncation");
+    }
+
+    #[test]
+    fn preview_over_index_truncates_large_file_and_flags_unreadable_path() {
+        let big = "word ".repeat(PREVIEW_CAP); // far over the cap
+        let small = "hello 世界\n".to_string();
+        let reader = preview_reader(
+            "truncate",
+            &[("/tmp/big.txt", &big), ("/tmp/small.txt", &small), ("/tmp/empty.txt", "")],
+        );
+
+        let big_out = preview_of(get_stored_content(&reader, "/tmp/big.txt"));
+        assert!(big_out.truncated, ">50KB file must come back truncated");
+        assert_eq!(big_out.text.unwrap().len(), PREVIEW_CAP);
+
+        let small_out = preview_of(get_stored_content(&reader, "/tmp/small.txt"));
+        assert!(!small_out.truncated, "a small file is not truncated");
+        assert_eq!(small_out.text.as_deref(), Some(small.as_str()));
+
+        // A path the index doesn't know (deleted since the scan, or never
+        // extractable) is the 「无法读取文件内容」 case, end to end.
+        let missing = preview_of(get_stored_content(&reader, "/tmp/never-scanned.txt"));
+        assert_eq!(missing.text, None);
+        assert!(!missing.truncated);
+
+        // An indexed but *empty* body is content, not a read failure: the
+        // backend hands back Some("") and the pane stays blank rather than
+        // claiming it couldn't read the file.
+        let empty = preview_of(get_stored_content(&reader, "/tmp/empty.txt"));
+        assert_eq!(empty.text.as_deref(), Some(""));
+        assert!(!empty.truncated);
     }
 }

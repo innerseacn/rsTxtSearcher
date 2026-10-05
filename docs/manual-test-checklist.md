@@ -4,7 +4,7 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-05
+最后更新：2026-10-06（#65 预览杂项后端转自动化）
 
 ## A. 已合入 main，待手测
 
@@ -12,8 +12,11 @@
   期望：排序作用于**全部命中**而非当前页；默认序 = 相关度主 + mtime 次（同分按新→旧）。
 - [ ] **预览高亮语义（#38）** — 分别用 精准/模糊/语法 三种模式搜同一个词，看预览与结果摘要里 `<mark>` 高亮的词。
   期望：语法模式下 `ext:md`、`!旧版`、`&|() ` 这些**不高亮**；引号短语整体高亮；模糊模式按 n-gram 高亮。
-- [ ] **预览杂项修复（#39）** — 打开一个 >50KB 的文件看预览顶部；打开一个不可读/空文件。
-  期望：前者出现截断提示（previewTruncated），后者显示「无法读取文件内容」而不是「无结果」。
+- [ ] **预览杂项修复（#39）** — 后端截断标志与空态信号**已由 cargo 测试覆盖**（票 #65）：
+  `preview_truncates_body_over_cap_and_sets_truncated_flag` / `preview_leaves_body_at_or_below_cap_untruncated` /
+  `preview_truncates_cjk_body_on_a_char_boundary` / `preview_missing_content_returns_none_so_ui_shows_read_failed_text` /
+  `preview_over_index_truncates_large_file_and_flags_unreadable_path`（均在 `crates/app/src/ipc.rs` 的 `mod tests`）。
+  剩余**纯 UI 手测**：打开一个 >50KB 的文件 → 预览顶部出现截断提示（i18n `previewTruncated`）；点开一个扫描后被删/未索引的文件 → 预览正文显示「无法读取文件内容」（i18n `previewEmpty`）而不是「无结果」。
 - [ ] **数据目录改址（#37）** — 设置页把数据目录改到 `/tmp/rstxt-manual2` → 应用提示需重启 → 重启 → 搜索。
   期望：① `~/.rstxt-location` 出现且内容为 `current=/tmp/rstxt-manual2`；② 重启后索引在新目录重建、能搜到；③ 旧目录**不被自动删除**；④ 把指针文件改坏（写入垃圾）再启动 → 回退到可用目录且 `<数据目录>/logs/data-dir.log` 有记录；⑤ 设置页文案与实际行为一致。
 - [ ] **PDF CJK 回归（Step 5.5 历史项，改址后重测）** — 打开 `fixtures/corpus/pdf/` 里的中文 PDF 搜正文词。
