@@ -4,14 +4,23 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-05
+最后更新：2026-10-05（#64：预览高亮语义后端自动化，剩 UI 渲染手测）
 
 ## A. 已合入 main，待手测
 
 - [ ] **排序下推（#36）** — 表头点「修改时间」两次看升/降序切换；「大小」同理；第三次点回相关度。结果 > 2000 条时滚到底再翻页排序仍全结果集生效。
   期望：排序作用于**全部命中**而非当前页；默认序 = 相关度主 + mtime 次（同分按新→旧）。
-- [ ] **预览高亮语义（#38）** — 分别用 精准/模糊/语法 三种模式搜同一个词，看预览与结果摘要里 `<mark>` 高亮的词。
-  期望：语法模式下 `ext:md`、`!旧版`、`&|() ` 这些**不高亮**；引号短语整体高亮；模糊模式按 n-gram 高亮。
+- [ ] **预览高亮语义（#38）— 仅剩 UI 渲染待手测（后端语义已自动化，见 #64）**
+  已由 cargo 测试覆盖：`crates/core/tests/highlight_terms.rs`
+  - 同一词两模式的 terms 集合必须不同（精准 = jieba 词、模糊 = ngram(1–2)）：`highlight_terms_precise_and_fuzzy_split_the_same_word_differently`
+  - `ext:md` / `!旧版` / `&|()` 不进 terms，且 NOT 仍真实收窄结果集：`highlight_terms_syntax_expression_excludes_operators_ext_and_not`、`highlight_terms_syntax_query_snippet_skips_field_and_negated_words`
+  - 引号短语整体成一个 term（模糊退化为无序 gram）：`highlight_terms_quoted_phrase_is_one_unit_in_precise`
+  - 只有操作符的查询有命中但无 terms：`highlight_terms_operator_only_query_returns_hits_without_terms`
+  - 摘要 `snippet_highlights` 标出的切片必须属于该模式 terms：`highlight_terms_agree_with_snippet_highlight_ranges`
+  - 语法错/半解析查询不导出任何 terms：`highlight_terms_unparseable_query_exports_nothing`
+  仍需手测（纯 UI 渲染，后端测试覆盖不到）：用 精准/模糊 搜同一个词，看预览全文与结果摘要里 `<mark>` 是否落在**词**上。
+  期望：精准模式 `<mark>` 覆盖完整 jieba 词；模糊模式按 n-gram 落点（可能切开词）；`ext:md`、`!旧版`、`&|()` 在预览与摘要里都不出现 `<mark>`；引号短语整体一块高亮。
+  注：#48 后 UI 已无「语法」模式，布尔/`ext:`/`!` 解析**始终生效**——上面后端测试里的「语法」= 语法表达式（`ext:md & 北京 & !旧版`），不再对应模式开关。
 - [ ] **预览杂项修复（#39）** — 打开一个 >50KB 的文件看预览顶部；打开一个不可读/空文件。
   期望：前者出现截断提示（previewTruncated），后者显示「无法读取文件内容」而不是「无结果」。
 - [ ] **数据目录改址（#37）** — 设置页把数据目录改到 `/tmp/rstxt-manual2` → 应用提示需重启 → 重启 → 搜索。
