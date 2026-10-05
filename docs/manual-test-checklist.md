@@ -27,12 +27,14 @@
   仍需手测（纯 UI 渲染，后端测试覆盖不到）：用 精准/模糊 搜同一个词，看预览全文与结果摘要里 `<mark>` 是否落在**词**上。
   期望：精准模式 `<mark>` 覆盖完整 jieba 词；模糊模式按 n-gram 落点（可能切开词）；`ext:md`、`!旧版`、`&|()` 在预览与摘要里都不出现 `<mark>`；引号短语整体一块高亮。
   注：#48 后 UI 已无「语法」模式，布尔/`ext:`/`!` 解析**始终生效**——上面后端测试里的「语法」= 语法表达式（`ext:md & 北京 & !旧版`），不再对应模式开关。
-- [ ] **预览杂项修复（#39）** — 打开一个 >50KB 的文件看预览顶部；打开一个不可读/空文件。
-  期望：前者出现截断提示（previewTruncated），后者显示「无法读取文件内容」而不是「无结果」。
+- [ ] **预览杂项修复（#39）** — 后端截断标志与空态信号**已由 cargo 测试覆盖**（票 #65）：
+  `preview_truncates_body_over_cap_and_sets_truncated_flag` / `preview_leaves_body_at_or_below_cap_untruncated` /
+  `preview_truncates_cjk_body_on_a_char_boundary` / `preview_missing_content_returns_none_so_ui_shows_read_failed_text` /
+  `preview_over_index_truncates_large_file_and_flags_unreadable_path`（均在 `crates/app/src/ipc.rs` 的 `mod tests`）。
+  剩余**纯 UI 手测**：打开一个 >50KB 的文件 → 预览顶部出现截断提示（i18n `previewTruncated`）；点开一个扫描后被删/未索引的文件 → 预览正文显示「无法读取文件内容」（i18n `previewEmpty`）而不是「无结果」。
 - [x] **数据目录改址（#37）** — 后端链路已由 cargo 测试覆盖：`crates/service/tests/data_dir_relocation.rs` 的 `relocate_data_dir_pointer_current_slot_wins_over_previous` / `relocate_data_dir_env_override_beats_pointer`（指针 current/previous 槽位 + env 优先级）、`relocate_data_dir_unreachable_current_falls_back_to_previous_and_logs`（current 不可达 → 回退 previous + `logs/data-dir.log` 记录）、`relocate_data_dir_corrupt_pointer_falls_back_to_default_and_logs` + `relocate_data_dir_corrupt_pointer_restart_keeps_relocated_dir_searchable`（坏指针回退默认目录 + 日志）、`relocate_data_dir_restart_rebuilds_index_in_new_dir_and_keeps_old_dir`（重启后新目录重建索引并可搜、旧目录不被删除）。全部在临时 `HOME` 下跑，真实 `~/.rstxt/` 零接触。
   仅剩纯 UI 待手测：设置页把数据目录改到 `/tmp/rstxt-manual2` → 出现「需重启」提示 → 点重启 → 索引在新目录重建、能搜到。
-  期望：① 设置页文案与实际行为一致（提示重启、重启真的生效）；② 设置页显示的数据目录 = `~/.rstxt-location` 里的 `current=`；③ 重启后搜索有结果（对应上面第 5 个自动化测试的后端行为）。
-- [ ] **PDF CJK 回归（Step 5.5 历史项，改址后重测）** — 打开 `fixtures/corpus/pdf/` 里的中文 PDF 搜正文词。
+  期望：① 设置页文案与实际行为一致（提示重启、重启真的生效）；② 设置页显示的数据目录 = `~/.rstxt-location` 里的 `current=`；③ 重启后搜索有结果（对应上面第 5 个自动化测试的后端行为）。- [ ] **PDF CJK 回归（Step 5.5 历史项，改址后重测）** — 打开 `fixtures/corpus/pdf/` 里的中文 PDF 搜正文词。
   期望：中文可搜、预览不乱码（改址重建索引后仍正常）。
 - [ ] **语法模式定型（#48）** — 纯 UI 部分待手测：点正则按钮（期望 disabled + tooltip「正则检索（预留）」）；故意输语法错（`"未闭合`）看查询反馈行红字 i18n 文案；搜索成功后反馈行显示短语/模糊的轻提醒。
   解析器部分已由 cargo 测试覆盖：`crates/core/tests/syntax_mode.rs`（11 用例：全角 `＆｜！（）` ≡ 半角、双字符 `＆＆`/`｜｜` 行为一致、未闭合引号 → `parse:unterminated_quote`、正则元字符按字面量护栏）。
