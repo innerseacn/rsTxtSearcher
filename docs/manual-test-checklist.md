@@ -4,7 +4,7 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-05
+最后更新：2026-10-06
 
 ## A. 已合入 main，待手测
 
@@ -14,8 +14,9 @@
   期望：语法模式下 `ext:md`、`!旧版`、`&|() ` 这些**不高亮**；引号短语整体高亮；模糊模式按 n-gram 高亮。
 - [ ] **预览杂项修复（#39）** — 打开一个 >50KB 的文件看预览顶部；打开一个不可读/空文件。
   期望：前者出现截断提示（previewTruncated），后者显示「无法读取文件内容」而不是「无结果」。
-- [ ] **数据目录改址（#37）** — 设置页把数据目录改到 `/tmp/rstxt-manual2` → 应用提示需重启 → 重启 → 搜索。
-  期望：① `~/.rstxt-location` 出现且内容为 `current=/tmp/rstxt-manual2`；② 重启后索引在新目录重建、能搜到；③ 旧目录**不被自动删除**；④ 把指针文件改坏（写入垃圾）再启动 → 回退到可用目录且 `<数据目录>/logs/data-dir.log` 有记录；⑤ 设置页文案与实际行为一致。
+- [x] **数据目录改址（#37）** — 后端链路已由 cargo 测试覆盖：`crates/service/tests/data_dir_relocation.rs` 的 `relocate_data_dir_pointer_current_slot_wins_over_previous` / `relocate_data_dir_env_override_beats_pointer`（指针 current/previous 槽位 + env 优先级）、`relocate_data_dir_unreachable_current_falls_back_to_previous_and_logs`（current 不可达 → 回退 previous + `logs/data-dir.log` 记录）、`relocate_data_dir_corrupt_pointer_falls_back_to_default_and_logs` + `relocate_data_dir_corrupt_pointer_restart_keeps_relocated_dir_searchable`（坏指针回退默认目录 + 日志）、`relocate_data_dir_restart_rebuilds_index_in_new_dir_and_keeps_old_dir`（重启后新目录重建索引并可搜、旧目录不被删除）。全部在临时 `HOME` 下跑，真实 `~/.rstxt/` 零接触。
+  仅剩纯 UI 待手测：设置页把数据目录改到 `/tmp/rstxt-manual2` → 出现「需重启」提示 → 点重启 → 索引在新目录重建、能搜到。
+  期望：① 设置页文案与实际行为一致（提示重启、重启真的生效）；② 设置页显示的数据目录 = `~/.rstxt-location` 里的 `current=`；③ 重启后搜索有结果（对应上面第 5 个自动化测试的后端行为）。
 - [ ] **PDF CJK 回归（Step 5.5 历史项，改址后重测）** — 打开 `fixtures/corpus/pdf/` 里的中文 PDF 搜正文词。
   期望：中文可搜、预览不乱码（改址重建索引后仍正常）。
 - [ ] **语法模式定型（#48）** — 模式切换到「语法」；输入 `&&`、`||`、`！全角` 算符；点正则按钮；故意输一个语法错（`"未闭合`）。
