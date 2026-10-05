@@ -40,7 +40,7 @@
   - ① 时间档位按**本地时区**切日界 — `crates/core/tests/time_filter.rs`：`time_filter_day_boundary_is_local_midnight_not_utc`（断言日界随非 UTC 时区偏移，不是 UTC 午夜）、`time_filter_today_preset_keeps_exactly_the_local_day`、`time_filter_yesterday_preset_is_a_closed_local_day`、`time_filter_60d_preset_is_a_rolling_window_with_open_upper_end`、`time_filter_all_preset_applies_no_mtime_bound_at_all`、`time_filter_bounds_are_inclusive_at_both_ends`；档位→mtime 区间的映射（缺边界张开到 i64::MAX/MIN，两端闭区间）— `crates/app/src/ipc.rs::time_filter_preset_bounds_map_to_inclusive_mtime_range`。
   - ② skip_hidden 关闭后隐藏目录内容进入索引、重扫一致 — `crates/service/tests/hidden_files.rs`：`skip_hidden_on_prunes_hidden_directories_from_hits_and_registry`、`skip_hidden_off_admits_hidden_dir_contents_and_rescan_stays_identical`（含二次重扫 hits/registry 完全一致）、`skip_hidden_off_admits_a_hidden_nested_file_inside_a_visible_dir`。
 
-  ⚠️ 与手测期望不符、已另开 bug 票（不随本项手测结论）：**「本周」档位实现是 `60d` 滚动窗口**（UI/票面写的本周），根级 `.dotfile` **不受 skip_hidden 影响**（该开关只剪枝隐藏目录，见 `hidden_root_dotfile_is_indexed_regardless_of_the_flag_known_divergence`）。
+  ⚠️ 与手测期望不符、已另开 bug 票（不随本项手测结论）：**「本周」档位实现是 `60d` 滚动窗口**（UI/票面写的本周，见 #80），根级 `.dotfile` **不受 skip_hidden 影响**（该开关只剪枝隐藏目录，见 #81 与 `hidden_root_dotfile_is_indexed_regardless_of_the_flag_known_divergence`）。
 - [ ] **悬停片段弹层（#40）** — 鼠标停在结果行上不动约 2 秒。
   期望：弹出片段摘要；移开即消失；不遮挡点击（单击仍打开预览、双击仍打开文件）。
 - [ ] **office 抽取链（#41→#46）** — 放入 docx/pptx/xlsx（含 CJK、含多 sheet/多页）后全量扫描并搜索正文。
