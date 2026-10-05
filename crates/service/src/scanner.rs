@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rstxt_core::category::category_for_path;
@@ -241,6 +242,24 @@ impl Scanner {
     pub fn scan(
         &mut self,
         roots: &[PathBuf],
+        on_progress: impl FnMut(&ScanProgress),
+    ) -> Result<ScanProgress, ScanError> {
+        static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
+        self.scan_cancellable(roots, &NEVER_CANCEL, on_progress)
+    }
+
+    /// [`Scanner::scan`] plus a cancel point: `stop` is polled once per walk
+    /// entry, so a shutdown during a long scan ends it within one file
+    /// instead of running to completion (票 #55).
+    ///
+    /// A cancelled scan still commits what it indexed, but it reports
+    /// `done == false` (so the UI does not hide the progress bar of the
+    /// replacement service) and it skips the deletion sweep — `seen` is
+    /// incomplete, and sweeping with it would drop live rows.
+    pub fn scan_cancellable(
+        &mut self,
+        roots: &[PathBuf],
+        stop: &AtomicBool,
         mut on_progress: impl FnMut(&ScanProgress),
     ) -> Result<ScanProgress, ScanError> {
         let start = Instant::now();
@@ -254,12 +273,17 @@ impl Scanner {
         let mut seen: HashSet<String> = HashSet::new();
         let mut last_emit: Option<Instant> = None;
 
-        for root in roots {
+        let mut cancelled = false;
+        'roots: for root in roots {
             let cfg = self.config.clone();
             let walker = WalkDir::new(root)
                 .into_iter()
                 .filter_entry(move |e| should_descend(&cfg, e));
             for entry_res in walker {
+                if stop.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break 'roots;
+                }
                 let Ok(entry) = entry_res else { continue };
                 if entry.file_type().is_dir() {
                     continue;
@@ -288,6 +312,15 @@ impl Scanner {
                     last_emit = Some(Instant::now());
                 }
             }
+        }
+
+        if cancelled {
+            // partial walk: committing what we indexed is safe, sweeping is not
+            self.indexer.commit()?;
+            self.pending_ops = 0;
+            progress.elapsed = start.elapsed();
+            on_progress(&progress);
+            return Ok(progress);
         }
 
         // deletion sweep: registered rows under these roots that the walk
