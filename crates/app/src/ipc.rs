@@ -14,6 +14,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 pub struct AppState {
     pub service: Mutex<Option<Service>>,
+    /// Serializes service restarts (票 #55): two saves in flight must not both
+    /// build a replacement service — the loser would leak a live watcher and
+    /// scheduler. `service_status` never touches this lock, so a restart in
+    /// progress cannot stall the status poll on the UI thread.
+    pub restart: Mutex<()>,
     pub reader: Mutex<tantivy::IndexReader>,
     pub config_path: PathBuf,
 }
@@ -248,6 +253,7 @@ pub fn setup_state(app: &AppHandle) -> Result<(), String> {
     let service = start_service(app, &cfg, &data_dir)?;
     app.manage(AppState {
         service: Mutex::new(Some(service)),
+        restart: Mutex::new(()),
         reader: Mutex::new(reader),
         config_path,
     });
@@ -315,8 +321,17 @@ pub fn config_get(state: State<'_, AppState>) -> Result<Config, String> {
     config::load(&state.config_path).map_err(|e| e.to_string())
 }
 
+/// Save the config, and rebuild the service when a scan-relevant field
+/// changed.
+///
+/// `async` on purpose (票 #55): the restart drops the old service and builds
+/// a new one, and a `sync` command body runs on the UI thread (Tauri's
+/// default `ExecutionContext::Blocking`), which is how saving a large root
+/// used to freeze the window. Off the UI thread the same work is invisible to
+/// the user; the invoke still resolves only after the restart completed, so a
+/// failed start surfaces as the save error instead of a silently dead service.
 #[tauri::command]
-pub fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config) -> Result<(), String> {
+pub async fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config) -> Result<(), String> {
     let old = config::load(&state.config_path).unwrap_or_default();
     config::save(&cfg, &state.config_path).map_err(|e| e.to_string())?;
     if scan_relevant(&old) != scan_relevant(&cfg) {
@@ -325,9 +340,20 @@ pub fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config) -> Re
             .parent()
             .ok_or("config has no parent")?
             .to_path_buf();
+        let _restart = state.restart.lock().map_err(|_| "restart lock poisoned")?;
+        // Take the old service out of the slot and drop it *outside* that
+        // lock: shutdown joins the scan thread, and `service_status` polls
+        // the same slot every 3s from the UI thread. While the slot is empty
+        // the status command reports idle rather than blocking.
+        let old_service = state
+            .service
+            .lock()
+            .map_err(|_| "service lock poisoned")?
+            .take();
+        drop(old_service);
+        let replacement = start_service(&app, &cfg, &data_dir)?;
         let mut slot = state.service.lock().map_err(|_| "service lock poisoned")?;
-        *slot = None; // drop → stop() → joins watcher/scheduler/scan threads
-        *slot = Some(start_service(&app, &cfg, &data_dir)?);
+        *slot = Some(replacement);
     }
     Ok(())
 }

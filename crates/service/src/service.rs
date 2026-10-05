@@ -4,10 +4,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::Duration;
-
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{self, FileRecord, Registry};
 use tantivy::Index;
@@ -71,6 +70,22 @@ impl From<config::ConfigError> for ServiceError {
 
 type ProgressFn = Arc<dyn Fn(&ScanProgress) + Send + Sync>;
 
+/// Upper bound on how long [`Service::shutdown`] waits for a running scan to
+/// notice the cancel flag. The per-file cancel point makes a normal stop take
+/// well under a second; the bound only caps a pathological file (extraction
+/// is itself capped by the 2M chars / 64MiB / 5s guards), and past it the
+/// scan thread is detached rather than joined.
+const SCAN_CANCEL_GRACE: Duration = Duration::from_secs(30);
+
+/// Last failure rows/count handed to the UI (票 #55). A running scan owns the
+/// scanner mutex for its whole duration, so `failed_count` / `failed_files`
+/// cannot block on it — while it is taken they answer from here.
+#[derive(Default)]
+struct FailedSnapshot {
+    count: usize,
+    rows: Vec<FileRecord>,
+}
+
 pub struct Service {
     scanner: Arc<Mutex<Scanner>>,
     roots: Vec<PathBuf>,
@@ -81,6 +96,8 @@ pub struct Service {
     watcher: Option<Watcher>,
     scheduler: Option<Scheduler>,
     stop: Arc<AtomicBool>,
+    /// Cached failure snapshot; see [`FailedSnapshot`].
+    failed_cache: Mutex<FailedSnapshot>,
 }
 
 impl Service {
@@ -144,6 +161,7 @@ impl Service {
                     &sched_scanning,
                     &sched_progress,
                     &sched_cb,
+                    &sched_stop,
                 );
             }
         });
@@ -158,6 +176,7 @@ impl Service {
             watcher: Some(watcher),
             scheduler: Some(scheduler),
             stop,
+            failed_cache: Mutex::new(FailedSnapshot::default()),
         };
 
         // initial full scan: flag flips synchronously, so status() never
@@ -190,18 +209,60 @@ impl Service {
 
     /// Number of files whose extraction failed and is recorded in meta.db
     /// (票 #41: the failure count belongs on the status bar).
+    ///
+    /// Never blocks (票 #55): a running scan holds the scanner mutex for its
+    /// entire duration and `service_status` runs on the UI thread, so locking
+    /// here froze the window for the length of the scan. While the mutex is
+    /// taken the last known count is served instead.
     pub fn failed_count(&self) -> Result<usize, ServiceError> {
-        let scanner = self.scanner.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(scanner.registry().count_failed()?)
+        let Some(scanner) = self.scanner_try() else {
+            return Ok(self
+                .failed_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .count);
+        };
+        let count = scanner.registry().count_failed()?;
+        self.failed_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .count = count;
+        Ok(count)
     }
 
     /// Rows whose extraction failed, ordered by path, capped at `limit`.
     /// Feeds the failure panel (path + reason + detail).
+    ///
+    /// Non-blocking for the same reason as [`Service::failed_count`]: while a
+    /// scan owns the scanner mutex the panel shows the cached rows.
     pub fn failed_files(&self, limit: usize) -> Result<Vec<FileRecord>, ServiceError> {
-        let scanner = self.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(scanner) = self.scanner_try() else {
+            let mut rows = self
+                .failed_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .rows
+                .clone();
+            rows.truncate(limit);
+            return Ok(rows);
+        };
         let mut rows = scanner.registry().list_failed()?;
         rows.truncate(limit);
+        self.failed_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rows = rows.clone();
         Ok(rows)
+    }
+
+    /// Non-blocking handle to the scanner: `None` while a scan owns it.
+    fn scanner_try(&self) -> Option<MutexGuard<'_, Scanner>> {
+        match self.scanner.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::WouldBlock) => None,
+            // a poisoned scanner is still used, like every other lock here
+            Err(TryLockError::Poisoned(guard)) => Some(PoisonError::into_inner(guard)),
+        }
     }
 
     /// Wait until no scan is running (helper for tests/integrations).
@@ -231,7 +292,10 @@ impl Service {
         let cb = self.on_progress.clone();
         let handle = std::thread::Builder::new()
             .name("rstxt-scan".into())
-            .spawn(move || run_scan(&scanner, &roots, &scanning, &progress, &cb))
+            .spawn({
+                let stop = self.stop.clone();
+                move || run_scan(&scanner, &roots, &scanning, &progress, &cb, &stop)
+            })
             .expect("spawn scan thread");
         let mut slot = self.scan_thread.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(finished) = slot.take() {
@@ -241,6 +305,12 @@ impl Service {
         true
     }
 
+    /// Stop the watcher and the scheduler, then let a running scan notice the
+    /// cancel flag and join it — bounded, so the caller (the settings save
+    /// that restarts the service) can never hang on it (票 #55). Past the
+    /// bound the scan thread is detached instead of joined: it owns its own
+    /// `Arc`s and stops at its next cancel check, while the caller goes on to
+    /// build the replacement service.
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(w) = self.watcher.take() {
@@ -249,8 +319,7 @@ impl Service {
         if let Some(s) = self.scheduler.take() {
             s.stop();
         }
-        // let a running scan finish, then join it
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + SCAN_CANCEL_GRACE;
         while self.scanning.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -260,7 +329,11 @@ impl Service {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
-            let _ = h.join();
+            if !self.scanning.load(Ordering::SeqCst) {
+                // `scanning` is the last thing `run_scan` clears, so by the
+                // time it reads false the thread only has to unwind
+                let _ = h.join();
+            }
         }
     }
 }
@@ -272,15 +345,18 @@ impl Drop for Service {
 }
 
 /// Assumes `scanning` is already true (set by the caller); always clears it.
+/// `stop` is the service-wide cancel flag: a shutdown ends the scan within
+/// one file (票 #55) instead of waiting for every remaining file.
 fn run_scan(
     scanner: &Arc<Mutex<Scanner>>,
     roots: &[PathBuf],
     scanning: &AtomicBool,
     store: &Mutex<Option<ScanProgress>>,
     cb: &ProgressFn,
+    stop: &AtomicBool,
 ) {
     let mut guard = scanner.lock().unwrap_or_else(PoisonError::into_inner);
-    let result = guard.scan(roots, |p| {
+    let result = guard.scan_cancellable(roots, stop, |p| {
         *store.lock().unwrap_or_else(PoisonError::into_inner) = Some(p.clone());
         cb(p);
     });
@@ -293,4 +369,46 @@ fn run_scan(
 fn open_or_create_index(index_dir: &Path) -> Result<Index, ServiceError> {
     // core helper owns the create/open split + per-handle tokenizer re-register
     Ok(rstxt_core::schema::open_index_or_create(index_dir)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 票 #55 regression, and the freeze itself: `service_status` runs on the
+    /// UI thread and used to lock the scanner, which a running scan holds for
+    /// its whole duration — so adding a large root pinned the window for the
+    /// length of the scan. Holding the mutex stands in for a running scan,
+    /// which keeps this deterministic.
+    #[test]
+    fn failure_snapshot_answers_while_the_scanner_is_busy() {
+        let base = std::env::temp_dir().join(format!("rstxt-svc-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let service = Arc::new(Service::start_in(Config::default(), vec![], &base, |_| {}).unwrap());
+        assert!(service.wait_idle(Duration::from_secs(5)), "empty-roots scan ends");
+
+        let holder = Arc::clone(&service);
+        let held = std::thread::spawn(move || {
+            let _busy = holder.scanner.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+
+        let asker = Arc::clone(&service);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let count = asker.failed_count().expect("count");
+            let rows = asker.failed_files(10).expect("rows");
+            let _ = tx.send((count, rows.len()));
+        });
+        let answered = rx.recv_timeout(Duration::from_secs(2)).expect(
+            "failed_count/failed_files must answer from the cache instead of waiting for the scanner",
+        );
+        assert_eq!(answered, (0, 0));
+
+        held.join().unwrap();
+        assert_eq!(service.failed_count().expect("count"), 0, "refreshed once free");
+
+        drop(service);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
