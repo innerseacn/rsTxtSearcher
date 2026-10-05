@@ -46,10 +46,6 @@ function el<T extends HTMLElement>(id: string): T {
   return node as T;
 }
 
-function hasFilters(): boolean {
-  const f = state.filters;
-  return Boolean((f.categories && f.categories.length) || f.dir || f.time_from != null);
-}
 
 function showTableEmpty(msg: string): void {
   const empty = document.getElementById("table-empty");
@@ -62,7 +58,7 @@ function renderMeta(): void {
   const meta = el("result-meta");
   if (state.total === 0) {
     meta.textContent = "";
-    if (!state.loading) showTableEmpty(state.query.trim() || hasFilters() ? t("noResults") : t("noQuery"));
+    if (!state.loading) showTableEmpty(state.query.trim() ? t("noResults") : t("noQuery"));
     return;
   }
   let s = t("hitsMeta", { n: state.total, ms: state.elapsedMs });

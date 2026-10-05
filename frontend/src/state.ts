@@ -110,6 +110,22 @@ function backendSortParam(): { sort?: "mtime" | "size"; asc?: boolean } | undefi
 /** Fresh search (filters/mode/query change): resets hits. */
 export async function runSearch(): Promise<void> {
   const my = ++seq;
+  // Filters narrow a search, they never replace one: an empty query must not
+  // reach the backend — a filter-only request browses the whole index (the
+  // "typed nothing, the type dropdown lists files anyway" bug). seq bump first
+  // drops any in-flight search for a query the user has since cleared.
+  if (!state.query.trim()) {
+    patch({
+      loading: false,
+      hits: [],
+      total: 0,
+      elapsedMs: 0,
+      terms: [],
+      selectedIndex: -1,
+      feedback: null,
+    });
+    return;
+  }
   patch({ loading: true });
   try {
     const res = await invokeSearch(PAGE, backendSortParam());
@@ -258,14 +274,8 @@ function hintFor(query: string, mode: Mode): Feedback | null {
 }
 
 export function emptyMessage(): string {
-  if (!state.query.trim() && !hasActiveFilters()) return t("noQuery");
+  if (!state.query.trim()) return t("noQuery"); // filters narrow a search, never replace it (see the runSearch gate)
   if (state.hits.length === 0 && !state.loading) return t("noResults");
   return "";
 }
 
-export function hasActiveFilters(): boolean {
-  const f = state.filters;
-  return Boolean(
-    (f.categories && f.categories.length) || f.dir || f.time_from != null,
-  );
-}

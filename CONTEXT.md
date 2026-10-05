@@ -35,6 +35,10 @@ jieba 分词后**全词 AND**（无序）；`"引号短语"` = jieba token 序�
 
 **查询反馈行（Query feedback line）**
 搜索栏下方的一行 `aria-live="polite"` 通道（#30/#48），只承载两类信息：**解析错误**（红色）与**提示**（弱化色，如模糊态输短语提醒短语降级为无序匹配）。解析错误以稳定机器码过 IPC：`parse:unterminated_quote` / `parse:unbalanced_paren` / `parse:unexpected_token:<tok>` / `parse:empty` / `empty_query`（`ParseError::code` / `SearchError::code`），前端 i18n 表映射成中/英句子；**非解析类错误（tantivy/锁/JS 异常）没有机器码，原文上屏**。表格空态只归 `noQuery`/`noResults`，不再被错误文案劫持。
+
+**过滤（Filter）**
+类目/目录/时间档等结构化条件，**只收窄一次查询，绝不构成查询本身**：空查询 + 任意过滤组合 = 空态 `noQuery`（「输入关键词开始搜索」）。前端 `runSearch` 对空查询直接短路、不发 IPC（表头排序/模式切换/清空输入同走这条闸）。后端 `SearchOptions` 的正向过滤契约保留（`search` 仅在无查询且无过滤时报 `empty_query`，`filter-only` 有测试钉住），但 **UI 没有浏览模式**——2026-10-05 用户实测「什么都没搜、切 类型下拉 就列出文件」判为 bug：PLAN 与 AnyTXT 手册都把过滤定义为对**搜索结果**的收窄，浏览行为是 T18/T19 顺手做出的，从未被规格过。
+
 **时间档位（Time preset）**
 Step 5 时间过滤的预设档，落到 `SearchOptions.mtime` 结构化区间（承接上条，不走文本语法）。v1 定为 **4 档：全部时间 / 今天 / 昨天 / 近60天**（2026-10-02 #32 定案，替换原 today/7d/30d/365d；近7/30/365天砍掉是已知取舍）。两类锚定语义：**日历锚定**（今天/昨天）按**本地时区**切日——昨天是闭区间 `[昨日00:00, 今日00:00)`，因此 `time_to` 上界在 UI 首次可达；**滚动锚定**（近60天）= `now−60d..now`，与时区无关。曾用 UTC 切日，属口径错误已修（北京时间每日 0:00–8:00「今天」错位）。
 
