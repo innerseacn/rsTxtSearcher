@@ -4,7 +4,7 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-06（#61/#63/#64/#65/#66/#67：数据目录/csv-tsv/高亮/预览截断/语法模式/过滤设置 收口为自动化测试）
+最后更新：2026-10-06（#60/#61/#63/#64/#65/#66/#67：排序下推/数据目录改址/csv-tsv/高亮/预览截断/语法模式/过滤设置 收口为自动化测试）
 
 ## A. 已合入 main，待手测
 
@@ -16,8 +16,17 @@
   - 单跑：`cargo test --offline -p rstxt-core sort`。
 - [ ] **排序下推（#36）· 仅剩 UI 手测（前端无测试运行器）** — 表头点「修改时间」两次看升/降序切换；「大小」同理；第三次点回相关度。真实结果里滚到底再翻页，看表头高亮态与顺序符合上一条已自动化的语义。
   期望：三态点击循环正常；翻页后顺序仍与后端全结果集一致（后端语义已由上条 cargo 测试保证，这里只验表头交互与高亮态）。
-- [ ] **预览高亮语义（#38）** — 分别用 精准/模糊/语法 三种模式搜同一个词，看预览与结果摘要里 `<mark>` 高亮的词。
-  期望：语法模式下 `ext:md`、`!旧版`、`&|() ` 这些**不高亮**；引号短语整体高亮；模糊模式按 n-gram 高亮。
+- [ ] **预览高亮语义（#38）— 仅剩 UI 渲染待手测（后端语义已自动化，见 #64）**
+  已由 cargo 测试覆盖：`crates/core/tests/highlight_terms.rs`
+  - 同一词两模式的 terms 集合必须不同（精准 = jieba 词、模糊 = ngram(1–2)）：`highlight_terms_precise_and_fuzzy_split_the_same_word_differently`
+  - `ext:md` / `!旧版` / `&|()` 不进 terms，且 NOT 仍真实收窄结果集：`highlight_terms_syntax_expression_excludes_operators_ext_and_not`、`highlight_terms_syntax_query_snippet_skips_field_and_negated_words`
+  - 引号短语整体成一个 term（模糊退化为无序 gram）：`highlight_terms_quoted_phrase_is_one_unit_in_precise`
+  - 只有操作符的查询有命中但无 terms：`highlight_terms_operator_only_query_returns_hits_without_terms`
+  - 摘要 `snippet_highlights` 标出的切片必须属于该模式 terms：`highlight_terms_agree_with_snippet_highlight_ranges`
+  - 语法错/半解析查询不导出任何 terms：`highlight_terms_unparseable_query_exports_nothing`
+  仍需手测（纯 UI 渲染，后端测试覆盖不到）：用 精准/模糊 搜同一个词，看预览全文与结果摘要里 `<mark>` 是否落在**词**上。
+  期望：精准模式 `<mark>` 覆盖完整 jieba 词；模糊模式按 n-gram 落点（可能切开词）；`ext:md`、`!旧版`、`&|()` 在预览与摘要里都不出现 `<mark>`；引号短语整体一块高亮。
+  注：#48 后 UI 已无「语法」模式，布尔/`ext:`/`!` 解析**始终生效**——上面后端测试里的「语法」= 语法表达式（`ext:md & 北京 & !旧版`），不再对应模式开关。
 - [ ] **预览杂项修复（#39）** — 打开一个 >50KB 的文件看预览顶部；打开一个不可读/空文件。
   期望：前者出现截断提示（previewTruncated），后者显示「无法读取文件内容」而不是「无结果」。
 - [x] **数据目录改址（#37）** — 后端链路已由 cargo 测试覆盖：`crates/service/tests/data_dir_relocation.rs` 的 `relocate_data_dir_pointer_current_slot_wins_over_previous` / `relocate_data_dir_env_override_beats_pointer`（指针 current/previous 槽位 + env 优先级）、`relocate_data_dir_unreachable_current_falls_back_to_previous_and_logs`（current 不可达 → 回退 previous + `logs/data-dir.log` 记录）、`relocate_data_dir_corrupt_pointer_falls_back_to_default_and_logs` + `relocate_data_dir_corrupt_pointer_restart_keeps_relocated_dir_searchable`（坏指针回退默认目录 + 日志）、`relocate_data_dir_restart_rebuilds_index_in_new_dir_and_keeps_old_dir`（重启后新目录重建索引并可搜、旧目录不被删除）。全部在临时 `HOME` 下跑，真实 `~/.rstxt/` 零接触。

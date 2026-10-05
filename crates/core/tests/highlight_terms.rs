@@ -1,0 +1,370 @@
+//! #38 preview-highlight semantics — the backend half as an integration test.
+//!
+//! The UI `<mark>` rendering stays manual (docs/manual-test-checklist.md); what
+//! is pinned here is the payload the preview highlight is driven by:
+//!
+//! - `search::export_terms` → the semantic terms the preview marks (随模式变化),
+//! - `Hit::snippet_highlights` → the ranges the result summary marks.
+//!
+//! Both are asserted against a real on-disk index over real files, so the terms
+//! are checked against documents that actually matched — not just against the
+//! parser in isolation.
+//!
+//! Note on "语法模式": since #48 the UI has only 精准/模糊 — the boolean /
+//! `ext:` / `!` parser is *always* active, so the syntax semantics this file
+//! pins are exercised as a syntax expression under each `Mode`.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rstxt_core::indexer::Indexer;
+use rstxt_core::registry::{FileRecord, FileStatus};
+use rstxt_core::schema::{build_schema, register_tokenizers};
+use rstxt_core::search::{export_terms, search, Hit, Mode, SearchOptions};
+use tantivy::{Index, IndexReader};
+
+/// Three documents chosen so the three highlight modes diverge on one word:
+///
+/// - `a.md` — 北京天安门 + 长城 + 旧版 (the NOT subtree has something to exclude)
+/// - `b.txt` — 苹果香蕉 (excluded by `ext:md`)
+/// - `c.md` — 北京 … 天安门 but *not* adjacent, no 旧版 (so precise ANDs it in
+///   while a quoted phrase and fuzzy both drop it; also the only
+///   `ext:md & 北京 & !旧版` hit)
+fn fixture(tag: &str) -> (IndexReader, PathBuf) {
+    let root = std::env::temp_dir().join(format!("rstxt-hl-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("index")).unwrap();
+
+    let docs = [
+        (
+            root.join("a.md"),
+            "我爱北京天安门，长城的雪景很壮观。这是旧版草稿。",
+            "md",
+        ),
+        (root.join("b.txt"), "苹果香蕉汁配方。", "txt"),
+        (
+            root.join("c.md"),
+    "讨论了北京的秋天，也去看了天安门。",
+            "md",
+        ),
+    ];
+
+    let index = Index::create_in_dir(root.join("index"), build_schema()).unwrap();
+    register_tokenizers(&index);
+    let reader = index.reader().unwrap();
+    let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+    for (path, content, ext) in &docs {
+        let mtime = 1_700_000_000;
+        indexer
+            .upsert(
+                &FileRecord {
+                    path: path.to_string_lossy().to_string(),
+                    ext: (*ext).to_string(),
+                    category: "text".into(),
+                    mtime_i64: mtime,
+                    size: content.len() as i64,
+                    indexed_at: Some(mtime),
+                    status: FileStatus::Indexed,
+                    fail_detail: None,
+                },
+                content,
+            )
+            .unwrap();
+    }
+    indexer.commit().unwrap();
+    reader.reload().unwrap();
+    (reader, root)
+}
+
+fn opts(mode: Mode) -> SearchOptions {
+    SearchOptions {
+        mode,
+        ..Default::default()
+    }
+}
+
+/// Indexed path of a fixture document, as the index stores it.
+fn at(root: &Path, name: &str) -> String {
+    root.join(name).to_string_lossy().to_string()
+}
+
+fn paths(hits: &[Hit]) -> HashSet<String> {
+    hits.iter().map(|h| h.path.clone()).collect()
+}
+
+/// The slices the summary actually marks, in fragment order.
+fn marked(hit: &Hit) -> Vec<String> {
+    hit.snippet_highlights
+        .iter()
+        .filter_map(|r| hit.snippet_text.get(r.clone()).map(|s| s.to_string()))
+        .collect()
+}
+
+/// Done when #1 — the same word, three semantics: precise cuts jieba words,
+/// fuzzy cuts ngrams. The sets must not be interchangeable, otherwise the
+/// preview would highlight the wrong spans for one of the two modes.
+#[test]
+fn highlight_terms_precise_and_fuzzy_split_the_same_word_differently() {
+    let (reader, root) = fixture("same-word");
+    let query = "北京天安门";
+
+    // 精准: jieba words only.
+    assert_eq!(
+        export_terms(query, Mode::Precise),
+        vec!["北京".to_string(), "天安门".to_string()],
+        "precise highlights whole jieba words"
+    );
+
+    // 模糊: ngram(1–2) of the same string.
+    assert_eq!(
+        export_terms(query, Mode::Fuzzy),
+        vec![
+            "北", "北京", "京", "京天", "天", "天安", "安", "安门", "门",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>(),
+        "fuzzy highlights ngrams, so it can mark partial words"
+    );
+
+    // The two modes must actually disagree, otherwise the assertions above are
+    // pinning the same behaviour twice.
+    let precise: HashSet<String> = export_terms(query, Mode::Precise).into_iter().collect();
+    let fuzzy: HashSet<String> = export_terms(query, Mode::Fuzzy).into_iter().collect();
+    assert!(
+        fuzzy.contains("京天") && !precise.contains("京天"),
+        "cross-boundary gram is fuzzy-only: precise must not mark inside a word"
+    );
+    assert!(
+        precise.contains("天安门") && !fuzzy.contains("天安门"),
+        "3-char word: precise marks it whole, fuzzy only has 1–2 char grams"
+    );
+
+    // The two modes do not even match the same documents: precise asks for the
+    // two jieba words anywhere (a.md and c.md), fuzzy asks for every ngram,
+    // including 京天, which only exists where the words are adjacent (a.md).
+    let precise_hits = search(&reader, query, &opts(Mode::Precise)).unwrap();
+    assert_eq!(
+        paths(&precise_hits),
+        HashSet::from([at(&root, "a.md"), at(&root, "c.md")]),
+        "precise: both jieba words anywhere in the document"
+    );
+    let fuzzy_hits = search(&reader, query, &opts(Mode::Fuzzy)).unwrap();
+    assert_eq!(
+        paths(&fuzzy_hits),
+        HashSet::from([at(&root, "a.md")]),
+        "fuzzy: every gram must be present, so only the adjacent run matches"
+    );
+
+    // A cross-boundary fragment: fuzzy finds it, precise does not — and the
+    // term sets explain why (precise has no 京天 term to mark).
+    let fuzzy_only = search(&reader, "京天", &opts(Mode::Fuzzy)).unwrap();
+    assert!(!fuzzy_only.is_empty(), "fuzzy 京天 hits");
+    assert!(
+        search(&reader, "京天", &opts(Mode::Precise)).unwrap().is_empty(),
+        "precise 京天 misses, and its terms are what the preview would mark"
+    );
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Done when #2 — 语法表达式: `ext:` words, the `!` subtree and the operators /
+/// parentheses themselves never reach the highlight terms. The parser is always
+/// active (#48), so this holds under both modes.
+#[test]
+fn highlight_terms_syntax_expression_excludes_operators_ext_and_not() {
+    let (reader, root) = fixture("syntax");
+
+    let precise = export_terms("ext:md & (北京 | 长城) & !旧版", Mode::Precise);
+    assert_eq!(
+        precise,
+        vec!["北京".to_string(), "长城".to_string()],
+        "only positive atoms highlight — no ext word, no NOT subtree, no &|()"
+    );
+
+    // Same expression under fuzzy: grams of the positive atoms, still nothing
+    // from ext:/NOT/operators.
+    let fuzzy = export_terms("ext:md & (北京 | 长城) & !旧版", Mode::Fuzzy);
+    assert_eq!(
+        fuzzy,
+        vec!["北", "北京", "京", "长", "长城", "城"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>(),
+        "fuzzy degrades the atoms to grams and still excludes everything else"
+    );
+
+    // Belt and braces on the raw operator shapes: every fragment of the manual
+    // checklist item (`ext:md`, `!旧版`) yields an empty term set.
+    for q in ["ext:md", "ext:md & 北京", "!旧版", "北京 & !旧版"] {
+        assert!(
+            !export_terms(q, Mode::Precise).iter().any(|t| t.contains("md") || t.contains("旧版")),
+            "field word / negated word leaked into terms for {q:?}"
+        );
+    }
+
+    // The NOT subtree must still *filter* — the terms dropping 旧版 is not the
+    // same as the search ignoring it.
+    let hits = search(&reader, "ext:md & 北京 & !旧版", &opts(Mode::Precise)).unwrap();
+    let hit_paths = paths(&hits);
+    assert_eq!(hit_paths.len(), 1, "a.md is excluded by !旧版: {hit_paths:?}");
+    assert!(hit_paths.iter().any(|p| p.ends_with("c.md")));
+    assert!(
+        !hit_paths.iter().any(|p| p.ends_with("a.md")),
+        "NOT must still narrow the result set"
+    );
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Done when #3 — 引号短语整体高亮: in precise the phrase is ONE ordered-adjacency
+/// unit, fuzzy degrades it to unordered grams (mirroring `phrase_atom`).
+#[test]
+fn highlight_terms_quoted_phrase_is_one_unit_in_precise() {
+    let (reader, root) = fixture("phrase");
+    let phrase = "\"北京天安门\"";
+
+    assert_eq!(
+        export_terms(phrase, Mode::Precise),
+        vec!["北京天安门".to_string()],
+        "the whole phrase highlights as a single unit"
+    );
+
+    // Not the jieba split a bare word would produce — that is the difference
+    // between the quoted and unquoted forms.
+    assert_eq!(
+        export_terms("北京天安门", Mode::Precise),
+        vec!["北京".to_string(), "天安门".to_string()],
+        "unquoted words stay split"
+    );
+
+    // Fuzzy degrades the phrase to unordered grams, so the whole-phrase term
+    // must NOT appear (mirrors phrase_atom's unordered AND).
+    let fuzzy = export_terms(phrase, Mode::Fuzzy);
+    assert!(
+        !fuzzy.contains(&"北京天安门".to_string()),
+        "fuzzy phrases degrade to grams: {fuzzy:?}"
+    );
+    assert!(fuzzy.contains(&"北京".to_string()) && fuzzy.contains(&"安门".to_string()));
+
+    // The phrase still matches as an ordered query — and only where the two
+    // words are adjacent: c.md carries both 北京 and 天安门 but not next to
+    // each other, so the quoted form must drop it (the unquoted AND keeps it).
+    let hits = search(&reader, phrase, &opts(Mode::Precise)).unwrap();
+    assert_eq!(paths(&hits).len(), 1, "only a.md has them adjacent");
+    let bare = search(&reader, "北京天安门", &opts(Mode::Precise)).unwrap();
+    assert_eq!(paths(&bare).len(), 2, "unquoted AND keeps both docs");
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// An operator-only query returns hits but **no** terms — the preview must not
+/// mark `md` / `旧版` merely because the query is syntactically non-empty.
+#[test]
+fn highlight_terms_operator_only_query_returns_hits_without_terms() {
+    let (reader, root) = fixture("oponly");
+
+    let hits = search(&reader, "ext:md", &opts(Mode::Precise)).unwrap();
+    assert_eq!(hits.len(), 2, "a.md and c.md");
+    assert!(
+        export_terms("ext:md", Mode::Precise).is_empty(),
+        "a field-word-only query highlights nothing"
+    );
+
+    let hits = search(&reader, "!旧版", &opts(Mode::Precise)).unwrap();
+    assert_eq!(hits.len(), 2, "everything except a.md");
+    assert!(
+        export_terms("!旧版", Mode::Precise).is_empty(),
+        "a NOT-only query highlights nothing"
+    );
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The contract tying the two highlight chains together: whatever the summary
+/// marks must be a term the preview is allowed to mark too. (Per CONTEXT.md the
+/// two chains cannot feed each other — `snippet_highlights` are byte ranges
+/// inside one ~150-char fragment, `export_terms` are the semantic units — but
+/// they must agree on *which* words count as a match.)
+#[test]
+fn highlight_terms_agree_with_snippet_highlight_ranges() {
+    let (reader, root) = fixture("agree");
+    let query = "北京天安门";
+
+    let terms: HashSet<String> = export_terms(query, Mode::Precise).into_iter().collect();
+    let hits = search(&reader, query, &opts(Mode::Precise)).unwrap();
+    assert_eq!(hits.len(), 2);
+    for hit in &hits {
+        let marked = marked(hit);
+        assert!(
+            !marked.is_empty(),
+            "precise summary must mark its match: {:?}",
+            hit.snippet_text
+        );
+        assert!(
+            marked.contains(&"北京".to_string()) && marked.contains(&"天安门".to_string()),
+            "summary must mark both words: {marked:?}"
+        );
+        for slice in &marked {
+            assert!(
+                terms.contains(slice),
+                "summary marked {slice:?}, which is not an exported term: {terms:?}"
+            );
+        }
+    }
+
+    // Fuzzy: terms are always exported; the summary is allowed to be empty
+    // (known limitation, CONTEXT.md #29 — the fuzzy snippet has no candidates),
+    // but any range it does produce must still be inside the fuzzy term set.
+    let fuzzy_terms: HashSet<String> = export_terms(query, Mode::Fuzzy).into_iter().collect();
+    let fuzzy_hits = search(&reader, query, &opts(Mode::Fuzzy)).unwrap();
+    assert_eq!(fuzzy_hits.len(), 1, "only a.md has every gram of 北京天安门");
+    for hit in &fuzzy_hits {
+        for slice in marked(hit) {
+            assert!(
+                fuzzy_terms.contains(&slice),
+                "fuzzy summary marked {slice:?}, outside {fuzzy_terms:?}"
+            );
+        }
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The summary of a syntax query must not mark the field word or the negated
+/// word either — the manual item only ever asked about the preview, but the
+/// summary shares the query and is what a user reads first.
+#[test]
+fn highlight_terms_syntax_query_snippet_skips_field_and_negated_words() {
+    let (reader, root) = fixture("syntax-snippet");
+
+    let hits = search(&reader, "ext:md & 北京 & !旧版", &opts(Mode::Precise)).unwrap();
+    assert_eq!(hits.len(), 1, "only c.md survives !旧版");
+    for hit in &hits {
+        for slice in marked(hit) {
+            assert!(
+                !slice.contains("旧版") && !slice.contains("md"),
+                "field word / negated word must not be marked: {slice:?}"
+            );
+        }
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// An unparseable query exports nothing — the search errors out and the preview
+/// must not mark a half-parsed query.
+#[test]
+fn highlight_terms_unparseable_query_exports_nothing() {
+    for q in ["\"未闭合", "北京 &", "a)"] {
+        assert!(
+            export_terms(q, Mode::Precise).is_empty(),
+            "unparseable {q:?} must not export terms"
+        );
+        assert!(
+            export_terms(q, Mode::Fuzzy).is_empty(),
+            "unparseable {q:?} must not export terms (fuzzy)"
+        );
+    }
+}
