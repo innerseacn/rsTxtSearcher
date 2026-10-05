@@ -525,6 +525,53 @@ mod tests {
         assert_eq!(opts.offset, 42, "offset passes through");
     }
 
+/// #67 — the backend half of the 4-step time filter. The UI picks a preset,
+    /// turns it into a (time_from, time_to) pair of unix seconds (today/yesterday
+    /// anchored to *local* midnight, 近60天 rolling, 全部 empty) and this is the
+    /// only place that pair turns into a query. Both ends must stay inclusive and
+    /// a missing bound must open out, never clamp.
+    #[test]
+    fn time_filter_preset_bounds_map_to_inclusive_mtime_range() {
+        let mtime_for = |time_from: Option<i64>, time_to: Option<i64>| {
+            build_opts(&SearchReq {
+                query: "x".into(),
+                mode: "precise".into(),
+                filters: FiltersReq {
+                    categories: None,
+                    dir: None,
+                    time_from,
+                    time_to,
+                },
+                limit: 20,
+                sort: None,
+                asc: false,
+                offset: 0,
+            })
+            .mtime
+        };
+
+        assert_eq!(
+            mtime_for(None, None),
+            None,
+            "全部时间: no time filter at all"
+        );
+        // 今天 / 近 60 天 both ship a lower bound only — the open top must be
+        // i64::MAX, not the current time (future-dated files stay visible).
+        assert_eq!(
+            mtime_for(Some(1_700_000_000), None),
+            Some(1_700_000_000..=i64::MAX)
+        );
+        // 昨天: closed local day, both ends inclusive.
+        assert_eq!(
+            mtime_for(Some(1_700_000_000), Some(1_700_086_399)),
+            Some(1_700_000_000..=1_700_086_399)
+        );
+        // Defensive: an open lower end must not clamp to 0 either.
+        assert_eq!(
+            mtime_for(None, Some(1_700_086_399)),
+            Some(i64::MIN..=1_700_086_399)
+        );
+    }
     #[test]
     fn scan_relevant_ignores_ui_only_fields() {
         let a = Config::default();
