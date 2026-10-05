@@ -3668,6 +3668,7 @@ name = "rstxt-core"
 version = "0.1.0"
 dependencies = [
  "jieba-rs",
+ "jiff",
  "rusqlite",
  "tantivy",
 ]
