@@ -1244,7 +1244,7 @@ mod tests {
     }
 
     #[test]
-    fn default_order_score_primary_mtime_secondary() {
+    fn default_sort_order_is_score_primary_mtime_secondary() {
         let (_index, reader) = fixture_docs(&[
             ("/d/a.txt", 1_000, 10, "排序窗口"),
             ("/d/b.txt", 2_000, 10, "排序窗口"),

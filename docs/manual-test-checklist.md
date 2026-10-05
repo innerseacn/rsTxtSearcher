@@ -8,8 +8,14 @@
 
 ## A. 已合入 main，待手测
 
-- [ ] **排序下推（#36）** — 表头点「修改时间」两次看升/降序切换；「大小」同理；第三次点回相关度。结果 > 2000 条时滚到底再翻页排序仍全结果集生效。
-  期望：排序作用于**全部命中**而非当前页；默认序 = 相关度主 + mtime 次（同分按新→旧）。
+- [x] **排序下推（#36）· 后端语义已自动化（#60）** — 已由 cargo 测试覆盖：`crates/core/tests/sort_pushdown.rs`
+  - `sort_by_mtime_orders_full_result_set_across_offset_pages`：2100 命中文档，mtime 升/降序作用于**全结果集**，offset 分页（每页 300）拼出的序列 == 一次大抓取，rank 2001+ 可达且方向连续。
+  - `sort_by_size_orders_full_result_set_across_offset_pages`：同上按 size（size 是 mtime 的一个置换，防止两个排序键互相冒充）。
+  - `sort_default_order_is_score_primary_mtime_secondary`：默认序 = score 主 + mtime 次（同分新→旧），跨全结果集 + 分页一致。
+  - `sort_reset_returns_to_relevance_order_over_full_result_set`：第三次点击 = 后端丢掉 sort 键，回到相关度序（且与前两次的序列都不同）。
+  - 单跑：`cargo test --offline -p rstxt-core sort`。
+- [ ] **排序下推（#36）· 仅剩 UI 手测（前端无测试运行器）** — 表头点「修改时间」两次看升/降序切换；「大小」同理；第三次点回相关度。真实结果里滚到底再翻页，看表头高亮态与顺序符合上一条已自动化的语义。
+  期望：三态点击循环正常；翻页后顺序仍与后端全结果集一致（后端语义已由上条 cargo 测试保证，这里只验表头交互与高亮态）。
 - [ ] **预览高亮语义（#38）** — 分别用 精准/模糊/语法 三种模式搜同一个词，看预览与结果摘要里 `<mark>` 高亮的词。
   期望：语法模式下 `ext:md`、`!旧版`、`&|() ` 这些**不高亮**；引号短语整体高亮；模糊模式按 n-gram 高亮。
 - [ ] **预览杂项修复（#39）** — 打开一个 >50KB 的文件看预览顶部；打开一个不可读/空文件。
