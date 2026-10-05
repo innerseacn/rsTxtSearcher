@@ -129,6 +129,126 @@ mod tests {
         extract(&fixture(name)).expect("fixture must extract")
     }
 
+    /// Budget for the *generated* stress samples (#62).
+    ///
+    /// The production guard is 5s ([`PDF_TIMEOUT`]) and a debug build needs
+    /// most of it to chew through a 2M-character document — measured at ~2s per
+    /// sample here, and two samples extracting at once can push each other over
+    /// the edge. That guard is a *product* decision with its own test
+    /// (`a_pdf_that_never_finishes_hits_the_timeout`); what these tests pin down
+    /// is the other half of #51 — that nothing gets cut — so they read the file
+    /// with a budget no machine can outrun. The service-level twin in
+    /// `crates/service/tests/pdf_stress.rs` covers the same document through the
+    /// scanner, where the production timeout does apply.
+    const STRESS_BUDGET: Duration = Duration::from_secs(120);
+
+    /// Generate the stress samples into a private temp dir via the deterministic
+    /// generator in `scripts/` (which must stay out of the corpus directory:
+    /// next to its output it would be indexed along with the documents it
+    /// produces).
+    fn stress_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rstxt-stress-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the temp stress dir");
+
+        let generator =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/generate-pdf-fixtures.py");
+        let out = std::process::Command::new("python3")
+            .arg(&generator)
+            .arg("--stress")
+            .arg(&dir)
+            .arg("--pages")
+            .arg("1000")
+            .output()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "python3 is required to generate the stress sample ({}): {e}",
+                    generator.display()
+                )
+            });
+        assert!(
+            out.status.success(),
+            "stress generation failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        dir
+    }
+
+    fn extract_stress(dir: &StdPath, name: &str) -> Extracted {
+        let bytes = std::fs::read(dir.join(name)).expect("stress sample must be readable");
+        extract_pdf_within(&bytes, PDF_MAX_EXTRACTED_CHARS, STRESS_BUDGET)
+            .unwrap_or_else(|e| panic!("{name} must extract: {e:?}"))
+    }
+
+    /// #51: past the old 2M character cap the document must come out *whole*.
+    /// The tail marker sits at ~2.27M characters — roughly 270k past where the
+    /// old implementation stopped reading — so a hit here can only happen if
+    /// nothing truncated the text on the way out.
+    #[test]
+    fn stress_pdf_past_the_old_character_cap_keeps_its_tail() {
+        let dir = stress_dir("latin");
+        let out = extract_stress(&dir, "stress_latin.pdf");
+
+        let chars = out.text.chars().count();
+        assert!(
+            chars > 2_000_000,
+            "sample is not past the old 2M cap ({chars} chars), nothing is proven"
+        );
+        assert!(!out.truncated, "a PDF is never truncated any more (#51)");
+        assert!(
+            out.text.contains("tail marker on the final page"),
+            "the final page's tail marker must survive"
+        );
+        assert!(
+            out.text
+                .contains("near tail marker on the second to last line"),
+            "the line before the tail must survive too"
+        );
+        assert!(
+            out.text
+                .contains("page 950 line 12 stress content for the pdf ceiling guard"),
+            "content well past the old cap is missing"
+        );
+    }
+
+    /// The CJK half of the same contract: the tail must decode to real Chinese,
+    /// not mojibake. Poppler agrees on this exact sample (`pdftotext
+    /// stress_cjk.pdf` → 1,027,529 chars, both markers present, zero U+FFFD), so
+    /// anything mangled here is a bug, not a property of the fixture.
+    #[test]
+    fn stress_cjk_pdf_decodes_its_tail_without_mojibake() {
+        let dir = stress_dir("cjk");
+        let out = extract_stress(&dir, "stress_cjk.pdf");
+
+        assert!(!out.truncated, "a PDF is never truncated any more (#51)");
+        assert!(
+            out.text.contains("尾部标记在最后一页"),
+            "the Chinese tail marker must decode from the predefined CMap"
+        );
+        assert!(
+            out.text.contains("倒数第二行的标记"),
+            "the line before the tail must decode too"
+        );
+        assert!(
+            out.text
+                .contains("第500页第20行压力测试内容用于验证尾部不被截断"),
+            "a mid-document CJK line must survive whole (digits included)"
+        );
+        assert!(
+            !out.text.contains('\u{FFFD}'),
+            "no replacement characters: the predefined CMap decoded wrongly"
+        );
+        // poppler reads 1,027,529 characters from this file; unpdf owns its
+        // block/whitespace layout, so the floor is loose — but a truncated
+        // sample would fall far below it.
+        let chars = out.text.chars().count();
+        assert!(
+            chars > 900_000,
+            "extracted only {chars} chars — text is missing"
+        );
+    }
+
     #[test]
     fn latin_pdf_yields_its_text() {
         let out = extract_fixture("latin_plain.pdf");
@@ -223,33 +343,6 @@ mod tests {
         assert!(
             out.text.contains("page 39 marker"),
             "tail page must survive"
-        );
-    }
-
-    /// The regression this increment exists for (#47): a PDF past the *old* 2M
-    /// cap must come out whole, tail included. The sample is generated rather
-    /// than committed — millions of characters do not belong in git:
-    ///
-    /// ```text
-    /// python3 scripts/generate-pdf-fixtures.py --stress /tmp/rstxt-stress --pages 1000
-    /// RSTXT_STRESS_PDF=/tmp/rstxt-stress/stress_latin.pdf \
-    ///   cargo test --offline -p rstxt-parsers -- --ignored big_pdf_is_not_truncated
-    /// ```
-    #[test]
-    #[ignore = "needs a generated >2M character PDF; see the doc comment"]
-    fn big_pdf_is_not_truncated() {
-        let path = std::env::var("RSTXT_STRESS_PDF")
-            .expect("RSTXT_STRESS_PDF must point at a generated stress PDF");
-        let out = extract(std::path::Path::new(&path)).expect("stress PDF must extract");
-        let chars = out.text.chars().count();
-        assert!(
-            chars > 2_000_000,
-            "sample is not past the old cap ({chars} chars), nothing is proven"
-        );
-        assert!(!out.truncated, "a PDF is never truncated any more");
-        assert!(
-            out.text.contains("tail marker on the final page"),
-            "the tail must survive: the old cap dropped everything from ~page 250 on"
         );
     }
 

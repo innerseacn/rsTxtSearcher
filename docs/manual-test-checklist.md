@@ -4,7 +4,7 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-05
+最后更新：2026-10-06
 
 ## A. 已合入 main，待手测
 
@@ -22,8 +22,12 @@
   期望：全角算符等价于半角；语法错误在查询反馈行给出可读提示（后端 code 如 `parse:unterminated_quote` 已映射成中文）；正则按钮 disabled 并提示二期；反馈行在搜索成功后显示短语/模糊的轻提醒。
 - [x] **旧目录清理入口（#50 决策 / #52 实现）** — 设置页看「旧数据目录」行：① 点「在访达中显示」→ 访达定位并选中该目录；② 应用内**找不到任何删除旧目录的按钮**（手动核对，别只看文案）；③ 手动把旧目录删掉后重开设置页 → 出现「指针残留（已忽略，可清除）」行，点「清除」→ `~/.rstxt-location` 里只剩 `current=` 一行、`previous=` 消失，且**数据目录路径不变**；④ 旧目录仍在（previous 可达）时不显示残留行。
   期望：① 访达正确高亮旧目录；② 无删除入口（红线）；③ 清除只动 previous 槽位、current 保留、无需重启即生效于下次启动；④ 可达的 previous 是正常兜底能力，不该打扰用户。
-- [ ] **PDF 去静默截断 + 失败可见（#51）** — 生成大文件并加入扫描目录：`python3 scripts/generate-pdf-fixtures.py --stress /tmp/rstxt-stress --pages 1000`（产出 `stress_latin.pdf`≈2.3M 字符 / `stress_cjk.pdf`≈80 万汉字）；再单独放一个坏掉的 `.pdf`（内容写成 `not a pdf at all`）。
-  期望：① 拉丁大文件**末尾**的 `tail marker on the final page` 能被搜到（不再被 2M 截断）；② 中文大文件末尾的 `尾部标记在最后一页` 能搜到、中文无乱码；③ 坏 PDF 搜不到，扫描进度 `files_failed` 计 1，且 `<数据目录>/logs/scan-failures.log` 有一行含该路径与原因；④ 坏 PDF 在失败面板（#41）里能查到、meta.db 里 `status=failed` ——「可被找到为已拒绝」，不是静默消失。
+- [x] **PDF 去静默截断 + 失败可见（#51）** — **已由 cargo 测试覆盖（#62 落地）**，不再需要手测；样本每次现生成（`python3 scripts/generate-pdf-fixtures.py --stress <临时目录> --pages 1000` → `stress_latin.pdf`≈2.27M 字符 / `stress_cjk.pdf`≈103 万字符），不入库、不进语料目录。
+  - `cargo test --offline -p rstxt-parsers stress` → `stress_pdf_past_the_old_character_cap_keeps_its_tail`（字符数越过旧 2M 上限，末尾 `tail marker on the final page` / 倒数第二行 / page 950 那行都完整，`truncated=false`）、`stress_cjk_pdf_decodes_its_tail_without_mojibake`（`尾部标记在最后一页` / `倒数第二行的标记` / `第500页第20行…` 解码正确、零 U+FFFD；对拍基准 = poppler `pdftotext`，1,027,529 字符、两个标记都在）。
+  - `cargo test --offline -p rstxt-service --test pdf_stress` → `stress_pdf_tails_are_searchable_and_a_broken_pdf_is_visible_as_a_failure`：两个大 PDF + 一个内容为 `not a pdf at all` 的坏 `.pdf` 放同一目录，一次扫描里断言 ① 末尾标记（`final` / `second` / `尾部标记在最后一页` / `倒数第二行的标记` / `压力测试内容`）经索引**都能搜到**；② `files_seen=3`、`files_indexed=2`、`files_failed=1`；③ 坏 PDF 搜不到、`scan-failures.log` 有一行含路径与 `parse:` 原因、meta.db 该行 `status=failed` 且带 `fail_detail`、`list_failed()` 只此一条。
+  - 反向验证（做过一次，可信度依据）：把 `crates/parsers/src/pdf.rs` 临时改回「静默 2M 截断」后，parser 层与 service 层两条测试都会失败；改回即绿。
+- [ ] **PDF 失败可见（#51 的纯 UI 残留）** — 沿用上面那批样本（`/tmp/rstxt-stress` 里的两个大 PDF + 一个坏 `.pdf`）手动扫描一次（`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`）。
+  期望：① 扫描进度里能看到「失败 1」这类汇总（不是静默跳过）；② 失败面板（#41）里查得到坏 PDF 的路径与原因；（meta.db `status=failed` 这一层已自动化，可跳）
 - [ ] **csv/tsv 进索引（#53 派发收敛顺带）** — 往扫描目录放 `a.csv`（UTF-8 含中文）、`b.csv`（GBK 编码含中文）、`c.tsv`、`d.xlsx`，全量扫描后搜 csv/tsv 里的正文词。
   期望：① `a.csv`/`c.tsv` 正文**能搜到**（此前 csv/tsv 文件名都不进索引）；② GBK 的 `b.csv` 中文**无乱码、可搜**（与 `.txt` 同一条解码管线）；③ `d.xlsx` 仍走表格抽取路径、两路结果都对；④ 一个无扩展名的非特殊名文本文件（如 `/tmp/foo`）**不进索引**（`other` → 无抽取路径）。
 - [x] **旧 schema 崩溃修复（下拉切换即崩的根因）** — 重启一次 dev 应用后：搜词、切「类目/时间」下拉、设置里改 间隔/主题/语言 并保存。
