@@ -1,12 +1,13 @@
 use std::ops::{Bound, RangeInclusive};
 
-use tantivy::collector::TopDocs;
+use tantivy::collector::{
+    Count, DocSetCollector, FruitHandle, MultiCollector, MultiFruit, TopDocs,
+};
 use tantivy::query::{
     AllQuery, BooleanQuery, EmptyQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, TantivyDocument, Value};
 use tantivy::snippet::SnippetGenerator;
-use tantivy::collector::DocSetCollector;
 use tantivy::{DocAddress, DocId, IndexReader, Order, Score, SegmentReader, Term};
 
 use crate::indexer::fields;
@@ -429,17 +430,24 @@ pub fn count(
     if !path_fast_available(&searcher) {
         // Pre-#42 index: no shard fast column. Every doc is a single-shard
         // file, so doc count == file count.
-        return Ok(searcher.search(query.as_ref(), &tantivy::collector::Count)?);
+        return Ok(searcher.search(query.as_ref(), &Count)?);
     }
     let fruit = searcher.search(query.as_ref(), &DocSetCollector)?;
+    Ok(distinct_files(&searcher, &fruit))
+}
+
+/// Deduplicate matching shard addresses into a file count — the exact counting
+/// rule of [`count`] (path fast column, one path per source file, #42/#46),
+/// shared with [`search_with_total`] so the two can never drift apart.
+fn distinct_files(searcher: &tantivy::Searcher, addrs: &HashSet<DocAddress>) -> usize {
     let mut files: HashSet<String> = HashSet::new();
-    for addr in fruit {
-        let path = fast_path_of(&searcher, addr)
-            .or_else(|| stored_path_of(&searcher, addr))
+    for addr in addrs {
+        let path = fast_path_of(searcher, *addr)
+            .or_else(|| stored_path_of(searcher, *addr))
             .unwrap_or_else(|| format!("\u{0}missing:{}:{}", addr.segment_ord, addr.doc_id));
         files.insert(path);
     }
-    Ok(files.len())
+    files.len()
 }
 // ---- #46 row-level boolean helpers ----
 
@@ -531,6 +539,40 @@ fn line_contains_token(line: &str, token: &str, mode: Mode) -> bool {
     }
 }
 
+/// The ranking plan shared by [`search`] and [`search_with_total`] (#69): the
+/// parsed query (the row-level verification path needs it again), whether
+/// row-level verification is active, and the rank budget.
+struct RankPlan {
+    query_node: Option<query::Node>,
+    row_level: bool,
+    rank_limit: usize,
+}
+
+fn rank_plan(searcher: &tantivy::Searcher, query_str: &str, opts: &SearchOptions) -> RankPlan {
+    let needed = opts.offset.saturating_add(opts.limit.max(1));
+    let query_node = query::parse(query_str.trim()).ok();
+    let row_level = query_node
+        .as_ref()
+        .is_some_and(|n| opts.lazy_verify && is_row_level_and(n));
+
+    // Rank candidates. When row-level verification is active we deliberately
+    // over-fetch: the verification step only touches the paging window, so
+    // the extra budget is cheap and guarantees the window is fully populated.
+    let fast = path_fast_available(searcher);
+    let num_docs = searcher.num_docs() as usize;
+    let rank_limit = if row_level {
+        opts.offset.saturating_add(opts.limit).min(num_docs)
+    } else {
+        let legacy_cap = if fast { usize::MAX } else { 512usize };
+        legacy_cap.min(num_docs).max(needed)
+    };
+    RankPlan {
+        query_node,
+        row_level,
+        rank_limit,
+    }
+}
+
 /// Run a search: parse `query_str`, execute against `reader`, return ranked hits
 /// with snippets from the stored content field.
 ///
@@ -544,31 +586,52 @@ pub fn search(
 ) -> Result<Vec<Hit>, SearchError> {
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
-    let needed = opts.offset.saturating_add(opts.limit.max(1));
+    let plan = rank_plan(&searcher, query_str, opts);
+    let ranked = rank(&searcher, query.as_ref(), opts.sort, plan.rank_limit, opts.asc)?;
+    hits_from_ranked(&searcher, query.as_ref(), opts, plan, ranked)
+}
 
+/// Run a search and count its distinct files in **one** DocSet pass (#69):
+/// `hits` are exactly what [`search`] returns and `total` is exactly what
+/// [`count`] returns (same path-dedup rule, #42/#46 `FileGroup` semantics) —
+/// one traversal instead of the old two, with no approximation or cache.
+pub fn search_with_total(
+    reader: &IndexReader,
+    query_str: &str,
+    opts: &SearchOptions,
+) -> Result<(Vec<Hit>, usize), SearchError> {
+    let query = compose_query(query_str, opts)?;
+    let searcher = reader.searcher();
+    let plan = rank_plan(&searcher, query_str, opts);
+    let (ranked, total) = rank_pass(
+        &searcher,
+        query.as_ref(),
+        opts.sort,
+        plan.rank_limit,
+        opts.asc,
+        true,
+    )?;
+    let total = total.expect("rank_pass(with_total=true) always yields a total");
+    let hits = hits_from_ranked(&searcher, query.as_ref(), opts, plan, ranked)?;
+    Ok((hits, total))
+}
 
-    let query_node = query::parse(query_str.trim()).ok();
-    let row_level = query_node
-        .as_ref()
-        .is_some_and(|n| opts.lazy_verify && is_row_level_and(n));
-
-    // Rank candidates. When row-level verification is active we deliberately
-    // over-fetch: the verification step only touches the paging window, so
-    // the extra budget is cheap and guarantees the window is fully populated.
-    let fast = path_fast_available(&searcher);
-    let num_docs = searcher.num_docs() as usize;
-    let rank_limit = if row_level {
-        opts.offset.saturating_add(opts.limit).min(num_docs)
-    } else {
-        let legacy_cap = if fast {
-            usize::MAX
-        } else {
-            512usize
-        };
-        legacy_cap.min(num_docs).max(needed)
-    };
-    let ranked = rank(&searcher, query.as_ref(), opts.sort, rank_limit, opts.asc)?;
-    let all_groups = aggregate_groups(&searcher, &ranked)?;
+/// Turn a ranked shard list into windowed [`Hit`] rows: group shards per file,
+/// cut snippets and (when active) re-verify the paging window line by line.
+/// Shared by [`search`] and [`search_with_total`] so both emit identical hits.
+fn hits_from_ranked(
+    searcher: &tantivy::Searcher,
+    query: &dyn Query,
+    opts: &SearchOptions,
+    plan: RankPlan,
+    ranked: Vec<(Option<Score>, DocAddress)>,
+) -> Result<Vec<Hit>, SearchError> {
+    let RankPlan {
+        query_node,
+        row_level,
+        ..
+    } = plan;
+    let all_groups = aggregate_groups(searcher, &ranked)?;
     let skip = opts.offset;
     let take = opts.limit.max(1);
     let window = if row_level {
@@ -581,7 +644,7 @@ all_groups.into_iter().skip(skip).take(take).collect()
     };
 
     if !row_level {
-        let snippet_gen = SnippetGenerator::create(&searcher, query.as_ref(), fields().content)?;
+        let snippet_gen = SnippetGenerator::create(searcher, query, fields().content)?;
         let mut hits = Vec::with_capacity(window.len());
         for g in window {
             let doc: TantivyDocument = searcher.doc(g.best_addr)?;
@@ -613,7 +676,7 @@ all_groups.into_iter().skip(skip).take(take).collect()
                 .collect::<Vec<_>>()
         )
         .unwrap_or_default();
-    let snippet_gen = SnippetGenerator::create(&searcher, query.as_ref(), fields().content)?;
+    let snippet_gen = SnippetGenerator::create(searcher, query, fields().content)?;
     let mut verified_shards: HashMap<(String, DocAddress), (bool, usize)> = HashMap::new();
     // key = (path, shard_addr) → (satisfied, first_matching_line_idx)
     let mut hits = Vec::with_capacity(window.len());
@@ -696,37 +759,100 @@ fn rank(
     limit: usize,
     asc: bool,
 ) -> Result<Vec<(Option<Score>, DocAddress)>, SearchError> {
-    let base = TopDocs::with_limit(limit.max(1));
-    match sort {
-        None => {
-            let top = searcher.search(
-                query,
-                &base.tweak_score(|segment_reader: &SegmentReader| {
-                    let mtime = segment_reader
-                        .fast_fields()
-                        .i64(FIELD_MTIME)
-                        .expect("mtime_i64 is FAST");
-                    let mtime = mtime.first_or_default_col(0);
-                    move |doc: DocId, score: Score| (score, mtime.get_val(doc))
-                }),
-            )?;
-            Ok(top
+    Ok(rank_pass(searcher, query, sort, limit, asc, false)?.0)
+}
+
+/// Handle to the rank child of a [`rank_pass`] run. Two shapes because the two
+/// sort paths produce two fruit types (score tuple vs fast-field key).
+enum RankHandle {
+    Score(FruitHandle<Vec<((Score, i64), DocAddress)>>),
+    Fast(FruitHandle<Vec<(Option<i64>, DocAddress)>>),
+}
+
+impl RankHandle {
+    fn extract(self, fruit: &mut MultiFruit) -> Vec<(Option<Score>, DocAddress)> {
+        match self {
+            RankHandle::Score(h) => h
+                .extract(fruit)
                 .into_iter()
                 .map(|((score, _mtime), addr)| (Some(score), addr))
-                .collect())
+                .collect(),
+            RankHandle::Fast(h) => h
+                .extract(fruit)
+                .into_iter()
+                .map(|(_value, addr)| (None, addr))
+                .collect(),
         }
+    }
+}
+
+/// Register the rank child — the very collectors `rank` ran directly before
+/// #69 (relevance = tweaked score with mtime tie-break; sort = fast-field
+/// order), so ordering semantics stay identical for both entry points.
+fn add_rank_collector(
+    multi: &mut MultiCollector<'_>,
+    sort: Option<SortBy>,
+    limit: usize,
+    asc: bool,
+) -> RankHandle {
+    let base = TopDocs::with_limit(limit.max(1));
+    match sort {
+        None => RankHandle::Score(multi.add_collector(base.tweak_score(
+            |segment_reader: &SegmentReader| {
+                let mtime = segment_reader
+                    .fast_fields()
+                    .i64(FIELD_MTIME)
+                    .expect("mtime_i64 is FAST");
+                let mtime = mtime.first_or_default_col(0);
+                move |doc: DocId, score: Score| (score, mtime.get_val(doc))
+            },
+        ))),
         Some(sort_by) => {
             let field = match sort_by {
                 SortBy::Mtime => FIELD_MTIME,
                 SortBy::Size => FIELD_SIZE,
             };
             let order = if asc { Order::Asc } else { Order::Desc };
-            let top = searcher.search(
-                query,
-                &base.order_by_fast_field::<i64>(field, order),
-            )?;
-            Ok(top.into_iter().map(|(_value, addr)| (None, addr)).collect())
+            RankHandle::Fast(multi.add_collector(base.order_by_fast_field::<i64>(field, order)))
         }
+    }
+}
+
+/// Fruit of one [`rank_pass`] run: ranked `(score, address)` pairs plus the
+/// optional distinct-file total (`None` when `with_total` is off).
+type RankPassOut = (Vec<(Option<Score>, DocAddress)>, Option<usize>);
+
+/// One DocSet traversal that ranks matching shards and, when `with_total`,
+/// counts the distinct files they belong to at the same time (#69). The count
+/// child mirrors [`count`] exactly: path fast-column dedup for fresh indexes,
+/// raw doc count for legacy ones — `total` therefore stays precise.
+fn rank_pass(
+    searcher: &tantivy::Searcher,
+    query: &dyn Query,
+    sort: Option<SortBy>,
+    limit: usize,
+    asc: bool,
+    with_total: bool,
+) -> Result<RankPassOut, SearchError> {
+    let mut multi = MultiCollector::new();
+    let rank_handle = add_rank_collector(&mut multi, sort, limit, asc);
+    if !with_total {
+        let mut fruit = searcher.search(query, &multi)?;
+        return Ok((rank_handle.extract(&mut fruit), None));
+    }
+    if path_fast_available(searcher) {
+        let count_handle = multi.add_collector(DocSetCollector);
+        let mut fruit = searcher.search(query, &multi)?;
+        let ranked = rank_handle.extract(&mut fruit);
+        let addrs = count_handle.extract(&mut fruit);
+        Ok((ranked, Some(distinct_files(searcher, &addrs))))
+    } else {
+        // Pre-#42 index: no shard fast column, every doc is one file — the raw
+        // match count is the file count (the same rule `count` falls back to).
+        let count_handle = multi.add_collector(Count);
+        let mut fruit = searcher.search(query, &multi)?;
+        let ranked = rank_handle.extract(&mut fruit);
+        Ok((ranked, Some(count_handle.extract(&mut fruit))))
     }
 }
 
