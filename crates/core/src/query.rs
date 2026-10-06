@@ -5,8 +5,6 @@ pub enum Node {
     Term(String),
     /// `"quoted phrase"` — ordered match in precise mode.
     Phrase(String),
-    /// `ext:md` — exact extension filter.
-    Ext(String),
     /// Implicit or explicit (`&`) conjunction; juxtaposition is AND.
     And(Vec<Node>),
     /// Disjunction (`|`).
@@ -52,7 +50,7 @@ impl std::error::Error for ParseError {}
 /// Parse a query string into a [`Node`].
 ///
 /// Grammar: `|` lowest, then `&`/juxtaposition, then `!`, then atoms —
-/// atoms are `(...)`, `"phrase"`, `ext:value`, or bare words.
+/// atoms are `(...)`, `"phrase"`, or bare words.
 pub fn parse(input: &str) -> Result<Node, ParseError> {
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
@@ -249,13 +247,7 @@ impl Parser {
             }
             Some(Tok::Word(w)) => {
                 self.pos += 1;
-                if let Some(rest) = w.strip_prefix("ext:") {
-                    Ok(Node::Ext(rest.to_lowercase()))
-                } else if let Some(rest) = w.strip_prefix("EXT:") {
-                    Ok(Node::Ext(rest.to_lowercase()))
-                } else {
-                    Ok(Node::Term(w))
-                }
+                Ok(Node::Term(w))
             }
             Some(other) => Err(ParseError::UnexpectedToken(tok_text(&other))),
             None => Err(ParseError::UnexpectedToken("unexpected end".into())),
@@ -341,9 +333,11 @@ mod tests {
     }
 
     #[test]
-    fn ext_field_is_lowercased() {
-        assert_eq!(parse("ext:MD").unwrap(), Node::Ext("md".into()));
-        assert_eq!(parse("ext:tar.gz").unwrap(), Node::Ext("tar.gz".into()));
+    fn ext_prefix_is_an_ordinary_word() {
+        // #72: `ext:` is no longer syntax — the whole run is one bare word, no
+        // lowercasing at parse level (the tokenizer's LowerCaser handles case).
+        assert_eq!(parse("ext:MD").unwrap(), Node::Term("ext:MD".into()));
+        assert_eq!(parse("ext:tar.gz").unwrap(), Node::Term("ext:tar.gz".into()));
     }
 
     #[test]
@@ -371,7 +365,7 @@ mod tests {
         assert_eq!(
             node,
             Node::And(vec![
-                Node::Ext("md".into()),
+                Node::Term("ext:md".into()),
                 Node::Or(vec![Node::Term("搜索".into()), Node::Term("检索".into())]),
                 Node::Not(Box::new(Node::Term("旧版".into()))),
             ])

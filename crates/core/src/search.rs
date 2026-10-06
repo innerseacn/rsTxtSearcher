@@ -235,7 +235,6 @@ fn build_node(node: &Node, mode: Mode) -> Box<dyn Query> {
     match node {
         Node::Term(text) => text_atom(text, mode),
         Node::Phrase(text) => phrase_atom(text, mode),
-        Node::Ext(ext) => Box::new(term_q(fields().ext, ext)),
         Node::And(children) => Box::new(BooleanQuery::new(
             children
                 .iter()
@@ -364,7 +363,7 @@ fn compose_query(query_str: &str, opts: &SearchOptions) -> Result<Box<dyn Query>
 /// - bare term → its content tokens (jieba in precise, ngrams in fuzzy);
 /// - precise phrase → the phrase text as ONE ordered-adjacency unit (fuzzy
 ///   degrades phrases to unordered grams, mirroring `phrase_atom`);
-/// - operators, `ext:` field words and `!`-negated subtrees never enter terms.
+/// - operators and `!`-negated subtrees never enter terms.
 ///
 /// Empty or unparseable queries yield no terms (the search itself errors).
 pub fn export_terms(query_str: &str, mode: Mode) -> Vec<String> {
@@ -403,8 +402,8 @@ fn collect_terms(node: &Node, mode: Mode, out: &mut Vec<String>) {
                 }
             }
         },
-        // field words and negated subtrees never highlight
-        Node::Ext(_) | Node::Not(_) => {}
+        // negated subtrees never highlight
+        Node::Not(_) => {}
         Node::And(children) | Node::Or(children) => {
             for child in children {
                 collect_terms(child, mode, out);
@@ -453,7 +452,7 @@ fn distinct_files(searcher: &tantivy::Searcher, addrs: &HashSet<DocAddress>) -> 
 
 /// Whether `node` is a top-level AND (or juxtaposition) whose children are
 /// all simple atoms — i.e. the kind of expression where line-level re-verification
-/// is meaningful. Complex subtrees (nested OR, NOT, `ext:`) fall back to the
+/// is meaningful. Complex subtrees (nested OR, NOT) fall back to the
 /// plain tantivy path.
 pub fn is_row_level_and(node: &Node) -> bool {
     match node {
@@ -1027,16 +1026,12 @@ mod tests {
     }
 
     #[test]
-    fn ext_filter_selects_extension() {
+    fn ext_prefix_is_plain_text_now() {
+        // #72: `ext:` is gone from the query language — `ext:md` parses as the
+        // bare word "ext:md", cut by jieba into ["ext", ":", "md"]. No fixture
+        // content or filename carries those tokens, so it matches nothing.
         let hits = run("ext:md", SearchOptions::default());
-        assert_eq!(
-            paths(&hits),
-            HashSet::from([
-                "/lib/a.md".to_string(),
-                "/doc/c.md".to_string(),
-                "/doc/关于年会的纪要.md".to_string(),
-            ])
-        );
+        assert!(hits.is_empty(), "ext:md must not select by extension: {hits:?}");
     }
 
     #[test]
@@ -1153,9 +1148,11 @@ mod tests {
     }
 
     #[test]
-    fn and_combines_ext_and_text() {
+    fn and_with_ext_prefix_matches_nothing() {
+        // #72: `ext:md` is an ordinary word now, and it matches no fixture —
+        // so the AND with 北京 narrows to zero instead of selecting a.md.
         let hits = run("ext:md & 北京", SearchOptions::default());
-        assert_eq!(paths(&hits), HashSet::from(["/lib/a.md".to_string()]));
+        assert!(hits.is_empty(), "ext:md & 北京 must be empty: {hits:?}");
     }
 
     #[test]
@@ -1184,8 +1181,10 @@ mod tests {
 
     #[test]
     fn limit_is_respected() {
+        // NOT-only self-anchors to AllQuery, so this matches all four fixtures;
+        // the limit must still cap the page at 2.
         let hits = run(
-            "ext:md",
+            "!旧版",
             SearchOptions {
                 limit: 2,
                 ..Default::default()
@@ -1542,10 +1541,20 @@ mod tests {
     }
 
     #[test]
-    fn export_terms_syntax_excludes_ext_operators_and_not() {
+    fn export_terms_syntax_excludes_operators_and_not() {
+        // #72: `ext:md` is an ordinary word now — it exports its jieba tokens
+        // like any other term. Operators, parens and the NOT subtree still leak.
         let terms = export_terms("ext:md & (搜索 | 检索) & !旧版", Mode::Precise);
-        assert_eq!(terms, vec!["搜索", "检索"], "no ext word, operators, parens or NOT");
-        assert!(export_terms("ext:md", Mode::Precise).is_empty(), "ext field word never highlights");
+        assert_eq!(
+            terms,
+            vec!["ext", ":", "md", "搜索", "检索"],
+            "ext word is a normal term now; operators, parens and NOT still excluded"
+        );
+        assert_eq!(
+            export_terms("ext:md", Mode::Precise),
+            vec!["ext", ":", "md"],
+            "ext:md exports its jieba tokens like any bare word"
+        );
         assert!(export_terms("!旧版", Mode::Precise).is_empty(), "negated word must not leak");
         assert!(
             export_terms("北京 & !上海", Mode::Precise).iter().all(|t| t != "上海"),

@@ -4,7 +4,7 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-06（#54/#55 保存重启异步化 + #60-#67 自动化测试轮：排序下推/数据目录改址/csv-tsv/PDF去截断/高亮/预览截断/语法模式/过滤设置 + #81 跳过隐藏文件管到根级 .dotfile）
+最后更新：2026-10-06（#54/#55 保存重启异步化 + #60-#67 自动化测试轮：排序下推/数据目录改址/csv-tsv/PDF去截断/高亮/预览截断/语法模式/过滤设置 + #81 跳过隐藏文件管到根级 .dotfile + #72 查询语言删 `ext:` 原子）
 
 ## A. 已合入 main，待手测
 
@@ -19,14 +19,14 @@
 - [ ] **预览高亮语义（#38）— 仅剩 UI 渲染待手测（后端语义已自动化，见 #64）**
   已由 cargo 测试覆盖：`crates/core/tests/highlight_terms.rs`
   - 同一词两模式的 terms 集合必须不同（精准 = jieba 词、模糊 = ngram(1–2)）：`highlight_terms_precise_and_fuzzy_split_the_same_word_differently`
-  - `ext:md` / `!旧版` / `&|()` 不进 terms，且 NOT 仍真实收窄结果集：`highlight_terms_syntax_expression_excludes_operators_ext_and_not`、`highlight_terms_syntax_query_snippet_skips_field_and_negated_words`
+  - `!旧版` / `&|()` 不进 terms，且 NOT 仍真实收窄结果集：`highlight_terms_syntax_expression_excludes_operators_and_not`、`highlight_terms_syntax_query_snippet_skips_negated_words`（#72 后 `ext:md` 是普通词，其 jieba 词元照常进 terms）
   - 引号短语整体成一个 term（模糊退化为无序 gram）：`highlight_terms_quoted_phrase_is_one_unit_in_precise`
   - 只有操作符的查询有命中但无 terms：`highlight_terms_operator_only_query_returns_hits_without_terms`
   - 摘要 `snippet_highlights` 标出的切片必须属于该模式 terms：`highlight_terms_agree_with_snippet_highlight_ranges`
   - 语法错/半解析查询不导出任何 terms：`highlight_terms_unparseable_query_exports_nothing`
   仍需手测（纯 UI 渲染，后端测试覆盖不到）：用 精准/模糊 搜同一个词，看预览全文与结果摘要里 `<mark>` 是否落在**词**上。
-  期望：精准模式 `<mark>` 覆盖完整 jieba 词；模糊模式按 n-gram 落点（可能切开词）；`ext:md`、`!旧版`、`&|()` 在预览与摘要里都不出现 `<mark>`；引号短语整体一块高亮。
-  注：#48 后 UI 已无「语法」模式，布尔/`ext:`/`!` 解析**始终生效**——上面后端测试里的「语法」= 语法表达式（`ext:md & 北京 & !旧版`），不再对应模式开关。
+  期望：精准模式 `<mark>` 覆盖完整 jieba 词；模糊模式按 n-gram 落点（可能切开词）；`!旧版`、`&|()` 在预览与摘要里都不出现 `<mark>`；引号短语整体一块高亮。
+  注：#48 后 UI 已无「语法」模式，布尔/`!` 解析**始终生效**——上面后端测试里的「语法」= 语法表达式（`北京 & !旧版`），不再对应模式开关。#72 后 `ext:` 不再是语法，`ext:md` 按普通词切词高亮。
 - [ ] **预览杂项修复（#39）** — 后端截断标志与空态信号**已由 cargo 测试覆盖**（票 #65）：
   `preview_truncates_body_over_cap_and_sets_truncated_flag` / `preview_leaves_body_at_or_below_cap_untruncated` /
   `preview_truncates_cjk_body_on_a_char_boundary` / `preview_missing_content_returns_none_so_ui_shows_read_failed_text` /
@@ -58,6 +58,8 @@
   期望：结果行摘要与预览面板里中文**可读**（后端 snippet 文本已由测试断言无乱码，但排版/`<mark>` 高亮/字体回退只能眼看）。
 - [x] **旧 schema 崩溃修复（下拉切换即崩的根因）** — 重启一次 dev 应用后：搜词、切「类目/时间」下拉、设置里改 间隔/主题/语言 并保存。
   期望：① 全程应用不整体崩溃（根因 = 磁盘旧 schema 与代码字段序号漂移，搜索时 `get_field_entry` 越界 abort；已在真实 `~/.rstxt` 上验证过一次：`logs/startup.log` 有 `index schema mismatch: 8 fields on disk, 10 expected…` 且索引已全量重建）；② 重建后**再次启动 `startup.log` 不再新增行**（匹配 schema 严格 no-op）；③ 各下拉切换即时生效、无崩溃。注意：新建临时 `RSTXT_HOME` 不会触发擦除路径（新目录 schema 总是匹配），旧 schema 场景由真实数据 + `ensure_index_schema` 单测覆盖。
+- [ ] **`ext:` 退出查询语言（#72）· 纯 UI 手测** — 扫描根里放 `a.md`（正文含独特词如 `ext标记甲`）与 `b.txt`（正文含 `ext标记乙`），全量扫描后：① 搜索框输入 `ext:md` → **不按扩展名过滤**（结果不是「只有 md 文件」；若正文/文件名不含 `ext:md` 的词元则 0 结果，属预期）；② 输入 `ext标记甲` → 命中 `a.md`（证明 `ext:` 前缀按普通词切词参与匹配）；③ 布尔语法 `& | ! ( )` 与全角 `＆｜！（）` 行为不变（回归）。
+  期望：`ext:md` 不再等价于「扩展名 = md」；扩展名筛选只走结果筛选器（T6 #73，未落地前 UI 无扩展名维度，属预期）。
 - [x] **空查询不发搜索（类型下拉不再「凭空出结果」）** — 清空搜索框（或从未输入）：切 类型/时间 下拉、输入目录前缀、点表头排序、切 模糊/精准。
   期望：① 表格保持空态「输入关键词开始搜索…」，**不出现任何结果行**（此前过滤被当成正向查询：空查询 + 过滤 → 后端返回整类文件）；② 输入关键词后过滤正常收窄（类目只列该类）；③ 清空关键词的瞬间旧结果立即消失、反馈行无残留。
 

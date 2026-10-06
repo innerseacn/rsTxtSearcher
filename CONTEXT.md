@@ -31,7 +31,7 @@ jieba 分词后**全词 AND**（无序）；`"引号短语"` = jieba token 序�
 - `cjk_ngram`：Tantivy NgramTokenizer(1,2) + LowerCaser（PLAN 原文"内置 cjk tokenizer" 实为此实现）。
 
 **查询语法（Query syntax）**
-手写 parser：`&` 与（默认，空格并列同义）、`|` 或、`!` 非、`()` 分组、`"…"` 短语、`ext:值` 扩展名精确过滤。优先级 `|` < `&`/并列 < `!`。**mtime 范围不走文本语法**，是 `SearchOptions.mtime` 结构化参数（供 Step 5 UI 筛选器）。NOT-only 查询带自锚定（tantivy 纯 MustNot 匹配不到任何文档）。**语法与模式无关**（#30 定案）：布尔/短语/`ext:` 解析在任何模式下生效，模式只选匹配策略（模糊 ngram / 精准 jieba）；「正则」是预留的第三匹配策略（独立功能票）。算符位的全角 `＆｜！（）` 与 ASCII `& | ! ( )` 等价，`“”` 与 `""` 同为短语定界符（引号内的全角字符保持字面量）。
+手写 parser：`&` 与（默认，空格并列同义）、`|` 或、`!` 非、`()` 分组、`"…"` 短语。优先级 `|` < `&`/并列 < `!`。**扩展名不走查询语法**（#72 定案）：`ext:值` 原子已删除，扩展名只走结果筛选器（T6 #73）——单一机制，避免查询串条件与筛选器条件互相矛盾。`export_terms` 随之不再有 ext 词特例：`ext:md` 现在就是普通词，按当前 tokenizer 切词（精准 jieba → `["ext", ":", "md"]`，模糊 ngram(1–2) → 11 个 gram）后照常导出。**mtime 范围不走文本语法**，是 `SearchOptions.mtime` 结构化参数（供 Step 5 UI 筛选器）。NOT-only 查询带自锚定（tantivy 纯 MustNot 匹配不到任何文档）。**语法与模式无关**（#30 定案）：布尔/短语解析在任何模式下生效，模式只选匹配策略（模糊 ngram / 精准 jieba）；「正则」是预留的第三匹配策略（独立功能票）。算符位的全角 `＆｜！（）` 与 ASCII `& | ! ( )` 等价，`“”` 与 `""` 同为短语定界符（引号内的全角字符保持字面量）。
 
 **查询反馈行（Query feedback line）**
 搜索栏下方的一行 `aria-live="polite"` 通道（#30/#48），只承载两类信息：**解析错误**（红色）与**提示**（弱化色，如模糊态输短语提醒短语降级为无序匹配）。解析错误以稳定机器码过 IPC：`parse:unterminated_quote` / `parse:unbalanced_paren` / `parse:unexpected_token:<tok>` / `parse:empty` / `empty_query`（`ParseError::code` / `SearchError::code`），前端 i18n 表映射成中/英句子；**非解析类错误（tantivy/锁/JS 异常）没有机器码，原文上屏**。表格空态只归 `noQuery`/`noResults`，不再被错误文案劫持。
