@@ -4,7 +4,7 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-06（#54/#55 保存重启异步化 + #60-#67 自动化测试轮：排序下推/数据目录改址/csv-tsv/PDF去截断/高亮/预览截断/语法模式/过滤设置）
+最后更新：2026-10-06（#54/#55 保存重启异步化 + #60-#67 自动化测试轮：排序下推/数据目录改址/csv-tsv/PDF去截断/高亮/预览截断/语法模式/过滤设置 + #81 跳过隐藏文件管到根级 .dotfile）
 
 ## A. 已合入 main，待手测
 
@@ -69,8 +69,11 @@
   已由 cargo 测试覆盖（不再手测，#67）：
   - ① 时间档位按**本地时区**切日界 — `crates/core/tests/time_filter.rs`：`time_filter_day_boundary_is_local_midnight_not_utc`（断言日界随非 UTC 时区偏移，不是 UTC 午夜）、`time_filter_today_preset_keeps_exactly_the_local_day`、`time_filter_yesterday_preset_is_a_closed_local_day`、`time_filter_60d_preset_is_a_rolling_window_with_open_upper_end`、`time_filter_all_preset_applies_no_mtime_bound_at_all`、`time_filter_bounds_are_inclusive_at_both_ends`；档位→mtime 区间的映射（缺边界张开到 i64::MAX/MIN，两端闭区间）— `crates/app/src/ipc.rs::time_filter_preset_bounds_map_to_inclusive_mtime_range`。
   - ② skip_hidden 关闭后隐藏目录内容进入索引、重扫一致 — `crates/service/tests/hidden_files.rs`：`skip_hidden_on_prunes_hidden_directories_from_hits_and_registry`、`skip_hidden_off_admits_hidden_dir_contents_and_rescan_stays_identical`（含二次重扫 hits/registry 完全一致）、`skip_hidden_off_admits_a_hidden_nested_file_inside_a_visible_dir`。
+  - ③ 根级 `.dotfile` 同样受开关约束（#81 修复，原 #67 留下的偏差）— 同文件：`hidden_root_dotfile_follows_skip_hidden`（开 → 不进 hits/注册表、关 → 进、再开 → 被下轮清扫掉）、`notify_events_for_hidden_paths_never_reach_the_index`（notify 增量事件走同一套规则，正对照 `live.txt` 先命中证明 watcher 活着）。
 
-  ⚠️ 与手测期望不符、已开 bug 票 #81（不随本项手测结论）：根级 `.dotfile` **不受 skip_hidden 影响**（该开关只剪枝隐藏目录，见 `hidden_root_dotfile_is_indexed_regardless_of_the_flag_known_divergence`）。第 3 档近 60 天滚动窗口即预期语义（#80 已关闭不修），手测不用管它。
+  第 3 档近 60 天滚动窗口即预期语义（#80 已关闭不修），手测不用管它（根级 `.dotfile` 的偏差已由 #81 修掉，不再是「不随本项手测结论」）。
+- [ ] **跳过隐藏文件开关管到根级 .dotfile（#81）** — 怎么测：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`，在一个扫描根里同时建两个文件：`notes-81.md`（正文写 `根级可见标记甲`）与 `.dotfile-81.md`（正文写 `根级隐藏标记乙`），等扫描跑完。设置页「排除规则」块**勾上**「跳过隐藏文件」→ 保存设置（等服务重启）→ 分别搜两个词与两个文件名；再**取消勾选** → 保存 → 重搜；最后再勾上保存一次。
+  期望：① 开关**开**时 `.dotfile-81.md` 按文件名、按正文词都**搜不到**，`notes-81.md` 正常命中；② 开关**关**时 `.dotfile-81.md` 两种搜法都能命中；③ 关→开之后，上一步刚搜得到的隐藏文件从结果里消失（规则变更由下轮全量扫描清扫，registry 行同步移除），可见文件不受影响；④ 设置文案「跳过隐藏文件」与实际行为一致——不再出现「关了开关隐藏文件照旧/开着开关也照旧」。
 - [ ] **悬停片段弹层（#40）** — 鼠标停在结果行上不动约 2 秒。
   期望：弹出片段摘要；移开即消失；不遮挡点击（单击仍打开预览、双击仍打开文件）。
 - [ ] **office 抽取链（#41→#46）** — 放入 docx/pptx/xlsx（含 CJK、含多 sheet/多页）后全量扫描并搜索正文。

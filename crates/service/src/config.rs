@@ -84,7 +84,10 @@ pub struct Config {
     /// Filename patterns (case-insensitive): matched when the name starts or
     /// ends with the pattern (suffixes carry their dot: `.db`, `.log`, …).
     pub exclude_patterns: Vec<String>,
-    /// Skip any path component starting with `.` (except the roots themselves).
+    /// Skip hidden files *and* directories: any path component starting with
+    /// `.` below a scan root is dropped — root-level `.dotfile`/`.env` no less
+    /// than `.hidden/x.txt` (票 #81). The roots themselves are exempt, so a
+    /// dot-directory you added as a root still indexes its plain files.
     pub skip_hidden: bool,
     pub scan_interval: ScanInterval,
     #[serde(default)]
