@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use rstxt_core::indexer::get_stored_content;
 use rstxt_core::search::{
-    count as core_count, DEFAULT_LAZY_WINDOW, export_terms, search as core_search, Hit, Mode, SearchError, SearchOptions, SortBy,
+    DEFAULT_LAZY_WINDOW, export_terms, search_with_total as core_search_with_total, Hit, Mode, SearchError, SearchOptions, SortBy,
 };
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::ScanProgress;
@@ -277,8 +277,10 @@ pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, S
     let terms = export_terms(&req.query, opts.mode);
     let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
     let _ = reader.reload();
-    let hits = core_search(&reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
-    let total = core_count(&reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
+    // One DocSet pass produces hits + exact total (#69); the old second
+    // `core_count` traversal is gone.
+    let (hits, total) =
+        core_search_with_total(&reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
     Ok(SearchOut {
         hits: hits.iter().map(HitOut::from).collect(),
         total,
