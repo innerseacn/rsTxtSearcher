@@ -640,9 +640,11 @@ mod tests {
 
         let syntax = export_terms("ext:txt & 北京 | !上海", map_mode("syntax"));
         assert!(syntax.contains(&"北京".to_string()), "{syntax:?}");
+        // #72: `ext:txt` is an ordinary word now — it exports its jieba tokens
+        // like any other term; the NOT subtree still must not leak.
         assert!(
-            syntax.iter().all(|t| t != "txt" && t != "ext:txt" && t != "上海"),
-            "ext word and NOT must not leak: {syntax:?}"
+            syntax.iter().all(|t| t != "上海"),
+            "NOT must not leak: {syntax:?}"
         );
 
         let fuzzy = export_terms("京天", map_mode("fuzzy"));

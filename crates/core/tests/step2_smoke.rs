@@ -117,9 +117,11 @@ fn step2_end_to_end_smoke() {
         "name 纪要 -> d"
     );
 
-    // ext filter: md files only
+    // #72: `ext:` is gone from the query language — `ext:md` is an ordinary
+    // word now, cut into ["ext", ":", "md"], which no content or filename here
+    // carries. Extension filtering lives in the result-layer filter (T6 #73).
     let hits = search(&reader, "ext:md", &precise).unwrap();
-    assert_eq!(hits.len(), 3, "md files: a, c, d");
+    assert_eq!(hits.len(), 0, "ext:md must not select by extension");
 
     // structured mtime range excludes the pinned-old c
     let ranged = SearchOptions {
@@ -140,7 +142,7 @@ fn step2_end_to_end_smoke() {
     let hits = search(&reader, "北京", &precise).unwrap();
     assert!(hits.is_empty(), "removed file must not be found");
     let hits = search(&reader, "ext:md", &precise).unwrap();
-    assert_eq!(hits.len(), 2, "md files now: a, c");
+    assert_eq!(hits.len(), 0, "ext:md still matches nothing after removal");
 
     let _ = fs::remove_dir_all(&root);
 }

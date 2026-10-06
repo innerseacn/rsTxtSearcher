@@ -11,7 +11,7 @@
 //! parser in isolation.
 //!
 //! Note on "语法模式": since #48 the UI has only 精准/模糊 — the boolean /
-//! `ext:` / `!` parser is *always* active, so the syntax semantics this file
+//! `!` parser is *always* active, so the syntax semantics this file
 //! pins are exercised as a syntax expression under each `Mode`.
 
 use std::collections::HashSet;
@@ -27,10 +27,10 @@ use tantivy::{Index, IndexReader};
 /// Three documents chosen so the three highlight modes diverge on one word:
 ///
 /// - `a.md` — 北京天安门 + 长城 + 旧版 (the NOT subtree has something to exclude)
-/// - `b.txt` — 苹果香蕉 (excluded by `ext:md`)
+/// - `b.txt` — 苹果香蕉 (no 北京, so `北京 & !旧版` drops it)
 /// - `c.md` — 北京 … 天安门 but *not* adjacent, no 旧版 (so precise ANDs it in
 ///   while a quoted phrase and fuzzy both drop it; also the only
-///   `ext:md & 北京 & !旧版` hit)
+///   `北京 & !旧版` hit)
 fn fixture(tag: &str) -> (IndexReader, PathBuf) {
     let root = std::env::temp_dir().join(format!("rstxt-hl-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -169,44 +169,59 @@ fn highlight_terms_precise_and_fuzzy_split_the_same_word_differently() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// Done when #2 — 语法表达式: `ext:` words, the `!` subtree and the operators /
-/// parentheses themselves never reach the highlight terms. The parser is always
-/// active (#48), so this holds under both modes.
+/// Done when #2 — 语法表达式: the `!` subtree and the operators / parentheses
+/// themselves never reach the highlight terms. #72: `ext:md` is an ordinary
+/// word now, so it exports its jieba tokens like any other term. The parser is
+/// always active (#48), so this holds under both modes.
 #[test]
-fn highlight_terms_syntax_expression_excludes_operators_ext_and_not() {
+fn highlight_terms_syntax_expression_excludes_operators_and_not() {
     let (reader, root) = fixture("syntax");
 
     let precise = export_terms("ext:md & (北京 | 长城) & !旧版", Mode::Precise);
     assert_eq!(
         precise,
-        vec!["北京".to_string(), "长城".to_string()],
-        "only positive atoms highlight — no ext word, no NOT subtree, no &|()"
-    );
-
-    // Same expression under fuzzy: grams of the positive atoms, still nothing
-    // from ext:/NOT/operators.
-    let fuzzy = export_terms("ext:md & (北京 | 长城) & !旧版", Mode::Fuzzy);
-    assert_eq!(
-        fuzzy,
-        vec!["北", "北京", "京", "长", "长城", "城"]
+        vec!["ext", ":", "md", "北京", "长城"]
             .into_iter()
             .map(String::from)
             .collect::<Vec<_>>(),
-        "fuzzy degrades the atoms to grams and still excludes everything else"
+        "ext word is a normal term now; operators, parens and NOT still excluded"
     );
 
-    // Belt and braces on the raw operator shapes: every fragment of the manual
-    // checklist item (`ext:md`, `!旧版`) yields an empty term set.
-    for q in ["ext:md", "ext:md & 北京", "!旧版", "北京 & !旧版"] {
+    // Same expression under fuzzy: grams of every positive atom, still nothing
+    // from the NOT subtree or the operators.
+    let fuzzy = export_terms("ext:md & (北京 | 长城) & !旧版", Mode::Fuzzy);
+    assert_eq!(
+        fuzzy,
+        vec![
+            "e", "ex", "x", "xt", "t", "t:", ":", ":m", "m", "md", "d", "北", "北京", "京",
+            "长", "长城", "城",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>(),
+        "fuzzy degrades every atom to grams and still excludes NOT/operators"
+    );
+
+    // Belt and braces on the raw shapes: `ext:md` exports its jieba tokens
+    // (it is a word now), while the NOT subtree still yields nothing.
+    assert_eq!(
+        export_terms("ext:md", Mode::Precise),
+        vec!["ext", ":", "md"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>(),
+        "ext:md exports its jieba tokens like any bare word"
+    );
+    for q in ["!旧版", "北京 & !旧版"] {
         assert!(
-            !export_terms(q, Mode::Precise).iter().any(|t| t.contains("md") || t.contains("旧版")),
-            "field word / negated word leaked into terms for {q:?}"
+            !export_terms(q, Mode::Precise).iter().any(|t| t.contains("旧版")),
+            "negated word leaked into terms for {q:?}"
         );
     }
 
     // The NOT subtree must still *filter* — the terms dropping 旧版 is not the
     // same as the search ignoring it.
-    let hits = search(&reader, "ext:md & 北京 & !旧版", &opts(Mode::Precise)).unwrap();
+    let hits = search(&reader, "北京 & !旧版", &opts(Mode::Precise)).unwrap();
     let hit_paths = paths(&hits);
     assert_eq!(hit_paths.len(), 1, "a.md is excluded by !旧版: {hit_paths:?}");
     assert!(hit_paths.iter().any(|p| p.ends_with("c.md")));
@@ -259,24 +274,30 @@ fn highlight_terms_quoted_phrase_is_one_unit_in_precise() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// An operator-only query returns hits but **no** terms — the preview must not
-/// mark `md` / `旧版` merely because the query is syntactically non-empty.
+/// A NOT-only query returns hits but **no** terms — the preview must not mark
+/// `旧版` merely because the query is syntactically non-empty. #72: `ext:md`
+/// is an ordinary word now — it exports its jieba tokens, it just matches
+/// nothing in these fixtures.
 #[test]
 fn highlight_terms_operator_only_query_returns_hits_without_terms() {
     let (reader, root) = fixture("oponly");
-
-    let hits = search(&reader, "ext:md", &opts(Mode::Precise)).unwrap();
-    assert_eq!(hits.len(), 2, "a.md and c.md");
-    assert!(
-        export_terms("ext:md", Mode::Precise).is_empty(),
-        "a field-word-only query highlights nothing"
-    );
 
     let hits = search(&reader, "!旧版", &opts(Mode::Precise)).unwrap();
     assert_eq!(hits.len(), 2, "everything except a.md");
     assert!(
         export_terms("!旧版", Mode::Precise).is_empty(),
         "a NOT-only query highlights nothing"
+    );
+
+    let hits = search(&reader, "ext:md", &opts(Mode::Precise)).unwrap();
+    assert_eq!(hits.len(), 0, "ext:md matches no fixture content or name");
+    assert_eq!(
+        export_terms("ext:md", Mode::Precise),
+        vec!["ext", ":", "md"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>(),
+        "ext:md is a word now: it exports its jieba tokens"
     );
 
     fs::remove_dir_all(&root).unwrap();
@@ -332,20 +353,21 @@ fn highlight_terms_agree_with_snippet_highlight_ranges() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// The summary of a syntax query must not mark the field word or the negated
-/// word either — the manual item only ever asked about the preview, but the
-/// summary shares the query and is what a user reads first.
+/// The summary of a syntax query must not mark the negated word — the manual
+/// item only ever asked about the preview, but the summary shares the query
+/// and is what a user reads first. #72: `ext:` is gone, so there is no field
+/// word to skip anymore.
 #[test]
-fn highlight_terms_syntax_query_snippet_skips_field_and_negated_words() {
+fn highlight_terms_syntax_query_snippet_skips_negated_words() {
     let (reader, root) = fixture("syntax-snippet");
 
-    let hits = search(&reader, "ext:md & 北京 & !旧版", &opts(Mode::Precise)).unwrap();
+    let hits = search(&reader, "北京 & !旧版", &opts(Mode::Precise)).unwrap();
     assert_eq!(hits.len(), 1, "only c.md survives !旧版");
     for hit in &hits {
         for slice in marked(hit) {
             assert!(
-                !slice.contains("旧版") && !slice.contains("md"),
-                "field word / negated word must not be marked: {slice:?}"
+                !slice.contains("旧版"),
+                "negated word must not be marked: {slice:?}"
             );
         }
     }

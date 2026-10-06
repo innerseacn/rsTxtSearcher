@@ -135,8 +135,10 @@ fn step3_corpus_end_to_end() {
         "compute_checksum -> sample.rs"
     );
 
-    // --- ext filter across corpus -----------------------------------------
+    // --- `ext:` is gone from the query language (#72) ----------------------
+    // `ext:rs` parses as the bare word "ext:rs", cut into ["ext", ":", "rs"] —
+    // no corpus content or filename carries those tokens, so it matches nothing.
+    // Extension filtering lives in the result-layer filter (T6 #73).
     let hits = search(&reader, "ext:rs", &SearchOptions::default()).unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].path, rs.to_string_lossy().to_string());
+    assert_eq!(hits.len(), 0, "ext:rs must not select by extension");
 }
