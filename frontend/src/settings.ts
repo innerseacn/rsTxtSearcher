@@ -22,9 +22,10 @@ const IV_KEYS: Record<string, TKey> = {
   daily: "ivDaily",
 };
 
-function section(titleKey: TKey): { sec: HTMLElement; inner: HTMLElement; h2: HTMLElement } {
+function section(titleKey: TKey, id: string): { sec: HTMLElement; inner: HTMLElement; h2: HTMLElement } {
   const sec = document.createElement("div");
   sec.className = "set-section";
+  sec.id = id;
   const h2 = document.createElement("h2");
   h2.textContent = t(titleKey);
   const inner = document.createElement("div");
@@ -82,7 +83,7 @@ export function refreshSettingsStatus(): void {
   if (span) void loadStatus(span);
 }
 
-export async function openSettings(onSaved: () => void): Promise<void> {
+export async function openSettings(onSaved: () => void, opts?: { saved?: boolean }): Promise<void> {
   const body = document.getElementById("settings-body");
   if (!body) return;
   body.textContent = t("loading");
@@ -108,9 +109,35 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   head.append(h1, closeBtn);
   body.appendChild(head);
 
+  // ---- two-column layout (#56): fixed side (save + TOC), scrolling main ----
+  const layout = document.createElement("div");
+  layout.className = "set-layout";
+  const side = document.createElement("div");
+  side.className = "set-side";
+  const main = document.createElement("div");
+  main.className = "set-main";
+  const saveBar = document.createElement("div");
+  saveBar.id = "set-savebar";
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "set-btn primary";
+  saveBtn.textContent = t("saveSettings");
+  const savedSpan = document.createElement("span");
+  savedSpan.id = "set-saved";
+  if (opts?.saved) savedSpan.textContent = t("savedTip");
+  const errSpan = document.createElement("span");
+  errSpan.id = "set-err";
+  saveBar.append(saveBtn, savedSpan, errSpan);
+  const toc = document.createElement("nav");
+  toc.className = "set-toc";
+  toc.setAttribute("aria-label", t("settingsTitle"));
+  side.append(saveBar, toc);
+  layout.append(side, main);
+  body.appendChild(layout);
+
   // ---- roots ----
   const roots = [...cfg.include_roots];
-  const { sec: secRoots, inner: innerRoots } = section("secRoots");
+  const { sec: secRoots, inner: innerRoots } = section("secRoots", "sec-roots");
   const list = document.createElement("ul");
   list.id = "roots-list";
   const hint = document.createElement("div");
@@ -138,6 +165,7 @@ export async function openSettings(onSaved: () => void): Promise<void> {
       rm.addEventListener("click", () => {
         roots.splice(i, 1);
         renderRoots();
+        markDirty();
       });
       li.append(span, rm);
       list.appendChild(li);
@@ -154,11 +182,12 @@ export async function openSettings(onSaved: () => void): Promise<void> {
       if (typeof picked === "string" && !roots.includes(picked)) {
         roots.push(picked);
         renderRoots();
+        markDirty();
       }
     })();
   });
   innerRoots.append(list, addBtn, hint);
-  body.appendChild(secRoots);
+  main.appendChild(secRoots);
 
   // ---- excludes ----
   // 票 #57: only the two textareas (with their labels) collapse into .set-inner;
@@ -166,7 +195,7 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   // Collapsed or not, both textareas stay in the DOM — the global buildNext()
   // save path reads their values unchanged (no draft state, no persistence:
   // grilling Q2/Q6 — every settings open starts collapsed, no localStorage).
-  const { sec: secEx, inner: innerEx, h2: exH2 } = section("secExclude");
+  const { sec: secEx, inner: innerEx, h2: exH2 } = section("secExclude", "sec-exclude");
   exH2.classList.add("set-collapsible");
   exH2.setAttribute("role", "button");
   exH2.setAttribute("aria-expanded", "false");
@@ -207,20 +236,20 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   skipRow.append(skipChk, skipLbl);
   innerEx.append(lblDirs, exDirs, lblPat, exPat);
   secEx.appendChild(skipRow); // Q1: skip_hidden stays at the section's first level
-  body.appendChild(secEx);
+  main.appendChild(secEx);
 
   // ---- interval ----
-  const { sec: secIv, inner: innerIv } = section("secInterval");
+  const { sec: secIv, inner: innerIv } = section("secInterval", "sec-interval");
   const ivSel = select(
     Object.entries(IV_KEYS).map(([v, k]) => [v, t(k)] as [string, string]),
     cfg.scan_interval,
   );
   ivSel.id = "iv-sel";
   innerIv.appendChild(ivSel);
-  body.appendChild(secIv);
+  main.appendChild(secIv);
 
   // ---- storage ----
-  const { sec: secSt, inner: innerSt } = section("secStorage");
+  const { sec: secSt, inner: innerSt } = section("secStorage", "sec-storage");
   const dirRow = document.createElement("div");
   dirRow.className = "set-row";
   const dirSpan = document.createElement("span");
@@ -320,10 +349,10 @@ export async function openSettings(onSaved: () => void): Promise<void> {
       innerSt.insertBefore(row, relocMsg);
     })
     .catch(() => undefined);
-  body.appendChild(secSt);
+  main.appendChild(secSt);
 
   // ---- appearance ----
-  const { sec: secAp, inner: innerAp } = section("secAppearance");
+  const { sec: secAp, inner: innerAp } = section("secAppearance", "sec-appearance");
   const themeRow = document.createElement("div");
   themeRow.className = "set-row";
   const themeLbl = rowLabel("labelTheme");
@@ -362,10 +391,10 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   hkIn.value = cfg.hotkey;
   hkRow.append(hkLbl, hkIn);
   innerAp.append(themeRow, langRow, hkRow);
-  body.appendChild(secAp);
+  main.appendChild(secAp);
 
   // ---- service ----
-  const { sec: secSvc, inner: innerSvc } = section("secService");
+  const { sec: secSvc, inner: innerSvc } = section("secService", "sec-service");
   const svcRow = document.createElement("div");
   svcRow.className = "set-row";
   const statusSpan = document.createElement("span");
@@ -380,22 +409,57 @@ export async function openSettings(onSaved: () => void): Promise<void> {
   });
   svcRow.appendChild(scanBtn);
   innerSvc.appendChild(svcRow);
-  body.appendChild(secSvc);
+  main.appendChild(secSvc);
   void loadStatus(statusSpan);
 
-  // ---- save ----
-  const saveBar = document.createElement("div");
-  saveBar.id = "set-savebar";
-  const saveBtn = document.createElement("button");
-  saveBtn.type = "button";
-  saveBtn.className = "set-btn primary";
-  saveBtn.textContent = t("saveSettings");
-  const savedSpan = document.createElement("span");
-  savedSpan.id = "set-saved";
-  const errSpan = document.createElement("span");
-  errSpan.id = "set-err";
-  saveBar.append(saveBtn, savedSpan, errSpan);
-  body.appendChild(saveBar);
+  // ---- TOC + scrollspy (#56) ----
+  const SEC_KEYS: [TKey, string][] = [
+    ["secRoots", "sec-roots"],
+    ["secExclude", "sec-exclude"],
+    ["secInterval", "sec-interval"],
+    ["secStorage", "sec-storage"],
+    ["secAppearance", "sec-appearance"],
+    ["secService", "sec-service"],
+  ];
+  const tocBtns: HTMLButtonElement[] = [];
+  const sectionEls: HTMLElement[] = [];
+  let activeToc: HTMLButtonElement | null = null;
+  const setActiveToc = (btn: HTMLButtonElement): void => {
+    if (btn === activeToc) return;
+    activeToc?.classList.remove("active");
+    btn.classList.add("active");
+    activeToc = btn;
+  };
+  SEC_KEYS.forEach(([key, id]) => {
+    const sec = main.querySelector<HTMLElement>(`#${id}`);
+    if (!sec) return;
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "set-toc-item";
+    item.textContent = t(key);
+    item.addEventListener("click", () => {
+      const top = sec.offsetTop;
+      if (Math.abs(main.scrollTop - top) < 1) setActiveToc(item);
+      else main.scrollTo({ top, behavior: "smooth" });
+    });
+    tocBtns.push(item);
+    sectionEls.push(sec);
+    toc.appendChild(item);
+  });
+  if (tocBtns[0]) setActiveToc(tocBtns[0]);
+  main.addEventListener(
+    "scroll",
+    () => {
+      let idx = 0;
+      for (let i = 0; i < sectionEls.length; i++) {
+        if (sectionEls[i].offsetTop <= main.scrollTop + 8) idx = i;
+      }
+      if (main.scrollTop + main.clientHeight >= main.scrollHeight - 2) idx = sectionEls.length - 1;
+      const btn = tocBtns[idx];
+      if (btn) setActiveToc(btn);
+    },
+    { passive: true },
+  );
 
   const buildNext = (): Config => ({
     include_roots: [...roots],
@@ -407,6 +471,15 @@ export async function openSettings(onSaved: () => void): Promise<void> {
     language: langSel.value as Config["language"],
     hotkey: cfg.hotkey,
   });
+
+  const initialJson = JSON.stringify(buildNext());
+  const markDirty = (): void => {
+    const dirty = JSON.stringify(buildNext()) !== initialJson;
+    saveBtn.classList.toggle("dirty", dirty);
+    if (dirty) savedSpan.textContent = "";
+  };
+  layout.addEventListener("input", markDirty);
+  layout.addEventListener("change", markDirty);
 
   const applyUi = (next: Config): void => {
     // apply language/theme immediately, then rebuild with new strings
@@ -433,7 +506,7 @@ export async function openSettings(onSaved: () => void): Promise<void> {
     void (async () => {
       try {
         await saveForm();
-        await openSettings(onSaved);
+        await openSettings(onSaved, { saved: true });
       } catch (e) {
         errSpan.textContent = t("saveFailed") + String(e);
       }
