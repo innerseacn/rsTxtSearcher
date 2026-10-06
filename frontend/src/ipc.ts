@@ -31,13 +31,8 @@ export interface SearchReq {
   query: string;
   mode: string;
   filters: Filters;
+  /** Deprecated (#70): ignored — one full fetch capped at the backend guard. */
   limit?: number;
-  /** "mtime" | "size" → backend fast-field order; undefined → relevance */
-  sort?: "mtime" | "size";
-  /** direction for sort (default false = descending) */
-  asc?: boolean;
-  /** offset into the globally ordered result set */
-  offset?: number;
 }
 
 export interface Progress {

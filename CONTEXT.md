@@ -147,6 +147,9 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 **排序下推（Sort pushdown）**
 修改时间/大小由检索引擎在全结果集上排序（相关度即引擎默认序），三个字符串列留客户端窗口排序；边界与被否选项见 `docs/adr/0001-sort-pushdown-boundary.md`。
 
+**结果集护栏（Search result guard，#70）**
+一次全量返回的绝对条数上限 = 20,000（`ipc.rs` `SEARCH_GUARD`）：后端忽略客户端 `limit`、不分页（`SearchReq.sort/asc/offset` 已删，排序全归客户端，见 T4/#71），超限只返回上限条数并如实带 `total` + `truncated: true`，前端明示「已取 N / 命中 M」，绝不静默截断。残余风险：tantivy 查询没有 per-query 取消点（与 #47 记录的 unpdf 抽取取消点缺失同族）——命中数十万级时检索阶段无法中途放弃，护栏只限制返回条数，挡不住检索本身的耗时。
+
 ## 高亮与预览（#29 决策，2026-10-03）
 
 **预览高亮（Preview highlight）**

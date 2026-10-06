@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use rstxt_core::indexer::get_stored_content;
 use rstxt_core::search::{
-    DEFAULT_LAZY_WINDOW, export_terms, search_with_total as core_search_with_total, Hit, Mode, SearchError, SearchOptions, SortBy,
+    DEFAULT_LAZY_WINDOW, export_terms, search_with_total as core_search_with_total, Hit, Mode, SearchError, SearchOptions,
 };
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::ScanProgress;
@@ -23,8 +23,12 @@ pub struct AppState {
     pub config_path: PathBuf,
 }
 
-const DEFAULT_LIMIT: usize = 200;
 const PREVIEW_CAP: usize = 50 * 1024;
+/// Absolute row cap for one search response (#70): the server always fetches one
+/// full window (no backend paging, no client `limit`), and this is the only
+/// ceiling. Over the cap → exactly `SEARCH_GUARD` rows + `truncated: true` +
+/// the honest `total`; never a silent cut.
+pub(crate) const SEARCH_GUARD: usize = 20_000;
 /// Failure rows shipped to the UI per request (the count is exact regardless).
 const FAILED_FILES_LIMIT: usize = 500;
 
@@ -120,21 +124,12 @@ pub struct SearchReq {
     pub mode: String,
     #[serde(default)]
     pub filters: FiltersReq,
-    #[serde(default = "default_limit")]
+    /// Deprecated (#70): ignored — one full fetch capped at [`SEARCH_GUARD`].
+    /// Kept on the wire so older frontends keep deserializing; T4 (#71) removes
+    /// the field.
+    #[serde(default)]
+    #[allow(dead_code)]
     pub limit: usize,
-    /// "mtime" | "size" (backend fast-field sort); null/unknown → relevance order
-    #[serde(default)]
-    pub sort: Option<String>,
-    /// sort direction: true = ascending, false = descending (default)
-    #[serde(default)]
-    pub asc: bool,
-    /// offset into the globally ordered result set (backend paging)
-    #[serde(default)]
-    pub offset: usize,
-}
-
-fn default_limit() -> usize {
-    DEFAULT_LIMIT
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -172,6 +167,9 @@ impl From<&Hit> for HitOut {
 pub struct SearchOut {
     pub hits: Vec<HitOut>,
     pub total: usize,
+    /// True when the result set was cut at [`SEARCH_GUARD`] — `hits.len()` is
+    /// then the cap, not the match count. Never silently truncated (#70).
+    pub truncated: bool,
     pub elapsed_ms: u64,
     /// Semantic highlight terms of the query under the active mode (preview
     /// highlight tracks search semantics; operators/ext/NOT excluded).
@@ -203,14 +201,10 @@ fn build_opts(req: &SearchReq) -> SearchOptions {
         mtime,
         categories: req.filters.categories.clone().filter(|v| !v.is_empty()),
         dir: req.filters.dir.clone().filter(|d| !d.is_empty()),
-        limit: req.limit.max(1),
-        sort: req.sort.as_deref().and_then(|s| match s {
-            "mtime" => Some(SortBy::Mtime),
-            "size" => Some(SortBy::Size),
-            _ => None,
-        }),
-        asc: req.asc,
-        offset: req.offset,
+        // #70: one full fetch — the client `limit` is ignored (deprecated on the
+        // wire) and the guard is the only ceiling. No backend paging: offset 0.
+        limit: SEARCH_GUARD,
+        offset: 0,
         lazy_verify: false,
         lazy_window: DEFAULT_LAZY_WINDOW,
     }
@@ -272,18 +266,25 @@ pub fn ping() -> String {
 
 #[tauri::command]
 pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, String> {
-    let started = Instant::now();
-    let opts = build_opts(&req);
-    let terms = export_terms(&req.query, opts.mode);
     let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
     let _ = reader.reload();
-    // One DocSet pass produces hits + exact total (#69); the old second
-    // `core_count` traversal is gone.
+    search_payload(&reader, &req)
+}
+
+/// Body of [`search`] split out so the guard/truncation contract is testable
+/// without a Tauri `State` (#70). One DocSet pass produces hits + exact total
+/// (#69); `truncated` is honest — `hits.len() < total` means the guard cut.
+fn search_payload(reader: &tantivy::IndexReader, req: &SearchReq) -> Result<SearchOut, String> {
+    let opts = build_opts(req);
+    let terms = export_terms(&req.query, opts.mode);
+    let started = Instant::now();
     let (hits, total) =
-        core_search_with_total(&reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
+        core_search_with_total(reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
+    let truncated = hits.len() < total;
     Ok(SearchOut {
         hits: hits.iter().map(HitOut::from).collect(),
         total,
+        truncated,
         elapsed_ms: started.elapsed().as_millis() as u64,
         terms,
     })
@@ -540,9 +541,6 @@ mod tests {
                 time_to: None,
             },
             limit: 0,
-            sort: Some("mtime".into()),
-            asc: true,
-            offset: 42,
         };
         let opts = build_opts(&req);
         assert_eq!(opts.mode, Mode::Fuzzy);
@@ -552,14 +550,10 @@ mod tests {
         );
         assert!(opts.dir.is_none(), "empty dir collapses to no filter");
         assert_eq!(opts.mtime, Some(100..=i64::MAX));
-        assert_eq!(opts.limit, 1, "limit floor");
-        assert_eq!(
-            opts.sort,
-            Some(SortBy::Mtime),
-            "sort string maps to fast field"
-        );
-        assert!(opts.asc, "direction passes through");
-        assert_eq!(opts.offset, 42, "offset passes through");
+        // #70: the client limit is ignored — the guard is the only ceiling, and
+        // there is no backend paging (offset always 0).
+        assert_eq!(opts.limit, SEARCH_GUARD, "guard is the only ceiling");
+        assert_eq!(opts.offset, 0, "no backend paging");
     }
 
 /// #67 — the backend half of the 4-step time filter. The UI picks a preset,
@@ -580,9 +574,6 @@ mod tests {
                     time_to,
                 },
                 limit: 20,
-                sort: None,
-                asc: false,
-                offset: 0,
             })
             .mtime
         };
@@ -801,4 +792,76 @@ mod tests {
         assert_eq!(empty.text.as_deref(), Some(""));
         assert!(!empty.truncated);
     }
+
+// ---- search guard / truncation (#70) ----
+//
+// The server always fetches one full window (client `limit` ignored, no
+// backend paging); [`SEARCH_GUARD`] is the only ceiling. These assert the
+// *backend* contract: at the cap everything comes back untruncated, one over
+// the cap the guard cuts and `truncated: true` + honest `total` say so — never
+// a silent cut. Rendering 「已取 N / 命中 M」 stays a frontend item (T4/#71).
+
+/// An in-ram index with `n` matching docs, so the tests run the same
+/// `search_payload` chain the IPC command runs. Never touches the real
+/// `~/.rstxt/`.
+fn guard_reader(n: usize) -> tantivy::IndexReader {
+    use rstxt_core::indexer::Indexer;
+    use rstxt_core::registry::{FileRecord, FileStatus};
+    use rstxt_core::schema::{build_schema, register_tokenizers};
+    use tantivy::Index;
+
+    let index = Index::create_in_ram(build_schema());
+    register_tokenizers(&index);
+    let reader = index.reader().unwrap();
+    let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+    for i in 0..n {
+        indexer
+            .upsert(
+                &FileRecord {
+                    path: format!("/guard/f{i:05}.txt"),
+                    ext: "txt".into(),
+                    category: "text".into(),
+                    mtime_i64: 1_700_000_000 + i as i64,
+                    size: 10,
+                    indexed_at: Some(1_700_000_000),
+                    status: FileStatus::Indexed,
+                    fail_detail: None,
+                },
+                "护栏样本",
+            )
+            .unwrap();
+    }
+    indexer.commit().unwrap();
+    reader.reload().unwrap();
+    reader
+}
+
+/// A request that still carries the deprecated `limit` — proving the backend
+/// ignores it (the guard is the only ceiling).
+fn guard_req() -> SearchReq {
+    SearchReq {
+        query: "护栏样本".into(),
+        mode: "precise".into(),
+        filters: FiltersReq::default(),
+        limit: 200,
+    }
+}
+
+#[test]
+fn search_guard_returns_everything_at_the_cap() {
+    let reader = guard_reader(SEARCH_GUARD);
+    let out = search_payload(&reader, &guard_req()).unwrap();
+    assert_eq!(out.total, SEARCH_GUARD);
+    assert_eq!(out.hits.len(), SEARCH_GUARD, "exactly at the cap: no cut");
+    assert!(!out.truncated, "at the cap is not truncated");
+}
+
+#[test]
+fn search_guard_cuts_one_over_the_cap_and_flags_truncated() {
+    let reader = guard_reader(SEARCH_GUARD + 1);
+    let out = search_payload(&reader, &guard_req()).unwrap();
+    assert_eq!(out.total, SEARCH_GUARD + 1, "total stays honest");
+    assert_eq!(out.hits.len(), SEARCH_GUARD, "only the cap comes back");
+    assert!(out.truncated, "over the cap must flag truncation");
+}
 }
