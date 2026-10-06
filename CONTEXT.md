@@ -112,7 +112,7 @@ Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的
 已入库文件变更后再抽取失败（Binary/Io/Unsupported）→ registry 与 index 同步删除，防旧内容残留；从未入库的文件抽取失败 → 不入库。文件消失（metadata 失败）同理触发双删。
 
 **排除语义（Exclusion semantics）**
-- `skip_hidden`（默认 true）：**仅目录**——点前缀目录在遍历入口剪枝；隐藏文件交由 category 表判断（`.gitignore`/`.env` 是 text 照常索引，`.DS_Store` 是 other 自然跳过）。
+- `skip_hidden`（默认 true）：**根以下的每一个路径成分**——点前缀目录在遍历入口剪枝，点前缀**文件**（根级 `.dotfile`/`.env`）在 `should_skip_file` 被挡（票 #81：开关必须真的管到文件名，设置文案才兑现）；两条路（walkdir 全量扫描与 notify 增量事件）都汇流到同一套 root 相对判定，notify 报的是符号链接解析后的路径，故 root 的两种拼写都要认。扫描根自身点前缀不算隐藏（加了隐藏目录当根，它里面的普通文件照常索引）。隐藏文件交由 category 表判断的部分（`.gitignore`/`.env` 是 text）只在 `skip_hidden=false` 时可达；`.DS_Store` 是 other 自然跳过。
 - `exclude_dirs`：目录名（大小写不敏感、全等）命中即剪枝。
 - `exclude_patterns`：文件名（小写后）**首或尾**匹配——后缀模式带点（`.db`/`.tmp`），前缀模式如 `moc_`；裸词放 dirs 而非 patterns（避免 `logic.rs` 撞 `log`）。
 - 规则变更的后果：曾入库但新规则下遍历不到的文件，在**下轮清扫中被移除**（规则即语义）。

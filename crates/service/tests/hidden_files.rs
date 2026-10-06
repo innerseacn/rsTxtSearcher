@@ -6,12 +6,14 @@
 //! the switch reaches the scanner, hidden *directories* are pruned while it is
 //! on, turning it off admits their contents, and a second rescan of the same
 //! tree is idempotent (no duplicates, no drift) — which is what 「重扫后一致」
-//! meant by hand.
+//! meant by hand. Since 票 #81 the same switch also governs file names, so a
+//! root-level `.dotfile` follows every flip of the flag instead of being
+//! indexed either way.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rstxt_core::registry::Registry;
 use rstxt_core::search::{search, SearchOptions};
@@ -44,6 +46,34 @@ fn world(tag: &str) -> World {
     World { root, data }
 }
 
+/// What an end user would see: file names of everything matching [`WORD`].
+/// Opens its own index handle, so it also works while a service is running
+/// (票 #81 notify test polls this mid-watch).
+fn hit_names(w: &World) -> BTreeSet<String> {
+    let index = Index::open_in_dir(w.data.join("index")).expect("open index dir");
+    rstxt_core::schema::register_tokenizers(&index); // per-handle registry
+    let reader = index.reader().unwrap();
+    reader.reload().unwrap();
+    let hits = search(&reader, WORD, &SearchOptions::default())
+        .unwrap()
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    drop(reader);
+    hits
+}
+
+/// File names of every registry row (the index must agree with these).
+fn registry_names(w: &World) -> BTreeSet<String> {
+    let registry = Registry::open(&w.data.join("meta.db")).unwrap();
+    registry
+        .list()
+        .unwrap()
+        .iter()
+        .map(|r| Path::new(&r.path).file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
 /// Scan once with the given `skip_hidden` flag, wait for the scan to settle, and
 /// report what an end user would see (search hits) plus the registry rows.
 fn scan_and_read(w: &World, skip_hidden: bool) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -56,25 +86,10 @@ fn scan_and_read(w: &World, skip_hidden: bool) -> (BTreeSet<String>, BTreeSet<St
         .expect("service start");
     assert!(service.wait_idle(Duration::from_secs(20)), "scan finishes");
 
-    let index = Index::open_in_dir(w.data.join("index")).expect("open index dir");
-    rstxt_core::schema::register_tokenizers(&index); // per-handle registry
-    let reader = index.reader().unwrap();
-    reader.reload().unwrap();
-    let hits = search(&reader, WORD, &SearchOptions::default())
-        .unwrap()
-        .into_iter()
-        .map(|h| h.name)
-        .collect();
-    drop(reader);
+    let hits = hit_names(w);
     drop(service);
 
-    let registry = Registry::open(&w.data.join("meta.db")).unwrap();
-    let rows = registry
-        .list()
-        .unwrap()
-        .iter()
-        .map(|r| Path::new(&r.path).file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
+    let rows = registry_names(w);
     (hits, rows)
 }
 
@@ -149,22 +164,121 @@ fn skip_hidden_off_admits_a_hidden_nested_file_inside_a_visible_dir() {
 }
 
 #[test]
-fn hidden_root_dotfile_is_indexed_regardless_of_the_flag_known_divergence() {
-    // KNOWN DIVERGENCE (#67 bug ticket): `Config::skip_hidden` is documented as
-    // "skip any path component starting with `.`", but the scan loop only applies
-    // it to *directories* (`should_descend`); `should_skip_file` never looks at
-    // the flag. So a root-level dotfile is indexed even while the switch is on.
-    // This test pins the current behaviour so the fix has a ready-made
-    // expectation to flip — do NOT read it as "this is correct".
+fn hidden_root_dotfile_follows_skip_hidden() {
+    // 票 #81: the switch governs file *names* too, so a root-level `.dotfile`
+    // must behave exactly like `.hidden/x.txt`: out of hits and registry while
+    // the switch is on, back in once it is off, and swept away again if the
+    // switch is turned back on (规则即语义 — the walk never sees it).
     let w = world("dotfile");
-    let (hits_on, _) = scan_and_read(&w, true);
+
+    let (hits_on, rows_on) = scan_and_read(&w, true);
     assert!(
-        hits_on.contains(".dotfile.md"),
-        "today .dotfile.md is indexed even with skip_hidden=true (divergence), got {hits_on:?}"
+        !hits_on.contains(".dotfile.md"),
+        "skip_hidden=true must keep the root-level dotfile out of search results, got {hits_on:?}"
     );
-    let (hits_off, _) = scan_and_read(&w, false);
+    assert!(
+        !rows_on.contains(".dotfile.md"),
+        "…and out of the registry too, got {rows_on:?}"
+    );
+    assert!(
+        !hits_on.contains("inside.md"),
+        "precondition: hidden dir stays pruned while the flag is on, got {hits_on:?}"
+    );
+    assert!(
+        hits_on.contains("visible.md"),
+        "the plain file is always indexed, got {hits_on:?}"
+    );
+
+    let (hits_off, rows_off) = scan_and_read(&w, false);
     assert!(
         hits_off.contains(".dotfile.md"),
-        "and it stays indexed with skip_hidden=false — the flag changes nothing for it, got {hits_off:?}"
+        "skip_hidden=false must admit the root-level dotfile, got {hits_off:?}"
     );
+    assert!(
+        rows_off.contains(".dotfile.md"),
+        "and the registry must agree with the index, got {rows_off:?}"
+    );
+    assert!(
+        hits_off.contains("inside.md"),
+        "hidden dir contents come back with the flag off, got {hits_off:?}"
+    );
+
+    // Flipping back on must sweep both away — a rule change is only real if
+    // the next full pass enforces it on already-indexed paths.
+    let (hits_again, rows_again) = scan_and_read(&w, true);
+    assert!(
+        !hits_again.contains(".dotfile.md"),
+        "turning the switch back on must drop the dotfile again, got {hits_again:?}"
+    );
+    assert!(
+        !rows_again.contains(".dotfile.md"),
+        "…registry row included, got {rows_again:?}"
+    );
+    assert!(
+        !hits_again.contains("inside.md"),
+        "hidden dir contents are swept too, got {hits_again:?}"
+    );
+    assert!(
+        hits_again.contains("visible.md"),
+        "visible files must survive every flip, got {hits_again:?}"
+    );
+}
+
+/// 票 #81, the second half: the walk is not the only way in. A notify event
+/// for a root-level dotfile — or for anything under a hidden dir — must reach
+/// the same verdict `should_skip_file` would have reached, because both funnel
+/// through `Scanner::update_if_changed`.
+#[test]
+fn notify_events_for_hidden_paths_never_reach_the_index() {
+    let w = world("notify-hidden");
+    let cfg = Config {
+        include_roots: vec![w.root.clone()],
+        skip_hidden: true,
+        ..Config::default()
+    };
+    let service = Service::start_in(cfg, vec![w.root.clone()], &w.data, |_| {})
+        .expect("service start");
+    assert!(service.wait_idle(Duration::from_secs(20)), "initial scan settles");
+
+    // Positive control: the plain file rides the very same watcher batch, so
+    // the negative assertions below cannot be explained by "watcher asleep".
+    fs::write(w.root.join("live.txt"), format!("{WORD} watcher-is-alive")).unwrap();
+    fs::write(w.root.join(".dotfile.md"), format!("{WORD} root-dotfile-live")).unwrap();
+    fs::write(w.root.join(".hidden/inside.md"), format!("{WORD} inside-live")).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hit_names(&w).contains("live.txt") {
+        assert!(
+            Instant::now() < deadline,
+            "positive control: the plain file must be indexed by the watcher"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Same 500ms debounce bucket as `live.txt`, plus slack for the drain tick.
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let hits = hit_names(&w);
+    let rows = registry_names(&w);
+    assert!(
+        !hits.contains(".dotfile.md"),
+        "a notify event must not index a root-level dotfile while skip_hidden=on, got {hits:?}"
+    );
+    assert!(
+        !rows.contains(".dotfile.md"),
+        "…and it must not leave a registry row either, got {rows:?}"
+    );
+    assert!(
+        !hits.contains("inside.md"),
+        "a notify event under a hidden dir stays out too, got {hits:?}"
+    );
+    assert!(
+        !rows.contains("inside.md"),
+        "…registry agrees, got {rows:?}"
+    );
+    assert!(
+        hits.contains("live.txt") && hits.contains("visible.md"),
+        "visible files keep flowing through the watcher, got {hits:?}"
+    );
+
+    drop(service);
 }

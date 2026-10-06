@@ -105,6 +105,12 @@ pub struct Scanner {
     registry: Registry,
     indexer: Indexer,
     config: Config,
+    /// `config.include_roots` **plus** their symlink-resolved spellings,
+    /// computed once: the walk hands back paths built from the root exactly as
+    /// configured, but notify (FSEvents) resolves it first (`/var/…` →
+    /// `/private/var/…`). The exclusion rules have to recognise both, otherwise
+    /// a path spelled differently than its root slips through them (票 #81).
+    rule_roots: Vec<PathBuf>,
     pending_ops: u64,
     /// Where a declined file is written down: `<data dir>/logs/scan-failures.log`
     /// in production, a temp path in tests. Required rather than optional — a
@@ -121,10 +127,18 @@ impl Scanner {
         config: Config,
         failures_log: PathBuf,
     ) -> Self {
+        let mut rule_roots = config.include_roots.clone();
+        rule_roots.extend(
+            config
+                .include_roots
+                .iter()
+                .filter_map(|r| std::fs::canonicalize(r).ok()),
+        );
         Scanner {
             registry,
             indexer,
             config,
+            rule_roots,
             pending_ops: 0,
             failures_log,
         }
@@ -134,6 +148,18 @@ impl Scanner {
     /// funnel here): fresh mtime+size in the registry -> no-op.
     pub fn update_if_changed(&mut self, path: &Path) -> Result<UpdateOutcome, ScanError> {
         let path_str = path.to_string_lossy().into_owned();
+
+        // 票 #81: `skip_hidden` governs file names too, and a notify event must
+        // land on the same verdict as the walk that would have reached it. An
+        // already-registered path loses its row here, exactly like any other
+        // path the rules just started excluding.
+        if self.config.skip_hidden && hidden_below(path, &self.rule_roots) {
+            if self.registry.get(&path_str)?.is_some() {
+                self.remove_file(path)?;
+                return Ok(UpdateOutcome::Removed);
+            }
+            return Ok(UpdateOutcome::Ignored);
+        }
 
         if !rstxt_parsers::is_extractable(path) {
             if self.registry.get(&path_str)?.is_some() {
@@ -289,7 +315,7 @@ impl Scanner {
                     continue;
                 }
                 let path = entry.path();
-                if self.should_skip_file(path) {
+                if self.should_skip_file(root, path) {
                     continue;
                 }
                 seen.insert(path.to_string_lossy().into_owned());
@@ -362,7 +388,15 @@ impl Scanner {
         Ok(())
     }
 
-    fn should_skip_file(&self, path: &Path) -> bool {
+    /// File-level exclusions for one walk entry: `skip_hidden` (票 #81) and
+    /// `exclude_patterns`. `root` is the walk root `path` came from, so the
+    /// hidden rule sees components *below* it — a dot-directory added as a scan
+    /// root keeps indexing its plain files, the same exemption `should_descend`
+    /// gives `depth == 0`.
+    fn should_skip_file(&self, root: &Path, path: &Path) -> bool {
+        if self.config.skip_hidden && hidden_below(path, &[root]) {
+            return true;
+        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
@@ -422,6 +456,22 @@ impl Scanner {
         self.pending_ops += 1;
         self.maybe_commit()
     }
+}
+
+/// `skip_hidden` (票 #81): true when `path` carries a `.`-prefixed component
+/// *below* one of `roots`. Roots themselves are exempt — a hidden directory you
+/// asked to scan keeps indexing its plain files — and the same root-relative
+/// rule feeds both the walk (`should_skip_file`) and the notify funnel
+/// (`update_if_changed`) so they can never disagree. Callers pass every
+/// spelling of the root they have ([`Scanner::rule_roots`]); a path outside all
+/// of them is not ours to judge → `false`.
+fn hidden_below<T: AsRef<Path>>(path: &Path, roots: &[T]) -> bool {
+    roots.iter().any(|root| {
+        path.strip_prefix(root.as_ref()).is_ok_and(|rel| {
+            rel.components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        })
+    })
 }
 
 fn should_descend(cfg: &Config, entry: &DirEntry) -> bool {
