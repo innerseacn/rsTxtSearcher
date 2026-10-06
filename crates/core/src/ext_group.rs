@@ -1,0 +1,182 @@
+//! Extension → UI filter-group mapping (#68 §6). Parallel to — not a
+//! replacement for — [`crate::category`], which answers "can this be
+//! extracted / how is it stored". This table answers a narrower question:
+//! which of the four result-filter checkboxes does this extension belong to.
+//!
+//! Anything not listed lands in [`ExtGroup::Other`] (code, archives, media,
+//! unknowns, extension-less files).
+
+/// The four groups offered by the result filter's 类别 checkbox row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExtGroup {
+    Document,
+    Sheet,
+    Image,
+    Other,
+}
+
+impl ExtGroup {
+    /// Stable display key — the value the frontend filter uses. Same wording
+    /// as the index `category` values where the names coincide, but the two
+    /// vocabularies are independent and must not be merged.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExtGroup::Document => "document",
+            ExtGroup::Sheet => "sheet",
+            ExtGroup::Image => "image",
+            ExtGroup::Other => "other",
+        }
+    }
+}
+
+/// The extension inventory per group, in display order. Lowercase, no leading
+/// dot — [`ext_group_for_ext`] normalises its input to match.
+pub const EXT_GROUPS: [(ExtGroup, &[&str]); 4] = [
+    (
+        ExtGroup::Document,
+        &[
+            "txt", "text", "md", "markdown", "mdx", "rst", "adoc", "org", "tex", "nfo", "log",
+            "doc", "docx", "odt", "rtf", "wps", "wpd", "pages", "abw", "pdf", "epub", "mobi",
+            "azw3",
+        ],
+    ),
+    (
+        ExtGroup::Sheet,
+        &[
+            "xls", "xlsx", "xlsm", "xlsb", "xlt", "xltx", "ods", "fods", "csv", "tsv", "tab",
+            "numbers",
+        ],
+    ),
+    (
+        ExtGroup::Image,
+        &[
+            "png", "jpg", "jpeg", "jpe", "jfif", "gif", "bmp", "webp", "svg", "tif", "tiff",
+            "ico", "icns", "heic", "heif", "avif", "apng", "psd",
+        ],
+    ),
+    (
+        ExtGroup::Other,
+        &[
+            "rs", "py", "js", "ts", "tsx", "jsx", "go", "c", "h", "cpp", "hpp", "java", "rb",
+            "php", "sh", "sql", "html", "htm", "css", "scss", "json", "yaml", "yml", "toml",
+            "xml", "ini", "vue", "swift", "kt", "zip", "7z", "tar", "gz", "bz2", "xz", "rar",
+            "eml", "msg", "ppt", "pptx", "odp", "key", "mp3", "wav", "flac", "mp4", "mkv",
+            "mov", "avi", "ttf", "otf", "woff", "woff2", "exe", "dll", "dmg", "iso", "bin",
+        ],
+    ),
+];
+
+/// Map an extension to its filter group. Case-insensitive and tolerant of a
+/// leading dot (`.PDF` and `pdf` both work), so callers can pass
+/// `Path::extension()` output or a bare ext without normalising first.
+/// Unknown and empty extensions → [`ExtGroup::Other`].
+pub fn ext_group_for_ext(ext: &str) -> ExtGroup {
+    let norm = ext.trim_start_matches('.').to_ascii_lowercase();
+    for (group, exts) in EXT_GROUPS {
+        if exts.contains(&norm.as_str()) {
+            return group;
+        }
+    }
+    ExtGroup::Other
+}
+
+/// Every listed extension, flattened — for tests and for UI affordances that
+/// need the union (e.g. "does the result set contain anything filterable").
+pub fn all_listed_exts() -> impl Iterator<Item = &'static str> {
+    EXT_GROUPS
+        .iter()
+        .flat_map(|(_, exts)| exts.iter().copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn group(ext: &str) -> ExtGroup {
+        ext_group_for_ext(ext)
+    }
+
+    #[test]
+    fn every_listed_extension_lands_in_its_own_group() {
+        for (g, exts) in EXT_GROUPS {
+            for ext in exts {
+                assert_eq!(group(ext), g, "{ext} should be {g:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inventory_has_no_duplicates_across_groups() {
+        let mut seen = HashSet::new();
+        for (_, exts) in EXT_GROUPS {
+            for ext in exts {
+                assert!(!ext.is_empty());
+                assert_eq!(*ext, ext.to_ascii_lowercase(), "{ext} must be lowercase");
+                assert!(!ext.starts_with('.'), "{ext} must have no leading dot");
+                assert!(seen.insert(*ext), "{ext} listed twice");
+            }
+        }
+        assert_eq!(seen.len(), all_listed_exts().count());
+    }
+
+    #[test]
+    fn document_extensions_match_the_ticket_draft() {
+        for ext in ["txt", "md", "doc", "docx", "odt", "rtf", "wps", "pdf", "epub", "log"] {
+            assert_eq!(group(ext), ExtGroup::Document, "{ext}");
+        }
+    }
+
+    #[test]
+    fn sheet_extensions_match_the_ticket_draft() {
+        for ext in ["xls", "xlsx", "ods", "csv", "tsv", "numbers"] {
+            assert_eq!(group(ext), ExtGroup::Sheet, "{ext}");
+        }
+    }
+
+    #[test]
+    fn image_extensions_match_the_ticket_draft() {
+        for ext in [
+            "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "tiff", "heic", "avif",
+        ] {
+            assert_eq!(group(ext), ExtGroup::Image, "{ext}");
+        }
+    }
+
+    #[test]
+    fn unlisted_extensions_land_in_other() {
+        for ext in ["rs", "py", "js", "zip", "rar", "xyzzy", "qqq", "wasm", ""] {
+            assert_eq!(group(ext), ExtGroup::Other, "{ext}");
+        }
+    }
+
+    #[test]
+    fn lookup_is_case_insensitive_and_dot_tolerant() {
+        assert_eq!(group("PDF"), ExtGroup::Document);
+        assert_eq!(group("PdF"), ExtGroup::Document);
+        assert_eq!(group(".pdf"), ExtGroup::Document);
+        assert_eq!(group(".PDF"), ExtGroup::Document);
+        assert_eq!(group("XLSX"), ExtGroup::Sheet);
+        assert_eq!(group(".Xlsx"), ExtGroup::Sheet);
+        assert_eq!(group("JPEG"), ExtGroup::Image);
+        assert_eq!(group(".JPG"), ExtGroup::Image);
+        assert_eq!(group("ZIP"), ExtGroup::Other);
+        assert_eq!(group(".ZiP"), ExtGroup::Other);
+        assert_eq!(group("..PDF"), ExtGroup::Document);
+    }
+
+    #[test]
+    fn extensionless_or_missing_input_is_other() {
+        for arg in ["", ".", "Makefile", "LICENSE", "Dockerfile", "README", "somebinary"] {
+            assert_eq!(group(arg), ExtGroup::Other, "{arg}");
+        }
+    }
+
+    #[test]
+    fn as_str_keys_are_stable() {
+        assert_eq!(ExtGroup::Document.as_str(), "document");
+        assert_eq!(ExtGroup::Sheet.as_str(), "sheet");
+        assert_eq!(ExtGroup::Image.as_str(), "image");
+        assert_eq!(ExtGroup::Other.as_str(), "other");
+    }
+}
