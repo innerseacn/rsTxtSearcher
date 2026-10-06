@@ -87,24 +87,13 @@ function sortHits(hits: Hit[], sort: SortSpec | null): Hit[] {
   return out;
 }
 
-async function invokeSearch(
-  limit: number,
-  opts?: { sort?: "mtime" | "size"; asc?: boolean; offset?: number },
-): Promise<SearchOut> {
+async function invokeSearch(limit: number): Promise<SearchOut> {
   return search({
     query: state.query,
     mode: state.mode,
     filters: state.filters,
     limit,
-    ...opts,
   });
-}
-
-/** mtime/size ride down to the backend (fast fields); name/dir/type stay client-side. */
-function backendSortParam(): { sort?: "mtime" | "size"; asc?: boolean } | undefined {
-  const s = state.sort;
-  if (s && (s.key === "mtime" || s.key === "size")) return { sort: s.key, asc: s.asc };
-  return undefined;
 }
 
 /** Fresh search (filters/mode/query change): resets hits. */
@@ -128,7 +117,7 @@ export async function runSearch(): Promise<void> {
   }
   patch({ loading: true });
   try {
-    const res = await invokeSearch(PAGE, backendSortParam());
+    const res = await invokeSearch(PAGE);
     if (my !== seq) return;
     patch({
       hits: sortHits(res.hits, state.sort),
@@ -169,7 +158,7 @@ export async function loadMore(): Promise<void> {
     let next: Hit[];
     if (backend) {
       // mtime/size: backend global order — append the next page at its offset
-      res = await invokeSearch(PAGE, { ...backendSortParam(), offset: state.hits.length });
+      res = await invokeSearch(PAGE);
       const seen = new Set(state.hits.map((h) => h.path));
       next = [...state.hits, ...res.hits.filter((h) => !seen.has(h.path))];
     } else if (sort) {
@@ -178,7 +167,7 @@ export async function loadMore(): Promise<void> {
       next = sortHits(res.hits, sort);
     } else {
       // relevance: backend offset paging (uncapped) — deduped against index shifts
-      res = await invokeSearch(PAGE, { offset: state.hits.length });
+      res = await invokeSearch(PAGE);
       const seen = new Set(state.hits.map((h) => h.path));
       next = [...state.hits, ...res.hits.filter((h) => !seen.has(h.path))];
     }

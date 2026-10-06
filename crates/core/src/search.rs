@@ -8,11 +8,11 @@ use tantivy::query::{
 };
 use tantivy::schema::{Field, IndexRecordOption, TantivyDocument, Value};
 use tantivy::snippet::SnippetGenerator;
-use tantivy::{DocAddress, DocId, IndexReader, Order, Score, SegmentReader, Term};
+use tantivy::{DocAddress, DocId, IndexReader, Score, SegmentReader, Term};
 
 use crate::indexer::fields;
 use crate::query::{self, Node, ParseError};
-use crate::schema::{FIELD_MTIME, FIELD_PATH, FIELD_SIZE};
+use crate::schema::{FIELD_MTIME, FIELD_PATH};
 use std::collections::{HashMap, HashSet};
 use crate::tokenizer;
 
@@ -27,14 +27,6 @@ pub enum Mode {
     Fuzzy,
 }
 
-/// Backend sortable fields — fast fields only (see ADR-0001: name/dir/type
-/// would need a schema change + full reindex, so they stay client-side).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortBy {
-    Mtime,
-    Size,
-}
-
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
     pub mode: Mode,
@@ -45,12 +37,9 @@ pub struct SearchOptions {
     /// Directory prefix filter on the path field (separator-boundary safe).
     pub dir: Option<String>,
     pub limit: usize,
-    /// Backend sort key (None = relevance default order). Fast fields only.
-    pub sort: Option<SortBy>,
-    /// Direction for `sort`: false = descending (default). Relevance order is
-    /// always score desc + mtime desc tie-break regardless of this flag.
-    pub asc: bool,
-    /// Offset into the globally ordered result set (backend paging).
+    /// Offset into the ordered result set. The IPC layer always fetches one
+    /// full window from offset 0 since #70 (server-side sort/paging retired);
+    /// kept for the rank budget and the #46 lazy-verify window.
     pub offset: usize,
     /// When true, AND expressions are re-verified line-by-line on fetched
     /// shard stored content: every line of a candidate shard must contain
@@ -71,8 +60,6 @@ impl Default for SearchOptions {
             categories: None,
             dir: None,
             limit: 20,
-            sort: None,
-            asc: false,
             offset: 0,
             lazy_verify: false,
             lazy_window: DEFAULT_LAZY_WINDOW,
@@ -587,7 +574,7 @@ pub fn search(
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
     let plan = rank_plan(&searcher, query_str, opts);
-    let ranked = rank(&searcher, query.as_ref(), opts.sort, plan.rank_limit, opts.asc)?;
+    let ranked = rank(&searcher, query.as_ref(), plan.rank_limit)?;
     hits_from_ranked(&searcher, query.as_ref(), opts, plan, ranked)
 }
 
@@ -603,14 +590,7 @@ pub fn search_with_total(
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
     let plan = rank_plan(&searcher, query_str, opts);
-    let (ranked, total) = rank_pass(
-        &searcher,
-        query.as_ref(),
-        opts.sort,
-        plan.rank_limit,
-        opts.asc,
-        true,
-    )?;
+    let (ranked, total) = rank_pass(&searcher, query.as_ref(), plan.rank_limit, true)?;
     let total = total.expect("rank_pass(with_total=true) always yields a total");
     let hits = hits_from_ranked(&searcher, query.as_ref(), opts, plan, ranked)?;
     Ok((hits, total))
@@ -750,23 +730,20 @@ fn doc_i64(doc: &TantivyDocument, field: Field) -> i64 {
     doc.get_first(field).and_then(|v| v.as_i64()).unwrap_or(0)
 }
 
-/// Rank matching shards for `query` under `sort`, no offset (offset is applied
-/// after aggregation). Returns at most `limit` `(score, address)` pairs.
+/// Rank matching shards for `query`, no offset (offset is applied after
+/// aggregation). Returns at most `limit` `(score, address)` pairs.
 fn rank(
     searcher: &tantivy::Searcher,
     query: &dyn Query,
-    sort: Option<SortBy>,
     limit: usize,
-    asc: bool,
 ) -> Result<Vec<(Option<Score>, DocAddress)>, SearchError> {
-    Ok(rank_pass(searcher, query, sort, limit, asc, false)?.0)
+    Ok(rank_pass(searcher, query, limit, false)?.0)
 }
 
-/// Handle to the rank child of a [`rank_pass`] run. Two shapes because the two
-/// sort paths produce two fruit types (score tuple vs fast-field key).
+/// Handle to the rank child of a [`rank_pass`] run: the relevance collector's
+/// score-tuple fruit.
 enum RankHandle {
     Score(FruitHandle<Vec<((Score, i64), DocAddress)>>),
-    Fast(FruitHandle<Vec<(Option<i64>, DocAddress)>>),
 }
 
 impl RankHandle {
@@ -777,45 +754,24 @@ impl RankHandle {
                 .into_iter()
                 .map(|((score, _mtime), addr)| (Some(score), addr))
                 .collect(),
-            RankHandle::Fast(h) => h
-                .extract(fruit)
-                .into_iter()
-                .map(|(_value, addr)| (None, addr))
-                .collect(),
         }
     }
 }
 
-/// Register the rank child — the very collectors `rank` ran directly before
-/// #69 (relevance = tweaked score with mtime tie-break; sort = fast-field
-/// order), so ordering semantics stay identical for both entry points.
-fn add_rank_collector(
-    multi: &mut MultiCollector<'_>,
-    sort: Option<SortBy>,
-    limit: usize,
-    asc: bool,
-) -> RankHandle {
-    let base = TopDocs::with_limit(limit.max(1));
-    match sort {
-        None => RankHandle::Score(multi.add_collector(base.tweak_score(
-            |segment_reader: &SegmentReader| {
-                let mtime = segment_reader
-                    .fast_fields()
-                    .i64(FIELD_MTIME)
-                    .expect("mtime_i64 is FAST");
-                let mtime = mtime.first_or_default_col(0);
-                move |doc: DocId, score: Score| (score, mtime.get_val(doc))
-            },
-        ))),
-        Some(sort_by) => {
-            let field = match sort_by {
-                SortBy::Mtime => FIELD_MTIME,
-                SortBy::Size => FIELD_SIZE,
-            };
-            let order = if asc { Order::Asc } else { Order::Desc };
-            RankHandle::Fast(multi.add_collector(base.order_by_fast_field::<i64>(field, order)))
-        }
-    }
+/// Register the rank child — the same collector `rank` registered directly
+/// before #69 (relevance = tweaked score with mtime tie-break), so ordering
+/// semantics stay identical for both entry points.
+fn add_rank_collector(multi: &mut MultiCollector<'_>, limit: usize) -> RankHandle {
+    RankHandle::Score(multi.add_collector(
+        TopDocs::with_limit(limit.max(1)).tweak_score(|segment_reader: &SegmentReader| {
+            let mtime = segment_reader
+                .fast_fields()
+                .i64(FIELD_MTIME)
+                .expect("mtime_i64 is FAST");
+            let mtime = mtime.first_or_default_col(0);
+            move |doc: DocId, score: Score| (score, mtime.get_val(doc))
+        }),
+    ))
 }
 
 /// Fruit of one [`rank_pass`] run: ranked `(score, address)` pairs plus the
@@ -829,13 +785,11 @@ type RankPassOut = (Vec<(Option<Score>, DocAddress)>, Option<usize>);
 fn rank_pass(
     searcher: &tantivy::Searcher,
     query: &dyn Query,
-    sort: Option<SortBy>,
     limit: usize,
-    asc: bool,
     with_total: bool,
 ) -> Result<RankPassOut, SearchError> {
     let mut multi = MultiCollector::new();
-    let rank_handle = add_rank_collector(&mut multi, sort, limit, asc);
+    let rank_handle = add_rank_collector(&mut multi, limit);
     if !with_total {
         let mut fruit = searcher.search(query, &multi)?;
         return Ok((rank_handle.extract(&mut fruit), None));
@@ -1393,119 +1347,6 @@ mod tests {
             "filler doc loses on score despite newest mtime"
         );
     }
-
-    #[test]
-    fn mtime_sort_full_set_beyond_2000_with_offset_pages() {
-        const N: i64 = 2_100;
-        let owned: Vec<(String, i64, i64, &str)> = (0..N)
-            .map(|i| (format!("/big/f{i}.txt"), i, i + 1, "排序窗口样本"))
-            .collect();
-        let docs: Vec<(&str, i64, i64, &str)> = owned
-            .iter()
-            .map(|(p, m, s, c)| (p.as_str(), *m, *s, *c))
-            .collect();
-        let (_index, reader) = fixture_docs(&docs);
-
-        let opts = SearchOptions {
-            sort: Some(SortBy::Mtime),
-            asc: false,
-            limit: 200,
-            ..Default::default()
-        };
-        let page1 = search(&reader, "排序窗口样本", &opts).unwrap();
-        assert_eq!(page1.len(), 200);
-        assert_eq!(page1[0].mtime_i64, 2_099, "globally newest first");
-        assert_eq!(page1[199].mtime_i64, 1_900);
-        assert!(page1.windows(2).all(|w| w[0].mtime_i64 > w[1].mtime_i64));
-
-        // rank 2001+ enters the result set: offset past the old 2000 window
-        let tail_opts = SearchOptions {
-            sort: Some(SortBy::Mtime),
-            asc: false,
-            limit: 200,
-            offset: 2_000,
-            ..Default::default()
-        };
-        let tail = search(&reader, "排序窗口样本", &tail_opts).unwrap();
-        assert_eq!(tail.len(), 100, "2100 matches - 2000 offset");
-        assert_eq!(tail[0].mtime_i64, 99, "the 2001st-ranked doc is reachable");
-        assert!(tail.windows(2).all(|w| w[0].mtime_i64 > w[1].mtime_i64));
-
-        // offset paging == one bigger fetch (same path sequence)
-        let mk = |limit, offset| SearchOptions {
-            sort: Some(SortBy::Mtime),
-            asc: false,
-            limit,
-            offset,
-            ..Default::default()
-        };
-        let single = search(&reader, "排序窗口样本", &mk(60, 0)).unwrap();
-        let paged: Vec<String> = [mk(30, 0), mk(30, 30)]
-            .iter()
-            .flat_map(|o| search(&reader, "排序窗口样本", o).unwrap())
-            .map(|h| h.path)
-            .collect();
-        let single_paths: Vec<String> = single.into_iter().map(|h| h.path).collect();
-        assert_eq!(paged, single_paths);
-
-        // size pushdown and the ascending direction order the global set too
-        let sizes = search(
-            &reader,
-            "排序窗口样本",
-            &SearchOptions {
-                sort: Some(SortBy::Size),
-                limit: 5,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(sizes[0].size, 2_100);
-        assert!(sizes.windows(2).all(|w| w[0].size > w[1].size));
-        // size order reaches rank 2001+ as well (sizes are 1..=2100, desc)
-        let size_tail = search(
-            &reader,
-            "排序窗口样本",
-            &SearchOptions {
-                sort: Some(SortBy::Size),
-                limit: 5,
-                offset: 2_000,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(size_tail[0].size, 100, "size rank 2001 reachable");
-        let asc = search(
-            &reader,
-            "排序窗口样本",
-            &SearchOptions {
-                sort: Some(SortBy::Mtime),
-                asc: true,
-                limit: 3,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let asc_mtimes: Vec<i64> = asc.iter().map(|h| h.mtime_i64).collect();
-        assert_eq!(asc_mtimes, vec![0, 1, 2]);
-
-        // default (relevance) order over identical docs = composite key: mtime desc
-        let rel = search(
-            &reader,
-            "排序窗口样本",
-            &SearchOptions {
-                limit: 3,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let rel_mtimes: Vec<i64> = rel.iter().map(|h| h.mtime_i64).collect();
-        assert_eq!(
-            rel_mtimes,
-            vec![2_099, 2_098, 2_097],
-            "score tie → mtime desc"
-        );
-    }
-
 
     #[test]
     fn export_terms_precise_uses_jieba_content_tokens() {

@@ -3,7 +3,7 @@
 //! and its `hits` vs `search()`, field by field.
 //!
 //! Four case classes, per the ticket: multi-shard text/code/csv/xlsx corpus,
-//! empty results, everything filtered out, plus limit/offset/sort matrices and
+//! empty results, everything filtered out, plus limit/offset matrices and
 //! error parity. All indexes are `Index::create_in_ram` — nothing touches
 //! `~/.rstxt/`. Run with:
 //!     cargo test --offline -p rstxt-core search_with_total
@@ -12,7 +12,7 @@ use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{FileRecord, FileStatus};
 use rstxt_core::schema::{build_schema, register_tokenizers};
 use rstxt_core::search::{
-    count, search, search_with_total, Hit, SearchError, SearchOptions, SortBy,
+    count, search, search_with_total, Hit, SearchError, SearchOptions,
 };
 use rstxt_core::shards::FileShard;
 use tantivy::{Index, IndexReader};
@@ -198,7 +198,7 @@ fn total_equals_count_when_filters_exclude_everything() {
 }
 
 #[test]
-fn total_equals_count_under_limit_offset_and_sort_matrix() {
+fn total_equals_count_under_limit_and_offset_matrix() {
     let reader = fixtures();
     // (opts, expected window length) — total must stay 4 in every cell: the
     // new entry counts the full DocSet regardless of paging, like count() did.
@@ -220,8 +220,6 @@ fn total_equals_count_under_limit_offset_and_sort_matrix() {
         ),
         (
             SearchOptions {
-                sort: Some(SortBy::Mtime),
-                asc: false,
                 limit: 3,
                 ..Default::default()
             },
@@ -229,8 +227,6 @@ fn total_equals_count_under_limit_offset_and_sort_matrix() {
         ),
         (
             SearchOptions {
-                sort: Some(SortBy::Mtime),
-                asc: true,
                 limit: 2,
                 offset: 2,
                 ..Default::default()
@@ -239,8 +235,6 @@ fn total_equals_count_under_limit_offset_and_sort_matrix() {
         ),
         (
             SearchOptions {
-                sort: Some(SortBy::Size),
-                asc: true,
                 limit: 4,
                 ..Default::default()
             },
@@ -248,8 +242,6 @@ fn total_equals_count_under_limit_offset_and_sort_matrix() {
         ),
         (
             SearchOptions {
-                sort: Some(SortBy::Size),
-                asc: false,
                 limit: 1,
                 offset: 4,
                 ..Default::default()
@@ -267,7 +259,7 @@ fn total_equals_count_under_limit_offset_and_sort_matrix() {
     ];
     for (opts, window) in cases {
         let (hits, total) = assert_parity(&reader, TERM, &opts);
-        assert_eq!(total, 4, "total ignores limit/offset/sort: {opts:?}");
+        assert_eq!(total, 4, "total ignores limit/offset: {opts:?}");
         assert_eq!(hits.len(), window, "window size for {opts:?}");
     }
 }

@@ -1,11 +1,17 @@
-//! Sort pushdown over the **whole** result set (ticket #60, follows #36).
+//! Default result order over the **whole** result set (ticket #60, kept through #70).
 //!
-//! Covers what used to be manual-only (docs/manual-test-checklist.md A 区第 1 条):
-//!   1. mtime / size sorting orders every hit, not just the current page, and the
-//!      order survives offset paging (rank 2001+ is reachable and ordered).
-//!   2. The default order is score-primary with mtime-desc as the tie-break.
-//!   3. Dropping the sort key (the backend half of the header's tri-state reset,
-//!      i.e. the third click) returns the relevance order.
+//! Pins the one ordering the backend still owns after the server-side sort layer
+//! was retired (#70): score-primary with mtime-desc as the tie-break.
+//!
+//! What used to live here alongside it was deleted with `SearchOptions.sort/asc`:
+//!   1. mtime / size sort pushdown over the full result set (both directions) —
+//!      ordering beyond the default is now a pure frontend concern (T4/#71);
+//!   2. offset-paging equivalence ("paged sequence == one big fetch", rank
+//!      2001+ reachable) — the IPC layer stopped paging, it fetches one full
+//!      window from offset 0;
+//!   3. the backend half of the header tri-state reset ("third click returns to
+//!      relevance") — the tri-state cycle itself is local now, `sort: None`
+//!      no longer exists as a request shape.
 //!
 //! All indexes are `Index::create_in_ram` — nothing touches `~/.rstxt/`, the
 //! filesystem, or the registry. Run with:
@@ -14,7 +20,7 @@
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{FileRecord, FileStatus};
 use rstxt_core::schema::{build_schema, register_tokenizers};
-use rstxt_core::search::{search, SearchOptions, SortBy};
+use rstxt_core::search::{search, SearchOptions};
 use tantivy::{Index, IndexReader};
 
 /// More hits than the old 2000-result ranking window, so anything that silently
@@ -30,10 +36,6 @@ const FILLER: &str = "苹果香蕉葡萄西瓜橘子菠萝草莓芒果石榴枣�
 
 fn path_of(i: usize) -> String {
     format!("/sort/f{i:05}.txt")
-}
-
-fn mtime_of(i: usize) -> i64 {
-    1_000 + i as i64
 }
 
 fn size_of(i: usize) -> i64 {
@@ -63,15 +65,6 @@ fn fixture_docs(docs: &[(String, i64, i64, &str)]) -> (Index, IndexReader) {
     (index, reader)
 }
 
-/// N equal-score docs; size order is a permutation of mtime order so the two
-/// sort keys can never be mistaken for each other.
-fn tie_score_fixture() -> (Index, IndexReader) {
-    let docs: Vec<(String, i64, i64, &str)> = (0..N)
-        .map(|i| (path_of(i), mtime_of(i), size_of(i), TERM))
-        .collect();
-    fixture_docs(&docs)
-}
-
 /// Two BM25 tiers so the default order can be checked as *score first*:
 /// `0..HALF` are high-score and old, `HALF..N` are low-score and newer, so a
 /// pure mtime order would interleave both tiers and fail the assertion.
@@ -99,119 +92,12 @@ fn mixed_score_fixture() -> (Index, IndexReader) {
     fixture_docs(&docs)
 }
 
-fn opts(sort: Option<SortBy>, asc: bool, limit: usize, offset: usize) -> SearchOptions {
-    SearchOptions {
-        sort,
-        asc,
-        limit,
-        offset,
-        ..Default::default()
-    }
+fn opts(limit: usize, offset: usize) -> SearchOptions {
+    SearchOptions { limit, offset, ..Default::default() }
 }
 
 fn paths_of(hits: &[rstxt_core::search::Hit]) -> Vec<String> {
     hits.iter().map(|h| h.path.clone()).collect()
-}
-
-/// Fetch the whole result set and slice it client-side — the reference order
-/// the paged fetches must reproduce exactly.
-fn full_paths(reader: &IndexReader, sort: Option<SortBy>, asc: bool) -> Vec<String> {
-    paths_of(&search(reader, TERM, &opts(sort, asc, N, 0)).unwrap())
-}
-
-/// Same sequence, fetched as `page` hits at a time via `offset` (backend paging).
-fn paged_paths(reader: &IndexReader, sort: Option<SortBy>, asc: bool, page: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut offset = 0;
-    while offset < N {
-        let hits = search(reader, TERM, &opts(sort, asc, page, offset)).unwrap();
-        assert_eq!(
-            hits.len(),
-            (N - offset).min(page),
-            "page at offset {offset} must be full"
-        );
-        out.extend(paths_of(&hits));
-        offset += page;
-    }
-    out
-}
-
-/// Independent expectation: order all docs by `key_of` and the given direction.
-fn expected_order(key_of: impl Fn(usize) -> i64, asc: bool) -> Vec<String> {
-    let mut keyed: Vec<(i64, String)> = (0..N).map(|i| (key_of(i), path_of(i))).collect();
-    keyed.sort_by(|a, b| if asc { a.0.cmp(&b.0) } else { b.0.cmp(&a.0) });
-    keyed.into_iter().map(|(_, p)| p).collect()
-}
-
-fn index_of(path: &str) -> usize {
-    path.trim_start_matches("/sort/f")
-        .trim_end_matches(".txt")
-        .parse()
-        .unwrap()
-}
-
-#[test]
-fn sort_by_mtime_orders_full_result_set_across_offset_pages() {
-    let (_index, reader) = tie_score_fixture();
-
-    for asc in [false, true] {
-        let full = full_paths(&reader, Some(SortBy::Mtime), asc);
-        assert_eq!(full.len(), N, "mtime sort must not drop any hit");
-        assert_eq!(full, expected_order(mtime_of, asc), "mtime {asc} order");
-
-        // The single-page read of the tail is still globally ordered: page 2's
-        // first hit continues the direction across the boundary, so the order
-        // is not re-computed per page.
-        let tail = search(&reader, TERM, &opts(Some(SortBy::Mtime), asc, 100, 2_000)).unwrap();
-        assert_eq!(tail.len(), 100, "rank 2001+ reachable by offset");
-        let last_key = mtime_of(index_of(&full[1_999]));
-        let first_key = mtime_of(index_of(&tail[0].path));
-        assert_eq!(
-            tail[0].path, full[2_000],
-            "tail page continues the sequence"
-        );
-        if asc {
-            assert!(first_key > last_key, "asc continues past the boundary");
-        } else {
-            assert!(first_key < last_key, "desc continues past the boundary");
-        }
-
-        // Paging must be a pure slice of the global order.
-        assert_eq!(
-            paged_paths(&reader, Some(SortBy::Mtime), asc, 300),
-            full,
-            "offset paging == one big fetch (mtime, asc={asc})"
-        );
-    }
-}
-
-#[test]
-fn sort_by_size_orders_full_result_set_across_offset_pages() {
-    let (_index, reader) = tie_score_fixture();
-
-    for asc in [false, true] {
-        let full = full_paths(&reader, Some(SortBy::Size), asc);
-        assert_eq!(full.len(), N, "size sort must not drop any hit");
-        assert_eq!(full, expected_order(size_of, asc), "size {asc} order");
-        // Guards against a size sort that quietly degenerates into mtime order.
-        assert_ne!(
-            full,
-            expected_order(mtime_of, asc),
-            "size order must differ from mtime order (asc={asc})"
-        );
-
-        let tail = search(&reader, TERM, &opts(Some(SortBy::Size), asc, 100, 2_000)).unwrap();
-        assert_eq!(tail.len(), 100, "size rank 2001+ reachable by offset");
-        assert_eq!(
-            tail[0].path, full[2_000],
-            "tail page continues the sequence"
-        );
-        assert_eq!(
-            paged_paths(&reader, Some(SortBy::Size), asc, 300),
-            full,
-            "offset paging == one big fetch (size, asc={asc})"
-        );
-    }
 }
 
 #[test]
@@ -219,7 +105,7 @@ fn sort_default_order_is_score_primary_mtime_secondary() {
     let (_index, reader) = mixed_score_fixture();
     const HALF: usize = N / 2;
 
-    let hits = search(&reader, TERM, &opts(None, false, N, 0)).unwrap();
+    let hits = search(&reader, TERM, &opts(N, 0)).unwrap();
     assert_eq!(hits.len(), N);
 
     // All N docs tie on score inside their tier (identical content), so the
@@ -255,55 +141,4 @@ fn sort_default_order_is_score_primary_mtime_secondary() {
     assert!(hits[0].mtime_i64 > hits[1].mtime_i64);
     assert_eq!(hits[HALF - 1].mtime_i64, 10_000);
     assert_eq!(hits[HALF].mtime_i64, (HALF - 1) as i64);
-
-    // Relevance order is also global: paging equals the single big fetch.
-    assert_eq!(paged_paths(&reader, None, false, 300), paths_of(&hits));
-}
-
-#[test]
-fn sort_reset_returns_to_relevance_order_over_full_result_set() {
-    // Backend half of the header's third click: the frontend drops `sort`, so
-    // `sort: None` must reproduce the relevance order for the whole result set.
-    let (_index, reader) = mixed_score_fixture();
-    const HALF: usize = N / 2;
-
-    // click 1: 修改时间 ascending
-    let by_mtime_asc = full_paths(&reader, Some(SortBy::Mtime), true);
-    // click 2: 大小 descending
-    let by_size_desc = full_paths(&reader, Some(SortBy::Size), false);
-    // click 3: 相关度 (sort dropped)
-    let relevance = full_paths(&reader, None, false);
-
-    assert_ne!(by_mtime_asc, by_size_desc, "click 2 must change the order");
-    assert_ne!(
-        relevance, by_mtime_asc,
-        "click 3 must leave the mtime-ascending order"
-    );
-    assert_ne!(
-        relevance, by_size_desc,
-        "click 3 must leave the size-descending order"
-    );
-
-    // Back to score-primary / mtime-desc, not a reversal of either click.
-    let expected: Vec<String> = (0..N)
-        .rev()
-        .filter(|i| *i < HALF)
-        .chain((HALF..N).rev())
-        .map(path_of)
-        .collect();
-    assert_eq!(relevance, expected);
-
-    // ... and the reset order holds past the first page too.
-    let page2 = search(&reader, TERM, &opts(None, false, 50, 2_000)).unwrap();
-    assert_eq!(page2.len(), 50);
-    assert_eq!(
-        paths_of(&page2),
-        relevance[2_000..2_050],
-        "relevance page 2001+ continues the global order"
-    );
-    assert_eq!(
-        paged_paths(&reader, None, false, 400),
-        relevance,
-        "offset paging == one big fetch (relevance)"
-    );
 }
