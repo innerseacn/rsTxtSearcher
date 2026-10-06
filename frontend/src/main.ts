@@ -228,6 +228,11 @@ function renderPreviewBody(text: string): void {
   const body = document.getElementById("preview-body");
   if (!body) return;
   const terms = state.terms;
+  if (text === "") {
+    body.textContent = t("previewEmpty");
+    renderedTerms = terms;
+    return;
+  }
   body.innerHTML = text
     .split(/\r?\n/)
     .map(
