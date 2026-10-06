@@ -401,7 +401,7 @@ export async function openSettings(onSaved: () => void): Promise<void> {
     include_roots: [...roots],
     exclude_dirs: splitLines(exDirs.value),
     exclude_patterns: splitLines(exPat.value),
-    skip_hidden: cfg.skip_hidden,
+    skip_hidden: skipChk.checked,
     scan_interval: ivSel.value,
     theme: themeSel.value as Config["theme"],
     language: langSel.value as Config["language"],
