@@ -16,17 +16,6 @@
           <button data-mode="precise" type="button"></button>
           <button data-mode="regex" type="button" disabled aria-disabled="true"></button>
         </div>
-        <div id="filter-row">
-          <select id="f-category"></select>
-          <input id="f-dir" type="text" autocomplete="off" spellcheck="false" />
-          <select id="f-time">
-            <option value=""></option>
-            <option value="today"></option>
-            <option value="yesterday"></option>
-            <option value="60d"></option>
-          </select>
-          <button id="f-reset" type="button"></button>
-        </div>
         <button id="nav-settings" type="button" title="settings" aria-label="settings" aria-expanded="false">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <circle cx="12" cy="12" r="3.2" />
@@ -40,6 +29,68 @@
 
       <div id="content">
         <section id="main-view">
+          <div id="filter-bar">
+            <input id="f-name" type="text" autocomplete="off" spellcheck="false" />
+            <input id="f-path" type="text" autocomplete="off" spellcheck="false" />
+            <button id="f-toggle" type="button" aria-expanded="false" aria-controls="filter-panel">
+              <span id="f-toggle-label"></span><span id="f-badge" hidden></span>
+            </button>
+            <button id="f-clear" type="button"></button>
+          </div>
+
+          <div id="filter-panel" hidden>
+            <div class="fgroup">
+              <h3 id="f-panel-groups"></h3>
+              <div class="fgroup-body">
+                <label class="frow"><input id="f-name-case" type="checkbox" /><span id="f-label-case"></span></label>
+                <label class="frow"><input id="f-name-glob" type="checkbox" /><span id="f-label-glob"></span></label>
+              </div>
+            </div>
+
+            <div class="fgroup">
+              <h3 id="f-panel-kind"></h3>
+              <div class="fgroup-body">
+                <div class="fchecks" id="f-groups"></div>
+                <div class="fext">
+                  <div class="fext-head">
+                    <input id="f-ext-search" type="text" autocomplete="off" spellcheck="false" />
+                    <button id="f-ext-all" type="button"></button>
+                    <button id="f-ext-none" type="button"></button>
+                  </div>
+                  <div class="fext-list" id="f-ext-list"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="fgroup">
+              <h3 id="f-panel-time"></h3>
+              <div class="fgroup-body">
+                <select id="f-time" class="f-select"></select>
+                <div class="frow">
+                  <span id="f-time-from-label"></span><input id="f-time-from" type="date" />
+                  <span id="f-time-to-label"></span><input id="f-time-to" type="date" />
+                </div>
+              </div>
+            </div>
+
+            <div class="fgroup">
+              <h3 id="f-panel-size"></h3>
+              <div class="fgroup-body">
+                <select id="f-size" class="f-select"></select>
+                <div class="frow">
+                  <span id="f-size-min-label"></span><input id="f-size-min" type="number" min="0" step="1" />
+                  <span id="f-size-max-label"></span><input id="f-size-max" type="number" min="0" step="1" />
+                  <span id="f-size-unit"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="filter-chips" hidden>
+            <span id="filter-chips-list"></span>
+            <button id="f-clear-chips" type="button"></button>
+          </div>
+
           <div id="table-head">
             <span data-sort="name" class="col-name"></span>
             <span data-sort="dir" class="col-dir"></span>

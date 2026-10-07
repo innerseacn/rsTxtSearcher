@@ -4,7 +4,7 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-06（#71 全量结果集 + 全客户端排序 + 删无限滚动 + #54/#55 保存重启异步化 + #60-#67 自动化测试轮：排序下推/数据目录改址/csv-tsv/PDF去截断/高亮/预览截断/语法模式/过滤设置 + #81 跳过隐藏文件管到根级 .dotfile + #72 查询语言删 `ext:` 原子 + #83 全局字体换系统栈 + #84 符号链接扫描根去重）
+最后更新：2026-10-07（#73 结果筛选器：工具栏 + 展开面板 + 条件 chips（6 维度）+ 扩展名分组定稿 + `SearchOptions.{mtime,categories,dir}`/`SearchReq.filters` 退役；#71 全量结果集 + 全客户端排序 + 删无限滚动 + #54/#55 保存重启异步化 + #60-#67 自动化测试轮：排序下推/数据目录改址/csv-tsv/PDF去截断/高亮/预览截断/语法模式/过滤设置 + #81 跳过隐藏文件管到根级 .dotfile + #72 查询语言删 `ext:` 原子 + #83 全局字体换系统栈 + #84 符号链接扫描根去重）
 
 自动化覆盖（本项后端部分，UI 呈现仍需手测）：`crates/service/tests/symlink_roots.rs` 四个用例 —— `symlinked_root_yields_one_registry_row_per_file_across_walk_and_notify`（walk + notify 同一文件恰好一行）、`deleting_through_a_symlinked_root_leaves_no_registry_row`（删除不留行）、`rescan_of_a_symlinked_root_stays_idempotent`（重扫一致 + 清扫删掉轮次间删掉的文件）、`a_legacy_duplicate_row_is_swept_by_the_next_full_scan`（旧版本写入的重复行由下轮全量扫掉，无数据迁移）。单跑：`cargo test --offline -p rstxt-service --test symlink_roots`。
 
@@ -70,7 +70,7 @@
   期望：跟随系统主题时切换 macOS 深/浅色 UI 实时跟随、无需重启应用。
 
   已由 cargo 测试覆盖（不再手测，#67）：
-  - ① 时间档位按**本地时区**切日界 — `crates/core/tests/time_filter.rs`：`time_filter_day_boundary_is_local_midnight_not_utc`（断言日界随非 UTC 时区偏移，不是 UTC 午夜）、`time_filter_today_preset_keeps_exactly_the_local_day`、`time_filter_yesterday_preset_is_a_closed_local_day`、`time_filter_60d_preset_is_a_rolling_window_with_open_upper_end`、`time_filter_all_preset_applies_no_mtime_bound_at_all`、`time_filter_bounds_are_inclusive_at_both_ends`；档位→mtime 区间的映射（缺边界张开到 i64::MAX/MIN，两端闭区间）— `crates/app/src/ipc.rs::time_filter_preset_bounds_map_to_inclusive_mtime_range`。
+  - ① 时间档位**已改由前端客户端谓词承担**（票 #73）：后端 `SearchOptions.mtime` / `SearchReq.filters` 退役，`crates/core/tests/time_filter.rs` 与 `ipc.rs::time_filter_preset_bounds_map_to_inclusive_mtime_range` 随之删除；本地时区切日语义原样搬进 `frontend/src/filters.ts`（`startOfLocalDay`）。前端无测试运行器 → 该语义改为手测，条目在 B 区「结果筛选器 6 维度（#73）」的第 ⑤ 项（含 macOS 非 UTC 时区的 0:00–8:00 边界）。
   - ② skip_hidden 关闭后隐藏目录内容进入索引、重扫一致 — `crates/service/tests/hidden_files.rs`：`skip_hidden_on_prunes_hidden_directories_from_hits_and_registry`、`skip_hidden_off_admits_hidden_dir_contents_and_rescan_stays_identical`（含二次重扫 hits/registry 完全一致）、`skip_hidden_off_admits_a_hidden_nested_file_inside_a_visible_dir`。
   - ③ 根级 `.dotfile` 同样受开关约束（#81 修复，原 #67 留下的偏差）— 同文件：`hidden_root_dotfile_follows_skip_hidden`（开 → 不进 hits/注册表、关 → 进、再开 → 被下轮清扫掉）、`notify_events_for_hidden_paths_never_reach_the_index`（notify 增量事件走同一套规则，正对照 `live.txt` 先命中证明 watcher 活着）。
 
@@ -84,7 +84,20 @@
 - [ ] **跳过隐藏文件开关写回 cfg（#78 修复 / 由 #67 自动化测试发现）** — ① 设置 → 排除规则 → 取消勾选「跳过隐藏文件」→ 点「保存设置」→ 查数据目录 `config.toml`（`RSTXT_HOME=/tmp/rstxt-manual` 时即 `/tmp/rstxt-manual/config.toml`）：`skip_hidden` 必须翻成 `false`；重新勾选再保存 → 翻回 `true`。② 扫描根里放 `.hidden/secret.txt`（正文含独特词，如 `zzhiddenmarker`）和一个普通可见文件：取消勾选 → 保存 → 点「立即扫描」→ 搜 `zzhiddenmarker` 能命中；勾回 → 保存 → 立即扫描 → 搜不到（隐藏目录整体退出索引与搜索结果）。
   期望：保存后的值随 checkbox 实际勾选状态翻转（修复前永远写回打开设置时的旧值，勾选被静默丢弃）；隐藏目录内容随开关进出索引。**注：根级 `.dotfile` 与开关的关系归 #81（已单独修复关票），本条不覆盖、只测隐藏目录内容。**
 - [ ] **全量结果集 + 全客户端排序 + 删无限滚动（#71 / T4）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`，扫描根放 `fixtures/corpus/`（>2000 条结果集才能验全量，用大目录或宽泛词）。怎么测：① 搜一个命中数千条的词 → 拖滚动条从中段直冲到底、再往回滚，**全程不停等、不出现「加载中」**；② 依次点 5 个表头（名称/目录/类型/修改时间/大小）各点三次，观察方向与表头高亮：第一次降序、第二次升序、第三次回到相关度；③ 排序后滚到底再点另一列 —— 顺序应立即重排且**不发新搜索**（状态栏耗时不变）；④ 计数行：普通命中显示「共 N 条 · X ms」；有筛选时显示「筛选后 N / 共 M」；⑤ 护栏提示：命中数超过 20,000（后端 `SEARCH_GUARD`，需超大语料或临时把护栏调低验证）时计数行必须显示「已取 20000 / 命中 M」，**不得静默只显示 20000**。
-  期望：① 滚动全程流畅无停顿、无重复行、无缺行（虚拟滚动只渲染可视窗口，数据已全在手）；② 五列都能排，方向切换与三态循环正确，第 3 态表头高亮消失且顺序 = 后端相关度；③ 排序零 IPC（不闪「加载中」）；④ 计数三形态互斥且数字自洽（筛选后 N ≤ 共 M）；⑤ 截断明示「已取 / 命中」。_注：#f-category / #f-dir / #f-time / #f-reset 四个旧筛选控件归 T6 拆改，本票只保证它们仍可用（走 IPC 查询条件），筛选计数形态由 T6 落地真正客户端谓词后复测。_
+  期望：① 滚动全程流畅无停顿、无重复行、无缺行（虚拟滚动只渲染可视窗口，数据已全在手）；② 五列都能排，方向切换与三态循环正确，第 3 态表头高亮消失且顺序 = 后端相关度；③ 排序零 IPC（不闪「加载中」）；④ 计数三形态互斥且数字自洽（筛选后 N ≤ 共 M）；⑤ 截断明示「已取 / 命中」。_注：#f-category / #f-dir / #f-time / #f-reset 四个旧筛选控件已随 #73 删除，由上方「结果筛选器 6 维度」条目接手复测；「筛选后 N / 共 M」计数形态从本条起由真正的客户端谓词驱动。_
+- [ ] **结果筛选器 6 维度（#73 / T6）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`，扫描根放 `fixtures/corpus/`（需要同时有 md/txt、xlsx/csv、png/jpg、rs/py 等多类文件才能一次验完六维；扩展名多选取值 = 当前结果集实际出现的 ext，故先搜一个宽泛词拿到几千条）。**通用期望（每一条都适用）**：筛选**零 IPC**——状态栏耗时不变、不闪「加载中」、不重跑扫描；计数行变「筛选后 N / 共 M」且 N ≤ M；筛选后为 0 条时表格空态是「没有符合筛选条件的结果」而非「没有匹配的结果」；`.row` 行高仍 32px、虚拟滚动不错位。
+  - **① 文件名**：结果区上方工具栏「文件名包含」输入 `notes` → 只剩文件名含 notes 的行；改成 `NOTES` → **默认仍然命中**（忽略大小写）；面板里勾上「区分大小写」→ 同一查询只剩大小写完全匹配的行（取消勾选恢复）；输入 `*.md` 并勾上「glob 模式」→ 只剩 `.md`（`*` = 任意长度、`?` = 单字符，如 `note?.md`）；关掉 glob 模式 → `*` 变成**字面星号**、结果几乎为空（证明 glob 只在开关打开时生效）；清空输入 → 全部行回来。
+  - **② 路径包含**：工具栏「路径包含」输入某个子目录名（如 `fixtures`）→ 只剩路径含它的行；输入大写（如 `FIXTURES`）→ **仍然命中**（路径维度无大小写开关）。
+  - **③ 类别 4 checkbox**：点「筛选」展开面板 → 「类别与扩展名」组有 文档/表格/图片/其他 四个勾选框；只勾「文档」→ 只剩 md/txt/pdf/docx 等；勾「表格」**追加**（OR）→ 文档 ∪ 表格；取消「文档」→ 只剩表格；**只勾「图片」时 `.xlsx`/`.rs` 必须消失**（类别走的是扩展名分组，不是索引里的 `category` 字段——`.rs` 的 category 是 `code`、分组是「其他」，勾「其他」应能看到它）。
+  - **④ 扩展名多选**：面板下方动态多选列出当前结果集出现过的扩展名 + 计数（如 `.md 812`）；在「查找扩展名…」里输入 `md` → 列表只剩含 md 的项；勾两个（如 `.md` + `.txt`）→ 两者并集（OR）；点「全选」→ 当前可见的项全勾上（**可见 = 受搜索框过滤后的那些**，不是整个结果集）；点「清空」→ 只清扩展名这一维，文件名/类别条件**仍在**（chips 少一枚、其余还在）。
+  - **⑤ 时间**：面板「时间」组下拉选「今天」→ 只剩本地时区今天 00:00 之后修改的文件；选「昨天」→ 只剩昨天整天（**闭区间**，昨天的最后一秒仍在内）；选「近 60 天」→ 近两月内 + 未来时间戳的文件也在（**上界敞开**）；选「全部时间」→ 恢复。**本地时区边界重点验**：macOS 系统时区设成 Asia/Shanghai 时，本地 00:00–08:00 之间跑一次「今天/昨天」——一个 UTC 切日的实现会在这个窗口里把两天判反，本实现按本地午夜判，故「今天」必须含本地 0 点后改的文件、「昨天」必须含本地 23:59 的文件。再用自定义起止日期：起=今天、止=今天 → 只剩今天；只填起（止留空）→ 从那天起至今；日期与档位**同时**给（如档位「今天」+ 自定义起 3 天前）→ 取交集（只剩今天），证明两者不是二选一。
+  - **⑥ 大小**：下拉选「< 10 KB」→ 只剩小于 10KB 的行；「< 1 MB」→ 范围放大（**档位是累计上界**，不是 10KB–1MB 的区间）；「> 100 MB」→ 只剩大文件；自定义 最小=1、最大=100（单位 KB）→ 落在 1KB–100KB；若语料里没有对应体积的文件，换一个能命中的数字组合验同样语义；档位 + 自定义同时给 → 取交集。
+  - **⑦ chips 与清空**：任意组合 3 个以上条件 → 表格上方出现一行 chips，一枚一个条件、可单个点 ✕ 删除（删掉一枚只有该条件失效，其余仍在）；点行尾「清空全部条件」→ 全部结果回来、chips 行消失、「筛选」按钮角标归 0（隐藏）、工具栏「清空」按钮变灰；工具栏「清空」按钮效果相同且同时把两个输入框清空。
+  - **⑧ 「筛选」按钮角标**：条件为 0 时角标不显示、「清空」置灰；每多一个维度角标 +1（开/关两个文件名开关在文件名条件为空时**不**计数）；点「筛选」按钮展开/收起面板（`aria-expanded` 同步）。
+  - **⑨ 空查询守卫（#59 回归）**：清空搜索框 → 结果与表格保持空态「输入关键词开始搜索…」；此时改任意筛选条件/档位/勾选类别 → **不出现任何结果行**（筛选永不构成一次查询）；输入关键词后同一批筛选条件照常生效。
+  - **⑩ 排序交互叠加**：加着筛选点 5 个表头各三次 → 三态循环正常、平分退回相关度、零 IPC；筛选 + 排序 + 选中行预览三者叠加时行号与预览对得上。
+  - **⑪ 中英文**：设置里切 English 保存 → 工具栏 placeholder、四个类别标签、扩展名列表、时间/大小档位、chips 文案全部变英文且无中文残留；切回中文同样无英文残留。
+  - 单跑自动闸：`npm run build`（tsc 是前端唯一静态闸）、`cargo test --offline --workspace`、`cargo clippy --offline --all-targets -- -D warnings`。
 - [ ] **设置页两栏 TOC + scrollspy（#56）** — 打开设置（齿轮）：① 左栏固定 ~180px 目录 6 项（扫描根目录/排除规则/扫描间隔/存储位置/界面/服务，与分区标题同词，无子行），逐项点击 → 右侧内容**平滑滚动**到对应分区顶部、不被顶部标题行遮挡；② 手动滚动内容区 → 目录高亮**跟随当前分区**（顶部=扫描根目录，滚到底=服务，高亮始终单项）；③ 设置里切英文保存 → 重开设置，目录变 Scan roots/Exclusion rules/Scan interval/Storage location/Appearance/Service，点击跳转与高亮同样生效；④ 窗口缩到约 700px 宽 → 左栏仍 180px **不折叠**（无横向 tab/图标化），页面不破版，只是内容区变挤。
   期望：zh/en 各走一遍 ①② 均通过；标题行 + ✕ 仍在顶部，左栏从标题行下方开始。
 - [ ] **保存按钮移至左栏 + 脏状态（#56）** — 打开设置：① 保存按钮在左栏 TOC **上方**、常驻可见（内容区滚到页底仍在），初始**置灰但可点**（点了走幂等保存、无害）；② 改任意一项（如扫描间隔、勾选跳过隐藏文件、增删根目录）→ 按钮变**主色高亮**，按钮下旧「已保存」文案清除；③ 点「保存设置」→ 保存成功重建设置页，按钮回**置灰**且显示「已保存」；④ 只改后不保存，直接 Esc/✕/齿轮关闭 → 静默关闭**不弹**离开确认（改动丢弃，重开恢复默认态）。

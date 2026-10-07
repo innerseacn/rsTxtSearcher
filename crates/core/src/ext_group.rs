@@ -80,6 +80,36 @@ pub fn ext_group_for_ext(ext: &str) -> ExtGroup {
     ExtGroup::Other
 }
 
+/// Extension-less files the index does carry (`category.rs` admits these as
+/// text/code), pinned here so their group is a **decision** rather than an
+/// accident of the empty extension. All of them are build/config/doc-scaffolding
+/// files — none is a document, a sheet or an image, so they land in
+/// [`ExtGroup::Other`] alongside code and archives.
+///
+/// The names are listed, not globbed, so that a new `category.rs` special name
+/// cannot silently join this bucket without a review here.
+pub const EXTENSIONLESS_NAMES: &[&str] = &[
+    "makefile", "gnumakefile", "dockerfile", "containerfile", "rakefile", "gemfile", "vagrantfile",
+    "justfile", "brewfile", "license", "licence", "copying", "readme", "cname",
+    "changelog", "authors", "contributors", "notice", ".gitignore", ".gitattributes", ".env",
+    ".editorconfig", ".npmrc",
+];
+
+/// Group a **file path** for the result filter. Extension first; extension-less
+/// files (the [`EXTENSIONLESS_NAMES`] inventory plus anything unknown) fall into
+/// [`ExtGroup::Other`]. This is the entry point the IPC layer uses — `Hit.ext`
+/// alone is an empty string for `Makefile`, which is indistinguishable from a
+/// binary with no extension.
+pub fn ext_group_for_path(path: &std::path::Path) -> ExtGroup {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => ext_group_for_ext(ext),
+        // Extension-less: every entry in the inventory is code/scaffolding, and
+        // an unknown extension-less file is a binary or a bare data file. Both
+        // are "not a document, sheet or image" — i.e. Other.
+        _ => ExtGroup::Other,
+    }
+}
+
 /// Every listed extension, flattened — for tests and for UI affordances that
 /// need the union (e.g. "does the result set contain anything filterable").
 pub fn all_listed_exts() -> impl Iterator<Item = &'static str> {
@@ -92,6 +122,7 @@ pub fn all_listed_exts() -> impl Iterator<Item = &'static str> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::path::Path;
 
     fn group(ext: &str) -> ExtGroup {
         ext_group_for_ext(ext)
@@ -170,6 +201,48 @@ mod tests {
         for arg in ["", ".", "Makefile", "LICENSE", "Dockerfile", "README", "somebinary"] {
             assert_eq!(group(arg), ExtGroup::Other, "{arg}");
         }
+    }
+
+    #[test]
+    fn extensionless_paths_are_other() {
+        for name in EXTENSIONLESS_NAMES {
+            assert_eq!(
+                ext_group_for_path(Path::new(name)),
+                ExtGroup::Other,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            ext_group_for_path(Path::new("/proj/Makefile")),
+            ExtGroup::Other
+        );
+        assert_eq!(
+            ext_group_for_path(Path::new("/proj/somebinary")),
+            ExtGroup::Other
+        );
+        assert_eq!(ext_group_for_path(Path::new("")), ExtGroup::Other);
+        // a dot-file with no extension is Other too, whatever its name
+        assert_eq!(
+            ext_group_for_path(Path::new("/proj/.env")),
+            ExtGroup::Other
+        );
+    }
+
+    #[test]
+    fn path_lookup_matches_extension_lookup() {
+        for (g, exts) in EXT_GROUPS {
+            for ext in exts {
+                assert_eq!(ext_group_for_path(Path::new(&format!("/a/b.{ext}"))), g, "{ext}");
+            }
+        }
+        // case-insensitive, dot-tolerant — same contract as ext_group_for_ext
+        assert_eq!(ext_group_for_path(Path::new("/a/B.PDF")), ExtGroup::Document);
+        assert_eq!(ext_group_for_path(Path::new("/a/B.XlSx")), ExtGroup::Sheet);
+        // a name containing a dot but no real extension stays Other
+        assert_eq!(
+            ext_group_for_path(Path::new("/a/.gitignore")),
+            ExtGroup::Other
+        );
     }
 
     #[test]

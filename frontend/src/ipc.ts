@@ -9,6 +9,9 @@ export interface Hit {
   category: string;
   mtime: number;
   size: number;
+  /** Result-filter group (`document`/`sheet`/`image`/`other`, #68 §6) — NOT the
+   *  index `category` field; the two vocabularies must not be mixed. */
+  ext_group: string;
   snippet: string;
   highlights: [number, number][];
 }
@@ -23,17 +26,9 @@ export interface SearchOut {
   terms: string[];
 }
 
-export interface Filters {
-  categories?: string[] | null;
-  dir?: string | null;
-  time_from?: number | null;
-  time_to?: number | null;
-}
-
 export interface SearchReq {
   query: string;
   mode: string;
-  filters: Filters;
 }
 
 export interface Progress {

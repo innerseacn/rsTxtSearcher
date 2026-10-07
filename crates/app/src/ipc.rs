@@ -108,22 +108,12 @@ impl StatusOut {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct FiltersReq {
-    pub categories: Option<Vec<String>>,
-    pub dir: Option<String>,
-    pub time_from: Option<i64>,
-    pub time_to: Option<i64>,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct SearchReq {
     pub query: String,
     /// "fuzzy" | "precise" — the mode only picks the matching strategy; the
-    /// boolean/phrase/ext parser is always active (see CONTEXT.md「查询语法」)
+    /// boolean/phrase parser is always active (see CONTEXT.md「查询语法」)
     pub mode: String,
-    #[serde(default)]
-    pub filters: FiltersReq,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,6 +124,10 @@ pub struct HitOut {
     pub category: String,
     pub mtime: i64,
     pub size: i64,
+    /// Result-filter group key (`document`/`sheet`/`image`/`other`, #68 §6).
+    /// NOT the index `category` field — the two vocabularies are independent
+    /// and must not be mixed (see CONTEXT.md「扩展名分组」).
+    pub ext_group: String,
     pub snippet: String,
     pub highlights: Vec<[usize; 2]>,
 }
@@ -147,6 +141,9 @@ impl From<&Hit> for HitOut {
             category: h.category.clone(),
             mtime: h.mtime_i64,
             size: h.size,
+            ext_group: rstxt_core::ext_group_for_path(std::path::Path::new(&h.path))
+                .as_str()
+                .to_string(),
             snippet: h.snippet_text.clone(),
             highlights: h
                 .snippet_highlights
@@ -186,15 +183,8 @@ fn err_payload(e: &SearchError) -> String {
 }
 
 fn build_opts(req: &SearchReq) -> SearchOptions {
-    let mtime = match (req.filters.time_from, req.filters.time_to) {
-        (None, None) => None,
-        (from, to) => Some(from.unwrap_or(i64::MIN)..=to.unwrap_or(i64::MAX)),
-    };
     SearchOptions {
         mode: map_mode(&req.mode),
-        mtime,
-        categories: req.filters.categories.clone().filter(|v| !v.is_empty()),
-        dir: req.filters.dir.clone().filter(|d| !d.is_empty()),
         // #70: one full fetch — the client `limit` is ignored (deprecated on the
         // wire) and the guard is the only ceiling. No backend paging: offset 0.
         limit: SEARCH_GUARD,
@@ -519,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_mapping_and_filters() {
+    fn mode_mapping_and_the_retired_filter_wire_shape() {
         assert_eq!(map_mode("fuzzy"), Mode::Fuzzy);
         assert_eq!(map_mode("precise"), Mode::Precise);
         // no "syntax" mode any more (#48): unknown strings still land on precise
@@ -528,70 +518,48 @@ mod tests {
         let req = SearchReq {
             query: "x".into(),
             mode: "fuzzy".into(),
-            filters: FiltersReq {
-                categories: Some(vec![]),
-                dir: Some("".into()),
-                time_from: Some(100),
-                time_to: None,
-            },
         };
         let opts = build_opts(&req);
         assert_eq!(opts.mode, Mode::Fuzzy);
-        assert!(
-            opts.categories.is_none(),
-            "empty vec collapses to no filter"
-        );
-        assert!(opts.dir.is_none(), "empty dir collapses to no filter");
-        assert_eq!(opts.mtime, Some(100..=i64::MAX));
         // #70: the client limit is ignored — the guard is the only ceiling, and
         // there is no backend paging (offset always 0).
         assert_eq!(opts.limit, SEARCH_GUARD, "guard is the only ceiling");
         assert_eq!(opts.offset, 0, "no backend paging");
     }
 
-/// #67 — the backend half of the 4-step time filter. The UI picks a preset,
-    /// turns it into a (time_from, time_to) pair of unix seconds (today/yesterday
-    /// anchored to *local* midnight, 近60天 rolling, 全部 empty) and this is the
-    /// only place that pair turns into a query. Both ends must stay inclusive and
-    /// a missing bound must open out, never clamp.
+    /// #73: an empty query never reaches a result set. The field conditions the
+    /// old `FiltersReq` carried are client-side predicates now (#68 §5), so the
+    /// backend keeps exactly one reason to refuse a request: no search term.
     #[test]
-    fn time_filter_preset_bounds_map_to_inclusive_mtime_range() {
-        let mtime_for = |time_from: Option<i64>, time_to: Option<i64>| {
-            build_opts(&SearchReq {
-                query: "x".into(),
-                mode: "precise".into(),
-                filters: FiltersReq {
-                    categories: None,
-                    dir: None,
-                    time_from,
-                    time_to,
-                },
-            })
-            .mtime
-        };
-
-        assert_eq!(
-            mtime_for(None, None),
-            None,
-            "全部时间: no time filter at all"
-        );
-        // 今天 / 近 60 天 both ship a lower bound only — the open top must be
-        // i64::MAX, not the current time (future-dated files stay visible).
-        assert_eq!(
-            mtime_for(Some(1_700_000_000), None),
-            Some(1_700_000_000..=i64::MAX)
-        );
-        // 昨天: closed local day, both ends inclusive.
-        assert_eq!(
-            mtime_for(Some(1_700_000_000), Some(1_700_086_399)),
-            Some(1_700_000_000..=1_700_086_399)
-        );
-        // Defensive: an open lower end must not clamp to 0 either.
-        assert_eq!(
-            mtime_for(None, Some(1_700_086_399)),
-            Some(i64::MIN..=1_700_086_399)
-        );
+    fn empty_query_is_refused_even_when_the_json_carries_stale_filter_fields() {
+        let mut value = serde_json::json!({ "query": "  ", "mode": "precise" });
+        value["filters"] = serde_json::json!({
+            "categories": ["text"],
+            "dir": "/Users",
+            "time_from": 0,
+            "time_to": null
+        });
+        let req: SearchReq = serde_json::from_value(value).expect("unknown fields are ignored");
+        assert_eq!(req.query.trim(), "");
+        let reader = guard_reader(1);
+        let err = search_payload(&reader, &req).unwrap_err();
+        assert_eq!(err, "empty_query", "the stable machine code still ships");
     }
+
+    #[test]
+    fn ext_group_is_attached_per_hit_and_is_not_the_category_field() {
+        // `/guard/f*.txt` — category `text`, group `document`. The two keys come
+        // from different tables on purpose; conflating them is what CONTEXT.md
+        // 「扩展名分组」 warns against.
+        let reader = guard_reader(3);
+        let out = search_payload(&reader, &guard_req()).unwrap();
+        assert_eq!(out.hits.len(), 3);
+        for h in &out.hits {
+            assert_eq!(h.category, "text");
+            assert_eq!(h.ext_group, "document");
+        }
+    }
+
     #[test]
     fn scan_relevant_ignores_ui_only_fields() {
         let a = Config::default();
@@ -835,7 +803,6 @@ fn guard_req() -> SearchReq {
     SearchReq {
         query: "护栏样本".into(),
         mode: "precise".into(),
-        filters: FiltersReq::default(),
     }
 }
 
