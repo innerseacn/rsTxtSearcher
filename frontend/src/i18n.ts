@@ -22,12 +22,49 @@ const zh = {
   catEmail: "邮件",
   catArchive: "压缩",
   catOther: "其他",
-  dirPlaceholder: "目录前缀，如 /Users/me/docs",
   timeAll: "全部时间",
   timeToday: "今天",
   timeYesterday: "昨天",
   time60d: "近 60 天",
-  resetFilters: "重置",
+  filterToggle: "筛选",
+  filterClear: "清空",
+  filterNamePlaceholder: "文件名包含…",
+  filterPathPlaceholder: "路径包含…",
+  filterCaseSensitive: "区分大小写",
+  filterGlob: "glob 模式",
+  filterPanelGroups: "名称与路径",
+  filterPanelKind: "类别与扩展名",
+  filterPanelTime: "时间",
+  filterPanelSize: "大小",
+  filterGroupDocument: "文档",
+  filterGroupSheet: "表格",
+  filterGroupImage: "图片",
+  filterGroupOther: "其他",
+  filterExtSearch: "查找扩展名…",
+  filterExtAll: "全选",
+  filterExtNone: "清空",
+  filterExtCount: "{n} 个",
+  filterDimName: "文件名",
+  filterDimPath: "路径",
+  filterDimGroup: "类别",
+  filterDimExt: "扩展名",
+  filterDimTime: "时间",
+  filterDimSize: "大小",
+  filterCustom: "自定义",
+  timeFrom: "起始日期",
+  timeTo: "截止日期",
+  sizeAny: "不限大小",
+  sizeLt10k: "< 10 KB",
+  sizeLt100k: "< 100 KB",
+  sizeLt1m: "< 1 MB",
+  sizeLt10m: "< 10 MB",
+  sizeGt100m: "> 100 MB",
+  sizeMin: "最小",
+  sizeMax: "最大",
+  sizeUnitKb: "KB",
+  filterChipRemove: "删除该条件",
+  filterClearAll: "清空全部条件",
+  filterExtNoneInResults: "结果里没有可选扩展名",
   colName: "名称",
   colDir: "目录",
   colType: "类型",
@@ -35,6 +72,7 @@ const zh = {
   colSize: "大小",
   noQuery: "输入关键词开始搜索（支持 & | ! ( ) 与“短语”）",
   noResults: "没有匹配的结果",
+  noFilterMatch: "没有符合筛选条件的结果",
   previewHint: "点击左侧结果查看内容预览",
   pdfTextLayerNote: "行号取自 PDF 文本层，非文件行号；不含图片扫描内容",
   settingsTitle: "设置",
@@ -139,12 +177,49 @@ const en: Record<TKey, string> = {
   catEmail: "Email",
   catArchive: "Archive",
   catOther: "Other",
-  dirPlaceholder: "Directory prefix, e.g. /Users/me/docs",
   timeAll: "Any time",
   timeToday: "Today",
   timeYesterday: "Yesterday",
   time60d: "Last 60 days",
-  resetFilters: "Reset",
+  filterToggle: "Filters",
+  filterClear: "Clear",
+  filterNamePlaceholder: "Filename contains…",
+  filterPathPlaceholder: "Path contains…",
+  filterCaseSensitive: "Match case",
+  filterGlob: "Glob mode",
+  filterPanelGroups: "Name & path",
+  filterPanelKind: "Group & extension",
+  filterPanelTime: "Time",
+  filterPanelSize: "Size",
+  filterGroupDocument: "Documents",
+  filterGroupSheet: "Spreadsheets",
+  filterGroupImage: "Images",
+  filterGroupOther: "Other",
+  filterExtSearch: "Find extension…",
+  filterExtAll: "Select all",
+  filterExtNone: "Clear",
+  filterExtCount: "{n}",
+  filterDimName: "Name",
+  filterDimPath: "Path",
+  filterDimGroup: "Group",
+  filterDimExt: "Ext",
+  filterDimTime: "Time",
+  filterDimSize: "Size",
+  filterCustom: "Custom",
+  timeFrom: "From",
+  timeTo: "To",
+  sizeAny: "Any size",
+  sizeLt10k: "< 10 KB",
+  sizeLt100k: "< 100 KB",
+  sizeLt1m: "< 1 MB",
+  sizeLt10m: "< 10 MB",
+  sizeGt100m: "> 100 MB",
+  sizeMin: "Min",
+  sizeMax: "Max",
+  sizeUnitKb: "KB",
+  filterChipRemove: "Remove this condition",
+  filterClearAll: "Clear all conditions",
+  filterExtNoneInResults: "No extensions in the current results",
   colName: "Name",
   colDir: "Directory",
   colType: "Type",
@@ -152,6 +227,7 @@ const en: Record<TKey, string> = {
   colSize: "Size",
   noQuery: "Type a query to search (supports & | ! ( ) and \"phrase\")",
   noResults: "No matching results",
+  noFilterMatch: "No result matches the filters",
   previewHint: "Click a result to preview its content",
   pdfTextLayerNote: "Line numbers come from the PDF text layer, not the file; scanned images are not included",
   settingsTitle: "Settings",
@@ -307,23 +383,35 @@ export function applyStaticText(): void {
   btn("regex", "modeRegex");
   const regexBtn = document.querySelector<HTMLButtonElement>('[data-mode="regex"]');
   if (regexBtn) regexBtn.title = t("modeRegexTip");
-  const cat = document.getElementById("f-category") as HTMLSelectElement | null;
-  if (cat) {
-    const opts = cat.querySelectorAll("option");
-    opts.forEach((o) => {
-      o.textContent = o.value === "" ? t("categoryAll") : categoryLabel(o.value);
-    });
-  }
-  const dir = document.getElementById("f-dir") as HTMLInputElement | null;
-  if (dir) dir.placeholder = t("dirPlaceholder");
-  const time = document.getElementById("f-time");
-  if (time) {
-    const opts = time.querySelectorAll("option");
-    const keys: TKey[] = ["timeAll", "timeToday", "timeYesterday", "time60d"];
-    opts.forEach((o, i) => (o.textContent = t(keys[i] ?? "timeAll")));
-  }
-  const reset = document.getElementById("f-reset");
-  if (reset) reset.textContent = t("resetFilters");
+  // 结果筛选器（票 #73）控件的静态文案。选项与动态列表由 filters.ts 在渲染时
+  // 按当前语言重建，这里只负责 input placeholder / 无选项 select / 按钮文本。
+  const fText = (id: string, key: TKey): void => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = t(key);
+  };
+  const fPlaceholder = (id: string, key: TKey): void => {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    if (el) el.placeholder = t(key);
+  };
+  fText("f-toggle", "filterToggle");
+  fText("f-clear", "filterClear");
+  fText("f-clear-chips", "filterClearAll");
+  fPlaceholder("f-name", "filterNamePlaceholder");
+  fPlaceholder("f-path", "filterPathPlaceholder");
+  fPlaceholder("f-ext-search", "filterExtSearch");
+  fText("f-size-unit", "sizeUnitKb");
+  fText("f-label-case", "filterCaseSensitive");
+  fText("f-label-glob", "filterGlob");
+  fText("f-panel-groups", "filterPanelGroups");
+  fText("f-panel-kind", "filterPanelKind");
+  fText("f-panel-time", "filterPanelTime");
+  fText("f-panel-size", "filterPanelSize");
+  fText("f-ext-all", "filterExtAll");
+  fText("f-ext-none", "filterExtNone");
+  fText("f-time-from-label", "timeFrom");
+  fText("f-time-to-label", "timeTo");
+  fText("f-size-min-label", "sizeMin");
+  fText("f-size-max-label", "sizeMax");
   const head = (sel: string, key: TKey): void => {
     const el = document.querySelector(sel);
     if (el) el.textContent = t(key);

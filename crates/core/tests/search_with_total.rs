@@ -166,35 +166,14 @@ fn total_equals_count_on_empty_result() {
 }
 
 #[test]
-fn total_equals_count_when_filters_exclude_everything() {
+fn total_is_zero_when_the_term_matches_nothing() {
     let reader = fixtures();
-
-    // category whitelist with no members in the corpus → everything filtered out
-    let opts = SearchOptions {
-        categories: Some(vec!["pdf".to_string()]),
-        ..Default::default()
-    };
-    let (hits, total) = assert_parity(&reader, TERM, &opts);
+    // #73 retired the structured filters, so "everything excluded" is now only
+    // reachable through the query itself — both entry points must agree on 0.
+    let opts = SearchOptions::default();
+    let (hits, total) = assert_parity(&reader, "绝无此词xyz", &opts);
     assert!(hits.is_empty());
     assert_eq!(total, 0);
-
-    // dir filter pointing nowhere → same
-    let opts = SearchOptions {
-        dir: Some("/nowhere/".to_string()),
-        ..Default::default()
-    };
-    let (hits, total) = assert_parity(&reader, TERM, &opts);
-    assert!(hits.is_empty());
-    assert_eq!(total, 0);
-
-    // filter-only (empty query + dir): all five files, both entry points agree
-    let opts = SearchOptions {
-        dir: Some("/corp/".to_string()),
-        ..Default::default()
-    };
-    let (hits, total) = assert_parity(&reader, "", &opts);
-    assert_eq!(total, 5, "filter-only positive contract unchanged by #69");
-    assert_eq!(hits.len(), 5);
 }
 
 #[test]

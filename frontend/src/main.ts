@@ -8,34 +8,35 @@ import {
   type Config,
 } from "./ipc";
 import { renderFailures } from "./failures";
-import { applyStaticText, categoryLabel, feedbackText, setLang, t } from "./i18n";
+import { applyStaticText, feedbackText, setLang, t } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
+  clearAllFilters,
   cycleSort,
+  emptyMessage,
   patch,
-  resetFilters,
   runSearch,
-  setCategory,
-  setDir,
-  setTimeRange,
+  setFilters,
   state,
   subscribe,
   type Mode,
   type SortKey,
 } from "./state";
+import {
+  EXT_GROUP_KEYS,
+  chipsOf,
+  clearChip,
+  countActive,
+  extCounts,
+  groupLabel,
+  sizeLabel,
+  timeLabel,
+  type ChipKey,
+  type FilterState,
+  type SizePreset,
+  type TimePreset,
+} from "./filters";
 import { VirtualTable } from "./table";
-
-const CATEGORIES = [
-  "text",
-  "code",
-  "word",
-  "sheet",
-  "slides",
-  "pdf",
-  "email",
-  "archive",
-  "other",
-];
 
 let table: VirtualTable | null = null;
 let debounceTimer: number | undefined;
@@ -58,9 +59,11 @@ function renderMeta(): void {
   const meta = el("result-meta");
   if (state.total === 0) {
     meta.textContent = "";
-    if (!state.loading) showTableEmpty(state.query.trim() ? t("noResults") : t("noQuery"));
+    if (!state.loading) showTableEmpty(emptyMessage());
     return;
   }
+  // 命中非零但筛选后归零：结果行空、计数行说清是筛选干的。
+  if (state.rows.length === 0 && !state.loading) showTableEmpty(emptyMessage());
   // 三种计数形态（票 #71）：后端护栏截断 > 有结果筛选 > 纯命中数。
   let s: string;
   if (state.truncated) {
@@ -110,6 +113,9 @@ function renderAll(): void {
   // keep the preview highlight in sync with the semantic terms of new results
   refreshPreviewHighlight();
   renderFeedback();
+  renderFilterBar();
+  renderFilterChips();
+  if (filterPanelOpen) renderFilterPanel();
 }
 
 function wireSearchBar(): void {
@@ -134,20 +140,243 @@ function wireSearchBar(): void {
   });
 }
 
+// ---- 结果筛选器（票 #73）----
+//
+// 工具栏两个输入即时生效（去抖）；面板里的开关即时生效。**没有任何一条路径发 IPC**
+// ——筛选只作用在已经取回的全量结果集上（#68 §5）。
+
+let extSearchTerm = "";
+/** 面板是否展开——展开时每次渲染都要刷新扩展名多选（取值来自当前结果集）。 */
+let filterPanelOpen = false;
+let nameTimer: number | undefined;
+let pathTimer: number | undefined;
+
+function el2<T extends HTMLElement>(id: string): T | null {
+  return document.getElementById(id) as T | null;
+}
+
+/** 「筛选」按钮的生效条件数角标 + 清空按钮的可用态。 */
+function renderFilterBar(): void {
+  const n = countActive(state.filters);
+  const badge = el2("f-badge");
+  if (badge) {
+    badge.hidden = n === 0;
+    badge.textContent = String(n);
+  }
+  const clear = el2<HTMLButtonElement>("f-clear");
+  if (clear) clear.disabled = n === 0;
+}
+
+/** 生效条件 chips：每枚可单独删除，行尾一个「清空全部条件」。 */
+function renderFilterChips(): void {
+  const chips = chipsOf(state.filters);
+  const row = el2("filter-chips");
+  const list = el2("filter-chips-list");
+  if (!row || !list) return;
+  row.hidden = chips.length === 0;
+  list.textContent = "";
+  for (const chip of chips) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "fchip";
+    btn.title = t("filterChipRemove");
+    btn.textContent = `${chip.label} ✕`;
+    btn.addEventListener("click", () => {
+      const key = chip.key as ChipKey;
+      setFilters(clearChip(state.filters, key));
+    });
+    list.appendChild(btn);
+  }
+}
+
+/** 4 个类别 checkbox —— 「类别」是筛选分组名，不是索引里的 category 字段。 */
+function renderGroupChecks(): void {
+  const box = el2("f-groups");
+  if (!box) return;
+  box.textContent = "";
+  for (const g of EXT_GROUP_KEYS) {
+    const label = document.createElement("label");
+    label.className = "fcheck";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = state.filters.groups.includes(g);
+    input.addEventListener("change", () => {
+      const cur = state.filters.groups;
+      const next = input.checked ? [...cur, g] : cur.filter((x) => x !== g);
+      setFilters({ ...state.filters, groups: next });
+    });
+    const span = document.createElement("span");
+    span.textContent = groupLabel(g);
+    label.append(input, span);
+    box.appendChild(label);
+  }
+}
+
+/** 扩展名多选：取值 = 当前结果集实际出现的 ext 去重 + 计数，带搜索框与全选/清空。 */
+function renderExtList(): void {
+  const list = el2("f-ext-list");
+  if (!list) return;
+  const term = extSearchTerm.trim().toLowerCase();
+  const all = extCounts(state.hits);
+  const shown = term === "" ? all : all.filter((e) => e.ext.includes(term));
+  list.textContent = "";
+  if (all.length === 0) {
+    const empty = document.createElement("span");
+    empty.className = "fext-empty";
+    empty.textContent = t("filterExtNoneInResults");
+    list.appendChild(empty);
+    return;
+  }
+  for (const { ext, n } of shown) {
+    const label = document.createElement("label");
+    label.className = "fcheck";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = state.filters.exts.includes(ext);
+    input.addEventListener("change", () => {
+      const cur = state.filters.exts;
+      const next = input.checked ? [...cur, ext] : cur.filter((x) => x !== ext);
+      setFilters({ ...state.filters, exts: next });
+    });
+    const span = document.createElement("span");
+    span.textContent = `.${ext}`;
+    const count = document.createElement("span");
+    count.className = "fext-n";
+    count.textContent = t("filterExtCount", { n });
+    label.append(input, span, count);
+    list.appendChild(label);
+  }
+}
+
+/** 档位下拉的选项随语言重建（i18n 表在 setLang 后才可信）。 */
+function fillSelect(id: string, values: string[], label: (v: string) => string, current: string): void {
+  const sel = el2<HTMLSelectElement>(id);
+  if (!sel) return;
+  const previous = current;
+  sel.textContent = "";
+  for (const v of values) sel.appendChild(new Option(label(v), v));
+  sel.value = previous;
+}
+
+function renderFilterPanel(): void {
+  const f = state.filters;
+  renderGroupChecks();
+  renderExtList();
+  fillSelect("f-time", ["", "today", "yesterday", "60d"], (v) => timeLabel(v as TimePreset), f.timePreset);
+  fillSelect(
+    "f-size",
+    ["", "lt10k", "lt100k", "lt1m", "lt10m", "gt100m"],
+    (v) => sizeLabel(v as SizePreset),
+    f.sizePreset,
+  );
+}
+
 function wireFilters(): void {
-  const cat = el<HTMLSelectElement>("f-category");
-  cat.appendChild(new Option(t("categoryAll"), ""));
-  for (const c of CATEGORIES) cat.appendChild(new Option(categoryLabel(c), c));
-  cat.addEventListener("change", () => setCategory(cat.value));
-  const dir = el<HTMLInputElement>("f-dir");
-  let dirTimer: number | undefined;
-  dir.addEventListener("input", () => {
-    window.clearTimeout(dirTimer);
-    dirTimer = window.setTimeout(() => setDir(dir.value.trim()), 350);
+  const name = el2<HTMLInputElement>("f-name");
+  if (name) {
+    name.addEventListener("input", () => {
+      window.clearTimeout(nameTimer);
+      const value = name.value;
+      nameTimer = window.setTimeout(() => setFilters({ ...state.filters, name: value }), 250);
+    });
+  }
+  const path = el2<HTMLInputElement>("f-path");
+  if (path) {
+    path.addEventListener("input", () => {
+      window.clearTimeout(pathTimer);
+      const value = path.value;
+      pathTimer = window.setTimeout(() => setFilters({ ...state.filters, path: value }), 350);
+    });
+  }
+
+  const toggle = el2<HTMLButtonElement>("f-toggle");
+  const panel = el2("filter-panel");
+  toggle?.addEventListener("click", () => {
+    if (!panel) return;
+    const open = panel.hidden === true;
+    panel.hidden = !open;
+    filterPanelOpen = open;
+    toggle.setAttribute("aria-expanded", String(open));
+    if (open) renderFilterPanel();
   });
-  const time = el<HTMLSelectElement>("f-time");
-  time.addEventListener("change", () => setTimeRange(time.value));
-  el("f-reset").addEventListener("click", () => resetFilters());
+
+  el2("f-clear")?.addEventListener("click", () => {
+    clearAllFilters();
+    syncFilterInputs();
+  });
+  el2("f-clear-chips")?.addEventListener("click", () => {
+    clearAllFilters();
+    syncFilterInputs();
+  });
+
+  const bindCheck = (id: string, key: "nameCase" | "nameGlob"): void => {
+    const box = el2<HTMLInputElement>(id);
+    box?.addEventListener("change", () => setFilters({ ...state.filters, [key]: box.checked }));
+  };
+  bindCheck("f-name-case", "nameCase");
+  bindCheck("f-name-glob", "nameGlob");
+
+  el2<HTMLSelectElement>("f-time")?.addEventListener("change", (e) => {
+    const sel = e.target as HTMLSelectElement;
+    setFilters({ ...state.filters, timePreset: sel.value as TimePreset });
+  });
+  el2<HTMLInputElement>("f-time-from")?.addEventListener("change", (e) => {
+    const input = e.target as HTMLInputElement;
+    setFilters({ ...state.filters, timeFrom: input.value });
+  });
+  el2<HTMLInputElement>("f-time-to")?.addEventListener("change", (e) => {
+    const input = e.target as HTMLInputElement;
+    setFilters({ ...state.filters, timeTo: input.value });
+  });
+  el2<HTMLSelectElement>("f-size")?.addEventListener("change", (e) => {
+    const sel = e.target as HTMLSelectElement;
+    setFilters({ ...state.filters, sizePreset: sel.value as SizePreset });
+  });
+  const numChange = (id: string, key: "sizeMin" | "sizeMax"): void => {
+    const input = el2<HTMLInputElement>(id);
+    input?.addEventListener("change", () => {
+      setFilters({ ...state.filters, [key]: input.value });
+    });
+  };
+  numChange("f-size-min", "sizeMin");
+  numChange("f-size-max", "sizeMax");
+
+  el2("f-ext-search")?.addEventListener("input", (e) => {
+    extSearchTerm = (e.target as HTMLInputElement).value;
+    renderExtList();
+  });
+  el2("f-ext-all")?.addEventListener("click", () => {
+    // 「全选」= 当前结果集里出现的全部扩展名（含搜索词过滤掉的，与搜索框语义一致：
+    // 用户看到什么就选什么）。
+    const shown = extCounts(state.hits)
+      .filter((e) => extSearchTerm.trim() === "" || e.ext.includes(extSearchTerm.trim().toLowerCase()))
+      .map((e) => e.ext);
+    setFilters({ ...state.filters, exts: [...new Set([...state.filters.exts, ...shown])] });
+  });
+  el2("f-ext-none")?.addEventListener("click", () => setFilters({ ...state.filters, exts: [] }));
+}
+
+/** 控件值 → 状态（初始化 / 清空后回填）。state 是唯一事实源，DOM 只做镜像。 */
+function syncFilterInputs(): void {
+  const f: FilterState = state.filters;
+  const setVal = (id: string, value: string): void => {
+    const input = el2<HTMLInputElement>(id);
+    if (input) input.value = value;
+  };
+  const setChecked = (id: string, on: boolean): void => {
+    const box = el2<HTMLInputElement>(id);
+    if (box) box.checked = on;
+  };
+  setVal("f-name", f.name);
+  setVal("f-path", f.path);
+  setChecked("f-name-case", f.nameCase);
+  setChecked("f-name-glob", f.nameGlob);
+  setVal("f-time-from", f.timeFrom);
+  setVal("f-time-to", f.timeTo);
+  setVal("f-size-min", f.sizeMin);
+  setVal("f-size-max", f.sizeMax);
+  renderFilterBar();
+  renderFilterChips();
 }
 
 function wireSort(): void {
@@ -394,6 +623,7 @@ window.addEventListener("DOMContentLoaded", () => {
     applyStaticText();
     wireSearchBar();
     wireFilters();
+    syncFilterInputs();
     wireSort();
     wireNav();
     wireFailures();

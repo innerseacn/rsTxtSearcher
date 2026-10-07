@@ -123,13 +123,12 @@ fn step2_end_to_end_smoke() {
     let hits = search(&reader, "ext:md", &precise).unwrap();
     assert_eq!(hits.len(), 0, "ext:md must not select by extension");
 
-    // structured mtime range excludes the pinned-old c
-    let ranged = SearchOptions {
-        mtime: Some(1_650_000_000..=1_800_000_000),
-        ..Default::default()
-    };
-    let hits = search(&reader, "", &ranged).unwrap();
-    assert_eq!(hits.len(), 3, "range excludes old c: a, b, d");
+    // #73 retired the structured mtime/dir/category filters: an empty query is
+    // now always an error rather than a filter-only request.
+    assert!(matches!(
+        search(&reader, "", &SearchOptions::default()),
+        Err(rstxt_core::search::SearchError::EmptyQuery)
+    ));
 
     // --- removal stays consistent across registry and index -------------
     let d_str = d.to_string_lossy().to_string();

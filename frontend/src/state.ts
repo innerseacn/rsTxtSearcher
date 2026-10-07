@@ -1,4 +1,5 @@
-import { search, type Filters, type Hit, type SearchOut } from "./ipc";
+import { search, type Hit, type SearchOut } from "./ipc";
+import { applyFilters, emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
 
 export type Mode = "fuzzy" | "precise";
@@ -13,9 +14,9 @@ export interface SortSpec {
 export interface AppState {
   query: string;
   mode: Mode;
-  filters: Filters;
-  category: string; // "" = all (mirrors filters.categories)
-  timeRange: ""; // marker union for select value
+  /** 结果筛选器状态（票 #73）：纯客户端谓词，永不进 `SearchReq`、不持久化。
+   *  维度与语义见 `filters.ts`，词条见 CONTEXT.md「结果筛选」。 */
+  filters: FilterState;
   /** 后端返回的全量结果集，恒为引擎默认序（相关度主 + mtime 次）。永不原地改写——
    *  相关度态就是把这份数组原样交给 view。 */
   hits: Hit[];
@@ -39,9 +40,7 @@ export interface AppState {
 export const state: AppState = {
   query: "",
   mode: "precise",
-  filters: {},
-  category: "",
-  timeRange: "",
+  filters: emptyFilters(),
   hits: [],
   rows: [],
   truncated: false,
@@ -74,14 +73,15 @@ export function patch(p: Partial<AppState>): void {
 let seq = 0;
 
 /**
- * 结果视图 = 全量 `hits` 经本地排序（票 #71）。相关度态（`sort === null`）
- * 直接返回原数组——后端一次给全、按引擎默认序返回，没有第二次请求。
- * T6 的结果筛选器会在排序前插一道客户端谓词。
+ * 结果视图 = 全量 `hits` 经**客户端谓词筛选**（票 #73）再本地排序（票 #71）。
+ * 相关度态（`sort === null`）且无筛选条件时直接返回原数组——后端一次给全、按
+ * 引擎默认序返回，没有第二次请求。
  */
-function localSort(hits: Hit[], sort: SortSpec | null): Hit[] {
-  if (!sort) return hits;
+function viewRows(hits: Hit[], sort: SortSpec | null, filters: FilterState): Hit[] {
+  const filtered = applyFilters(hits, filters);
+  if (!sort) return filtered;
   const dir = sort.asc ? 1 : -1;
-  const out = hits.map((h, i) => ({ h, i }));
+  const out = filtered.map((h, i) => ({ h, i }));
   out.sort((a, b) => {
     let c = 0;
     switch (sort.key) {
@@ -108,11 +108,7 @@ function localSort(hits: Hit[], sort: SortSpec | null): Hit[] {
 }
 
 async function invokeSearch(): Promise<SearchOut> {
-  return search({
-    query: state.query,
-    mode: state.mode,
-    filters: state.filters,
-  });
+  return search({ query: state.query, mode: state.mode });
 }
 
 /** Fresh search (filters/mode/query change): replaces the whole result set. */
@@ -142,7 +138,7 @@ export async function runSearch(): Promise<void> {
     if (my !== seq) return;
     patch({
       hits: res.hits,
-      rows: localSort(res.hits, state.sort),
+      rows: viewRows(res.hits, state.sort, state.filters),
       truncated: res.truncated,
       total: res.total,
       elapsedMs: res.elapsed_ms,
@@ -175,68 +171,22 @@ export function cycleSort(key: SortKey): void {
   const cur = state.sort;
   const next: SortSpec | null =
     cur && cur.key === key ? (cur.asc ? null : { key, asc: true }) : { key, asc: false };
-  patch({ sort: next, rows: localSort(state.hits, next), selectedIndex: -1 });
+  patch({
+    sort: next,
+    rows: viewRows(state.hits, next, state.filters),
+    selectedIndex: -1,
+  });
 }
 
-export function setCategory(cat: string): void {
-  state.category = cat;
-  state.filters = { ...state.filters, categories: cat ? [cat] : null };
-  void runSearch();
+/** 筛选条件唯一的写入口：改完立刻重算视图行，**不发 IPC**（票 #73）。 */
+export function setFilters(next: FilterState): void {
+  state.filters = next;
+  patch({ rows: viewRows(state.hits, state.sort, next), selectedIndex: -1 });
 }
 
-export function setDir(dir: string): void {
-  state.filters = { ...state.filters, dir: dir || null };
-  void runSearch();
-}
-
-/** Local-timezone midnight (unix seconds) of the calendar day containing `d`. */
-function startOfLocalDay(d: Date): number {
-  const midnight = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  return Math.floor(midnight.getTime() / 1000);
-}
-
-/** Preset ranges → time_from/time_to (unix seconds).
- *
- * Calendar presets (today/yesterday) anchor to local-timezone midnights — NOT
- * UTC — so "today" is correct during 0:00–8:00 in UTC+8. "yesterday" is the
- * closed interval [昨日00:00, 今日00:00−1s], the first preset that makes
- * `time_to` reachable in the UI. "60d" is a rolling anchor (timezone-free). */
-export function setTimeRange(preset: string): void {
-  const now = Math.floor(Date.now() / 1000);
-  const day = 86400;
-  const nowDate = new Date();
-  let from: number | null = null;
-  let to: number | null = null;
-  switch (preset) {
-    case "today":
-      from = startOfLocalDay(nowDate);
-      break;
-    case "yesterday":
-      from = startOfLocalDay(
-        new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - 1),
-      );
-      to = startOfLocalDay(nowDate) - 1; // closed end: exactly yesterday, all day
-      break;
-    case "60d":
-      from = now - 60 * day; // rolling: now−60d .. now
-      break;
-    default:
-      from = null;
-  }
-  state.filters = { ...state.filters, time_from: from, time_to: to };
-  void runSearch();
-}
-
-export function resetFilters(): void {
-  state.category = "";
-  state.filters = {};
-  const cat = document.getElementById("f-category") as HTMLSelectElement | null;
-  if (cat) cat.value = "";
-  const dir = document.getElementById("f-dir") as HTMLInputElement | null;
-  if (dir) dir.value = "";
-  const time = document.getElementById("f-time") as HTMLSelectElement | null;
-  if (time) time.value = "";
-  void runSearch();
+/** 清空全部筛选条件。结果集本身不变，只是视图回到全量。 */
+export function clearAllFilters(): void {
+  setFilters(emptyFilters());
 }
 
 function renderEmpty(msg: string): void {
@@ -255,9 +205,16 @@ function hintFor(query: string, mode: Mode): Feedback | null {
   return mode === "fuzzy" && quoted ? { kind: "hint", key: "phraseFuzzyNote" } : null;
 }
 
+/**
+ * 表格空态文案。查询串为空 → 不发搜索（#59）：结果筛选只收窄已有结果、从不构成
+ * 一次查询，所以「什么都没搜」永远是空态，不会列出文件。命中非零但筛选后归零时
+ * 说「筛选后无匹配」，好和「根本没有命中」区分开。
+ */
 export function emptyMessage(): string {
-  if (!state.query.trim()) return t("noQuery"); // filters narrow a search, never replace it (see the runSearch gate)
-  if (state.rows.length === 0 && !state.loading) return t("noResults");
+  if (!state.query.trim()) return t("noQuery");
+  if (state.rows.length === 0 && !state.loading) {
+    return state.hits.length > 0 ? t("noFilterMatch") : t("noResults");
+  }
   return "";
 }
 
