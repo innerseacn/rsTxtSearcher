@@ -16,6 +16,9 @@ export interface Hit {
 export interface SearchOut {
   hits: Hit[];
   total: number;
+  /** True when the backend cut the result set at its guard (#70): `hits.length`
+   *  is then the cap, not the match count. The UI says so out loud. */
+  truncated: boolean;
   elapsed_ms: number;
   terms: string[];
 }
@@ -31,8 +34,6 @@ export interface SearchReq {
   query: string;
   mode: string;
   filters: Filters;
-  /** Deprecated (#70): ignored — one full fetch capped at the backend guard. */
-  limit?: number;
 }
 
 export interface Progress {

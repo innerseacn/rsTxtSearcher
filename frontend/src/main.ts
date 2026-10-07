@@ -11,7 +11,7 @@ import { renderFailures } from "./failures";
 import { applyStaticText, categoryLabel, feedbackText, setLang, t } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
-  loadMore,
+  cycleSort,
   patch,
   resetFilters,
   runSearch,
@@ -61,16 +61,18 @@ function renderMeta(): void {
     if (!state.loading) showTableEmpty(state.query.trim() ? t("noResults") : t("noQuery"));
     return;
   }
-  let s = t("hitsMeta", { n: state.total, ms: state.elapsedMs });
+  // 三种计数形态（票 #71）：后端护栏截断 > 有结果筛选 > 纯命中数。
+  let s: string;
+  if (state.truncated) {
+    // Never a silent cut (#70): say what came back vs what matched.
+    s = t("hitsTruncatedMeta", { n: state.rows.length, m: state.total });
+  } else if (state.rows.length < state.hits.length) {
+    s = t("hitsFilteredMeta", { n: state.rows.length, m: state.hits.length });
+  } else {
+    s = t("hitsMeta", { n: state.total, ms: state.elapsedMs });
+  }
   if (!state.sort) {
     s += ` · ${t("relevanceNote")}`;
-  } else if (
-    state.sort.key !== "mtime" &&
-    state.sort.key !== "size" &&
-    state.total > state.hits.length
-  ) {
-    // backend orders page past 2000; only client-side window sorts cap out
-    s += ` · ${t("sortedCapNote", { n: state.hits.length })}`;
   }
   if (state.loading) s += ` · ${t("loading")}`;
   meta.textContent = s;
@@ -153,13 +155,9 @@ function wireSort(): void {
     const key = span.dataset.sort;
     if (!key) return;
     span.addEventListener("click", () => {
-      const k = key as SortKey;
-      const cur = state.sort;
-      // three-state cycle: desc → asc → back to relevance (sort = null)
-      const next =
-        cur && cur.key === k ? (cur.asc ? null : { key: k, asc: true }) : { key: k, asc: false };
-      patch({ sort: next });
-      void runSearch(); // re-fetch: mtime/size go to the backend; name/dir/type re-sort the window
+      cycleSort(key as SortKey);
+      // 换了序就得回到顶部：留在原来的滚动位置会落在一段不相干的行上。
+      table?.scrollTopToTop();
     });
   });
 }
@@ -331,15 +329,12 @@ async function showPreview(path: string, ext: string): Promise<void> {
 }
 
 function wireTable(): void {
-  table = new VirtualTable(
-    (idx) => {
-      patch({ selectedIndex: idx });
-      table?.render();
-      const hit = state.hits[idx];
-      void showPreview(hit?.path ?? "", hit?.ext ?? "");
-    },
-    () => void loadMore(),
-  );
+  table = new VirtualTable((idx) => {
+    patch({ selectedIndex: idx });
+    table?.render();
+    const hit = state.rows[idx];
+    void showPreview(hit?.path ?? "", hit?.ext ?? "");
+  });
 }
 
 function wireProgress(): void {
