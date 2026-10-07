@@ -105,12 +105,13 @@ pub struct Scanner {
     registry: Registry,
     indexer: Indexer,
     config: Config,
-    /// `config.include_roots` **plus** their symlink-resolved spellings,
-    /// computed once: the walk hands back paths built from the root exactly as
-    /// configured, but notify (FSEvents) resolves it first (`/var/…` →
-    /// `/private/var/…`). The exclusion rules have to recognise both, otherwise
-    /// a path spelled differently than its root slips through them (票 #81).
-    rule_roots: Vec<PathBuf>,
+    /// Scan roots with every spelling we accept for them, computed once — see
+    /// [`RootSpelling`]. The walk hands back paths built from the root exactly
+    /// as configured, but notify (FSEvents) resolves it first (`/var/…` →
+    /// `/private/var/…`), so one root has more than one spelling and both the
+    /// exclusion rules (#81) and the registry keys (#84) have to speak all of
+    /// them.
+    roots: Vec<RootSpelling>,
     pending_ops: u64,
     /// Where a declined file is written down: `<data dir>/logs/scan-failures.log`
     /// in production, a temp path in tests. Required rather than optional — a
@@ -127,33 +128,85 @@ impl Scanner {
         config: Config,
         failures_log: PathBuf,
     ) -> Self {
-        let mut rule_roots = config.include_roots.clone();
-        rule_roots.extend(
-            config
-                .include_roots
-                .iter()
-                .filter_map(|r| std::fs::canonicalize(r).ok()),
-        );
+        let roots = config
+            .include_roots
+            .iter()
+            .map(|r| RootSpelling::new(r))
+            .collect();
         Scanner {
             registry,
             indexer,
             config,
-            rule_roots,
+            roots,
             pending_ops: 0,
             failures_log,
         }
     }
 
+    /// The one place a path becomes a registry/index key (票 #84).
+    ///
+    /// A file under a scan root reaches us spelled two ways: the walk builds it
+    /// from the root as configured (`/var/folders/…`), the watcher reports it
+    /// symlink-resolved (`/private/var/folders/…`). Keyed as they arrive, the
+    /// same file occupies two registry rows and two index docs, and — worse —
+    /// deleting it only ever removes the resolved one, because the raw-spelled
+    /// row is invisible to the delete event *and* to the deletion sweep (which
+    /// matches `starts_with(root)` against the configured spelling). So the key
+    /// is always the **configured** spelling: `config.toml` holds the user's
+    /// intent, results keep showing the path they configured, and no display
+    /// path has to be resolved from the other direction.
+    ///
+    /// Deliberately *not* `std::fs::canonicalize` on the file: on a delete event
+    /// the file is already gone, canonicalize fails, and the key would flip
+    /// spelling exactly when it must not. Root rewriting is pure path algebra.
+    fn key_for(&self, path: &Path) -> PathBuf {
+        self.roots
+            .iter()
+            .find_map(|root| root.configured_path(path))
+            .unwrap_or_else(|| path.to_path_buf())
+    }
+
+    /// Add roots the walk is about to use to the spelling table.
+    ///
+    /// `scan` takes its roots as an argument, and in tests those differ from
+    /// `config.include_roots` (often the config has no roots at all). Folding
+    /// them in here is what lets `key_for` / `under_any_root` speak of a root
+    /// they were not configured with. Idempotent per spelling, so a rescan of
+    /// the same roots is a no-op.
+    fn note_scan_roots(&mut self, roots: &[PathBuf]) {
+        for root in roots {
+            if self.roots.iter().any(|r| r.configured == *root) {
+                continue;
+            }
+            self.roots.push(RootSpelling::new(root));
+        }
+    }
+
+    /// Every spelling of every known scan root — what the exclusion rules match
+    /// against, so a path spelled differently than its root is still judged.
+    fn root_spellings(&self) -> Vec<PathBuf> {
+        self.roots.iter().flat_map(|r| r.all_spellings()).collect()
+    }
+
+    /// Whether `path` sits under any known scan root, in any spelling.
+    fn under_any_root(&self, path: &Path) -> bool {
+        self.roots.iter().any(|r| r.owns(path))
+    }
+
     /// Idempotent single entry point (batch scan, notify events, races all
     /// funnel here): fresh mtime+size in the registry -> no-op.
     pub fn update_if_changed(&mut self, path: &Path) -> Result<UpdateOutcome, ScanError> {
+        // 票 #84: every path is keyed by its configured spelling before
+        // anything else looks at it, so the walk and the watcher can never
+        // write the same file under two spellings.
+        let path = &self.key_for(path);
         let path_str = path.to_string_lossy().into_owned();
 
         // 票 #81: `skip_hidden` governs file names too, and a notify event must
         // land on the same verdict as the walk that would have reached it. An
         // already-registered path loses its row here, exactly like any other
         // path the rules just started excluding.
-        if self.config.skip_hidden && hidden_below(path, &self.rule_roots) {
+        if self.config.skip_hidden && hidden_below(path, &self.root_spellings()) {
             if self.registry.get(&path_str)?.is_some() {
                 self.remove_file(path)?;
                 return Ok(UpdateOutcome::Removed);
@@ -255,6 +308,9 @@ impl Scanner {
 
     /// Remove `path` from registry + index; returns whether it was registered.
     pub fn remove_file(&mut self, path: &Path) -> Result<bool, ScanError> {
+        // 票 #84: same key as `update_if_changed`, or a delete event spelled
+        // the resolved way would miss the row the walk wrote.
+        let path = &self.key_for(path);
         let path_str = path.to_string_lossy().into_owned();
         let had = self.registry.remove(&path_str)?;
         self.indexer.remove(&path_str)?;
@@ -288,11 +344,16 @@ impl Scanner {
         stop: &AtomicBool,
         mut on_progress: impl FnMut(&ScanProgress),
     ) -> Result<ScanProgress, ScanError> {
+        // The walk roots may be spelled differently from `config.include_roots`
+        // (tests hand `scan` explicit roots), so they join the spelling table
+        // before anything is keyed. Idempotent: re-scanning the same root adds
+        // nothing.
+        self.note_scan_roots(roots);
         let start = Instant::now();
         let registry_rows = self.registry.list()?;
         let total_hint = registry_rows
             .iter()
-            .filter(|r| roots.iter().any(|root| Path::new(&r.path).starts_with(root)))
+            .filter(|r| self.under_any_root(Path::new(&r.path)))
             .count() as u64;
 
         let mut progress = ScanProgress::zero();
@@ -315,10 +376,12 @@ impl Scanner {
                     continue;
                 }
                 let path = entry.path();
-                if self.should_skip_file(root, path) {
+                if self.should_skip_file(path) {
                     continue;
                 }
-                seen.insert(path.to_string_lossy().into_owned());
+                // 票 #84: the sweep below compares these keys, so `seen` has to
+                // hold the same spelling the registry does.
+                seen.insert(self.key_for(path).to_string_lossy().into_owned());
                 progress.files_seen += 1;
                 match self.update_if_changed(path) {
                     Ok(UpdateOutcome::Indexed) => progress.files_indexed += 1,
@@ -355,10 +418,11 @@ impl Scanner {
             if seen.contains(&rec.path) {
                 continue;
             }
-            if roots
-                .iter()
-                .any(|root| Path::new(&rec.path).starts_with(root))
-            {
+            // 票 #84: every spelling of every root counts. Rows are written in
+            // the configured spelling, so this mostly agrees with `roots` — but
+            // a row left behind by an older build (or by a root that has since
+            // been re-pointed) still gets swept instead of lingering forever.
+            if self.under_any_root(Path::new(&rec.path)) {
                 self.registry.remove(&rec.path)?;
                 self.indexer.remove(&rec.path)?;
                 self.pending_ops += 1;
@@ -389,12 +453,13 @@ impl Scanner {
     }
 
     /// File-level exclusions for one walk entry: `skip_hidden` (票 #81) and
-    /// `exclude_patterns`. `root` is the walk root `path` came from, so the
-    /// hidden rule sees components *below* it — a dot-directory added as a scan
-    /// root keeps indexing its plain files, the same exemption `should_descend`
-    /// gives `depth == 0`.
-    fn should_skip_file(&self, root: &Path, path: &Path) -> bool {
-        if self.config.skip_hidden && hidden_below(path, &[root]) {
+    /// `exclude_patterns`. The hidden rule measures components *below* a scan
+    /// root — a dot-directory added as a scan root keeps indexing its plain
+    /// files, the same exemption `should_descend` gives `depth == 0` — and it
+    /// recognises every spelling of every root, so the walk and the watcher
+    /// cannot reach opposite verdicts (#81, #84).
+    fn should_skip_file(&self, path: &Path) -> bool {
+        if self.config.skip_hidden && hidden_below(path, &self.root_spellings()) {
             return true;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -455,6 +520,65 @@ impl Scanner {
         self.registry.upsert(&rec)?;
         self.pending_ops += 1;
         self.maybe_commit()
+    }
+}
+
+/// One scan root together with every spelling it is known by.
+///
+/// A scan root is a *configured* path, but the operating system reports paths
+/// under it in whatever spelling the root resolves to: on macOS a `/var/…`
+/// root (and every `$TMPDIR`) comes back from FSEvents as `/private/var/…`, on
+/// Linux `/home/u` and a bind mount may differ the same way, and a Windows
+/// junction resolves on every event. The configured spelling is the one the
+/// user wrote in `config.toml` and the one results display, so it is also the
+/// one we key the registry and the index by — see [`Scanner::key_for`].
+#[derive(Debug, Clone)]
+struct RootSpelling {
+    /// The root as configured: the spelling all keys are written in.
+    configured: PathBuf,
+    /// The symlink-resolved spelling, when it differs (`None` if the root is
+    /// already fully resolved, or does not exist).
+    resolved: Option<PathBuf>,
+}
+
+impl RootSpelling {
+    fn new(configured: &Path) -> Self {
+        let resolved = std::fs::canonicalize(configured)
+            .ok()
+            .filter(|c| c != configured);
+        RootSpelling {
+            configured: configured.to_path_buf(),
+            resolved,
+        }
+    }
+
+    /// `path` rewritten onto the configured spelling, or `None` when `path` is
+    /// not under this root at all.
+    fn configured_path(&self, path: &Path) -> Option<PathBuf> {
+        if let Ok(rel) = path.strip_prefix(&self.configured) {
+            return Some(self.configured.join(rel));
+        }
+        let resolved = self.resolved.as_ref()?;
+        let rel = path.strip_prefix(resolved).ok()?;
+        Some(self.configured.join(rel))
+    }
+
+    /// Both spellings, for the exclusion rules to match against.
+    fn all_spellings(&self) -> Vec<PathBuf> {
+        let mut out = vec![self.configured.clone()];
+        if let Some(resolved) = &self.resolved {
+            out.push(resolved.clone());
+        }
+        out
+    }
+
+    /// Whether `path` is under this root in any spelling.
+    fn owns(&self, path: &Path) -> bool {
+        path.starts_with(&self.configured)
+            || self
+                .resolved
+                .as_ref()
+                .is_some_and(|resolved| path.starts_with(resolved))
     }
 }
 
