@@ -4,7 +4,9 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-06（#54/#55 保存重启异步化 + #60-#67 自动化测试轮：排序下推/数据目录改址/csv-tsv/PDF去截断/高亮/预览截断/语法模式/过滤设置 + #81 跳过隐藏文件管到根级 .dotfile）
+最后更新：2026-10-06（#54/#55 保存重启异步化 + #60-#67 自动化测试轮：排序下推/数据目录改址/csv-tsv/PDF去截断/高亮/预览截断/语法模式/过滤设置 + #81 跳过隐藏文件管到根级 .dotfile + #84 符号链接扫描根去重）
+
+自动化覆盖（本项后端部分，UI 呈现仍需手测）：`crates/service/tests/symlink_roots.rs` 四个用例 —— `symlinked_root_yields_one_registry_row_per_file_across_walk_and_notify`（walk + notify 同一文件恰好一行）、`deleting_through_a_symlinked_root_leaves_no_registry_row`（删除不留行）、`rescan_of_a_symlinked_root_stays_idempotent`（重扫一致 + 清扫删掉轮次间删掉的文件）、`a_legacy_duplicate_row_is_swept_by_the_next_full_scan`（旧版本写入的重复行由下轮全量扫掉，无数据迁移）。单跑：`cargo test --offline -p rstxt-service --test symlink_roots`。
 
 ## A. 已合入 main，待手测
 
@@ -74,6 +76,8 @@
   第 3 档近 60 天滚动窗口即预期语义（#80 已关闭不修），手测不用管它（根级 `.dotfile` 的偏差已由 #81 修掉，不再是「不随本项手测结论」）。
 - [ ] **跳过隐藏文件开关管到根级 .dotfile（#81）** — 怎么测：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`，在一个扫描根里同时建两个文件：`notes-81.md`（正文写 `根级可见标记甲`）与 `.dotfile-81.md`（正文写 `根级隐藏标记乙`），等扫描跑完。设置页「排除规则」块**勾上**「跳过隐藏文件」→ 保存设置（等服务重启）→ 分别搜两个词与两个文件名；再**取消勾选** → 保存 → 重搜；最后再勾上保存一次。
   期望：① 开关**开**时 `.dotfile-81.md` 按文件名、按正文词都**搜不到**，`notes-81.md` 正常命中；② 开关**关**时 `.dotfile-81.md` 两种搜法都能命中；③ 关→开之后，上一步刚搜得到的隐藏文件从结果里消失（规则变更由下轮全量扫描清扫，registry 行同步移除），可见文件不受影响；④ 设置文案「跳过隐藏文件」与实际行为一致——不再出现「关了开关隐藏文件照旧/开着开关也照旧」。
+- [ ] **符号链接扫描根下的增/改/删（#84）** — 怎么测：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`；准备 `mkdir -p /tmp/rstxt-84/real && ln -s /tmp/rstxt-84/real /tmp/rstxt-84/link`，把 `/tmp/rstxt-84/link`（**符号链接本身**）加为扫描根，`real/` 里放 `a.md`（正文 `zz84marker`）；等扫描完 → 设置页点「立即扫描」跑一轮全量 → 搜 `zz84marker`。随后 ① 改 `a.md` 正文加一句，等 2 秒；② 在 `real/` 新建 `b.md`（正文 `zz84new`），等 2 秒；③ 删除 `b.md`（用真实路径 `/tmp/rstxt-84/real/b.md` 删），等 2 秒；④ 再删 `a.md`（用链接路径 `/tmp/rstxt-84/link/a.md` 删），等 2 秒；每步后搜对应词。可选：把 `real/` 也**另外加一个根**，观察它作为另一根独立出现（本票不管跨根去重）。
+  期望：① 改 `a.md` 后搜 `zz84marker` **只出现一行**（不是同一文件两行）；② 新建 `b.md` 后搜 `zz84new` 出现**一行**；③ 删 `b.md` 后搜 `zz84new` **零结果**（不残留幽灵行）；④ 删 `a.md` 后搜 `zz84marker` **零结果**，且结果表/失败面板里都查不到这两文件的残留行；⑤ 结果行显示的路径是**配置里那个根的拼写**（`/tmp/rstxt-84/link/…`），不是 `/tmp/rstxt-84/real/…`；⑥ macOS 上把根配成 `/var/folders/…` 这类会自动解析的路径（`$TMPDIR`）同样零重复、零幽灵行。
 - [ ] **悬停片段弹层（#40）** — 鼠标停在结果行上不动约 2 秒。
   期望：弹出片段摘要；移开即消失；不遮挡点击（单击仍打开预览、双击仍打开文件）。
 - [ ] **跳过隐藏文件开关写回 cfg（#78 修复 / 由 #67 自动化测试发现）** — ① 设置 → 排除规则 → 取消勾选「跳过隐藏文件」→ 点「保存设置」→ 查数据目录 `config.toml`（`RSTXT_HOME=/tmp/rstxt-manual` 时即 `/tmp/rstxt-manual/config.toml`）：`skip_hidden` 必须翻成 `false`；重新勾选再保存 → 翻回 `true`。② 扫描根里放 `.hidden/secret.txt`（正文含独特词，如 `zzhiddenmarker`）和一个普通可见文件：取消勾选 → 保存 → 点「立即扫描」→ 搜 `zzhiddenmarker` 能命中；勾回 → 保存 → 立即扫描 → 搜不到（隐藏目录整体退出索引与搜索结果）。
