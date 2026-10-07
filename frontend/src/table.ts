@@ -98,16 +98,12 @@ export class VirtualTable {
   private spacer: HTMLElement;
   private empty: HTMLElement;
   private onPick: (index: number) => void;
-  private onNearEnd: () => void;
   private raf = 0;
   private pop: HTMLElement;
   private hoverTimer = 0;
   private hoverIdx = -1;
 
-  constructor(
-    onPick: (index: number) => void,
-    onNearEnd: () => void,
-  ) {
+  constructor(onPick: (index: number) => void) {
     const scroll = document.getElementById("table-scroll");
     const rows = document.getElementById("table-rows");
     const spacer = document.getElementById("table-spacer");
@@ -120,16 +116,14 @@ export class VirtualTable {
     this.spacer = spacer;
     this.empty = empty;
     this.onPick = onPick;
-    this.onNearEnd = onNearEnd;
 
+    // No near-end fetch (#71): the whole result set is already in `state.rows`,
+    // scrolling is pure virtualization.
     scroll.addEventListener("scroll", () => {
       if (this.raf) return;
       this.raf = requestAnimationFrame(() => {
         this.raf = 0;
         this.render();
-        const nearEnd =
-          scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 240;
-        if (nearEnd) this.onNearEnd();
       });
     });
     scroll.addEventListener("click", (e) => {
@@ -149,13 +143,13 @@ export class VirtualTable {
       if (!Number.isNaN(idx) && idx === this.hoverIdx) return; // same row
       this.cancelHover(); // moving to another row (or gap): restart timer
       if (!row || Number.isNaN(idx)) return;
-      const h = state.hits[idx];
+      const h = state.rows[idx];
       if (!h || !h.snippet) return; // empty snippet (fuzzy): silent no-popup (#29 Q7)
       this.hoverIdx = idx;
       this.hoverTimer = window.setTimeout(() => {
         this.hoverTimer = 0;
         if (this.hoverIdx !== idx) return;
-        const cur = state.hits[idx];
+        const cur = state.rows[idx];
         if (!cur || !cur.snippet) return;
         this.showPopup(idx, cur);
       }, HOVER_DELAY_MS);
@@ -176,8 +170,8 @@ export class VirtualTable {
 
   render(): void {
     this.cancelHover(); // rows are re-created below; collapse any popup/timer
-    const hits = state.hits;
-    const msg = !state.hits.length && state.loading ? t("loading") : "";
+    const hits = state.rows;
+    const msg = !hits.length && state.loading ? t("loading") : "";
     this.empty.hidden = hits.length > 0 || !msg;
     if (msg) this.empty.textContent = msg;
     this.spacer.style.height = `${hits.length * ROW_H}px`;

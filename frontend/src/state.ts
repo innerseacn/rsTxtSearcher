@@ -16,10 +16,18 @@ export interface AppState {
   filters: Filters;
   category: string; // "" = all (mirrors filters.categories)
   timeRange: ""; // marker union for select value
+  /** 后端返回的全量结果集，恒为引擎默认序（相关度主 + mtime 次）。永不原地改写——
+   *  相关度态就是把这份数组原样交给 view。 */
   hits: Hit[];
+  /** 视图数组 = hits 经结果筛选 + 本地排序后的结果（票 #71）。表格与行号一切
+   *  下标都指向它；`hits` 只在相关度态与它同引用。 */
+  rows: Hit[];
+  /** 后端护栏截断了结果集（#70）：`hits.length` 是上限而非命中数。 */
+  truncated: boolean;
   total: number;
   elapsedMs: number;
   terms: string[];
+  /** null = 相关度（后端原始顺序）；非 null = 本地排序。排序永不发 IPC。 */
   sort: SortSpec | null;
   loading: boolean;
   selectedIndex: number;
@@ -28,9 +36,6 @@ export interface AppState {
   feedback: Feedback | null;
 }
 
-const PAGE = 200;
-const SORT_CAP = 2000;
-
 export const state: AppState = {
   query: "",
   mode: "precise",
@@ -38,6 +43,8 @@ export const state: AppState = {
   category: "",
   timeRange: "",
   hits: [],
+  rows: [],
+  truncated: false,
   total: 0,
   elapsedMs: 0,
   terms: [],
@@ -66,37 +73,49 @@ export function patch(p: Partial<AppState>): void {
 
 let seq = 0;
 
-function sortHits(hits: Hit[], sort: SortSpec | null): Hit[] {
+/**
+ * 结果视图 = 全量 `hits` 经本地排序（票 #71）。相关度态（`sort === null`）
+ * 直接返回原数组——后端一次给全、按引擎默认序返回，没有第二次请求。
+ * T6 的结果筛选器会在排序前插一道客户端谓词。
+ */
+function localSort(hits: Hit[], sort: SortSpec | null): Hit[] {
   if (!sort) return hits;
   const dir = sort.asc ? 1 : -1;
-  const out = [...hits];
+  const out = hits.map((h, i) => ({ h, i }));
   out.sort((a, b) => {
+    let c = 0;
     switch (sort.key) {
       case "name":
-        return dir * a.name.localeCompare(b.name);
+        c = a.h.name.localeCompare(b.h.name);
+        break;
       case "dir":
-        return dir * a.path.localeCompare(b.path);
+        c = a.h.path.localeCompare(b.h.path);
+        break;
       case "type":
-        return dir * a.category.localeCompare(b.category);
+        c = a.h.category.localeCompare(b.h.category);
+        break;
       case "mtime":
-        return dir * (a.mtime - b.mtime);
+        c = a.h.mtime - b.h.mtime;
+        break;
       case "size":
-        return dir * (a.size - b.size);
+        c = a.h.size - b.h.size;
+        break;
     }
+    // 平分时退回后端（相关度）顺序：本地排序不得重排同分行的相对位置。
+    return c !== 0 ? dir * c : a.i - b.i;
   });
-  return out;
+  return out.map((r) => r.h);
 }
 
-async function invokeSearch(limit: number): Promise<SearchOut> {
+async function invokeSearch(): Promise<SearchOut> {
   return search({
     query: state.query,
     mode: state.mode,
     filters: state.filters,
-    limit,
   });
 }
 
-/** Fresh search (filters/mode/query change): resets hits. */
+/** Fresh search (filters/mode/query change): replaces the whole result set. */
 export async function runSearch(): Promise<void> {
   const my = ++seq;
   // Filters narrow a search, they never replace one: an empty query must not
@@ -107,6 +126,8 @@ export async function runSearch(): Promise<void> {
     patch({
       loading: false,
       hits: [],
+      rows: [],
+      truncated: false,
       total: 0,
       elapsedMs: 0,
       terms: [],
@@ -117,10 +138,12 @@ export async function runSearch(): Promise<void> {
   }
   patch({ loading: true });
   try {
-    const res = await invokeSearch(PAGE);
+    const res = await invokeSearch();
     if (my !== seq) return;
     patch({
-      hits: sortHits(res.hits, state.sort),
+      hits: res.hits,
+      rows: localSort(res.hits, state.sort),
+      truncated: res.truncated,
       total: res.total,
       elapsedMs: res.elapsed_ms,
       terms: res.terms,
@@ -134,6 +157,8 @@ export async function runSearch(): Promise<void> {
     patch({
       loading: false,
       hits: [],
+      rows: [],
+      truncated: false,
       total: 0,
       terms: [],
       feedback: { kind: "error", code: String(e) },
@@ -142,47 +167,15 @@ export async function runSearch(): Promise<void> {
   }
 }
 
-/** Infinite scroll: fetch the next window (or a big batch when sorting). */
-export async function loadMore(): Promise<void> {
-  if (state.loading) return;
-  const my = seq;
-  const sort = state.sort;
-  const backend = Boolean(sort && (sort.key === "mtime" || sort.key === "size"));
-  // string columns (name/dir/type) sort one capped window client-side (ADR-0001)
-  const clientWindow = sort && !backend ? Math.min(state.total, SORT_CAP) : 0;
-  if (state.hits.length >= state.total) return;
-  if (clientWindow > 0 && state.hits.length >= clientWindow) return;
-  patch({ loading: true });
-  try {
-    let res: SearchOut;
-    let next: Hit[];
-    if (backend) {
-      // mtime/size: backend global order — append the next page at its offset
-      res = await invokeSearch(PAGE);
-      const seen = new Set(state.hits.map((h) => h.path));
-      next = [...state.hits, ...res.hits.filter((h) => !seen.has(h.path))];
-    } else if (sort) {
-      // replace with the whole capped window — the old append duplicated rows
-      res = await invokeSearch(clientWindow);
-      next = sortHits(res.hits, sort);
-    } else {
-      // relevance: backend offset paging (uncapped) — deduped against index shifts
-      res = await invokeSearch(PAGE);
-      const seen = new Set(state.hits.map((h) => h.path));
-      next = [...state.hits, ...res.hits.filter((h) => !seen.has(h.path))];
-    }
-    if (my !== seq) return;
-    patch({
-      hits: next,
-      total: res.total,
-      elapsedMs: res.elapsed_ms,
-      loading: false,
-    });
-  } catch (e) {
-    if (my !== seq) return;
-    console.error("loadMore failed", e);
-    patch({ loading: false });
-  }
+/**
+ * 表头三态循环：降序 → 升序 → 相关度（票 #28 的交互决策，#71 改为纯本地）。
+ * 只重排已在手的结果集，不发 IPC；相关度态 = 后端原始顺序。
+ */
+export function cycleSort(key: SortKey): void {
+  const cur = state.sort;
+  const next: SortSpec | null =
+    cur && cur.key === key ? (cur.asc ? null : { key, asc: true }) : { key, asc: false };
+  patch({ sort: next, rows: localSort(state.hits, next), selectedIndex: -1 });
 }
 
 export function setCategory(cat: string): void {
@@ -264,7 +257,7 @@ function hintFor(query: string, mode: Mode): Feedback | null {
 
 export function emptyMessage(): string {
   if (!state.query.trim()) return t("noQuery"); // filters narrow a search, never replace it (see the runSearch gate)
-  if (state.hits.length === 0 && !state.loading) return t("noResults");
+  if (state.rows.length === 0 && !state.loading) return t("noResults");
   return "";
 }
 

@@ -124,12 +124,6 @@ pub struct SearchReq {
     pub mode: String,
     #[serde(default)]
     pub filters: FiltersReq,
-    /// Deprecated (#70): ignored — one full fetch capped at [`SEARCH_GUARD`].
-    /// Kept on the wire so older frontends keep deserializing; T4 (#71) removes
-    /// the field.
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub limit: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -540,7 +534,6 @@ mod tests {
                 time_from: Some(100),
                 time_to: None,
             },
-            limit: 0,
         };
         let opts = build_opts(&req);
         assert_eq!(opts.mode, Mode::Fuzzy);
@@ -573,7 +566,6 @@ mod tests {
                     time_from,
                     time_to,
                 },
-                limit: 20,
             })
             .mtime
         };
@@ -838,14 +830,12 @@ fn guard_reader(n: usize) -> tantivy::IndexReader {
     reader
 }
 
-/// A request that still carries the deprecated `limit` — proving the backend
-/// ignores it (the guard is the only ceiling).
+/// A plain request — the guard is the only ceiling (#71 removed the client `limit`).
 fn guard_req() -> SearchReq {
     SearchReq {
         query: "护栏样本".into(),
         mode: "precise".into(),
         filters: FiltersReq::default(),
-        limit: 200,
     }
 }
 
