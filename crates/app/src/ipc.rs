@@ -128,8 +128,6 @@ pub struct HitOut {
     /// NOT the index `category` field — the two vocabularies are independent
     /// and must not be mixed (see CONTEXT.md「扩展名分组」).
     pub ext_group: String,
-    pub snippet: String,
-    pub highlights: Vec<[usize; 2]>,
 }
 
 impl From<&Hit> for HitOut {
@@ -144,12 +142,6 @@ impl From<&Hit> for HitOut {
             ext_group: rstxt_core::ext_group_for_path(std::path::Path::new(&h.path))
                 .as_str()
                 .to_string(),
-            snippet: h.snippet_text.clone(),
-            highlights: h
-                .snippet_highlights
-                .iter()
-                .map(|r| [r.start, r.end])
-                .collect(),
         }
     }
 }
@@ -313,6 +305,63 @@ fn preview_of(text: Option<String>) -> PreviewOut {
         text: Some(text[..end].to_string()),
         truncated: true,
     }
+}
+
+
+/// On-demand snippet for the hover popup (#74): `HitOut` no longer ships one
+/// per row — the frontend asks for a single file's fragment after 2s of hover.
+#[derive(Debug, Clone, Serialize)]
+pub struct SnippetOut {
+    /// UTF-8 fragment of the file's stored content. Empty when the path is
+    /// gone from the index or no shard matches the query (and for fuzzy mode's
+    /// empty fragment — the popup then stays closed, #29 Q7).
+    pub text: String,
+    /// UTF-8 byte ranges inside `text`, in the query's `export_terms`
+    /// vocabulary — the same words the preview highlight uses (#74).
+    pub highlights: Vec<[usize; 2]>,
+}
+
+#[tauri::command]
+pub fn snippet(
+    state: State<'_, AppState>,
+    path: String,
+    query: String,
+    mode: String,
+) -> Result<SnippetOut, String> {
+    let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
+    let _ = reader.reload();
+    snippet_payload(&reader, &path, &query, &mode)
+}
+
+/// Body of [`snippet`] split out so the hit/miss/mode contract is testable
+/// without a Tauri `State` (#74). Miss = `Ok` with empty `text`, never an
+/// error: a file deleted while the popup is open degrades to "popup stays
+/// closed" exactly like an unreadable preview. Parse errors keep `search`'s
+/// stable codes — the same query string must fail the same way everywhere.
+fn snippet_payload(
+    reader: &tantivy::IndexReader,
+    path: &str,
+    query: &str,
+    mode: &str,
+) -> Result<SnippetOut, String> {
+    let opts = SearchOptions {
+        mode: map_mode(mode),
+        limit: 1,
+        offset: 0,
+        lazy_verify: false,
+        lazy_window: DEFAULT_LAZY_WINDOW,
+    };
+    let snip = rstxt_core::search::snippet_for_path(reader, path, query, &opts).map_err(|e| err_payload(&e))?;
+    Ok(match snip {
+        Some(s) => SnippetOut {
+            text: s.text,
+            highlights: s.highlights.iter().map(|r| [r.start, r.end]).collect(),
+        },
+        None => SnippetOut {
+            text: String::new(),
+            highlights: Vec::new(),
+        },
+    })
 }
 
 #[tauri::command]
@@ -822,5 +871,98 @@ fn search_guard_cuts_one_over_the_cap_and_flags_truncated() {
     assert_eq!(out.total, SEARCH_GUARD + 1, "total stays honest");
     assert_eq!(out.hits.len(), SEARCH_GUARD, "only the cap comes back");
     assert!(out.truncated, "over the cap must flag truncation");
+}
+
+// ---- on-demand snippet (#74 = T7) ----
+//
+// `HitOut` no longer ships a fragment per row; the hover popup asks for one
+// file after 2s of hover. These pin `snippet_payload`'s contract: hit = text +
+// marks, miss = `Ok` with empty fields (never an error — a file deleted while
+// the popup is open degrades to a closed popup), mode rides along with the
+// search mode, and the marks stay inside the preview's term vocabulary.
+
+#[test]
+fn snippet_payload_hit_returns_fragment_with_marks() {
+    let reader = preview_reader(
+        "snippet-hit",
+        &[("/tmp/snip.txt", "我爱北京天安门，长城的雪景很壮观。")],
+    );
+    let out = snippet_payload(&reader, "/tmp/snip.txt", "北京天安门", "precise").unwrap();
+    assert!(!out.text.is_empty(), "a hit must carry a fragment");
+    assert!(!out.highlights.is_empty(), "a hit must mark the match");
+    let marked: Vec<&str> = out
+        .highlights
+        .iter()
+        .filter_map(|r| out.text.get(r[0]..r[1]))
+        .collect();
+    assert!(marked.contains(&"北京"), "marked: {marked:?}");
+    assert!(marked.contains(&"天安门"), "marked: {marked:?}");
+}
+
+#[test]
+fn snippet_payload_miss_is_ok_empty_and_parse_errors_keep_search_codes() {
+    let reader = preview_reader("snippet-miss", &[("/tmp/snip.txt", "我爱北京天安门。")]);
+
+    // A path the index has never seen (deleted since the scan): Ok, empty —
+    // the popup simply stays closed, exactly like an unreadable preview.
+    let gone = snippet_payload(&reader, "/tmp/gone.txt", "北京", "precise").unwrap();
+    assert!(gone.text.is_empty() && gone.highlights.is_empty(), "gone path");
+
+    // Indexed path whose content does not match this query: same shape.
+    let nomatch = snippet_payload(&reader, "/tmp/snip.txt", "上海", "precise").unwrap();
+    assert!(nomatch.text.is_empty() && nomatch.highlights.is_empty(), "no shard matches");
+
+    // An unparseable query fails the way `search` fails — same string, same
+    // stable code, so the UI's error mapping works on both paths.
+    let err = snippet_payload(&reader, "/tmp/snip.txt", "\"未闭合", "precise").unwrap_err();
+    assert_eq!(err, "parse:unterminated_quote");
+}
+
+#[test]
+fn snippet_payload_follows_the_active_search_mode() {
+    let reader = preview_reader("snippet-modes", &[("/tmp/m.txt", "我爱北京天安门。")]);
+
+    let precise = snippet_payload(&reader, "/tmp/m.txt", "北京天安门", "precise").unwrap();
+    assert!(!precise.highlights.is_empty(), "precise marks jieba words");
+
+    // 模糊模式没有片段候选（CONTEXT.md「摘要」+ #29 Q7）: empty = popup stays
+    // closed. The frontend keys off `text` being empty for exactly this.
+    let fuzzy = snippet_payload(&reader, "/tmp/m.txt", "北京天安门", "fuzzy").unwrap();
+    assert!(
+        fuzzy.text.is_empty() && fuzzy.highlights.is_empty(),
+        "fuzzy has no fragment"
+    );
+
+    // Unknown mode strings fall back to precise (map_mode), so a stale wire
+    // value never silently disables highlighting.
+    let fallback = snippet_payload(&reader, "/tmp/m.txt", "北京天安门", "stale-mode").unwrap();
+    assert_eq!(
+        fallback.highlights, precise.highlights,
+        "unknown mode must behave like precise"
+    );
+}
+
+#[test]
+fn snippet_payload_marks_stay_inside_the_preview_term_vocabulary() {
+    // The two highlight chains (popup fragment ranges vs preview `export_terms`)
+    // cannot feed each other (CONTEXT.md), but they must agree on *which*
+    // words count as a match — otherwise the popup marks something the preview
+    // never would (#74).
+    let reader = preview_reader(
+        "snippet-vocab",
+        &[("/tmp/v.txt", "我爱北京天安门，长城的雪景很壮观。")],
+    );
+    let query = "北京天安门";
+    let terms: std::collections::HashSet<String> =
+        export_terms(query, Mode::Precise).into_iter().collect();
+    let out = snippet_payload(&reader, "/tmp/v.txt", query, "precise").unwrap();
+    assert!(!out.highlights.is_empty());
+    for r in &out.highlights {
+        let slice = out.text.get(r[0]..r[1]).expect("range inside text");
+        assert!(
+            terms.contains(slice),
+            "popup marked {slice:?}, outside the preview terms {terms:?}"
+        );
+    }
 }
 }

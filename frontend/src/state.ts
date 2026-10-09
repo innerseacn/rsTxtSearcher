@@ -1,4 +1,4 @@
-import { search, type Hit, type SearchOut } from "./ipc";
+import { search, clearSnippetCache, type Hit, type SearchOut } from "./ipc";
 import { applyFilters, emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
 
@@ -119,6 +119,7 @@ export async function runSearch(): Promise<void> {
   // "typed nothing, the type dropdown lists files anyway" bug). seq bump first
   // drops any in-flight search for a query the user has since cleared.
   if (!state.query.trim()) {
+    clearSnippetCache();
     patch({
       loading: false,
       hits: [],
@@ -136,6 +137,9 @@ export async function runSearch(): Promise<void> {
   try {
     const res = await invokeSearch();
     if (my !== seq) return;
+    // A fresh result set = new truth for the popup cache (#74): anything the
+    // hover popup fetched under the previous index state is stale from here.
+    clearSnippetCache();
     patch({
       hits: res.hits,
       rows: viewRows(res.hits, state.sort, state.filters),
@@ -150,6 +154,7 @@ export async function runSearch(): Promise<void> {
   } catch (e) {
     if (my !== seq) return;
     console.error("search failed", e);
+    clearSnippetCache();
     patch({
       loading: false,
       hits: [],
