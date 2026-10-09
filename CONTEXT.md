@@ -46,7 +46,7 @@ v1 四档：全部时间 / 今天 / 昨天 / 近60天（2026-10-02 #32 定案，
 ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code · word · sheet · slides · pdf · email · archive · other`。存英文 key，中文标签由 Step 5 UI 映射；图片/电子书等属二期。
 
 **摘要（Snippet）**
-命中后从 content 字段截取最佳片段：`fragment()`（片段文本）+ `highlighted()`（片段内字节范围）。结果 Hit 同时携带 path/name/ext/category/mtime/size/score 等存储字段。
+命中后从 content 字段截取最佳片段：`fragment()`（片段文本）+ `highlighted()`（片段内字节范围）。**按需取（票 #74）**：`HitOut` 不再携带 snippet/highlights，悬停弹层在 2s 后走独立命令 `snippet(path, query, mode) -> { text, highlights }` 现取——`query` 复用 `core::export_terms` 对齐预览词条，mode 沿用当前搜索模式（未知值回退精准）；miss（文件已删/无命中分片）返回空 `text` 而非报错 → 前端静默不弹。core 侧入口 `search.rs::snippet_for_path`（复用 `SnippetGenerator`，多分片文件取 `FileGroup.best_addr` 代表分片）。前端 `ipc.ts::snippetCached` 按 query+mode+path 缓存 + in-flight 去重，新搜索响应落地即 `clearSnippetCache()`。结果 Hit 仍携带 path/name/ext/category/mtime/size 等存储字段。
 
 **数据目录（DataDir）**
 `$RSTXT_HOME`（非空时整路径覆盖），否则 `~/.rstxt`；index/、meta.db、logs/、config.toml 都在其下。

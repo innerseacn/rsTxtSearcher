@@ -1,7 +1,7 @@
-import type { Hit } from "./ipc";
+import type { Hit, SnippetOut } from "./ipc";
+import { snippetCached } from "./ipc";
 import { state } from "./state";
 import { categoryLabel, t } from "./i18n";
-
 const ROW_H = 32;
 const OVERSCAN = 6;
 
@@ -144,14 +144,17 @@ export class VirtualTable {
       this.cancelHover(); // moving to another row (or gap): restart timer
       if (!row || Number.isNaN(idx)) return;
       const h = state.rows[idx];
-      if (!h || !h.snippet) return; // empty snippet (fuzzy): silent no-popup (#29 Q7)
+      // Fuzzy never has a fragment (CONTEXT.md「摘要」known limit, #29 Q7):
+      // don't even arm the timer — same guard as the old `!h.snippet` check,
+      // just moved to the mode (nothing pre-computed survives #74).
+      if (!h || state.mode === "fuzzy") return;
       this.hoverIdx = idx;
       this.hoverTimer = window.setTimeout(() => {
         this.hoverTimer = 0;
         if (this.hoverIdx !== idx) return;
         const cur = state.rows[idx];
-        if (!cur || !cur.snippet) return;
-        this.showPopup(idx, cur);
+        if (!cur) return;
+        void this.fetchSnippet(idx, cur.path);
       }, HOVER_DELAY_MS);
     });
     rows.addEventListener("mouseout", (e) => {
@@ -212,12 +215,34 @@ export class VirtualTable {
     this.pop.hidden = true;
   }
 
+  /** Hover popup fetch (#74): the 2s timer fired, so ask the backend for this
+   *  row's fragment. `snippetCached` dedups in-flight requests and reuses a
+   *  resolved one for the same query+mode+path, so rapid re-hovers never
+   *  stack round trips. Any rejection (file deleted while the popup is open,
+   *  index rebuilt under it, parse error) degrades to "popup stays closed" —
+   *  logged, never thrown, the way `preview-action-err` swallows its failures. */
+  private async fetchSnippet(idx: number, path: string): Promise<void> {
+    let snip: SnippetOut;
+    try {
+      snip = await snippetCached(path, state.query, state.mode);
+    } catch (e) {
+      console.error("snippet failed", e);
+      return;
+    }
+    // Hover moved to another row (or the table re-rendered) mid-flight.
+    if (this.hoverIdx !== idx) return;
+    const cur = state.rows[idx];
+    if (!cur || cur.path !== path) return;
+    if (!snip.text) return; // empty fragment: silent no-popup (#29 Q7)
+    this.showPopup(idx, snip);
+  }
+
   /** Show the snippet popup anchored to `idx`'s row: viewport-clamped, flips above when no room below, never covers the current row. */
-  private showPopup(idx: number, h: Hit): void {
+  private showPopup(idx: number, snip: SnippetOut): void {
     const row = this.rows.querySelector<HTMLElement>(`.row[data-idx="${idx}"]`);
     if (!row) return; // re-rendered away in the meantime
-    this.pop.innerHTML = snippetHtml(h.snippet, h.highlights);
-    this.pop.hidden = false;
+    this.pop.innerHTML = snippetHtml(snip.text, snip.highlights);
+    this.pop.hidden = false; // must precede the offsetWidth/Height measurement below
     const r = row.getBoundingClientRect();
     const pad = 8;
     const gap = 6;

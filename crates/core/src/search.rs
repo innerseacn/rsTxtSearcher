@@ -2,7 +2,7 @@ use tantivy::collector::{
     Count, DocSetCollector, FruitHandle, MultiCollector, MultiFruit, TopDocs,
 };
 use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, Occur, PhraseQuery, Query, TermQuery,
+    AllQuery, BooleanQuery, EmptyQuery, Occur, PhraseQuery, Query, QueryClone, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, TantivyDocument, Value};
 use tantivy::snippet::SnippetGenerator;
@@ -65,10 +65,6 @@ pub struct Hit {
     pub mtime_i64: i64,
     pub size: i64,
     pub score: f32,
-    /// Best snippet fragment of the content field.
-    pub snippet_text: String,
-    /// Byte ranges inside `snippet_text` that matched.
-    pub snippet_highlights: Vec<std::ops::Range<usize>>,
     /// Matching shards of this file — exact when the path fast field is available
     /// (fresh indexes, #42); lower-bounded otherwise (legacy indexes with no
     /// shard fast column — every doc is a single shard so the count is usually 1).
@@ -486,8 +482,7 @@ fn rank_plan(searcher: &tantivy::Searcher, query_str: &str, opts: &SearchOptions
 }
 
 /// Run a search: parse `query_str`, execute against `reader`, return ranked hits
-/// with snippets from the stored content field.
-///
+/// with one row per file (#42); snippets are fetched on demand (#74).
 /// Aggregates matching shards back to one row per source file (#42): the window
 /// (`offset`/`limit`) is applied **after** grouping, not before, so paging sees
 /// one entry per file regardless of how many shards it owns.
@@ -500,7 +495,7 @@ pub fn search(
     let searcher = reader.searcher();
     let plan = rank_plan(&searcher, query_str, opts);
     let ranked = rank(&searcher, query.as_ref(), plan.rank_limit)?;
-    hits_from_ranked(&searcher, query.as_ref(), opts, plan, ranked)
+    hits_from_ranked(&searcher, opts, plan, ranked)
 }
 
 /// Run a search and count its distinct files in **one** DocSet pass (#69):
@@ -517,16 +512,15 @@ pub fn search_with_total(
     let plan = rank_plan(&searcher, query_str, opts);
     let (ranked, total) = rank_pass(&searcher, query.as_ref(), plan.rank_limit, true)?;
     let total = total.expect("rank_pass(with_total=true) always yields a total");
-    let hits = hits_from_ranked(&searcher, query.as_ref(), opts, plan, ranked)?;
+    let hits = hits_from_ranked(&searcher, opts, plan, ranked)?;
     Ok((hits, total))
 }
 
 /// Turn a ranked shard list into windowed [`Hit`] rows: group shards per file,
-/// cut snippets and (when active) re-verify the paging window line by line.
+/// and (when active) re-verify the paging window line by line.
 /// Shared by [`search`] and [`search_with_total`] so both emit identical hits.
 fn hits_from_ranked(
     searcher: &tantivy::Searcher,
-    query: &dyn Query,
     opts: &SearchOptions,
     plan: RankPlan,
     ranked: Vec<(Option<Score>, DocAddress)>,
@@ -549,11 +543,9 @@ all_groups.into_iter().skip(skip).take(take).collect()
     };
 
     if !row_level {
-        let snippet_gen = SnippetGenerator::create(searcher, query, fields().content)?;
         let mut hits = Vec::with_capacity(window.len());
         for g in window {
             let doc: TantivyDocument = searcher.doc(g.best_addr)?;
-            let snippet = snippet_gen.snippet_from_doc(&doc);
             hits.push(Hit {
                 path: g.path,
                 name: doc_str(&doc, fields().name),
@@ -562,8 +554,6 @@ all_groups.into_iter().skip(skip).take(take).collect()
                 mtime_i64: doc_i64(&doc, fields().mtime),
                 size: doc_i64(&doc, fields().size),
                 score: g.best_score.unwrap_or(0.0),
-                snippet_text: snippet.fragment().to_string(),
-                snippet_highlights: snippet.highlighted().to_vec(),
                 matched_shards: g.matched_shards,
                 verified: false,
                 early_stopped: false,
@@ -581,7 +571,6 @@ all_groups.into_iter().skip(skip).take(take).collect()
                 .collect::<Vec<_>>()
         )
         .unwrap_or_default();
-    let snippet_gen = SnippetGenerator::create(searcher, query, fields().content)?;
     let mut verified_shards: HashMap<(String, DocAddress), (bool, usize)> = HashMap::new();
     // key = (path, shard_addr) → (satisfied, first_matching_line_idx)
     let mut hits = Vec::with_capacity(window.len());
@@ -599,8 +588,6 @@ all_groups.into_iter().skip(skip).take(take).collect()
             for line in text.lines() {
                 if line_satisfies_clauses(line, &clauses, opts.mode) {
                     satisfied = true;
-                    // Snip the satisfying line for the snippet.
-                    let snippet = snippet_gen.snippet(line);
                     hits.push(Hit {
                         path: g.path.clone(),
                         name: doc_str(&doc, fields().name),
@@ -609,8 +596,6 @@ all_groups.into_iter().skip(skip).take(take).collect()
                         mtime_i64: doc_i64(&doc, fields().mtime),
                         size: doc_i64(&doc, fields().size),
                         score: g.best_score.unwrap_or(0.0),
-                        snippet_text: snippet.fragment().to_string(),
-                        snippet_highlights: snippet.highlighted().to_vec(),
                         matched_shards: g.matched_shards,
                         verified: true,
                         early_stopped: true,
@@ -620,7 +605,6 @@ all_groups.into_iter().skip(skip).take(take).collect()
             }
             if !satisfied {
                 let doc: TantivyDocument = searcher.doc(addr)?;
-                let snippet = snippet_gen.snippet_from_doc(&doc);
                 // keep unsatisfied shard in result for caller visibility
                 hits.push(Hit {
                     path: g.path.clone(),
@@ -630,8 +614,6 @@ all_groups.into_iter().skip(skip).take(take).collect()
                     mtime_i64: doc_i64(&doc, fields().mtime),
                     size: doc_i64(&doc, fields().size),
                     score: g.best_score.unwrap_or(0.0),
-                    snippet_text: snippet.fragment().to_string(),
-                    snippet_highlights: snippet.highlighted().to_vec(),
                     matched_shards: g.matched_shards,
                     verified: true,
                     early_stopped: false,
@@ -642,6 +624,131 @@ all_groups.into_iter().skip(skip).take(take).collect()
     }
     Ok(hits)
     }
+}
+
+/// A file's snippet, cut on demand for the hover popup (#74): `text` is a
+/// `SnippetGenerator` fragment of the stored content; `highlights` are UTF-8
+/// byte ranges inside it marked with the query's [`export_terms`] vocabulary —
+/// the same terms the preview highlight uses (CONTEXT.md「高亮与预览」).
+pub struct PathSnippet {
+    pub text: String,
+    pub highlights: Vec<std::ops::Range<usize>>,
+}
+
+/// Compute the snippet of exactly one file (#74): rank only this path's
+/// matching shards (exact `path` term filter), take the highest-ranked one —
+/// the same representative [`FileGroup::best_addr`] picks after aggregation —
+/// and cut it with the shared [`SnippetGenerator`]: the first line satisfying
+/// a row-level AND query when `opts.lazy_verify` is active (#46 parity), else
+/// the best whole-shard window. `Ok(None)` when the path is not in the index
+/// or no shard matches `query_str` — the popup then simply stays closed.
+pub fn snippet_for_path(
+    reader: &IndexReader,
+    path: &str,
+    query_str: &str,
+    opts: &SearchOptions,
+) -> Result<Option<PathSnippet>, SearchError> {
+    let query = compose_query(query_str, opts)?;
+    let searcher = reader.searcher();
+    // Candidates = this file's matching shards only. Every candidate carries
+    // the same path term, so the filter cannot reorder them: ranked[0] is
+    // exactly the shard `search` would have picked as `best_addr`.
+    let path_term: Box<dyn Query> = Box::new(TermQuery::new(
+        crate::indexer::path_term(path),
+        IndexRecordOption::Basic,
+    ));
+    let scoped = BooleanQuery::new(vec![
+        (Occur::Must, query.box_clone()),
+        (Occur::Must, path_term),
+    ]);
+    let ranked = rank(&searcher, &scoped, searcher.num_docs() as usize)?;
+    let Some((_, best_addr)) = ranked.into_iter().next() else {
+        return Ok(None);
+    };
+
+    let snippet_gen = SnippetGenerator::create(&searcher, query.as_ref(), fields().content)?;
+    let doc: TantivyDocument = searcher.doc(best_addr)?;
+    let plan = rank_plan(&searcher, query_str, opts);
+    let fragment = if plan.row_level {
+        let clauses = plan
+            .query_node
+            .map(|n| {
+                flatten_and_terms(&n, opts.mode)
+                    .into_iter()
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let text = doc_str(&doc, fields().content);
+        match text
+            .lines()
+            .find(|line| line_satisfies_clauses(line, &clauses, opts.mode))
+        {
+            Some(line) => snippet_gen.snippet(line),
+            None => snippet_gen.snippet_from_doc(&doc),
+        }
+    } else {
+        snippet_gen.snippet_from_doc(&doc)
+    };
+    let text = fragment.fragment().to_string();
+    let highlights = highlight_ranges(&text, &export_terms(query_str, opts.mode));
+    Ok(Some(PathSnippet { text, highlights }))
+}
+
+/// UTF-8 byte ranges of every `terms` occurrence in `text` (#74): the popup
+/// highlight vocabulary, identical to the preview's (`export_terms` matched
+/// case-insensitively, mirroring the frontend's `gi` regex). Ranges sort by
+/// start and merge on overlap — ngram terms nest (京 ⊂ 北京) and callers hand
+/// the result straight to `<mark>` rendering, which cannot nest.
+pub fn highlight_ranges(text: &str, terms: &[String]) -> Vec<std::ops::Range<usize>> {
+    if text.is_empty() || terms.is_empty() {
+        return Vec::new();
+    }
+    // Lowercasing can change byte lengths ('İ' → "i̇"), so keep a byte map from
+    // the folded text back to char starts in the original.
+    let mut folded = String::with_capacity(text.len());
+    let mut to_orig: Vec<usize> = Vec::with_capacity(text.len());
+    for (i, ch) in text.char_indices() {
+        for l in ch.to_lowercase() {
+            let before = folded.len();
+            folded.push(l);
+            // One map entry per **byte** of the folded output — lookups below
+            // index by byte offset, and a folded char may span several bytes
+            // (CJK is 3) or expand ('İ' → "i̇").
+            to_orig.extend(std::iter::repeat_n(i, folded.len() - before));
+        }
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for term in terms {
+        let needle = term.to_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(pos) = folded[from..].find(&needle) {
+            let s = from + pos;
+            let e = s + needle.len();
+            let start = to_orig[s];
+            let last = to_orig[e - 1];
+            let end = last
+                + text[last..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(0);
+            ranges.push(start..end);
+            from = e;
+        }
+    }
+    ranges.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        match merged.last_mut() {
+            Some(last) if r.start < last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
 }
 
 
@@ -1021,27 +1128,89 @@ mod tests {
     }
 
     #[test]
-    fn snippet_contains_highlighted_match() {
-        let hits = run("北京", SearchOptions::default());
-        let hit = &hits[0];
-        assert!(
-            hit.snippet_text.contains("北京"),
-            "snippet: {:?}",
-            hit.snippet_text
-        );
-        assert!(
-            !hit.snippet_highlights.is_empty(),
-            "expected highlight ranges"
-        );
-        let highlighted: Vec<&str> = hit
-            .snippet_highlights
+    fn snippet_for_path_marks_the_match() {
+        // #74: snippets moved off the search response onto the on-demand
+        // snippet(path, query) chain — hit case.
+        let (_index, reader) = fixtures();
+        let snip = snippet_for_path(&reader, "/lib/a.md", "北京", &SearchOptions::default())
+            .expect("reader is fine")
+            .expect("/lib/a.md matches 北京");
+        assert!(snip.text.contains("北京"), "snippet: {:?}", snip.text);
+        assert!(!snip.highlights.is_empty(), "expected highlight ranges");
+        let highlighted: Vec<&str> = snip
+            .highlights
             .iter()
-            .filter_map(|r| hit.snippet_text.get(r.clone()).map(|s| s as &str))
+            .filter_map(|r| snip.text.get(r.clone()).map(|s| s as &str))
             .collect();
         assert!(
             highlighted.contains(&"北京"),
             "highlighted slices: {highlighted:?}"
         );
+    }
+
+    #[test]
+    fn snippet_for_path_miss_returns_none() {
+        // Two miss shapes: path unknown to the index, and a path whose
+        // content doesn't match the query. Both degrade to "no popup" (#74).
+        let (_index, reader) = fixtures();
+        let opts = SearchOptions::default();
+        assert!(
+            snippet_for_path(&reader, "/nope/gone.md", "北京", &opts)
+                .expect("reader is fine")
+                .is_none(),
+            "unknown path must return None"
+        );
+        assert!(
+            snippet_for_path(&reader, "/lib/b.txt", "北京", &opts)
+                .expect("reader is fine")
+                .is_none(),
+            "path exists but query misses it must return None"
+        );
+    }
+
+    #[test]
+    fn snippet_for_path_follows_mode() {
+        // Same path + query under both modes: precise hits, fuzzy hits the
+        // name/content through ngram tokens — and fuzzy keeps its known
+        // empty-fragment limitation (#29 Q7), so the popup stays closed.
+        let (_index, reader) = fixtures();
+        let precise = snippet_for_path(
+            &reader,
+            "/lib/a.md",
+            "北京",
+            &SearchOptions {
+                mode: Mode::Precise,
+                ..Default::default()
+            },
+        )
+        .expect("reader is fine")
+        .expect("precise match");
+        assert!(!precise.text.is_empty(), "precise fragment must be non-empty");
+        assert!(!precise.highlights.is_empty(), "precise marks the term");
+
+        let fuzzy = snippet_for_path(
+            &reader,
+            "/lib/a.md",
+            "北京",
+            &SearchOptions {
+                mode: Mode::Fuzzy,
+                ..Default::default()
+            },
+        )
+        .expect("reader is fine")
+        .expect("fuzzy match");
+        // fuzzy: text/highlights are whatever SnippetGenerator produces for
+        // ngram terms; the highlight vocabulary constraint still holds below.
+        for snip in [&precise, &fuzzy] {
+            let terms = export_terms("北京", SearchOptions::default().mode);
+            for r in &snip.highlights {
+                let slice = snip.text.get(r.clone()).expect("range inside text");
+                assert!(
+                    terms.iter().any(|t| slice.contains(t.as_str()) || t.contains(slice)),
+                    "highlight {slice:?} not in export_terms {terms:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1243,12 +1412,18 @@ mod tests {
     }
 
     #[test]
-    fn search_snippet_comes_from_best_shard() {
+    fn snippet_comes_from_best_shard() {
+        // #74: the on-demand snippet must pick the representative shard of the
+        // file (FileGroup.best_addr semantics) — not an arbitrary shard.
         let (_index, reader) = shard_fixtures();
-        let hits = search(&reader, "关键词", &SearchOptions::default()).unwrap();
-        let a = hits.iter().find(|h| h.path == "/data/a.xlsx").unwrap();
-        // shard 0 has the term, shard 1 does not — snippet must come from shard 0
-        assert!(a.snippet_text.contains("关键词"), "snippet must come from the matching shard");
+        let snip = snippet_for_path(&reader, "/data/a.xlsx", "关键词", &SearchOptions::default())
+            .expect("reader is fine")
+            .expect("/data/a.xlsx matches 关键词");
+        assert!(
+            snip.text.contains("关键词"),
+            "snippet must come from the matching shard: {:?}",
+            snip.text
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::Registry;
 use rstxt_core::schema::{build_schema, register_tokenizers};
-use rstxt_core::search::{search, SearchOptions};
+use rstxt_core::search::{search, snippet_for_path, SearchOptions};
 use rstxt_service::config::Config;
 use rstxt_service::scanner::{ScanProgress, Scanner};
 use tantivy::Index;
@@ -172,19 +172,17 @@ impl World {
         v.sort();
         v
     }
-
     fn snippet_for(&self, query: &str, path: &Path) -> String {
         self.reader.reload().unwrap();
-        let hits = search(&self.reader, query, &SearchOptions::default()).unwrap();
-        let hit = hits
-            .iter()
-            .find(|h| h.path == path.to_string_lossy())
-            .unwrap_or_else(|| panic!("no hit for {query:?} in {}", path.display()));
+        let path_str = path.to_string_lossy();
+        let snip = snippet_for_path(&self.reader, &path_str, query, &SearchOptions::default())
+            .expect("reader is fine")
+            .unwrap_or_else(|| panic!("no snippet for {query:?} in {}", path.display()));
         assert!(
-            !hit.snippet_highlights.is_empty(),
+            !snip.highlights.is_empty(),
             "snippet for {query:?} should mark the match"
         );
-        hit.snippet_text.clone()
+        snip.text
     }
 }
 

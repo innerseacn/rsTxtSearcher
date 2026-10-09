@@ -120,11 +120,6 @@ fn assert_parity(reader: &IndexReader, query: &str, opts: &SearchOptions) -> (Ve
         assert_eq!(a.mtime_i64, b.mtime_i64, "hit[{i}] mtime_i64");
         assert_eq!(a.size, b.size, "hit[{i}] size");
         assert_eq!(a.score, b.score, "hit[{i}] score");
-        assert_eq!(a.snippet_text, b.snippet_text, "hit[{i}] snippet_text");
-        assert_eq!(
-            a.snippet_highlights, b.snippet_highlights,
-            "hit[{i}] snippet_highlights"
-        );
         assert_eq!(a.matched_shards, b.matched_shards, "hit[{i}] matched_shards");
         assert_eq!(a.verified, b.verified, "hit[{i}] verified");
         assert_eq!(a.early_stopped, b.early_stopped, "hit[{i}] early_stopped");

@@ -15,6 +15,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ipc::ping,
             ipc::search,
+            ipc::snippet,
             ipc::preview,
             ipc::config_get,
             ipc::config_set,
