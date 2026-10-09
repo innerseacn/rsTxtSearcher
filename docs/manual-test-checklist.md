@@ -66,6 +66,10 @@
 
 ## B. 正在开发，合并后按此复测
 
+- [ ] **搜索改提交制（回车 /「搜索」按钮才发查询）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`。怎么测：① 逐字输入一个词，**输入过程中不发查询**（状态栏耗时不变、不闪「加载中」、结果行保持原样，原先每个字触发一次 300ms 去抖查询）；② 回车 → 只发一次查询、结果更新；③ 再改几个字点新增的「搜索」按钮 → 同样只发一次；④ 把输入框删空 → **立即**回到空态「输入关键词开始搜索…」且无加载态（老行为保留，空查询分支不发 IPC）；⑤ 输入草稿后点 模糊/精准 → 按输入框当前文字（而非上次提交的词）重新查一次；⑥ 设置里切英文保存 → 按钮变「Search」、aria-label/tooltip 同步。
+  期望：只有 回车 /「搜索」按钮 / 切换搜索模式 三条路径会发查询；按钮在深浅两套主题下都清晰可读（accent 底 + 面板色字）。
+- [ ] **坏扫描根不再阻断启动（写入 `watcher.log`）** — 配置里保留一个解析不了的扫描根（已删掉的路径，或 `chmod 000` 的父目录，如 `/Users/innersea/case`）：① 应用**照常启动、窗口出现**（此前直接在 setup 阶段 panic `Failed to setup app: ... io: No path was found. about [...]`，窗口根本不出来）；② `~/.rstxt/logs/watcher.log` 追加一行 `cannot watch <root>: No path was found. ... (skipped)`，终端 dev 输出同步打印；③ 好根仍能搜到内容、文件改动仍实时更新。
+  期望：坏根只记日志 + 跳过，好根索引与监听一切正常（自动化：`cargo test --offline -p rstxt-service` 里 `unwatchable_root_is_skipped_and_logged_not_fatal` / `unwatchable_scan_root_does_not_block_service_start`）。
 - [ ] **过滤与设置（#34）** — 后端过滤逻辑已自动化（#67），**只剩「跟随系统」主题需手测**：设置页把主题切到「跟随系统」，再在 macOS 系统设置里切深色/浅色外观。
   期望：跟随系统主题时切换 macOS 深/浅色 UI 实时跟随、无需重启应用。
 

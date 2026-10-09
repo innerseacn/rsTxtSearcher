@@ -143,8 +143,15 @@ impl Service {
         let stop = Arc::new(AtomicBool::new(false));
         let on_progress: ProgressFn = Arc::new(on_progress);
 
-        let watcher = Watcher::start(&roots, scanner.clone())
-            .map_err(|e| ServiceError::Io(std::io::Error::other(e)))?;
+        // Unwatchable roots are skipped + logged inside `Watcher::start`; a
+        // missing or unreadable root must not keep the service (and therefore
+        // the whole app) from starting.
+        let watcher = Watcher::start(
+            &roots,
+            scanner.clone(),
+            &data_dir.join("logs").join("watcher.log"),
+        )
+        .map_err(|e| ServiceError::Io(std::io::Error::other(e)))?;
 
         let scheduler = Scheduler::start(cfg.scan_interval.duration(), {
             let sched_scanner = scanner.clone();

@@ -4,7 +4,9 @@
 //! up and are drained afterwards (idempotence makes the race safe).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -38,13 +40,24 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    pub fn start(roots: &[PathBuf], scanner: Arc<Mutex<Scanner>>) -> notify::Result<Watcher> {
+    /// Start watching every root. A root that cannot be watched (missing,
+    /// permission denied, unmounted) is **skipped and logged** to `watch_log`
+    /// instead of failing: one bad root must never keep the whole app from
+    /// starting (a `d---------` parent dir used to abort Tauri's setup hook
+    /// with `io: No path was found. about [...]`).
+    pub fn start(
+        roots: &[PathBuf],
+        scanner: Arc<Mutex<Scanner>>,
+        watch_log: &Path,
+    ) -> notify::Result<Watcher> {
         let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
         let mut watcher = notify::recommended_watcher(move |res| {
             let _ = tx.send(res);
         })?;
         for root in roots {
-            watcher.watch(root, RecursiveMode::Recursive)?;
+            if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
+                log_watch_failure(watch_log, root, &e);
+            }
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -75,6 +88,30 @@ impl Drop for Watcher {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+/// Best-effort: record an unwatchable root in `<data dir>/logs/watcher.log`
+/// (one line per failure, unix timestamp like `paths::log_fallback`), and echo
+/// it to stderr for dev builds. A logging failure must never affect startup.
+fn log_watch_failure(watch_log: &Path, root: &Path, err: &notify::Error) {
+    eprintln!("rstxt: cannot watch {}: {err} (skipped)", root.display());
+    if let Some(dir) = watch_log.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{now}] cannot watch {}: {err} (skipped)\n", root.display());
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(watch_log)
+    {
+        let _ = file.write_all(line.as_bytes());
     }
 }
 

@@ -47,6 +47,9 @@ fn world(tag: &str) -> World {
 }
 
 impl World {
+    fn watch_log(&self) -> PathBuf {
+        self.root.join("logs").join("watcher.log")
+    }
     fn hits(&self, query: &str) -> Vec<String> {
         self.reader.reload().unwrap();
         let hits = search(&self.reader, query, &SearchOptions::default()).unwrap();
@@ -70,7 +73,8 @@ impl World {
 fn notify_add_modify_delete_updates_search_results() {
     let w = world("plan131");
     let roots = vec![w.root.clone()];
-    let watcher = Watcher::start(&roots, w.scanner.clone()).expect("start watcher");
+    let watcher =
+        Watcher::start(&roots, w.scanner.clone(), &w.watch_log()).expect("start watcher");
     let file = w.root.join("juice.txt");
 
     // add
@@ -101,7 +105,8 @@ fn notify_add_modify_delete_updates_search_results() {
 fn renamed_file_moves_between_paths() {
     let w = world("rename");
     let roots = vec![w.root.clone()];
-    let watcher = Watcher::start(&roots, w.scanner.clone()).expect("start watcher");
+    let watcher =
+        Watcher::start(&roots, w.scanner.clone(), &w.watch_log()).expect("start watcher");
     let old = w.root.join("before.txt");
     let new = w.root.join("after.txt");
 
@@ -150,5 +155,36 @@ fn scheduler_fires_periodically_and_stops() {
         counter.load(Ordering::SeqCst),
         after_stop,
         "no firing after stop"
+    );
+}
+
+/// Regression: a root the watcher cannot resolve (path gone, or an unreadable
+/// `d---------` parent — the exact shape that aborted the app at startup with
+/// `io: No path was found. about [...]`) must be skipped + logged, never fail
+/// `Watcher::start`. The healthy sibling root keeps working.
+#[cfg(unix)]
+#[test]
+fn unwatchable_root_is_skipped_and_logged_not_fatal() {
+    let w = world("bad-root");
+    // A path the watcher cannot resolve (parent gone / no permission) makes
+    // notify answer `No path was found. about [...]` — the exact error that
+    // used to abort the app at startup.
+    let missing = w.root.join("gone");
+    let roots = vec![missing.clone(), w.root.clone()];
+    let watcher = Watcher::start(&roots, w.scanner.clone(), &w.watch_log())
+        .expect("one unwatchable root must not fail the watcher");
+
+    // healthy root still delivers events after the skipped one
+    fs::write(w.root.join("ok.txt"), "跳过坏根之后好根仍收到通知").unwrap();
+    assert!(
+        w.wait_for("通知", true),
+        "healthy root must still be watched"
+    );
+    watcher.stop();
+
+    let logged = fs::read_to_string(w.watch_log()).unwrap_or_default();
+    assert!(
+        logged.contains("gone") && logged.contains("No path was found"),
+        "unwatchable root must be recorded in watcher.log, got: {logged:?}"
     );
 }

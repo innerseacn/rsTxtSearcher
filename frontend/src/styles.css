@@ -102,6 +102,16 @@ input:focus-visible,
 #q::placeholder { color: var(--muted); }
 #q:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 
+#q-go {
+  flex: none; height: var(--control-h); padding: 0 var(--sp-4);
+  border: 1px solid var(--accent); border-radius: var(--r-md);
+  /* 文字取面板色：浅色主题白字、深色主题深字，跟 --accent 的亮度反转同步 */
+  background: var(--accent); color: var(--panel);
+  cursor: pointer; font-size: var(--fs-md); font-family: inherit;
+}
+#q-go:hover { filter: brightness(1.08); }
+#q-go:active { filter: brightness(0.94); }
+
 #mode-switch {
   flex: none; display: flex;
   border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden;

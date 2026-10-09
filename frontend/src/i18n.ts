@@ -2,6 +2,7 @@ export type Lang = "zh" | "en";
 
 const zh = {
   searchPlaceholder: "搜索文件内容…",
+  searchBtn: "搜索",
   modeFuzzy: "模糊",
   modePrecise: "精准",
   modeRegex: "正则",
@@ -157,6 +158,7 @@ export type TKey = keyof typeof zh;
 
 const en: Record<TKey, string> = {
   searchPlaceholder: "Search file contents…",
+  searchBtn: "Search",
   modeFuzzy: "Fuzzy",
   modePrecise: "Precise",
   modeRegex: "Regex",
@@ -374,6 +376,12 @@ export function feedbackText(f: Feedback): string {
 export function applyStaticText(): void {
   const q = document.getElementById("q") as HTMLInputElement | null;
   if (q) q.placeholder = t("searchPlaceholder");
+  const go = document.getElementById("q-go") as HTMLButtonElement | null;
+  if (go) {
+    go.textContent = t("searchBtn");
+    go.title = t("searchBtn");
+    go.setAttribute("aria-label", t("searchBtn"));
+  }
   const btn = (mode: string, key: TKey): void => {
     const el = document.querySelector<HTMLButtonElement>(`[data-mode="${mode}"]`);
     if (el) el.textContent = t(key);

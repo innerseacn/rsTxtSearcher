@@ -39,7 +39,6 @@ import {
 import { VirtualTable } from "./table";
 
 let table: VirtualTable | null = null;
-let debounceTimer: number | undefined;
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -120,22 +119,31 @@ function renderAll(): void {
 
 function wireSearchBar(): void {
   const q = el<HTMLInputElement>("q");
-  q.addEventListener("input", () => {
+  // 查询是「提交制」：敲字只改输入框草稿，回车或点「搜索」按钮才把草稿
+  // 提交为 state.query 并发一次搜索——不再每个字触发一次去抖查询。
+  const commit = (): void => {
     state.query = q.value;
-    window.clearTimeout(debounceTimer);
-    debounceTimer = window.setTimeout(() => void runSearch(), 300);
-  });
-  q.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      state.query = q.value;
-      window.clearTimeout(debounceTimer);
+    void runSearch();
+  };
+  // 唯一的 input 分支：把草稿清空 = 立即清结果（runSearch 的空查询分支纯本地、
+  // 不发 IPC），保住「清空即回到空态」的老行为；敲其他字一律不触发查询。
+  q.addEventListener("input", () => {
+    if (!q.value.trim() && state.query !== "") {
+      state.query = "";
       void runSearch();
     }
   });
+  q.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commit();
+    }
+  });
+  el<HTMLButtonElement>("q-go").addEventListener("click", commit);
   document.querySelectorAll<HTMLButtonElement>("#mode-switch button").forEach((btn) => {
     btn.addEventListener("click", () => {
       patch({ mode: btn.dataset.mode as Mode });
-      void runSearch();
+      commit(); // 换档也算一次显式查询：按输入框当前草稿重新提交
     });
   });
 }

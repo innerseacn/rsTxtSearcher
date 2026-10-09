@@ -155,3 +155,39 @@ fn stale_schema_is_rebuilt_on_start() {
     assert_eq!(hits.len(), 1, "startup scan repopulated the fresh index");
     service.stop();
 }
+
+/// Regression: one configured root the watcher cannot resolve (deleted dir, or
+/// a parent the process may not read) used to fail `Service::start_in` —
+/// Tauri's setup hook then aborted with
+/// `Failed to setup app: ... io: No path was found. about [...]` and the app
+/// never opened. The service must start, index the healthy roots, and record
+/// the bad one in `logs/watcher.log`.
+#[test]
+fn unwatchable_scan_root_does_not_block_service_start() {
+    let w = world("bad-root");
+    // A configured root that no longer resolves — this is what made the whole
+    // app refuse to open.
+    let gone = w.root.join("gone");
+    fs::write(w.root.join("hello.txt"), "坏根启动回归词").unwrap();
+
+    let cfg = Config {
+        include_roots: vec![gone.clone(), w.root.clone()],
+        ..Default::default()
+    };
+    let service = Service::start_in(cfg.clone(), cfg.include_roots.clone(), &w.data, |_| {})
+        .expect("an unwatchable root must not keep the service from starting");
+    assert!(
+        service.wait_idle(Duration::from_secs(10)),
+        "initial scan finishes despite the bad root"
+    );
+
+    let hits = external_hits(&w.data, "回归词");
+    assert_eq!(hits.len(), 1, "healthy root still indexed");
+    service.stop();
+
+    let logged = fs::read_to_string(w.data.join("logs").join("watcher.log")).unwrap_or_default();
+    assert!(
+        logged.contains("gone") && logged.contains("No path was found"),
+        "the bad root is recorded in watcher.log, got: {logged:?}"
+    );
+}
