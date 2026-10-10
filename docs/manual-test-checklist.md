@@ -4,7 +4,7 @@
 > 环境准备：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（**用临时数据目录**，别污染真实 `~/.rstxt/`）；
 > 语料在 `fixtures/corpus/`（PDF 用 `scripts/generate-pdf-fixtures.py` 重新生成，生成器不要放进语料目录）。
 
-最后更新：2026-10-07（#73 结果筛选器：工具栏 + 展开面板 + 条件 chips（6 维度）+ 扩展名分组定稿 + `SearchOptions.{mtime,categories,dir}`/`SearchReq.filters` 退役；#71 全量结果集 + 全客户端排序 + 删无限滚动 + #54/#55 保存重启异步化 + #60-#67 自动化测试轮：排序下推/数据目录改址/csv-tsv/PDF去截断/高亮/预览截断/语法模式/过滤设置 + #81 跳过隐藏文件管到根级 .dotfile + #72 查询语言删 `ext:` 原子 + #83 全局字体换系统栈 + #84 符号链接扫描根去重）
+最后更新：2026-10-10（#75 T8 语法速查面板 `?` + 人话解释：B 区新增复测条目；#73 结果筛选器：工具栏 + 展开面板 + 条件 chips（6 维度）+ 扩展名分组定稿 + `SearchOptions.{mtime,categories,dir}`/`SearchReq.filters` 退役；#71 全量结果集 + 全客户端排序 + 删无限滚动 + #54/#55 保存重启异步化 + #60-#67 自动化测试轮：排序下推/数据目录改址/csv-tsv/PDF去截断/高亮/预览截断/语法模式/过滤设置 + #81 跳过隐藏文件管到根级 .dotfile + #72 查询语言删 `ext:` 原子 + #83 全局字体换系统栈 + #84 符号链接扫描根去重）
 
 自动化覆盖（本项后端部分，UI 呈现仍需手测）：`crates/service/tests/symlink_roots.rs` 四个用例 —— `symlinked_root_yields_one_registry_row_per_file_across_walk_and_notify`（walk + notify 同一文件恰好一行）、`deleting_through_a_symlinked_root_leaves_no_registry_row`（删除不留行）、`rescan_of_a_symlinked_root_stays_idempotent`（重扫一致 + 清扫删掉轮次间删掉的文件）、`a_legacy_duplicate_row_is_swept_by_the_next_full_scan`（旧版本写入的重复行由下轮全量扫掉，无数据迁移）。单跑：`cargo test --offline -p rstxt-service --test symlink_roots`。
 
@@ -124,6 +124,9 @@
   期望：字体栈已从 `Inter` 换成系统栈 `system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif`——中文走系统黑体（macOS PingFang SC / Windows 微软雅黑），西文走系统 UI 字体；四处**排版无漂移**：行高与字号阶梯（`--fs-*` / `line-height: 20px`）未改、`.row` 高度未改，故表格与滚动行为应与 #83 前完全一致。若某处中文变成衬线/方框或西文回落成 Times，即为回退栈缺项，需补该平台字体名。
 - [ ] **空文件预览空态（#82）** — 怎么测：临时 `RSTXT_HOME` 扫描根里放一个 0 字节 `empty.txt` + 一个有正文的 `normal.txt`（正文含可搜词），全量扫描后搜 `empty` 点开 → 预览显示「无法读取文件内容」（i18n `previewEmpty`）而不是一片空白；再搜正文词点开 `normal.txt` → 正文照常逐行显示、不出现空态文案；最后打开一个 >50KB 的大文件。
   期望：① 空文件预览有 `previewEmpty` 提示；② 正常文件正文照常、无空态文案；③ 大文件顶部截断提示行（i18n `previewTruncated`）仍在，与本项互不干扰。
+
+- [ ] **语法速查面板 ? + 人话解释（#75 / T8）** — 怎么测：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`。① 面板开合：点查询框右侧 `?` 按钮 → 弹层出现（含 & | ! ( ) 算符说明、优先级、全角等价、3 个示例、`ext:` 已移除说明 + 指路结果筛选器）；点面板外任意处 → 关闭；再开后按 Esc → 关闭；`aria-expanded` 随开关 true/false。窗口很矮时打开 `?` → 弹层**向上翻**并夹在视口内（不越出屏幕，#40 同一套 clamp）。② 示例点击插入：点任一示例（如 `(报告 | 备忘) & !旧版`）→ 面板关闭、查询框填入该串并**立即搜索**出结果。③ 人话解释：搜 `报告 & 备忘` → 反馈行（`aria-live` 区域）显示「查询结构：词「报告」并且词「备忘」」+「逐条解释」按钮；点按钮 → 展开逐 clause 行（带缩进）且按钮变「收起」；搜嵌套布尔 `(报告 | 备忘) & !旧版` → 摘要用括号保住优先级、展开后分组标题行 + 逐行缩进（含「排除 …」）；改查询后重搜 → 解释跟随新查询。搜一个必报错的串（如 `(报告`）→ 反馈行仍是既有 `parse:*` 机器码 i18n 文案（#30 五个码一个不变），不出现人话解释。④ zh/en 各过一遍：设置切 English 保存 → `?` 面板全部文案、反馈行摘要/展开按钮变英文（无中文残留）；切回中文同样无英文残留（语言切换后面板重开即换语言，无须重启）。
+  期望：弹层开合/外点/Esc/翻上方 clamp 全部正常；示例点击 = 填入 + 提交一次查询；解析成功才出人话（摘要 + 可展开缩进明细），解析错误仍走 #30 机器码；`ext:` 只以「已移除，等价写法用结果筛选器」形式出现、面板不列字段条件；zh/en 双语齐全；`.row` 仍 32px、既有 ~25 个 DOM id 未改名；`npm run build` / `cargo test --offline` / `cargo clippy --offline --all-targets -- -D warnings` 三闸全绿。
 
 ## C. 待办（暂缓，等条件）
 

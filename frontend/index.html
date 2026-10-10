@@ -12,6 +12,7 @@
       <header id="search-bar">
         <input id="q" type="text" autocomplete="off" spellcheck="false" />
         <button id="q-go" type="button"></button>
+        <button id="q-help" type="button" aria-expanded="false" aria-controls="syntax-help" title="syntax help" aria-label="syntax help">?</button>
         <div id="mode-switch" role="tablist">
           <button data-mode="fuzzy" type="button"></button>
           <button data-mode="precise" type="button"></button>
@@ -24,6 +25,7 @@
           </svg>
         </button>
         <div id="query-feedback" role="status" aria-live="polite" hidden></div>
+        <div id="syntax-help" hidden></div>
       </header>
 
       <div id="progress-bar" hidden><div id="progress-fill"></div><span id="progress-text"></span></div>

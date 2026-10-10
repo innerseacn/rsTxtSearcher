@@ -606,3 +606,65 @@ input[type="checkbox"] { accent-color: var(--accent); }
   background: var(--input); color: inherit; font-size: var(--fs-xs); cursor: pointer;
 }
 .fail-btns button:hover { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+/* ---- 语法速查面板 + 人话解释（票 #75）---- */
+#q-help {
+  flex: none; width: var(--control-h); height: var(--control-h);
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0;
+  border: 1px solid var(--border); border-radius: var(--r-md);
+  background: var(--input); color: var(--muted);
+  cursor: pointer; font-size: var(--fs-lg); font-weight: 600; font-family: inherit;
+}
+#q-help:hover { border-color: var(--accent); color: var(--accent); }
+#q-help[aria-expanded="true"] {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--accent);
+}
+
+/* 固定定位弹层：定位由 positionHelp() 按 #40 的 viewport-clamp 算好写进来 */
+#syntax-help {
+  position: fixed; z-index: 30;
+  width: min(420px, calc(100vw - 24px));
+  max-height: calc(100vh - 16px); overflow: auto;
+  padding: var(--sp-3);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);
+  font-size: var(--fs-md); line-height: 20px; color: var(--fg);
+}
+.sh-title { font-size: var(--fs-base); font-weight: 600; margin-bottom: var(--sp-2); }
+.sh-sec { font-size: var(--fs-sm); font-weight: 600; color: var(--muted); margin-top: var(--sp-3); }
+.sh-ops {
+  list-style: none; margin: var(--sp-1) 0 0; padding: 0;
+  display: flex; flex-direction: column; gap: 3px;
+}
+.sh-ops li { display: flex; gap: var(--sp-2); align-items: baseline; }
+.sh-op { flex: none; min-width: 58px; font-family: var(--mono); font-weight: 600; color: var(--accent); }
+.sh-note { font-size: var(--fs-sm); color: var(--muted); margin-top: var(--sp-1); overflow-wrap: anywhere; }
+.sh-ex { display: flex; flex-direction: column; gap: var(--sp-1); margin-top: var(--sp-1); }
+.sh-ex button {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--input); color: inherit; cursor: pointer;
+  font-size: var(--fs-sm); font-family: inherit; text-align: left;
+}
+.sh-ex button:hover { border-color: var(--accent); background: var(--accent-soft); }
+.sh-ex .q { font-family: var(--mono); color: var(--accent); }
+.sh-ex .d { color: var(--muted); font-size: var(--fs-xs); }
+
+/* 反馈行：摘要 + 「逐条解释」开关 + 缩进的 clause 行（#75） */
+#query-feedback .fb-toggle {
+  margin-left: var(--sp-2); padding: 0 6px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: transparent; color: var(--accent);
+  font-size: var(--fs-xs); line-height: 15px; font-family: inherit; cursor: pointer;
+}
+#query-feedback .fb-toggle:hover { background: var(--accent-soft); border-color: var(--accent); }
+#query-feedback .fb-hint { margin-left: var(--sp-2); }
+#query-feedback .fb-detail {
+  margin-top: 2px; padding-left: var(--sp-2);
+  border-left: 2px solid var(--accent-soft);
+}
+.fb-line { line-height: 16px; overflow-wrap: anywhere; }
