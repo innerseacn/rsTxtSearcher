@@ -152,6 +152,37 @@ const zh = {
   clearPointerFailed: "清除失败：",
   cancelBtn: "取消",
   revealFailed: "定位失败：",
+  // ---- 语法速查面板 + 人话解释（票 #75）----
+  helpBtn: "语法速查（?）",
+  helpTitle: "语法速查（关键字语法）",
+  helpOpSec: "5 个算符",
+  helpAnd: "前后关键词都要出现",
+  helpOr: "任意一边出现即可",
+  helpNot: "排除这个词",
+  helpParen: "括号里的先算，可改优先级",
+  helpPhrase: "按完整短语匹配，词序固定",
+  helpFullwidth: "全角 ＆｜！（）与半角完全等价（IME 输入也没问题）",
+  helpPriority: "优先级：! 最强 → 并列 & 次之 → | 最弱；括号可改优先级",
+  helpExamples: "点一下直接插入查询框并搜索",
+  exAndQ: "报告 & 备忘",
+  exAndD: "两个词都要出现",
+  exOrQ: "报告 | 备忘",
+  exOrD: "出现一个就行",
+  exGroupQ: "(报告 | 备忘) & !旧版",
+  exGroupD: "括号先分组，再排除「旧版」",
+  helpExtNote: "ext: 已从查询语法移除——写 ext:md 只会当成普通词搜索；按扩展名筛请用结果筛选器。",
+  helpFilterHint: "扩展名 / 时间 / 大小不进查询串，都在结果筛选器里设置。",
+  explainSummary: "查询结构：",
+  explainExpand: "逐条解释",
+  explainCollapse: "收起",
+  explainTerm: "词「{w}」",
+  explainPhrase: "短语「{w}」",
+  explainAnd: "并且",
+  explainOr: "或",
+  explainNotInline: "排除 {x}",
+  explainAndLabel: "以下条件全部满足：",
+  explainOrLabel: "满足任意一条：",
+  explainNotLabel: "并且排除：",
 } as const;
 
 export type TKey = keyof typeof zh;
@@ -309,6 +340,38 @@ const en: Record<TKey, string> = {
   clearPointerFailed: "Clear failed: ",
   cancelBtn: "Cancel",
   revealFailed: "Reveal failed: ",
+  // ---- Syntax cheatsheet + plain-language explain (#75) ----
+  helpBtn: "Syntax help (?)",
+  helpTitle: "Syntax cheatsheet (keyword syntax)",
+  helpOpSec: "5 operators",
+  helpAnd: "both keywords must appear",
+  helpOr: "either side may match",
+  helpNot: "exclude this word",
+  helpParen: "group first; overrides precedence",
+  helpPhrase: "exact phrase, word order fixed",
+  helpFullwidth: "Full-width ＆｜！（） mean the same as ASCII",
+  helpPriority: "Precedence: ! strongest, then &, then |; parentheses override",
+  helpExamples: "Click to fill the search box and search",
+  exAndQ: "报告 & 备忘",
+  exAndD: "both words required",
+  exOrQ: "报告 | 备忘",
+  exOrD: "either word is enough",
+  exGroupQ: "(报告 | 备忘) & !旧版",
+  exGroupD: "parentheses group first, then exclude",
+  helpExtNote:
+    "ext: was removed from the query language — ext:md now searches as an ordinary word; filter by extension in the result filters instead.",
+  helpFilterHint: "Extension / time / size never enter the query string — set them in the result filters.",
+  explainSummary: "Structure: ",
+  explainExpand: "Explain",
+  explainCollapse: "Collapse",
+  explainTerm: "word “{w}”",
+  explainPhrase: "phrase “{w}”",
+  explainAnd: "and",
+  explainOr: "or",
+  explainNotInline: "excluding {x}",
+  explainAndLabel: "all of these must match:",
+  explainOrLabel: "any one of these matches:",
+  explainNotLabel: "and exclude:",
 };
 
 let lang: Lang = "zh";
@@ -391,6 +454,11 @@ export function applyStaticText(): void {
   btn("regex", "modeRegex");
   const regexBtn = document.querySelector<HTMLButtonElement>('[data-mode="regex"]');
   if (regexBtn) regexBtn.title = t("modeRegexTip");
+  const help = document.getElementById("q-help") as HTMLButtonElement | null;
+  if (help) {
+    help.title = t("helpBtn");
+    help.setAttribute("aria-label", t("helpBtn"));
+  }
   // 结果筛选器（票 #73）控件的静态文案。选项与动态列表由 filters.ts 在渲染时
   // 按当前语言重建，这里只负责 input placeholder / 无选项 select / 按钮文本。
   const fText = (id: string, key: TKey): void => {

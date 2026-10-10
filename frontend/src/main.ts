@@ -8,7 +8,7 @@ import {
   type Config,
 } from "./ipc";
 import { renderFailures } from "./failures";
-import { applyStaticText, feedbackText, setLang, t } from "./i18n";
+import { applyStaticText, feedbackText, setLang, t, type TKey } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
   clearAllFilters,
@@ -96,12 +96,256 @@ function renderSortHeads(): void {
   });
 }
 
+// ---- 人话解释（票 #75）----
+//
+// 查询串在后端（crates/core/src/query.rs）已成功解析过一次；这里用一份同构的
+// 前端迷你解析器把结构翻译成人话（简短摘要 + 展开后逐 clause）。前端解析失败
+// （理论不该发生——后端已经成功）就静默不解释：#30 的 5 个 parse:* 机器码继续
+// 走 feedbackText 既有分支，一个都不碰。
+
+type ExplainNode =
+  | { kind: "term"; text: string }
+  | { kind: "phrase"; text: string }
+  | { kind: "and"; items: ExplainNode[] }
+  | { kind: "or"; items: ExplainNode[] }
+  | { kind: "not"; inner: ExplainNode };
+
+type ExplainTok =
+  | { t: "and" | "or" | "not" | "lparen" | "rparen" }
+  | { t: "word" | "phrase"; s: string };
+
+/** 算符字符 → 记号（与 query.rs 的 is_op/全角等价表一致）。 */
+const EXPLAIN_OPS: Record<string, "and" | "or" | "not" | "lparen" | "rparen"> = {
+  "&": "and", "＆": "and",
+  "|": "or", "｜": "or",
+  "!": "not", "！": "not",
+  "(": "lparen", "（": "lparen",
+  ")": "rparen", "）": "rparen",
+};
+
+/** 与 query.rs::tokenize 同构；失败（未闭合引号等）返回 null → 不解释。 */
+function explainTokenize(input: string): ExplainTok[] | null {
+  const chars = [...input];
+  const out: ExplainTok[] = [];
+  let i = 0;
+  while (i < chars.length) {
+    const c = chars[i];
+    if (/\s/.test(c)) {
+      i++;
+      continue;
+    }
+    const op = EXPLAIN_OPS[c];
+    if (op) {
+      out.push({ t: op });
+      i++;
+      continue;
+    }
+    if (c === '"' || c === "\u201C") {
+      const close = c === "\u201C" ? "\u201D" : '"'; // `“` 只配 `”`，混用算未闭合
+      const start = ++i;
+      while (i < chars.length && chars[i] !== close) i++;
+      if (i >= chars.length) return null; // unterminated：后端已报错，无需解释
+      out.push({ t: "phrase", s: chars.slice(start, i).join("") });
+      i++;
+      continue;
+    }
+    const start = i;
+    while (
+      i < chars.length &&
+      !/\s/.test(chars[i]) &&
+      !EXPLAIN_OPS[chars[i]] &&
+      chars[i] !== '"' &&
+      chars[i] !== "\u201C"
+    ) {
+      i++;
+    }
+    out.push({ t: "word", s: chars.slice(start, i).join("") });
+  }
+  return out;
+}
+
+/** 递归下降，与 query.rs 同优先级：`|` < `&`/并列 < `!` < 原子。失败返回 null。 */
+function explainParse(input: string): ExplainNode | null {
+  const parsed = explainTokenize(input);
+  if (!parsed || parsed.length === 0) return null;
+  const toks = parsed; // const：闭包里保留非空收窄
+  let pos = 0;
+  const peek = (): ExplainTok | undefined => toks[pos];
+  const startsUnary = (tk?: ExplainTok): boolean =>
+    tk !== undefined && (tk.t === "word" || tk.t === "phrase" || tk.t === "not" || tk.t === "lparen");
+
+  function parsePrimary(): ExplainNode | null {
+    const tk = peek();
+    if (!tk) return null;
+    if (tk.t === "lparen") {
+      pos++;
+      const inner = parseOr();
+      if (!inner || peek()?.t !== "rparen") return null;
+      pos++;
+      return inner;
+    }
+    if (tk.t === "word" || tk.t === "phrase") {
+      pos++;
+      return tk.t === "word"
+        ? { kind: "term", text: tk.s }
+        : { kind: "phrase", text: tk.s };
+    }
+    return null;
+  }
+  function parseUnary(): ExplainNode | null {
+    if (peek()?.t === "not") {
+      pos++;
+      const inner = parseUnary();
+      return inner ? { kind: "not", inner } : null;
+    }
+    return parsePrimary();
+  }
+  function parseAnd(): ExplainNode | null {
+    const items: ExplainNode[] = [];
+    for (;;) {
+      if (startsUnary(peek())) {
+        const n = parseUnary();
+        if (!n) return null;
+        items.push(n);
+      } else if (peek()?.t === "and") {
+        // 悬空 `&`（前后没东西可与）→ 后端会报 UnexpectedToken("&")，这里同样失败
+        if (items.length === 0 || !startsUnary(toks[pos + 1])) return null;
+        pos++;
+      } else {
+        break;
+      }
+    }
+    if (items.length === 0) return null;
+    return items.length === 1 ? items[0] : { kind: "and", items };
+  }
+  function parseOr(): ExplainNode | null {
+    const first = parseAnd();
+    if (!first) return null;
+    const items = [first];
+    while (peek()?.t === "or") {
+      pos++;
+      const n = parseAnd();
+      if (!n) return null;
+      items.push(n);
+    }
+    return items.length === 1 ? items[0] : { kind: "or", items };
+  }
+
+  const root = parseOr();
+  if (!root || pos !== toks.length) return null;
+  return root;
+}
+
+/** 一行人话摘要（嵌套 Or 用括号消歧义）。 */
+function explainInline(n: ExplainNode, nested: boolean): string {
+  switch (n.kind) {
+    case "term":
+      return t("explainTerm", { w: n.text });
+    case "phrase":
+      return t("explainPhrase", { w: n.text });
+    case "and":
+      return n.items.map((x) => explainInline(x, true)).join(` ${t("explainAnd")} `);
+    case "or": {
+      const body = n.items.map((x) => explainInline(x, true)).join(` ${t("explainOr")} `);
+      return nested ? `(${body})` : body;
+    }
+    case "not":
+      return t("explainNotInline", { x: explainInline(n.inner, true) });
+  }
+}
+
+/** 展开后的逐 clause 列表：组用标签行 + 缩进下钻（嵌套靠缩进/括号呈现）。 */
+function explainLines(
+  n: ExplainNode,
+  depth: number,
+  out: { depth: number; text: string }[],
+): void {
+  switch (n.kind) {
+    case "term":
+    case "phrase":
+      out.push({ depth, text: explainInline(n, false) });
+      return;
+    case "and":
+      out.push({ depth, text: t("explainAndLabel") });
+      for (const x of n.items) explainLines(x, depth + 1, out);
+      return;
+    case "or":
+      out.push({ depth, text: t("explainOrLabel") });
+      for (const x of n.items) explainLines(x, depth + 1, out);
+      return;
+    case "not":
+      out.push({ depth, text: t("explainNotLabel") });
+      explainLines(n.inner, depth + 1, out);
+      return;
+  }
+}
+
+/** 展开态是局部 UI 状态：整树重渲染要保住，换查询时复位。 */
+let explainExpanded = false;
+let explainForQuery: string | null = null;
+
 function renderFeedback(): void {
   const fb = el("query-feedback");
   const f = state.feedback;
-  fb.hidden = f === null;
-  fb.classList.toggle("error", f !== null && f.kind === "error");
-  fb.textContent = f ? feedbackText(f) : "";
+  // 解析错误照旧走 #30 的机器码 i18n；只有成功的查询才做人话解释（#75）。
+  const isError = f !== null && f.kind === "error";
+  fb.classList.toggle("error", isError);
+  fb.textContent = "";
+  if (isError) {
+    fb.hidden = false;
+    fb.textContent = feedbackText(f);
+    return;
+  }
+  const root = explainParse(state.query);
+  if (root === null) {
+    // 空查询 / 前端解析跟不上：退回旧的「只显示 hint」行为。
+    fb.hidden = f === null;
+    if (f !== null) fb.textContent = feedbackText(f);
+    return;
+  }
+  if (explainForQuery !== state.query) {
+    explainForQuery = state.query;
+    explainExpanded = false;
+  }
+  fb.hidden = false;
+
+  const summary = document.createElement("span");
+  summary.className = "fb-summary";
+  summary.textContent = t("explainSummary") + explainInline(root, false);
+  fb.appendChild(summary);
+
+  if (f !== null) {
+    // 模糊态短语轻提醒（phraseFuzzyNote）跟解释并排显示，不互相顶掉。
+    const hint = document.createElement("span");
+    hint.className = "fb-hint";
+    hint.textContent = feedbackText(f);
+    fb.appendChild(hint);
+  }
+
+  const lines: { depth: number; text: string }[] = [];
+  explainLines(root, 0, lines);
+  if (lines.length <= 1) return; // 单原子没什么可展开的
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "fb-toggle";
+  btn.textContent = explainExpanded ? t("explainCollapse") : t("explainExpand");
+  btn.addEventListener("click", () => {
+    explainExpanded = !explainExpanded;
+    renderFeedback();
+  });
+  fb.appendChild(btn);
+
+  const detail = document.createElement("div");
+  detail.className = "fb-detail";
+  detail.hidden = !explainExpanded;
+  for (const line of lines) {
+    const row = document.createElement("div");
+    row.className = "fb-line";
+    row.style.paddingLeft = `${line.depth * 14}px`;
+    row.textContent = line.text;
+    detail.appendChild(row);
+  }
+  fb.appendChild(detail);
 }
 
 function renderAll(): void {
@@ -145,6 +389,148 @@ function wireSearchBar(): void {
       patch({ mode: btn.dataset.mode as Mode });
       commit(); // 换档也算一次显式查询：按输入框当前草稿重新提交
     });
+  });
+}
+
+// ---- 语法速查面板（票 #75）----
+//
+// `?` 按钮 → 固定定位弹层：定位与 #40 片段弹层同构——下方放不下先翻上方，
+// 再夹回视口内（pad 8 / gap 6）。内容在打开时按当前语言现搭，关开即切语言。
+
+let helpOpen = false;
+
+function buildHelpPanel(): void {
+  const pop = el("syntax-help");
+  pop.textContent = "";
+
+  const title = document.createElement("div");
+  title.className = "sh-title";
+  title.textContent = t("helpTitle");
+  pop.appendChild(title);
+
+  const opSec = document.createElement("div");
+  opSec.className = "sh-sec";
+  opSec.textContent = t("helpOpSec");
+  pop.appendChild(opSec);
+  const ops: [string, string][] = [
+    ["& ＆", t("helpAnd")],
+    ["| ｜", t("helpOr")],
+    ["! ！", t("helpNot")],
+    ["( ) （）", t("helpParen")],
+    ["“…” \"\"", t("helpPhrase")],
+  ];
+  const ul = document.createElement("ul");
+  ul.className = "sh-ops";
+  for (const [sym, desc] of ops) {
+    const li = document.createElement("li");
+    const s = document.createElement("span");
+    s.className = "sh-op";
+    s.textContent = sym;
+    const d = document.createElement("span");
+    d.textContent = desc;
+    li.append(s, d);
+    ul.appendChild(li);
+  }
+  pop.appendChild(ul);
+
+  for (const key of ["helpPriority", "helpFullwidth"] as const) {
+    const note = document.createElement("div");
+    note.className = "sh-note";
+    note.textContent = t(key);
+    pop.appendChild(note);
+  }
+
+  const exSec = document.createElement("div");
+  exSec.className = "sh-sec";
+  exSec.textContent = t("helpExamples");
+  pop.appendChild(exSec);
+  const exBox = document.createElement("div");
+  exBox.className = "sh-ex";
+  const examples: [TKey, TKey][] = [
+    ["exAndQ", "exAndD"],
+    ["exOrQ", "exOrD"],
+    ["exGroupQ", "exGroupD"],
+  ];
+  for (const [qKey, dKey] of examples) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const q = document.createElement("span");
+    q.className = "q";
+    q.textContent = t(qKey);
+    const d = document.createElement("span");
+    d.className = "d";
+    d.textContent = t(dKey);
+    btn.append(q, d);
+    btn.addEventListener("click", () => insertHelpExample(t(qKey)));
+    exBox.appendChild(btn);
+  }
+  pop.appendChild(exBox);
+
+  // #68 §4：ext: 已移除 + 指路结果筛选器（面板不写字段条件，只指路）。
+  for (const key of ["helpExtNote", "helpFilterHint"] as const) {
+    const note = document.createElement("div");
+    note.className = "sh-note";
+    note.textContent = t(key);
+    pop.appendChild(note);
+  }
+}
+
+/** 与 #40 片段弹层同一套 viewport-clamp：下方放不下翻上方，再夹回视口内。 */
+function positionHelp(): void {
+  const pop = el<HTMLElement>("syntax-help");
+  const btn = el<HTMLElement>("q-help");
+  pop.hidden = false; // 必须先显示再量尺寸（hidden 时 offsetWidth/Height 为 0）
+  const r = btn.getBoundingClientRect();
+  const pad = 8;
+  const gap = 6;
+  const pw = pop.offsetWidth;
+  const ph = pop.offsetHeight;
+  const maxY = Math.max(pad, window.innerHeight - ph - pad);
+  const maxX = Math.max(pad, window.innerWidth - pw - pad);
+  let y = r.bottom + gap;
+  if (y + ph + pad > window.innerHeight) y = r.top - ph - gap; // 翻上方
+  y = Math.min(Math.max(pad, y), maxY);
+  const x = Math.min(Math.max(pad, r.left), maxX);
+  pop.style.left = `${x}px`;
+  pop.style.top = `${y}px`;
+}
+
+function setHelpOpen(open: boolean): void {
+  const pop = el<HTMLElement>("syntax-help");
+  const btn = el<HTMLButtonElement>("q-help");
+  helpOpen = open;
+  btn.setAttribute("aria-expanded", String(open));
+  if (open) {
+    buildHelpPanel();
+    positionHelp();
+  } else {
+    pop.hidden = true;
+  }
+}
+
+/** 示例点击 = 插入查询串 + 立即提交（与回车/「搜索」同一条提交制路径）。 */
+function insertHelpExample(q: string): void {
+  const input = el<HTMLInputElement>("q");
+  input.value = q;
+  state.query = q;
+  setHelpOpen(false);
+  void runSearch();
+}
+
+function wireHelp(): void {
+  const btn = el<HTMLButtonElement>("q-help");
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation(); // 挡住 document 的外点关闭，否则开完立刻被自己关掉
+    setHelpOpen(!helpOpen);
+  });
+  document.addEventListener("click", (e) => {
+    if (!helpOpen) return;
+    const target = e.target as Node | null;
+    if (target && (el("syntax-help").contains(target) || btn.contains(target))) return;
+    setHelpOpen(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && helpOpen) setHelpOpen(false);
   });
 }
 
@@ -630,6 +1016,7 @@ window.addEventListener("DOMContentLoaded", () => {
     }
     applyStaticText();
     wireSearchBar();
+    wireHelp();
     wireFilters();
     syncFilterInputs();
     wireSort();
