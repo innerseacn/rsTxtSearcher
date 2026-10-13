@@ -525,30 +525,6 @@ input[type="checkbox"] { accent-color: var(--accent); }
 #set-saved { color: var(--accent); font-size: var(--fs-md); }
 #set-err { color: var(--danger); font-size: var(--fs-sm); white-space: pre-wrap; }
 
-/* ---- snippet hover popup (ticket 40) ---- */
-#snippet-pop {
-  position: fixed;
-  z-index: 30;
-  max-width: min(480px, calc(100vw - 24px));
-  max-height: 40vh;
-  overflow: hidden;
-  padding: var(--sp-2) var(--sp-3);
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);
-  font-size: var(--fs-md);
-  line-height: 20px;
-  color: var(--fg);
-  pointer-events: none; /* never intercepts hover / mouseout */
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-#snippet-pop mark {
-  background: var(--mark-bg);
-  color: var(--mark-fg);
-  border-radius: 2px;
-}
 /* ---- failure report (#41 E1: 失败上报管道) ---- */
 #failed-badge {
   margin-left: auto;
