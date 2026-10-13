@@ -33,6 +33,12 @@ const zh = {
   filterPathPlaceholder: "路径包含…",
   filterCaseSensitive: "区分大小写",
   filterGlob: "glob 模式",
+  filterExcludeName: "排除文件名匹配",
+  filterExcludePath: "排除路径包含",
+  filterExcludeGroups: "排除类别",
+  filterExcludeExts: "排除扩展名",
+  filterExcludeTime: "排除时间范围",
+  filterExcludeSize: "排除大小范围",
   filterPanelGroups: "名称与路径",
   filterPanelKind: "类别与扩展名",
   filterPanelTime: "时间",
@@ -220,6 +226,12 @@ const en: Record<TKey, string> = {
   filterPathPlaceholder: "Path contains…",
   filterCaseSensitive: "Match case",
   filterGlob: "Glob mode",
+  filterExcludeName: "Exclude filename match",
+  filterExcludePath: "Exclude path contains",
+  filterExcludeGroups: "Exclude group",
+  filterExcludeExts: "Exclude extensions",
+  filterExcludeTime: "Exclude time range",
+  filterExcludeSize: "Exclude size range",
   filterPanelGroups: "Name & path",
   filterPanelKind: "Group & extension",
   filterPanelTime: "Time",
@@ -478,6 +490,12 @@ export function applyStaticText(): void {
   fText("f-size-unit", "sizeUnitKb");
   fText("f-label-case", "filterCaseSensitive");
   fText("f-label-glob", "filterGlob");
+  fText("f-label-name-exclude", "filterExcludeName");
+  fText("f-label-path-exclude", "filterExcludePath");
+  fText("f-label-groups-exclude", "filterExcludeGroups");
+  fText("f-label-exts-exclude", "filterExcludeExts");
+  fText("f-label-time-exclude", "filterExcludeTime");
+  fText("f-label-size-exclude", "filterExcludeSize");
   fText("f-panel-groups", "filterPanelGroups");
   fText("f-panel-kind", "filterPanelKind");
   fText("f-panel-time", "filterPanelTime");

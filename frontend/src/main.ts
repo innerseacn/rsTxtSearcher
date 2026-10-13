@@ -655,6 +655,17 @@ function fillSelect(id: string, values: string[], label: (v: string) => string, 
 function renderFilterPanel(): void {
   const f = state.filters;
   renderGroupChecks();
+  // 排除开关（票 #76）状态 → 控件镜像：chips 删除复位极性后，开着的面板不残留勾选。
+  const syncChecked = (id: string, on: boolean): void => {
+    const box = el2<HTMLInputElement>(id);
+    if (box) box.checked = on;
+  };
+  syncChecked("f-name-exclude", f.nameExclude);
+  syncChecked("f-path-exclude", f.pathExclude);
+  syncChecked("f-groups-exclude", f.groupsExclude);
+  syncChecked("f-exts-exclude", f.extsExclude);
+  syncChecked("f-time-exclude", f.timeExclude);
+  syncChecked("f-size-exclude", f.sizeExclude);
   renderExtList();
   fillSelect("f-time", ["", "today", "yesterday", "60d"], (v) => timeLabel(v as TimePreset), f.timePreset);
   fillSelect(
@@ -703,12 +714,29 @@ function wireFilters(): void {
     syncFilterInputs();
   });
 
-  const bindCheck = (id: string, key: "nameCase" | "nameGlob"): void => {
+  const bindCheck = (
+    id: string,
+    key:
+      | "nameCase"
+      | "nameGlob"
+      | "nameExclude"
+      | "pathExclude"
+      | "groupsExclude"
+      | "extsExclude"
+      | "timeExclude"
+      | "sizeExclude",
+  ): void => {
     const box = el2<HTMLInputElement>(id);
     box?.addEventListener("change", () => setFilters({ ...state.filters, [key]: box.checked }));
   };
   bindCheck("f-name-case", "nameCase");
   bindCheck("f-name-glob", "nameGlob");
+  bindCheck("f-name-exclude", "nameExclude");
+  bindCheck("f-path-exclude", "pathExclude");
+  bindCheck("f-groups-exclude", "groupsExclude");
+  bindCheck("f-exts-exclude", "extsExclude");
+  bindCheck("f-time-exclude", "timeExclude");
+  bindCheck("f-size-exclude", "sizeExclude");
 
   el2<HTMLSelectElement>("f-time")?.addEventListener("change", (e) => {
     const sel = e.target as HTMLSelectElement;

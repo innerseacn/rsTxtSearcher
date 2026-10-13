@@ -47,14 +47,18 @@
               <div class="fgroup-body">
                 <label class="frow"><input id="f-name-case" type="checkbox" /><span id="f-label-case"></span></label>
                 <label class="frow"><input id="f-name-glob" type="checkbox" /><span id="f-label-glob"></span></label>
+                <label class="frow"><input id="f-name-exclude" type="checkbox" /><span id="f-label-name-exclude"></span></label>
+                <label class="frow"><input id="f-path-exclude" type="checkbox" /><span id="f-label-path-exclude"></span></label>
               </div>
             </div>
 
             <div class="fgroup">
               <h3 id="f-panel-kind"></h3>
               <div class="fgroup-body">
+                <label class="frow"><input id="f-groups-exclude" type="checkbox" /><span id="f-label-groups-exclude"></span></label>
                 <div class="fchecks" id="f-groups"></div>
                 <div class="fext">
+                  <label class="frow"><input id="f-exts-exclude" type="checkbox" /><span id="f-label-exts-exclude"></span></label>
                   <div class="fext-head">
                     <input id="f-ext-search" type="text" autocomplete="off" spellcheck="false" />
                     <button id="f-ext-all" type="button"></button>
@@ -73,6 +77,7 @@
                   <span id="f-time-from-label"></span><input id="f-time-from" type="date" />
                   <span id="f-time-to-label"></span><input id="f-time-to" type="date" />
                 </div>
+                <label class="frow"><input id="f-time-exclude" type="checkbox" /><span id="f-label-time-exclude"></span></label>
               </div>
             </div>
 
@@ -85,6 +90,7 @@
                   <span id="f-size-max-label"></span><input id="f-size-max" type="number" min="0" step="1" />
                   <span id="f-size-unit"></span>
                 </div>
+                <label class="frow"><input id="f-size-exclude" type="checkbox" /><span id="f-label-size-exclude"></span></label>
               </div>
             </div>
           </div>
