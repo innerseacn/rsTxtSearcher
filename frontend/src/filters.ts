@@ -40,6 +40,13 @@ export interface FilterState {
   /** 自定义大小区间，单位 KB，闭区间；空 = 不限。 */
   sizeMin: string;
   sizeMax: string;
+  /** 排除极性（票 #76）：维度**生效**时把该维度谓词整体取反；维度无条件时此开关不参与。 */
+  nameExclude: boolean;
+  pathExclude: boolean;
+  groupsExclude: boolean;
+  extsExclude: boolean;
+  timeExclude: boolean;
+  sizeExclude: boolean;
 }
 
 export function emptyFilters(): FilterState {
@@ -56,6 +63,12 @@ export function emptyFilters(): FilterState {
     sizePreset: "",
     sizeMin: "",
     sizeMax: "",
+    nameExclude: false,
+    pathExclude: false,
+    groupsExclude: false,
+    extsExclude: false,
+    timeExclude: false,
+    sizeExclude: false,
   };
 }
 
@@ -221,6 +234,13 @@ export interface CompiledFilters {
   exts: Set<string>;
   time: [number, number] | null;
   size: [number, number] | null;
+  /** 排除极性，与 `FilterState` 同名字段同义（维度生效时谓词取反）。 */
+  nameExclude: boolean;
+  pathExclude: boolean;
+  groupsExclude: boolean;
+  extsExclude: boolean;
+  timeExclude: boolean;
+  sizeExclude: boolean;
 }
 
 /** 把筛选状态编译成一次遍历可复用的谓词组。`now` 可注入，便于边界手测复现。 */
@@ -232,16 +252,25 @@ export function compile(f: FilterState, now: Date = new Date()): CompiledFilters
     exts: new Set(f.exts),
     time: timeRangeOf(f, now),
     size: sizeRangeOf(f),
+    nameExclude: f.nameExclude,
+    pathExclude: f.pathExclude,
+    groupsExclude: f.groupsExclude,
+    extsExclude: f.extsExclude,
+    timeExclude: f.timeExclude,
+    sizeExclude: f.sizeExclude,
   };
 }
 
 function keep(h: Hit, c: CompiledFilters): boolean {
-  if (c.name !== null && !c.name(h.name)) return false;
-  if (c.path !== "" && !h.path.toLowerCase().includes(c.path)) return false;
-  if (c.groups.size > 0 && !c.groups.has(h.ext_group)) return false;
-  if (c.exts.size > 0 && !c.exts.has(h.ext.toLowerCase())) return false;
-  if (c.time !== null && (h.mtime < c.time[0] || h.mtime > c.time[1])) return false;
-  if (c.size !== null && (h.size < c.size[0] || h.size > c.size[1])) return false;
+  // 每维一个极性（票 #76）：`match === exclude` 即谓词为假 → 淘汰（include 态淘汰
+  // 未命中、exclude 态淘汰命中）。维度不生效时（name 为空 / path 为空 / 集合空 /
+  // 区间为 null）极性不参与——排除开关挂在维度上，本身不构成「过滤掉一切」的条件。
+  if (c.name !== null && c.name(h.name) === c.nameExclude) return false;
+  if (c.path !== "" && h.path.toLowerCase().includes(c.path) === c.pathExclude) return false;
+  if (c.groups.size > 0 && c.groups.has(h.ext_group) === c.groupsExclude) return false;
+  if (c.exts.size > 0 && c.exts.has(h.ext.toLowerCase()) === c.extsExclude) return false;
+  if (c.time !== null && (h.mtime >= c.time[0] && h.mtime <= c.time[1]) === c.timeExclude) return false;
+  if (c.size !== null && (h.size >= c.size[0] && h.size <= c.size[1]) === c.sizeExclude) return false;
   return true;
 }
 
@@ -284,33 +313,39 @@ export interface Chip {
   label: string;
 }
 
-/** 每个可单独删除的条件一枚 chip。顺序 = 维度顺序，与面板分组一致。 */
+/** 每个可单独删除的条件一枚 chip。顺序 = 维度顺序，与面板分组一致；排除极性用 `≠ ` 前缀显示。 */
 export function chipsOf(f: FilterState): Chip[] {
   const chips: Chip[] = [];
+  // 排除极性用 `≠ ` 前缀标记（票 #76）：chip 仍是一枚「维度条件」，前缀只改极性
+  // 展示；维度内多枚 chip（时间/大小）共用同一极性，故全部带同一前缀。
+  const mark = (excl: boolean): string => (excl ? "≠ " : "");
   if (f.name.trim()) {
     chips.push({
       key: "name",
-      label: `${f.nameGlob ? "glob" : t("filterDimName")}: ${f.name}${
+      label: `${mark(f.nameExclude)}${f.nameGlob ? "glob" : t("filterDimName")}: ${f.name}${
         f.nameCase ? " (Aa)" : ""
       }`,
     });
   }
-  if (f.path.trim()) chips.push({ key: "path", label: `${t("filterDimPath")}: ${f.path}` });
+  if (f.path.trim()) chips.push({ key: "path", label: `${mark(f.pathExclude)}${t("filterDimPath")}: ${f.path}` });
   if (f.groups.length > 0) {
     chips.push({
       key: "groups",
-      label: `${t("filterDimGroup")}: ${f.groups.map(groupLabel).join(", ")}`,
+      label: `${mark(f.groupsExclude)}${t("filterDimGroup")}: ${f.groups.map(groupLabel).join(", ")}`,
     });
   }
   if (f.exts.length > 0) {
-    chips.push({ key: "exts", label: `${t("filterDimExt")}: ${f.exts.map((e) => `.${e}`).join(" ")}` });
+    chips.push({
+      key: "exts",
+      label: `${mark(f.extsExclude)}${t("filterDimExt")}: ${f.exts.map((e) => `.${e}`).join(" ")}`,
+    });
   }
-  if (f.timePreset) chips.push({ key: "timePreset", label: `${t("filterDimTime")}: ${timeLabel(f.timePreset)}` });
-  if (f.timeFrom.trim()) chips.push({ key: "timeFrom", label: `${t("timeFrom")}: ${f.timeFrom}` });
-  if (f.timeTo.trim()) chips.push({ key: "timeTo", label: `${t("timeTo")}: ${f.timeTo}` });
-  if (f.sizePreset) chips.push({ key: "sizePreset", label: `${t("filterDimSize")}: ${sizeLabel(f.sizePreset)}` });
-  if (f.sizeMin.trim()) chips.push({ key: "sizeMin", label: `${t("sizeMin")}: ${f.sizeMin} KB` });
-  if (f.sizeMax.trim()) chips.push({ key: "sizeMax", label: `${t("sizeMax")}: ${f.sizeMax} KB` });
+  if (f.timePreset) chips.push({ key: "timePreset", label: `${mark(f.timeExclude)}${t("filterDimTime")}: ${timeLabel(f.timePreset)}` });
+  if (f.timeFrom.trim()) chips.push({ key: "timeFrom", label: `${mark(f.timeExclude)}${t("timeFrom")}: ${f.timeFrom}` });
+  if (f.timeTo.trim()) chips.push({ key: "timeTo", label: `${mark(f.timeExclude)}${t("timeTo")}: ${f.timeTo}` });
+  if (f.sizePreset) chips.push({ key: "sizePreset", label: `${mark(f.sizeExclude)}${t("filterDimSize")}: ${sizeLabel(f.sizePreset)}` });
+  if (f.sizeMin.trim()) chips.push({ key: "sizeMin", label: `${mark(f.sizeExclude)}${t("sizeMin")}: ${f.sizeMin} KB` });
+  if (f.sizeMax.trim()) chips.push({ key: "sizeMax", label: `${mark(f.sizeExclude)}${t("sizeMax")}: ${f.sizeMax} KB` });
   return chips;
 }
 
@@ -351,6 +386,19 @@ export function clearChip(f: FilterState, key: ChipKey): FilterState {
       next.sizeMax = "";
       break;
   }
+  // 排除极性随维度走（票 #76）：维度的最后一枚 chip 被删（条件清空）时，该维的
+  // 排除开关一并复位——否则下次重新输入条件会静默继承旧极性。维度还有条件时极性
+  // 保留（如删掉自定义起止日期，档位 + 排除的意图不丢）。
+  if (!next.name.trim()) {
+    next.nameExclude = false;
+    next.nameCase = false;
+    next.nameGlob = false;
+  }
+  if (!next.path.trim()) next.pathExclude = false;
+  if (next.groups.length === 0) next.groupsExclude = false;
+  if (next.exts.length === 0) next.extsExclude = false;
+  if (!next.timePreset && !next.timeFrom.trim() && !next.timeTo.trim()) next.timeExclude = false;
+  if (!next.sizePreset && !next.sizeMin.trim() && !next.sizeMax.trim()) next.sizeExclude = false;
   return next;
 }
 
