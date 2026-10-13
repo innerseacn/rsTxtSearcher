@@ -13,13 +13,17 @@
 //!
 //! None of them truncates: a declined spreadsheet produces no index entry,
 //! matching the PDF path's all-or-nothing contract.
+//!
+//! Rows are tab-joined with every cell keeping its column (#87): an empty
+//! cell contributes an empty placeholder, so a line's tab-separated column
+//! count always equals the row width calamine reports — never collapsed left.
 
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use calamine::{DataType, Reader, ReaderRef, Xls, Xlsx};
+use calamine::{Reader, ReaderRef, Xls, Xlsx};
 
 use crate::{ExtractError, Extracted};
 
@@ -88,13 +92,7 @@ fn extract_xlsx_within(
                     .worksheet_range_ref(&sheet_name)
                     .map_err(|e| ExtractError::Parse(e.to_string()))?;
                 for row in range.rows() {
-                    let mut cols: Vec<String> = Vec::new();
-                    for cell in row {
-                        if !cell.is_empty() {
-                            cols.push(cell_ref_to_str(cell));
-                        }
-                    }
-                    text.push_str(&cols.join("\t"));
+                    text.push_str(&xlsx_row_line(row));
                     text.push('\n');
                 }
             }
@@ -139,14 +137,7 @@ fn extract_xls_within(
                     .worksheet_range(&sheet_name)
                     .map_err(|e| ExtractError::Parse(e.to_string()))?;
                 for row in range.rows() {
-                    let mut cols: Vec<String> = Vec::new();
-                    for cell in row {
-                        if !cell.is_empty() {
-                            cols.push(cell.to_string());
-                        }
-                    }
-                    text.push_str(&cols.join("\t"));
-                    text.push('\n');
+                    text.push_str(&xls_row_line(row));
                 }
             }
             if text.chars().count() > max_chars {
@@ -167,6 +158,27 @@ fn extract_xls_within(
 }
 
 // ---- cell-to-string helpers ----
+
+/// One worksheet row → one indexed line (#87).
+///
+/// Every cell keeps its column: an empty cell contributes an empty
+/// placeholder between tabs, so tab positions line up with the sheet's real
+/// columns instead of collapsing left. Both workbook paths join through here,
+/// so the placeholder rule lives in exactly one place.
+fn join_row(cells: impl IntoIterator<Item = String>) -> String {
+    cells.into_iter().collect::<Vec<_>>().join("\t")
+}
+
+/// The row line for the xlsx path (`DataRef` cells borrowed from the sheet).
+fn xlsx_row_line(row: &[calamine::DataRef<'_>]) -> String {
+    join_row(row.iter().map(cell_ref_to_str))
+}
+
+/// The row line for the xls path (`Data` cells; `Data::Empty` displays as an
+/// empty string, i.e. the placeholder column).
+fn xls_row_line(row: &[calamine::Data]) -> String {
+    join_row(row.iter().map(ToString::to_string))
+}
 
 /// Convert a borrowed xlsx cell (`DataRef`) to a `String`.
 ///
@@ -382,6 +394,119 @@ mod tests {
     }
 
     // -- million-row stress (ignored: needs generator) --
+    // -- empty-cell column alignment (#87) --
+
+    #[test]
+    fn xls_empty_cells_keep_their_columns() {
+        // The exact map+join the xls extraction loop runs: `Data::Empty`
+        // renders as "", so the empty cell becomes a placeholder column
+        // instead of shifting the rest of the row left.
+        let row = [
+            calamine::Data::Int(1),
+            calamine::Data::Empty,
+            calamine::Data::String("李四".into()),
+        ];
+        let line = xls_row_line(&row);
+        assert_eq!(line, "1\t\t李四");
+        assert_eq!(
+            line.split('\t').count(),
+            3,
+            "column count must equal the row width"
+        );
+    }
+
+    #[test]
+    fn xlsx_row_line_keeps_trailing_empty_columns() {
+        let row = [
+            calamine::DataRef::Int(3),
+            calamine::DataRef::Empty,
+            calamine::DataRef::Empty,
+        ];
+        assert_eq!(xlsx_row_line(&row), "3\t\t", "trailing placeholders stay");
+    }
+
+    /// Minimal xlsx assembled in memory (same part layout the fixture
+    /// generator emits): row 2 misses column C (trailing gap), row 3 misses
+    /// column B (interior gap), row 4 stops after column A. No bytes under
+    /// `fixtures/corpus/office/` are touched (#87).
+    fn make_gappy_xlsx() -> Vec<u8> {
+        use std::io::Write;
+        use zip::write::{SimpleFileOptions, ZipWriter};
+
+        let mut w = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default();
+
+        w.start_file("[Content_Types].xml", opts).unwrap();
+        w.write_all(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+              <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n\
+              <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n\
+              <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n\
+              <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\n\
+              <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet+xml\"/>\n\
+              </Types>\n",
+        )
+        .unwrap();
+
+        w.start_file("_rels/.rels", opts).unwrap();
+        w.write_all(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+              <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n\
+              <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\n\
+              </Relationships>\n",
+        )
+        .unwrap();
+
+        w.start_file("xl/workbook.xml", opts).unwrap();
+        w.write_all(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+              <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n\
+              <sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>\n",
+        )
+        .unwrap();
+
+        w.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        w.write_all(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+              <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n\
+              <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\n\
+              </Relationships>\n",
+        )
+        .unwrap();
+
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<dimension ref="A1:C4"/><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>编号</t></is></c><c r="B1" t="inlineStr"><is><t>姓名</t></is></c><c r="C1" t="inlineStr"><is><t>备注</t></is></c></row>
+<row r="2"><c r="A2"><v>1</v></c><c r="B2" t="inlineStr"><is><t>张三</t></is></c></row>
+<row r="3"><c r="A3"><v>2</v></c><c r="C3" t="inlineStr"><is><t>李四</t></is></c></row>
+<row r="4"><c r="A4"><v>3</v></c></row>
+</sheetData></worksheet>
+"#;
+        w.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        w.write_all(sheet.as_bytes()).unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn xlsx_empty_cells_keep_their_columns_end_to_end() {
+        let out = extract_xlsx_within(&make_gappy_xlsx(), SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT)
+            .expect("gappy xlsx must extract");
+        let lines: Vec<&str> = out.text.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "编号\t姓名\t备注",
+                "1\t张三\t",
+                "2\t\t李四",
+                "3\t\t",
+            ],
+            "every line must keep the sheet's three columns (#87)"
+        );
+        assert!(out.text.contains("李四"), "CJK must stay readable");
+        assert!(!out.truncated);
+    }
+
 
     #[test]
     #[ignore = "needs a generated 1M-row xlsx; see docs/manual-test-checklist.md"]
