@@ -370,6 +370,21 @@ mod tests {
     }
 
     #[test]
+    fn csv_tsv_quoted_delimiters_never_split_columns() {
+        // #87: delimited sheets ride the decode path verbatim — the parsers
+        // seam never splits columns at all, so a separator inside quotes can
+        // never become a column break. Pinned so any future column-aware
+        // reader must stay quote-aware instead of naive-splitting.
+        let csv = "姓名,备注\n张三,\"负责,索引\"\n李四,\"say \"\"hi\"\"\"\n";
+        let out = extract_bytes(csv.as_bytes(), Path::new("/t/名单.csv")).unwrap();
+        assert_eq!(out.text, csv, "quoted commas must survive verbatim");
+
+        let tsv = "姓名\t备注\n张三\t\"读\t写\"\n";
+        let out = extract_bytes(tsv.as_bytes(), Path::new("/t/名单.tsv")).unwrap();
+        assert_eq!(out.text, tsv, "quoted tabs must survive verbatim");
+    }
+
+    #[test]
     fn csv_files_are_read_from_disk_and_bom_stripped() {
         let dir = std::env::temp_dir().join(format!("rstxt-csv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
