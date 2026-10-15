@@ -16,7 +16,12 @@ pub const FIELD_SHARD: &str = "shard";
 pub const FIELD_LABEL: &str = "label";
 pub const FIELD_CONTENT: &str = "content";
 pub const FIELD_CONTENT_FUZZY: &str = "content_fuzzy";
-
+/// Ngram 1–2, index-only (#92): name-side recall for precise mode. Content
+/// matching became literal substring, but the name stays jieba-tokenized for
+/// indexing — precise-mode queries recall name candidates through this field
+/// and verify them by reading the stored `name`. Old indexes are wiped and
+/// rebuilt by `ensure_index_schema` (schema drift, no migration code).
+pub const FIELD_NAME_FUZZY: &str = "name_fuzzy";
 pub const TOKENIZER_JIEBA: &str = "jieba";
 pub const TOKENIZER_FUZZY: &str = "cjk_ngram";
 
@@ -56,6 +61,13 @@ pub fn build_schema() -> Schema {
     );
     builder.add_text_field(
         FIELD_CONTENT_FUZZY,
+        TextOptions::default().set_indexing_options(fuzzy_indexing.clone()),
+    );
+    // #92: name-side recall for precise mode (ngram 1–2, index-only). Content
+    // precise matching is verified against the stored text, so only recall
+    // happens here — the field itself is never stored or returned.
+    builder.add_text_field(
+        FIELD_NAME_FUZZY,
         TextOptions::default().set_indexing_options(fuzzy_indexing),
     );
 
@@ -185,6 +197,7 @@ mod tests {
             FIELD_LABEL,
             FIELD_CONTENT,
             FIELD_CONTENT_FUZZY,
+            FIELD_NAME_FUZZY,
         ] {
             schema.get_field(name).unwrap_or_else(|_| panic!("missing field {name}"));
         }
@@ -197,6 +210,17 @@ mod tests {
         let fuzzy = schema.get_field(FIELD_CONTENT_FUZZY).unwrap();
         assert!(schema.get_field_entry(content).is_stored(), "content must be stored (Q1a)");
         assert!(!schema.get_field_entry(fuzzy).is_stored(), "fuzzy field is index-only");
+    }
+
+    /// #92: `name_fuzzy` mirrors `content_fuzzy` — ngram recall surface for the
+    /// file name, index-only (never stored, never returned).
+    #[test]
+    fn name_fuzzy_is_index_only_ngram() {
+        let schema = build_schema();
+        let name_fuzzy = schema.get_field(FIELD_NAME_FUZZY).unwrap();
+        let entry = schema.get_field_entry(name_fuzzy);
+        assert!(!entry.is_stored(), "name_fuzzy is index-only");
+        assert_eq!(text_tokenizer(&schema, FIELD_NAME_FUZZY), TOKENIZER_FUZZY);
     }
 
     #[test]
@@ -307,6 +331,39 @@ mod tests {
         builder.build()
     }
 
+    /// Pre-#92 on-disk layout (10 fields: the #42 schema plus everything up to
+    /// 2026-10-06, but no `name_fuzzy`). What `~/.rstxt/index` written by a
+    /// pre-#92 build still carries.
+    fn pre_92_schema() -> Schema {
+        let mut builder = Schema::builder();
+        let jieba = TextFieldIndexing::default()
+            .set_tokenizer(TOKENIZER_JIEBA)
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let fuzzy = TextFieldIndexing::default()
+            .set_tokenizer(TOKENIZER_FUZZY)
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        builder.add_text_field(FIELD_PATH, STRING | STORED | FAST);
+        builder.add_text_field(
+            FIELD_NAME,
+            TextOptions::default().set_stored().set_indexing_options(jieba.clone()),
+        );
+        builder.add_text_field(FIELD_EXT, STRING | STORED);
+        builder.add_text_field(FIELD_CATEGORY, STRING | STORED);
+        builder.add_i64_field(FIELD_MTIME, INDEXED | STORED | FAST);
+        builder.add_i64_field(FIELD_SIZE, INDEXED | STORED | FAST);
+        builder.add_i64_field(FIELD_SHARD, INDEXED | STORED | FAST);
+        builder.add_text_field(FIELD_LABEL, STRING | STORED);
+        builder.add_text_field(
+            FIELD_CONTENT,
+            TextOptions::default().set_stored().set_indexing_options(jieba),
+        );
+        builder.add_text_field(
+            FIELD_CONTENT_FUZZY,
+            TextOptions::default().set_indexing_options(fuzzy),
+        );
+        builder.build()
+    }
+
     fn ensure_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("rstxt-eis-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -324,6 +381,21 @@ mod tests {
         assert!(!dir.join("index").exists(), "stale index wiped");
         assert!(!dir.join("meta.db").exists(), "registry baseline wiped with it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The #92 change in one test: the previous 10-field schema (no
+    /// `name_fuzzy`) must trip the same pre-flight, so upgrading the app
+    /// wipes and rebuilds old indexes instead of migrating them.
+    #[test]
+    fn ensure_wipes_pre_92_schema_without_name_fuzzy() {
+        let dir = ensure_dir("a92");
+        std::fs::create_dir_all(dir.join("index")).unwrap();
+        Index::create_in_dir(dir.join("index"), pre_92_schema()).unwrap();
+        std::fs::write(dir.join("meta.db"), b"registry baseline").unwrap();
+
+        assert!(ensure_index_schema(&dir).unwrap(), "pre-#92 schema must trigger rebuild");
+        assert!(!dir.join("index").exists(), "stale index wiped");
+        assert!(!dir.join("meta.db").exists(), "registry baseline wiped with it");
     }
 
     #[test]
