@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use rstxt_core::indexer::get_stored_content;
 use rstxt_core::search::{
-    DEFAULT_LAZY_WINDOW, export_terms, search_with_total as core_search_with_total, Hit, Mode, SearchError, SearchOptions,
+    export_terms, search_with_total as core_search_with_total, Hit, Mode, SearchError,
+    SearchOptions,
 };
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::ScanProgress;
@@ -153,6 +154,12 @@ pub struct SearchOut {
     /// True when the result set was cut at [`SEARCH_GUARD`] — `hits.len()` is
     /// then the cap, not the match count. Never silently truncated (#70).
     pub truncated: bool,
+    /// True when `total` is a **lower bound** rather than an exact count: the
+    /// precise-mode verification budget ran out before every candidate could be
+    /// proven (#92, ADR-0003), so more matches may exist beyond `total`. The
+    /// count row renders 「≥ N · 结果过多，请细化查询」 in this state; `false`
+    /// everywhere else, so the UI can branch on one boolean.
+    pub total_is_lower_bound: bool,
     pub elapsed_ms: u64,
     /// Semantic highlight terms of the query under the active mode (preview
     /// highlight tracks search semantics; operators/ext/NOT excluded).
@@ -181,8 +188,6 @@ fn build_opts(req: &SearchReq) -> SearchOptions {
         // wire) and the guard is the only ceiling. No backend paging: offset 0.
         limit: SEARCH_GUARD,
         offset: 0,
-        lazy_verify: false,
-        lazy_window: DEFAULT_LAZY_WINDOW,
     }
 }
 
@@ -254,13 +259,18 @@ fn search_payload(reader: &tantivy::IndexReader, req: &SearchReq) -> Result<Sear
     let opts = build_opts(req);
     let terms = export_terms(&req.query, opts.mode);
     let started = Instant::now();
-    let (hits, total) =
+    let (hits, total, total_is_lower_bound) =
         core_search_with_total(reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
-    let truncated = hits.len() < total;
+    // Two independent ceilings, one honest flag each:
+    // - `hits.len() < total` — the guard cut rows below the match count;
+    // - at the cap with a lower-bound total — matches beyond the budget may
+    //   still exist, so the cap may be hiding rows (never a silent cut).
+    let truncated = hits.len() < total || (hits.len() >= SEARCH_GUARD && total_is_lower_bound);
     Ok(SearchOut {
         hits: hits.iter().map(HitOut::from).collect(),
         total,
         truncated,
+        total_is_lower_bound,
         elapsed_ms: started.elapsed().as_millis() as u64,
         terms,
     })
@@ -348,8 +358,6 @@ fn snippet_payload(
         mode: map_mode(mode),
         limit: 1,
         offset: 0,
-        lazy_verify: false,
-        lazy_window: DEFAULT_LAZY_WINDOW,
     };
     let snip = rstxt_core::search::snippet_for_path(reader, path, query, &opts).map_err(|e| err_payload(&e))?;
     Ok(match snip {
@@ -644,13 +652,15 @@ mod tests {
 
     #[test]
     fn terms_export_covers_three_ui_modes() {
+        // #92: precise exports the literal atom verbatim — the preview marks it
+        // with a substring scan, which is exactly how matching decides.
         let precise = export_terms("北京天安门", map_mode("precise"));
-        assert!(precise.contains(&"北京".to_string()), "{precise:?}");
+        assert_eq!(precise, vec!["北京天安门".to_string()], "{precise:?}");
 
         let syntax = export_terms("ext:txt & 北京 | !上海", map_mode("syntax"));
         assert!(syntax.contains(&"北京".to_string()), "{syntax:?}");
-        // #72: `ext:txt` is an ordinary word now — it exports its jieba tokens
-        // like any other term; the NOT subtree still must not leak.
+        // #72: `ext:txt` is an ordinary word now; #92 makes it one literal atom
+        // like any other. The NOT subtree still must not leak.
         assert!(
             syntax.iter().all(|t| t != "上海"),
             "NOT must not leak: {syntax:?}"
@@ -866,11 +876,32 @@ fn search_guard_returns_everything_at_the_cap() {
 
 #[test]
 fn search_guard_cuts_one_over_the_cap_and_flags_truncated() {
+    // #92: precise verification has its own ceiling (VERIFY_BUDGET), and it is
+    // the same magnitude as the result guard. With cap+1 candidates the budget
+    // runs out before the last one is proven, so `total` degrades to a lower
+    // bound and says so — the two flags are what keeps that honest instead of
+    // a quiet off-by-one in the counter.
     let reader = guard_reader(SEARCH_GUARD + 1);
     let out = search_payload(&reader, &guard_req()).unwrap();
-    assert_eq!(out.total, SEARCH_GUARD + 1, "total stays honest");
     assert_eq!(out.hits.len(), SEARCH_GUARD, "only the cap comes back");
-    assert!(out.truncated, "over the cap must flag truncation");
+    assert!(
+        out.total_is_lower_bound,
+        "the verification budget ran out: total is a lower bound"
+    );
+    assert_eq!(out.total, SEARCH_GUARD, "the bound is what was verified");
+    assert!(out.truncated, "at the cap with a lower bound the guard may hide rows");
+}
+
+#[test]
+fn search_reports_an_exact_total_when_the_budget_is_not_hit() {
+    // The other half of the contract: under the ceiling the counter is exact and
+    // the flag is `false`, so the count row can render a plain number.
+    let reader = guard_reader(10);
+    let out = search_payload(&reader, &guard_req()).unwrap();
+    assert_eq!(out.total, 10);
+    assert_eq!(out.hits.len(), 10);
+    assert!(!out.total_is_lower_bound);
+    assert!(!out.truncated);
 }
 
 // ---- on-demand snippet (#74 = T7) ----
@@ -895,8 +926,9 @@ fn snippet_payload_hit_returns_fragment_with_marks() {
         .iter()
         .filter_map(|r| out.text.get(r[0]..r[1]))
         .collect();
-    assert!(marked.contains(&"北京"), "marked: {marked:?}");
-    assert!(marked.contains(&"天安门"), "marked: {marked:?}");
+    // #92: one literal atom, one mark — the fragment is no longer split into
+    // the jieba words the old generator would have highlighted.
+    assert!(marked.contains(&"北京天安门"), "marked: {marked:?}");
 }
 
 #[test]

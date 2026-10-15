@@ -2,7 +2,7 @@ use tantivy::collector::{
     Count, DocSetCollector, FruitHandle, MultiCollector, MultiFruit, TopDocs,
 };
 use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, Occur, PhraseQuery, Query, QueryClone, TermQuery,
+    AllQuery, BooleanQuery, EmptyQuery, Occur, Query, QueryClone, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, TantivyDocument, Value};
 use tantivy::snippet::SnippetGenerator;
@@ -15,9 +15,21 @@ use std::collections::{HashMap, HashSet};
 use crate::tokenizer;
 
 
-/// Row-level boolean verification window (ticket #46 / #26 §Q5).
-pub const DEFAULT_LAZY_WINDOW: usize = 200;
-/// Search mode: precise (jieba word/phrase) or fuzzy (substring via ngram).
+/// Verification budget (#92): the number of candidate shards a precise-mode
+/// query may read back and `contains`-verify before it stops. Precise recall
+/// is deliberately over-broad (n-gram candidates ≫ literal hits — searching
+/// 「搜索」 recalls every file containing 「搜」 or 「索」), so an unbounded
+/// verification is close to a full-library body scan. Exhausting the budget
+/// returns what was verified and flips `total` to a **lower bound** — never a
+/// silent cut (ADR-0003, CONTEXT.md「精准模式」). Same order of magnitude as the
+/// IPC result guard.
+pub const VERIFY_BUDGET: usize = 20_000;
+
+/// Upper bound on the fragment the precise snippet path hands back, in chars.
+/// The hover popup renders one short line, not a whole minified source line.
+const SNIPPET_LINE_CHARS: usize = 200;
+
+/// Search mode: precise (literal substring, #92) or fuzzy (n-gram, any position).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -31,17 +43,8 @@ pub struct SearchOptions {
     pub limit: usize,
     /// Offset into the ordered result set. The IPC layer always fetches one
     /// full window from offset 0 since #70 (server-side sort/paging retired);
-    /// kept for the rank budget and the #46 lazy-verify window.
+    /// kept for the rank budget and tests.
     pub offset: usize,
-    /// When true, AND expressions are re-verified line-by-line on fetched
-    /// shard stored content: every line of a candidate shard must contain
-    /// all query atoms for the shard to pass. Only `offset..offset+limit`
-    /// candidates are verified (lazy per-page); the rest are discarded
-    /// without a stored fetch. Snippet is taken from the first satisfying
-    /// line (early stop). (#46)
-    pub lazy_verify: bool,
-    /// Max candidate shards to verify when `lazy_verify` is true.
-    pub lazy_window: usize,
 }
 
 impl Default for SearchOptions {
@@ -50,8 +53,6 @@ impl Default for SearchOptions {
             mode: Mode::Precise,
             limit: 20,
             offset: 0,
-            lazy_verify: false,
-            lazy_window: DEFAULT_LAZY_WINDOW,
         }
     }
 }
@@ -69,11 +70,21 @@ pub struct Hit {
     /// (fresh indexes, #42); lower-bounded otherwise (legacy indexes with no
     /// shard fast column — every doc is a single shard so the count is usually 1).
     pub matched_shards: usize,
-    /// True when this hit passed row-level line verification (#46).
+    /// True when this hit was proven by reading back stored text — precise
+    /// mode always is (literal `contains` verification, #92); fuzzy hits are
+    /// pure recall and come back `false`.
     pub verified: bool,
-    /// True when verification stopped at the first satisfying line of a
-    /// shard (rather than scanning the whole shard).
-    pub early_stopped: bool,
+}
+
+/// Outcome of a precise-mode run (#92): the windowed hits, the **total** and
+/// whether that total is exact. `total_is_lower_bound` is the machine-readable
+/// 「下界口径」 flag the IPC response carries (#92 item 6): when the
+/// [`VERIFY_BUDGET`] ran out, `total` counts only the verified candidates and
+/// the real number is somewhere above it.
+pub struct LiteralSearch {
+    pub hits: Vec<Hit>,
+    pub total: usize,
+    pub total_is_lower_bound: bool,
 }
 
 #[derive(Debug)]
@@ -173,56 +184,32 @@ fn text_atom(text: &str, mode: Mode) -> Box<dyn Query> {
     ]))
 }
 
-/// Quoted phrase: ordered match on content and name (precise).
-/// Fuzzy mode degrades phrases to unordered AND (documented in CONTEXT.md).
-fn phrase_atom(text: &str, mode: Mode) -> Box<dyn Query> {
-    if mode == Mode::Fuzzy {
-        return text_atom(text, mode);
-    }
-    let content_tokens = cut_precise(text);
-    let name_tokens = cut_precise(text);
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    if !content_tokens.is_empty() {
-        let terms = content_tokens
-            .iter()
-            .map(|t| Term::from_field_text(fields().content, t))
-            .collect();
-        clauses.push((Occur::Should, Box::new(PhraseQuery::new(terms))));
-    }
-    if !name_tokens.is_empty() {
-        let terms = name_tokens
-            .iter()
-            .map(|t| Term::from_field_text(fields().name, t))
-            .collect();
-        clauses.push((Occur::Should, Box::new(PhraseQuery::new(terms))));
-    }
-    if clauses.is_empty() {
-        Box::new(EmptyQuery)
-    } else {
-        Box::new(BooleanQuery::new(clauses))
-    }
-}
-
-fn build_node(node: &Node, mode: Mode) -> Box<dyn Query> {
+/// jieba-scoped query over the stored `content` / `name` fields.
+///
+/// Since #92 this is **not** a search path any more: precise matching is a
+/// literal `contains` check (#92 item 2/8), so the jieba fields only survive as
+/// the snippet ranking signal — CONTEXT.md「高亮与预览」: 「片段择优仍用 jieba
+/// term 评分」. It picks which window of a shard the hover popup shows; it never
+/// decides whether a file matches. A quoted phrase is just its literal text
+/// here too: PhraseQuery is retired (#92 item 3).
+fn snippet_scoring_query(node: &Node) -> Box<dyn Query> {
     match node {
-        Node::Term(text) => text_atom(text, mode),
-        Node::Phrase(text) => phrase_atom(text, mode),
+        Node::Term(text) | Node::Phrase(text) => text_atom(text, Mode::Precise),
         Node::And(children) => Box::new(BooleanQuery::new(
             children
                 .iter()
-                .map(|c| (Occur::Must, build_node(c, mode)))
+                .map(|c| (Occur::Must, snippet_scoring_query(c)))
                 .collect(),
         )),
         Node::Or(children) => Box::new(BooleanQuery::new(
             children
                 .iter()
-                .map(|c| (Occur::Should, build_node(c, mode)))
+                .map(|c| (Occur::Should, snippet_scoring_query(c)))
                 .collect(),
         )),
         Node::Not(inner) => Box::new(BooleanQuery::new(vec![
-            // self-anchor: a MustNot-only clause matches nothing in tantivy
             (Occur::Should, Box::new(AllQuery)),
-            (Occur::MustNot, build_node(inner, mode)),
+            (Occur::MustNot, snippet_scoring_query(inner)),
         ])),
     }
 }
@@ -240,6 +227,248 @@ fn build_top(node: Option<&Node>, mode: Mode) -> Box<dyn Query> {
         clauses.push((Occur::Should, Box::new(AllQuery)));
     }
     Box::new(BooleanQuery::new(clauses))
+}
+
+fn build_node(node: &Node, mode: Mode) -> Box<dyn Query> {
+    match node {
+        // PhraseQuery retired (#92 item 3): a quoted run is one continuous
+        // literal in precise mode and an unordered AND in fuzzy mode — both
+        // handled by the literal/fuzzy paths, neither builds a PhraseQuery.
+        Node::Term(text) | Node::Phrase(text) => text_atom(text, mode),
+        Node::And(children) => Box::new(BooleanQuery::new(
+            children
+                .iter()
+                .map(|c| (Occur::Must, build_node(c, mode)))
+                .collect(),
+        )),
+        Node::Or(children) => Box::new(BooleanQuery::new(
+            children
+                .iter()
+                .map(|c| (Occur::Should, build_node(c, mode)))
+                .collect(),
+        )),
+        Node::Not(inner) => Box::new(BooleanQuery::new(vec![
+            (Occur::Should, Box::new(AllQuery)),
+            (Occur::MustNot, build_node(inner, mode)),
+        ])),
+    }
+}
+
+// ---- #92: precise mode = literal substring, verified per candidate ----
+//
+// Tantivy has no substring retrieval over a body field, so precise mode is two
+// stages (ADR-0003):
+//
+//   1. **recall** — n-gram terms on `content_fuzzy` / `name_fuzzy`. A literal
+//      that occurs implies all of its 1/2-grams occur, so a conjunction over
+//      the grams is a *complete* (over-broad) candidate filter.
+//   2. **verify** — read the stored `content` / `name` back and `contains` the
+//      literal, case-folded on both sides.
+//
+// The boolean structure survives stage 2: recall keeps the tree shape so an AND
+// narrows the candidates early, and the same tree is then evaluated over each
+// file's verified literals — which is what makes AND per-file (an atom may sit
+// on any line of the file) and NOT operate on verified facts rather than on
+// n-gram guesses.
+
+/// Every literal a precise query needs to verify, folded to lowercase and
+/// deduplicated. Negated atoms are included: `!旧版` is only decidable if we
+/// read the body back and look for 「旧版」 there.
+fn collect_literals(node: &Node, out: &mut Vec<String>) {
+    match node {
+        Node::Term(text) | Node::Phrase(text) => {
+            let folded = text.to_lowercase();
+            if !folded.is_empty() && !out.contains(&folded) {
+                out.push(folded);
+            }
+        }
+        Node::And(children) | Node::Or(children) => {
+            for child in children {
+                collect_literals(child, out);
+            }
+        }
+        Node::Not(inner) => collect_literals(inner, out),
+    }
+}
+
+/// n-gram recall for one literal atom: every 1/2-gram of `text` must appear in
+/// `content_fuzzy` **or** `name_fuzzy`. Over-broad by construction (that is
+/// what makes it complete) — stage 2 is what decides.
+fn literal_recall(text: &str) -> Box<dyn Query> {
+    let grams = cut_fuzzy(text);
+    if grams.is_empty() {
+        return Box::new(EmptyQuery);
+    }
+    let clauses: Vec<(Occur, Box<dyn Query>)> = grams
+        .iter()
+        .map(|g| {
+            let either = BooleanQuery::new(vec![
+                (
+                    Occur::Should,
+                    Box::new(term_q(fields().content_fuzzy, g)) as Box<dyn Query>,
+                ),
+                (
+                    Occur::Should,
+                    Box::new(term_q(fields().name_fuzzy, g)) as Box<dyn Query>,
+                ),
+            ]);
+            (Occur::Must, Box::new(either) as Box<dyn Query>)
+        })
+        .collect();
+    Box::new(BooleanQuery::new(clauses))
+}
+
+/// Stage-1 query for a whole tree. Always a **superset** of the true match set:
+/// leaves are complete n-gram recallers and `Not` collapses to `AllQuery`, which
+/// only ever widens (`Must`/`Should` against the universe return the other
+/// side). A NOT-only tree therefore recalls everything, bounded by the
+/// verification budget.
+fn recall_query(node: &Node) -> Box<dyn Query> {
+    match node {
+        Node::Term(text) | Node::Phrase(text) => literal_recall(text),
+        Node::And(children) => Box::new(BooleanQuery::new(
+            children
+                .iter()
+                .map(|c| (Occur::Must, recall_query(c)))
+                .collect(),
+        )),
+        Node::Or(children) => Box::new(BooleanQuery::new(
+            children
+                .iter()
+                .map(|c| (Occur::Should, recall_query(c)))
+                .collect(),
+        )),
+        Node::Not(_) => Box::new(AllQuery),
+    }
+}
+
+/// Stage-2 verdict for one file: evaluate the tree over the literals this file
+/// was proven to contain. `And` is per-file (each atom anywhere in the file),
+/// `Or` and `Not` work on these verified facts.
+fn node_satisfied(node: &Node, satisfied: &HashSet<String>) -> bool {
+    match node {
+        Node::Term(text) | Node::Phrase(text) => satisfied.contains(&text.to_lowercase()),
+        Node::And(children) => children.iter().all(|c| node_satisfied(c, satisfied)),
+        Node::Or(children) => children.iter().any(|c| node_satisfied(c, satisfied)),
+        Node::Not(inner) => !node_satisfied(inner, satisfied),
+    }
+}
+
+/// The precise-mode engine: recall, verify within `budget`, evaluate the tree
+/// per file. `budget` is the number of candidate *shards* whose stored body may
+/// be read back; running past it yields a lower-bound total rather than a
+/// silent cut (ADR-0003).
+fn literal_search(
+    searcher: &tantivy::Searcher,
+    node: &Node,
+    opts: &SearchOptions,
+    budget: usize,
+) -> Result<LiteralSearch, SearchError> {
+    let recall = recall_query(node);
+    // Over-fetch by exactly one: that is what makes 「预算耗尽」 decidable rather
+    // than a guess at the boundary.
+    let mut ranked = rank(searcher, recall.as_ref(), budget.saturating_add(1))?;
+    let total_is_lower_bound = ranked.len() > budget;
+    ranked.truncate(budget);
+
+    let atoms = {
+        let mut v = Vec::new();
+        collect_literals(node, &mut v);
+        v
+    };
+    let groups = aggregate_groups(searcher, &ranked)?;
+    let mut hits = Vec::new();
+    let mut total = 0usize;
+    for g in &groups {
+        let doc: TantivyDocument = searcher.doc(g.best_addr)?;
+        let satisfied = verify_file(searcher, g, &doc, &atoms)?;
+        if !node_satisfied(node, &satisfied) {
+            continue;
+        }
+        total += 1;
+        hits.push(Hit {
+            path: g.path.clone(),
+            name: doc_str(&doc, fields().name),
+            ext: doc_str(&doc, fields().ext),
+            category: doc_str(&doc, fields().category),
+            mtime_i64: doc_i64(&doc, fields().mtime),
+            size: doc_i64(&doc, fields().size),
+            score: g.best_score.unwrap_or(0.0),
+            matched_shards: g.matched_shards,
+            verified: true,
+        });
+    }
+    let window = hits
+        .into_iter()
+        .skip(opts.offset)
+        .take(opts.limit.max(1))
+        .collect();
+    Ok(LiteralSearch {
+        hits: window,
+        total,
+        total_is_lower_bound,
+    })
+}
+
+/// Which of `atoms` this file provably contains, reading back the stored body of
+/// its candidate shards. The file **name** is checked once against every atom
+/// (it lives on every shard of the file); shard bodies are read until every
+/// atom is accounted for — that early stop is what keeps multi-shard files off
+/// the full-read path.
+fn verify_file(
+    searcher: &tantivy::Searcher,
+    g: &FileGroup,
+    best_doc: &TantivyDocument,
+    atoms: &[String],
+) -> Result<HashSet<String>, SearchError> {
+    let mut satisfied: HashSet<String> = HashSet::new();
+    if atoms.is_empty() {
+        return Ok(satisfied);
+    }
+    let folded_name = doc_str(best_doc, fields().name).to_lowercase();
+    for atom in atoms {
+        if folded_name.contains(atom.as_str()) {
+            satisfied.insert(atom.clone());
+        }
+    }
+    for &addr in &g.addrs {
+        if satisfied.len() == atoms.len() {
+            break;
+        }
+        if addr == g.best_addr {
+            verify_shard(best_doc, atoms, &mut satisfied);
+            continue;
+        }
+        let doc: TantivyDocument = searcher.doc(addr)?;
+        verify_shard(&doc, atoms, &mut satisfied);
+    }
+    Ok(satisfied)
+}
+
+/// Fold one shard body once and credit every atom it contains.
+fn verify_shard(doc: &TantivyDocument, atoms: &[String], satisfied: &mut HashSet<String>) {
+    let folded = doc_str(doc, fields().content).to_lowercase();
+    for atom in atoms {
+        if !satisfied.contains(atom) && folded.contains(atom.as_str()) {
+            satisfied.insert(atom.clone());
+        }
+    }
+}
+
+/// Precise-mode entry point shared by `search` / `count` / `search_with_total`.
+fn literal_path(
+    reader: &IndexReader,
+    query_str: &str,
+    opts: &SearchOptions,
+    budget: usize,
+) -> Result<LiteralSearch, SearchError> {
+    let trimmed = query_str.trim();
+    if trimmed.is_empty() {
+        return Err(SearchError::EmptyQuery);
+    }
+    let node = query::parse(trimmed)?;
+    let searcher = reader.searcher();
+    literal_search(&searcher, &node, opts, budget)
 }
 
 /// Build a tantivy query from a parsed node.
@@ -266,12 +495,14 @@ fn compose_query(query_str: &str, opts: &SearchOptions) -> Result<Box<dyn Query>
 
 /// Export the semantic highlight terms of `query_str` for `mode`.
 ///
-/// Shares the parse with `compose_query` so the preview highlight tracks search
+/// Shares the parse with the search path so the preview highlight tracks search
 /// semantics exactly. One entry per highlightable unit, in query order:
 ///
-/// - bare term → its content tokens (jieba in precise, ngrams in fuzzy);
-/// - precise phrase → the phrase text as ONE ordered-adjacency unit (fuzzy
-///   degrades phrases to unordered grams, mirroring `phrase_atom`);
+/// - precise → the **literal atom text, verbatim** (#92 item 7): matching is a
+///   case-folded `contains`, so the preview's substring scanner and the search
+///   agree by construction; a quoted phrase is the same thing with the quotes
+///   peeled off, because it *is* one continuous literal now;
+/// - fuzzy → the n-grams of the atom (unchanged since #30);
 /// - operators and `!`-negated subtrees never enter terms.
 ///
 /// Empty or unparseable queries yield no terms (the search itself errors).
@@ -292,19 +523,10 @@ fn push_term(out: &mut Vec<String>, term: String) {
 
 fn collect_terms(node: &Node, mode: Mode, out: &mut Vec<String>) {
     match node {
-        Node::Term(text) => {
-            let cut = match mode {
-                Mode::Precise => cut_precise(text),
-                Mode::Fuzzy => cut_fuzzy(text),
-            };
-            for term in cut {
-                push_term(out, term);
-            }
-        }
-        Node::Phrase(text) => match mode {
-            // ordered adjacency: the whole phrase highlights as one unit
+        Node::Term(text) | Node::Phrase(text) => match mode {
+            // #92: the atom is matched as one literal substring, so it is
+            // exported as one literal substring — no jieba split, no grams.
             Mode::Precise => push_term(out, text.clone()),
-            // fuzzy degrades phrases to unordered AND (mirrors `phrase_atom`)
             Mode::Fuzzy => {
                 for term in cut_fuzzy(text) {
                     push_term(out, term);
@@ -321,18 +543,25 @@ fn collect_terms(node: &Node, mode: Mode, out: &mut Vec<String>) {
     }
 }
 
-/// Total matching documents (ignores `limit`) — drives the UI hit counter.
 /// Total matching **files** (ignores `limit`). Drives the UI hit counter.
 ///
-/// When the `path` fast column is available (fresh indexes, #42) this is exact:
-/// it walks every matching shard's fast-path value and counts distinct paths.
-/// Legacy indexes have no such column, and every doc in them is a single-shard
-/// file, so the raw match count equals the file count there too.
+/// Precise mode (#92) has no cheap counting path any more — a hit is a proven
+/// literal `contains`, so the count *is* the verification run. It is the same
+/// run `search_with_total` performs, which is what keeps the two from drifting.
+///
+/// Fuzzy mode counts matching documents directly. When the `path` fast column
+/// is available (fresh indexes, #42) that is exact: it walks every matching
+/// shard's fast-path value and counts distinct paths. Legacy indexes have no
+/// such column, and every doc in them is a single-shard file, so the raw match
+/// count equals the file count there too.
 pub fn count(
     reader: &IndexReader,
     query_str: &str,
     opts: &SearchOptions,
 ) -> Result<usize, SearchError> {
+    if opts.mode == Mode::Precise {
+        return Ok(literal_path(reader, query_str, opts, VERIFY_BUDGET)?.total);
+    }
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
     if !path_fast_available(&searcher) {
@@ -357,128 +586,20 @@ fn distinct_files(searcher: &tantivy::Searcher, addrs: &HashSet<DocAddress>) -> 
     }
     files.len()
 }
-// ---- #46 row-level boolean helpers ----
+// ---- ranking / grouping helpers ----
 
-/// Whether `node` is a top-level AND (or juxtaposition) whose children are
-/// all simple atoms — i.e. the kind of expression where line-level re-verification
-/// is meaningful. Complex subtrees (nested OR, NOT) fall back to the
-/// plain tantivy path.
-pub fn is_row_level_and(node: &Node) -> bool {
-    match node {
-        Node::And(children) => children.iter().all(|c| matches!(c, Node::Term(_) | Node::Phrase(_))),
-        _ => false,
-    }
-}
-
-/// Flatten a row-level AND node into one clause per atom. Each clause is a vec
-/// of tokens that must all be present on a line for that atom to match.
-/// Result is non-empty (caller checks `is_row_level_and` first).
-fn flatten_and_terms(node: &Node, mode: Mode) -> Vec<Vec<String>> {
-    match node {
-        Node::And(children) => children
-            .iter()
-            .map(|c| match c {
-                Node::Term(t) => tokenize_atom(t, mode),
-                Node::Phrase(t) => tokenize_atom(t, mode),
-                _ => vec![String::new()], // should not reach here
-            })
-            .collect(),
-        _ => vec![], // should not reach here
-    }
-}
-
-/// Tokenize a single atom for row-level matching (lower-cased to match the
-/// analyzer pipeline: jieba + LowerCaser or ngram + LowerCaser).
-fn tokenize_atom(text: &str, mode: Mode) -> Vec<String> {
-    match mode {
-        Mode::Precise => cut_precise(text),
-        Mode::Fuzzy => cut_fuzzy(text),
-    }
-}
-
-/// Check whether every clause in `clauses` is present in `line`. A clause
-/// matches when all its tokens appear somewhere in the line.
-fn line_satisfies_clauses(line: &str, clauses: &[Vec<String>], mode: Mode) -> bool {
-    if clauses.is_empty() {
-        return true;
-    }
-    for clause in clauses {
-        if !clause.is_empty() && !line_satisfies_token_set(line, clause, mode) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Check whether every token in `tokens` appears in `line` after the same
-/// lower-cased tokenization the search analyzer applies.
-fn line_satisfies_token_set(line: &str, tokens: &[String], mode: Mode) -> bool {
-    for token in tokens {
-        if !token.is_empty() && !line_contains_token(line, token, mode) {
-            return false;
-        }
-    }
-    true
-}
-
-/// True when `line` contains `token` after lower-cased tokenization.
-fn line_contains_token(line: &str, token: &str, mode: Mode) -> bool {
-    match mode {
-        Mode::Precise => {
-            let mut analyzer = tokenizer::jieba_analyzer();
-            let mut stream = analyzer.token_stream(line);
-            while stream.advance() {
-                if stream.token().text == token {
-                    return true;
-                }
-            }
-            false
-        }
-        Mode::Fuzzy => {
-            let mut analyzer = tokenizer::fuzzy_analyzer();
-            let mut stream = analyzer.token_stream(line);
-            while stream.advance() {
-                if stream.token().text == token {
-                    return true;
-                }
-            }
-            false
-        }
-    }
-}
-
-/// The ranking plan shared by [`search`] and [`search_with_total`] (#69): the
-/// parsed query (the row-level verification path needs it again), whether
-/// row-level verification is active, and the rank budget.
-struct RankPlan {
-    query_node: Option<query::Node>,
-    row_level: bool,
-    rank_limit: usize,
-}
-
-fn rank_plan(searcher: &tantivy::Searcher, query_str: &str, opts: &SearchOptions) -> RankPlan {
+/// The rank budget shared by [`search`] and [`search_with_total`] (#69): how
+/// many shards the collector may rank before grouping into files.
+fn rank_limit(searcher: &tantivy::Searcher, opts: &SearchOptions) -> usize {
     let needed = opts.offset.saturating_add(opts.limit.max(1));
-    let query_node = query::parse(query_str.trim()).ok();
-    let row_level = query_node
-        .as_ref()
-        .is_some_and(|n| opts.lazy_verify && is_row_level_and(n));
-
-    // Rank candidates. When row-level verification is active we deliberately
-    // over-fetch: the verification step only touches the paging window, so
-    // the extra budget is cheap and guarantees the window is fully populated.
-    let fast = path_fast_available(searcher);
-    let num_docs = searcher.num_docs() as usize;
-    let rank_limit = if row_level {
-        opts.offset.saturating_add(opts.limit).min(num_docs)
+    // Pre-#42 indexes have no `path` fast column, so aggregating every match
+    // would mean a stored fetch per doc; they cap the candidate set instead.
+    let legacy_cap = if path_fast_available(searcher) {
+        usize::MAX
     } else {
-        let legacy_cap = if fast { usize::MAX } else { 512usize };
-        legacy_cap.min(num_docs).max(needed)
+        512usize
     };
-    RankPlan {
-        query_node,
-        row_level,
-        rank_limit,
-    }
+    legacy_cap.min(searcher.num_docs() as usize).max(needed)
 }
 
 /// Run a search: parse `query_str`, execute against `reader`, return ranked hits
@@ -486,144 +607,78 @@ fn rank_plan(searcher: &tantivy::Searcher, query_str: &str, opts: &SearchOptions
 /// Aggregates matching shards back to one row per source file (#42): the window
 /// (`offset`/`limit`) is applied **after** grouping, not before, so paging sees
 /// one entry per file regardless of how many shards it owns.
+///
+/// Precise mode (#92) is not a tantivy query at all — it is literal recall plus
+/// per-candidate verification, bounded by [`VERIFY_BUDGET`]. Fuzzy mode is the
+/// plain n-gram query path, unchanged since #30.
 pub fn search(
     reader: &IndexReader,
     query_str: &str,
     opts: &SearchOptions,
 ) -> Result<Vec<Hit>, SearchError> {
+    if opts.mode == Mode::Precise {
+        return Ok(literal_path(reader, query_str, opts, VERIFY_BUDGET)?.hits);
+    }
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
-    let plan = rank_plan(&searcher, query_str, opts);
-    let ranked = rank(&searcher, query.as_ref(), plan.rank_limit)?;
-    hits_from_ranked(&searcher, opts, plan, ranked)
+    let ranked = rank(&searcher, query.as_ref(), rank_limit(&searcher, opts))?;
+    hits_from_ranked(&searcher, opts, ranked)
 }
 
-/// Run a search and count its distinct files in **one** DocSet pass (#69):
-/// `hits` are exactly what [`search`] returns and `total` is exactly what
-/// [`count`] returns (same path-dedup rule, #42/#46 `FileGroup` semantics) —
-/// one traversal instead of the old two, with no approximation or cache.
+/// Run a search and count its distinct files (#69). `hits` are exactly what
+/// [`search`] returns and `total` is exactly what [`count`] returns (same
+/// path-dedup rule, #42/#46 `FileGroup` semantics), so the UI counter and the
+/// result table can never disagree.
+///
+/// The third element is the **下界口径 flag** (#92 item 6): `true` means the
+/// precise verification budget ran out and `total` is a lower bound (「≥ N」),
+/// `false` means it is exact. Fuzzy mode always reports `false`.
 pub fn search_with_total(
     reader: &IndexReader,
     query_str: &str,
     opts: &SearchOptions,
-) -> Result<(Vec<Hit>, usize), SearchError> {
+) -> Result<(Vec<Hit>, usize, bool), SearchError> {
+    if opts.mode == Mode::Precise {
+        let out = literal_path(reader, query_str, opts, VERIFY_BUDGET)?;
+        return Ok((out.hits, out.total, out.total_is_lower_bound));
+    }
     let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
-    let plan = rank_plan(&searcher, query_str, opts);
-    let (ranked, total) = rank_pass(&searcher, query.as_ref(), plan.rank_limit, true)?;
+    let (ranked, total) =
+        rank_pass(&searcher, query.as_ref(), rank_limit(&searcher, opts), true)?;
     let total = total.expect("rank_pass(with_total=true) always yields a total");
-    let hits = hits_from_ranked(&searcher, opts, plan, ranked)?;
-    Ok((hits, total))
+    let hits = hits_from_ranked(&searcher, opts, ranked)?;
+    Ok((hits, total, false))
 }
 
-/// Turn a ranked shard list into windowed [`Hit`] rows: group shards per file,
-/// and (when active) re-verify the paging window line by line.
+/// Turn a ranked shard list into windowed [`Hit`] rows, one per source file.
 /// Shared by [`search`] and [`search_with_total`] so both emit identical hits.
 fn hits_from_ranked(
     searcher: &tantivy::Searcher,
     opts: &SearchOptions,
-    plan: RankPlan,
     ranked: Vec<(Option<Score>, DocAddress)>,
 ) -> Result<Vec<Hit>, SearchError> {
-    let RankPlan {
-        query_node,
-        row_level,
-        ..
-    } = plan;
     let all_groups = aggregate_groups(searcher, &ranked)?;
-    let skip = opts.offset;
-    let take = opts.limit.max(1);
-    let window = if row_level {
-        // Verify only the current page's candidates (lazy per-page).
-        // The rest are discarded without a stored fetch.
-        all_groups.iter().skip(skip).take(take).cloned().collect::<Vec<_>>()
-    } else {
-        // Non-boolean queries: aggregate first, then apply offset/limit.
-all_groups.into_iter().skip(skip).take(take).collect()
-    };
-
-    if !row_level {
-        let mut hits = Vec::with_capacity(window.len());
-        for g in window {
-            let doc: TantivyDocument = searcher.doc(g.best_addr)?;
-            hits.push(Hit {
-                path: g.path,
-                name: doc_str(&doc, fields().name),
-                ext: doc_str(&doc, fields().ext),
-                category: doc_str(&doc, fields().category),
-                mtime_i64: doc_i64(&doc, fields().mtime),
-                size: doc_i64(&doc, fields().size),
-                score: g.best_score.unwrap_or(0.0),
-                matched_shards: g.matched_shards,
-                verified: false,
-                early_stopped: false,
-            });
-        }
-        Ok(hits)
-    } else {
-
-    // Row-level AND verification path.
-    let clauses = query_node
-        .map(|n| 
-            flatten_and_terms(&n, opts.mode)
-                .into_iter()
-                .filter(|c| !c.is_empty())
-                .collect::<Vec<_>>()
-        )
-        .unwrap_or_default();
-    let mut verified_shards: HashMap<(String, DocAddress), (bool, usize)> = HashMap::new();
-    // key = (path, shard_addr) → (satisfied, first_matching_line_idx)
-    let mut hits = Vec::with_capacity(window.len());
-    for g in &window {
-        let addr = g.best_addr;
-        let key = (g.path.clone(), addr);
-        if let Some(&(already_satisfied, _)) = verified_shards.get(&key) {
-            if !already_satisfied {
-                continue; // skip unsatisfied shard
-            }
-        } else {
-            let doc: TantivyDocument = searcher.doc(addr)?;
-            let text = doc_str(&doc, fields().content);
-            let mut satisfied = false;
-            for line in text.lines() {
-                if line_satisfies_clauses(line, &clauses, opts.mode) {
-                    satisfied = true;
-                    hits.push(Hit {
-                        path: g.path.clone(),
-                        name: doc_str(&doc, fields().name),
-                        ext: doc_str(&doc, fields().ext),
-                        category: doc_str(&doc, fields().category),
-                        mtime_i64: doc_i64(&doc, fields().mtime),
-                        size: doc_i64(&doc, fields().size),
-                        score: g.best_score.unwrap_or(0.0),
-                        matched_shards: g.matched_shards,
-                        verified: true,
-                        early_stopped: true,
-                    });
-                    break;
-                }
-            }
-            if !satisfied {
-                let doc: TantivyDocument = searcher.doc(addr)?;
-                // keep unsatisfied shard in result for caller visibility
-                hits.push(Hit {
-                    path: g.path.clone(),
-                    name: doc_str(&doc, fields().name),
-                    ext: doc_str(&doc, fields().ext),
-                    category: doc_str(&doc, fields().category),
-                    mtime_i64: doc_i64(&doc, fields().mtime),
-                    size: doc_i64(&doc, fields().size),
-                    score: g.best_score.unwrap_or(0.0),
-                    matched_shards: g.matched_shards,
-                    verified: true,
-                    early_stopped: false,
-                });
-            }
-            verified_shards.insert(key, (satisfied, 0));
-        }
+    let mut hits = Vec::new();
+    for g in all_groups
+        .into_iter()
+        .skip(opts.offset)
+        .take(opts.limit.max(1))
+    {
+        let doc: TantivyDocument = searcher.doc(g.best_addr)?;
+        hits.push(Hit {
+            path: g.path,
+            name: doc_str(&doc, fields().name),
+            ext: doc_str(&doc, fields().ext),
+            category: doc_str(&doc, fields().category),
+            mtime_i64: doc_i64(&doc, fields().mtime),
+            size: doc_i64(&doc, fields().size),
+            score: g.best_score.unwrap_or(0.0),
+            matched_shards: g.matched_shards,
+            verified: false,
+        });
     }
     Ok(hits)
-    }
 }
 
 /// A file's snippet, cut on demand for the hover popup (#74): `text` is a
@@ -638,18 +693,26 @@ pub struct PathSnippet {
 /// Compute the snippet of exactly one file (#74): rank only this path's
 /// matching shards (exact `path` term filter), take the highest-ranked one —
 /// the same representative [`FileGroup::best_addr`] picks after aggregation —
-/// and cut it with the shared [`SnippetGenerator`]: the first line satisfying
-/// a row-level AND query when `opts.lazy_verify` is active (#46 parity), else
-/// the best whole-shard window. `Ok(None)` when the path is not in the index
-/// or no shard matches `query_str` — the popup then simply stays closed.
+/// and cut it. Precise mode prefers the line carrying a literal atom (#92);
+/// fuzzy mode keeps the `SnippetGenerator` window, whose empty-fragment
+/// limitation is the documented #29 behaviour. `Ok(None)` when the path is not
+/// in the index or no shard matches `query_str` — the popup then stays closed.
 pub fn snippet_for_path(
     reader: &IndexReader,
     path: &str,
     query_str: &str,
     opts: &SearchOptions,
 ) -> Result<Option<PathSnippet>, SearchError> {
-    let query = compose_query(query_str, opts)?;
     let searcher = reader.searcher();
+    let trimmed = query_str.trim();
+    if trimmed.is_empty() {
+        return Err(SearchError::EmptyQuery);
+    }
+    let node = query::parse(trimmed)?;
+    if opts.mode == Mode::Precise {
+        return snippet_precise(&searcher, &node, path, trimmed, opts);
+    }
+    let query = compose_query(query_str, opts)?;
     // Candidates = this file's matching shards only. Every candidate carries
     // the same path term, so the filter cannot reorder them: ranked[0] is
     // exactly the shard `search` would have picked as `best_addr`.
@@ -668,31 +731,105 @@ pub fn snippet_for_path(
 
     let snippet_gen = SnippetGenerator::create(&searcher, query.as_ref(), fields().content)?;
     let doc: TantivyDocument = searcher.doc(best_addr)?;
-    let plan = rank_plan(&searcher, query_str, opts);
-    let fragment = if plan.row_level {
-        let clauses = plan
-            .query_node
-            .map(|n| {
-                flatten_and_terms(&n, opts.mode)
-                    .into_iter()
-                    .filter(|c| !c.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let text = doc_str(&doc, fields().content);
-        match text
-            .lines()
-            .find(|line| line_satisfies_clauses(line, &clauses, opts.mode))
-        {
-            Some(line) => snippet_gen.snippet(line),
-            None => snippet_gen.snippet_from_doc(&doc),
-        }
-    } else {
-        snippet_gen.snippet_from_doc(&doc)
-    };
-    let text = fragment.fragment().to_string();
+    let text = snippet_gen.snippet_from_doc(&doc).fragment().to_string();
     let highlights = highlight_ranges(&text, &export_terms(query_str, opts.mode));
     Ok(Some(PathSnippet { text, highlights }))
+}
+
+/// Precise-mode snippet (#92 item 7): the **first line that contains one of the
+/// query's literal atoms**, capped to a readable window; when no line carries a
+/// literal (the file matched on its *name*, or every atom sits across a line
+/// break the cap cut away) it degrades to the best whole-shard window ranked by
+/// [`snippet_scoring_query`].
+///
+/// The line is returned verbatim rather than through `SnippetGenerator`: a
+/// literal that no jieba word covers (`aaa` inside `bbbaaaccc`) has no jieba
+/// term to highlight with, and the generator would hand back an empty fragment.
+fn snippet_precise(
+    searcher: &tantivy::Searcher,
+    node: &Node,
+    path: &str,
+    query_str: &str,
+    _opts: &SearchOptions,
+) -> Result<Option<PathSnippet>, SearchError> {
+    let scoped = BooleanQuery::new(vec![
+        (Occur::Must, recall_query(node)),
+        (
+            Occur::Must,
+            Box::new(TermQuery::new(
+                crate::indexer::path_term(path),
+                IndexRecordOption::Basic,
+            )) as Box<dyn Query>,
+        ),
+    ]);
+    let ranked = rank(searcher, &scoped, searcher.num_docs() as usize)?;
+    let Some((_, best_addr)) = ranked.into_iter().next() else {
+        return Ok(None);
+    };
+    let doc: TantivyDocument = searcher.doc(best_addr)?;
+    let atoms: Vec<String> = {
+        let mut v = Vec::new();
+        collect_literals(node, &mut v);
+        v
+    };
+    let body = doc_str(&doc, fields().content);
+    let text = match line_with_literal(&body, &atoms) {
+        Some(line) => window_around(line, &atoms),
+        None => best_window(searcher, &doc, node)?,
+    };
+    let highlights = highlight_ranges(&text, &export_terms(query_str, Mode::Precise));
+    Ok(Some(PathSnippet { text, highlights }))
+}
+
+/// The first line of `body` holding at least one literal atom (case-folded).
+fn line_with_literal<'a>(body: &'a str, atoms: &[String]) -> Option<&'a str> {
+    body.lines()
+        .find(|line| {
+            let folded = line.to_lowercase();
+            atoms.iter().any(|a| folded.contains(a.as_str()))
+        })
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
+
+/// Cap `line` to [`SNIPPET_LINE_CHARS`] around its first literal hit, so a
+/// minified 40k-char line cannot become the popup's body. Character-bounded and
+/// char-aligned: byte slicing could otherwise split a CJK character in half.
+fn window_around(line: &str, atoms: &[String]) -> String {
+    if line.chars().count() <= SNIPPET_LINE_CHARS {
+        return line.to_string();
+    }
+    let folded = line.to_lowercase();
+    let hit = atoms
+        .iter()
+        .filter_map(|a| folded.find(a.as_str()))
+        .min()
+        .unwrap_or(0);
+    let start = line
+        .char_indices()
+        .take_while(|(i, _)| *i < hit)
+        .count()
+        .saturating_sub(SNIPPET_LINE_CHARS / 2);
+    let chars: Vec<char> = line.chars().collect();
+    let end = (start + SNIPPET_LINE_CHARS).min(chars.len());
+    chars[start.min(chars.len())..end].iter().collect()
+}
+
+/// Best whole-shard window, ranked by jieba terms (#92 item 8: the jieba fields
+/// left the query path but stay the snippet scoring signal). Falls back to the
+/// head of the body when the generator finds no candidate — an empty popup
+/// would hide a file the user did match.
+fn best_window(
+    searcher: &tantivy::Searcher,
+    doc: &TantivyDocument,
+    node: &Node,
+) -> Result<String, SearchError> {
+    let gen = SnippetGenerator::create(searcher, &snippet_scoring_query(node), fields().content)?;
+    let text = gen.snippet_from_doc(doc).fragment().to_string();
+    if text.is_empty() {
+        return Ok(doc_str(doc, fields().content).chars().take(SNIPPET_LINE_CHARS).collect());
+    }
+    Ok(text)
 }
 
 /// UTF-8 byte ranges of every `terms` occurrence in `text` (#74): the popup
@@ -849,6 +986,10 @@ struct FileGroup {
     best_addr: DocAddress,
     best_score: Option<Score>,
     matched_shards: usize,
+    /// Every candidate shard address of this file, in rank order. Precise
+    /// verification reads them back until each atom is accounted for, so an
+    /// atom living only in shard 2 still counts.
+    addrs: Vec<DocAddress>,
 }
 
 /// Group ranked shards by path, preserving rank order (the first occurrence is
@@ -864,7 +1005,10 @@ fn aggregate_groups(
             .or_else(|| stored_path_of(searcher, *addr))
             .ok_or_else(|| SearchError::Tantivy(tantivy::TantivyError::InternalError("missing path".into())))?;
         match seen.get(&path) {
-            Some(idx) => groups[*idx].matched_shards += 1,
+            Some(idx) => {
+                groups[*idx].matched_shards += 1;
+                groups[*idx].addrs.push(*addr);
+            }
             None => {
                 let idx = groups.len();
                 seen.insert(path.clone(), idx);
@@ -873,6 +1017,7 @@ fn aggregate_groups(
                     best_addr: *addr,
                     best_score: *score,
                     matched_shards: 1,
+                    addrs: vec![*addr],
                 });
             }
         }
@@ -986,21 +1131,90 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_substring_hits_where_precise_misses() {
-        let fuzzy = run(
-            "京天",
-            SearchOptions {
-                mode: Mode::Fuzzy,
-                ..Default::default()
-            },
-        );
-        assert_eq!(paths(&fuzzy), HashSet::from(["/lib/a.md".to_string()]));
+    fn precise_matches_a_literal_across_word_boundaries() {
+        // #92: 精准 is a literal substring, not a jieba word. `京天` spans the
+        // 北京|天安门 boundary, which the old word-equality path could not see.
+        let hits = run("京天", SearchOptions::default());
+        assert_eq!(paths(&hits), HashSet::from(["/lib/a.md".to_string()]));
+        assert!(hits[0].verified, "a precise hit is proven, not merely recalled");
+    }
 
-        let precise = run("京天", SearchOptions::default());
+    #[test]
+    fn precise_literal_needs_contiguous_characters() {
+        // The two halves are both present in `我爱北京天安门`, but not next to
+        // each other — recall finds the candidate, verification rejects it.
+        let hits = run("京安门", SearchOptions::default());
         assert!(
-            precise.is_empty(),
-            "precise must not match across word boundary"
+            hits.is_empty(),
+            "a non-adjacent literal must not match: {hits:?}"
         );
+    }
+
+    #[test]
+    fn precise_matching_is_case_folded_on_both_sides() {
+        let (_index, reader) = fixture_docs(&[("/d/case.txt", 1_000, 10, "Hello World")]);
+        let opts = SearchOptions::default();
+        for query in ["hello", "HELLO", "HeLLo", "hello world"] {
+            let hits = search(&reader, query, &opts).expect(query);
+            assert_eq!(paths(&hits), HashSet::from(["/d/case.txt".to_string()]), "{query:?}");
+        }
+        assert!(search(&reader, "goodbye", &opts).unwrap().is_empty());
+    }
+
+    #[test]
+    fn multi_atom_and_is_per_file_not_per_line() {
+        // ADR-0003: each atom only has to occur somewhere in the file. The two
+        // never share a line, which the retired #46 row-level AND rejected.
+        let (_index, reader) = fixture_docs(&[
+            ("/d/split.txt", 1_000, 10, "第一行只有苹果\n第二行只有香蕉"),
+            ("/d/one.txt", 2_000, 10, "只有苹果"),
+        ]);
+        let hits = search(&reader, "苹果 香蕉", &SearchOptions::default()).unwrap();
+        assert_eq!(paths(&hits), HashSet::from(["/d/split.txt".to_string()]));
+    }
+
+    #[test]
+    fn not_is_decided_on_verified_literals_not_grams() {
+        // Both docs recall `旧` for the NOT atom; only one of them actually
+        // contains the literal 「旧版」, and only that one is excluded.
+        let (_index, reader) = fixture_docs(&[
+            ("/d/old.txt", 1_000, 10, "这是旧版草稿 北京"),
+            ("/d/new.txt", 2_000, 10, "旧词新语 北京"),
+        ]);
+        let hits = search(&reader, "北京 & !旧版", &SearchOptions::default()).unwrap();
+        assert_eq!(paths(&hits), HashSet::from(["/d/new.txt".to_string()]));
+    }
+
+    #[test]
+    fn quoted_phrase_is_one_continuous_literal() {
+        // Item 3: `"…"` is a single literal atom; it must appear verbatim,
+        // spaces included. PhraseQuery is gone.
+        let (_index, reader) = fixture_docs(&[(
+            "/d/p.txt",
+            1_000,
+            10,
+            "第一行 北京 天安门\n第二行 北京天安门",
+        )]);
+        let opts = SearchOptions::default();
+        let hits = search(&reader, "\"北京天安门\"", &opts).unwrap();
+        assert_eq!(paths(&hits), HashSet::from(["/d/p.txt".to_string()]));
+        let spaced = search(&reader, "\"北京 天安门\"", &opts).unwrap();
+        assert_eq!(
+            paths(&spaced),
+            HashSet::from(["/d/p.txt".to_string()]),
+            "a spaced literal matches the line that spells it that way"
+        );
+        // Operators inside the quotes stay literal (parse-level contract).
+        assert!(search(&reader, "\"北京 & 天安门\"", &opts).unwrap().is_empty());
+    }
+
+    #[test]
+    fn precise_matches_a_substring_of_the_file_name() {
+        // `name_fuzzy` recall plus name verification: `aaa` inside `xaaaay.txt`
+        // even though no content token covers it.
+        let (_index, reader) = fixture_docs(&[("/dir/xaaaay.txt", 1_000, 10, "毫无关系的内容")]);
+        let hits = search(&reader, "aaa", &SearchOptions::default()).unwrap();
+        assert_eq!(paths(&hits), HashSet::from(["/dir/xaaaay.txt".to_string()]));
     }
 
     #[test]
@@ -1015,8 +1229,8 @@ mod tests {
     #[test]
     fn ext_prefix_is_plain_text_now() {
         // #72: `ext:` is gone from the query language — `ext:md` parses as the
-        // bare word "ext:md", cut by jieba into ["ext", ":", "md"]. No fixture
-        // content or filename carries those tokens, so it matches nothing.
+        // bare word "ext:md", which #92 then matches as one literal. No fixture
+        // content or filename spells that run, so it matches nothing.
         let hits = run("ext:md", SearchOptions::default());
         assert!(hits.is_empty(), "ext:md must not select by extension: {hits:?}");
     }
@@ -1312,23 +1526,36 @@ mod tests {
     }
 
     #[test]
-    fn export_terms_precise_uses_jieba_content_tokens() {
+    fn export_terms_precise_exports_the_literal_atom() {
+        // #92 item 7: the preview highlight scans substrings, and precise
+        // matching is a literal `contains` — so the atom is exported verbatim,
+        // not cut into jieba words that would over- or under-mark.
         let terms = export_terms("北京天安门", Mode::Precise);
-        assert_eq!(terms, vec!["北京", "天安门"]);
+        assert_eq!(terms, vec!["北京天安门"]);
+        assert_eq!(
+            export_terms("Ext:MD", Mode::Precise),
+            vec!["Ext:MD"],
+            "case is preserved: the fold happens in verification, not in the term"
+        );
         // empty / unparseable input yields nothing to highlight
         assert!(export_terms("", Mode::Precise).is_empty());
         assert!(export_terms("\"未闭合", Mode::Precise).is_empty());
     }
 
     #[test]
-    fn export_terms_phrase_stays_one_ordered_unit() {
-        // quoted phrase → one ordered-adjacency unit, not loose tokens
-        let phrase = export_terms("\"北京天安门\"", Mode::Precise);
-        assert_eq!(phrase, vec!["北京天安门"]);
-        // the same words bare → loose unordered tokens (phrase ≠ term)
-        let bare = export_terms("北京天安门", Mode::Precise);
-        assert_eq!(bare, vec!["北京", "天安门"]);
-        assert_ne!(phrase, bare);
+    fn export_terms_phrase_is_the_same_literal_as_the_bare_word() {
+        // Quotes only mark "this run is one literal" — peeling them off yields
+        // exactly the atom a bare word would have contributed (#92 item 3).
+        assert_eq!(
+            export_terms("\"北京天安门\"", Mode::Precise),
+            export_terms("北京天安门", Mode::Precise)
+        );
+        // A quoted run keeps its spaces: it is matched verbatim, so it must be
+        // highlighted verbatim.
+        assert_eq!(
+            export_terms("\"北京 天安门\"", Mode::Precise),
+            vec!["北京 天安门"]
+        );
     }
 
     #[test]
@@ -1347,23 +1574,157 @@ mod tests {
 
     #[test]
     fn export_terms_syntax_excludes_operators_and_not() {
-        // #72: `ext:md` is an ordinary word now — it exports its jieba tokens
-        // like any other term. Operators, parens and the NOT subtree still leak.
+        // #72: `ext:md` is an ordinary word now — #92 makes it one literal atom.
+        // Operators, parens and the NOT subtree still never enter terms.
         let terms = export_terms("ext:md & (搜索 | 检索) & !旧版", Mode::Precise);
         assert_eq!(
             terms,
-            vec!["ext", ":", "md", "搜索", "检索"],
-            "ext word is a normal term now; operators, parens and NOT still excluded"
+            vec!["ext:md", "搜索", "检索"],
+            "operators, parens and NOT are excluded; each atom stays whole"
         );
         assert_eq!(
             export_terms("ext:md", Mode::Precise),
-            vec!["ext", ":", "md"],
-            "ext:md exports its jieba tokens like any bare word"
+            vec!["ext:md"],
+            "ext:md exports as one literal atom"
         );
         assert!(export_terms("!旧版", Mode::Precise).is_empty(), "negated word must not leak");
         assert!(
             export_terms("北京 & !上海", Mode::Precise).iter().all(|t| t != "上海"),
             "NOT subtree must not leak into terms"
+        );
+    }
+
+    // ---- #92 verification budget ----
+
+    /// `n` documents whose bodies all contain `needle`, so the candidate set is
+    /// `n` and every one of them verifies.
+    fn recall_heavy_reader(n: usize, needle: &str) -> IndexReader {
+        let index = Index::create_in_ram(build_schema());
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        for i in 0..n {
+            indexer
+                .upsert(
+                    &record(&format!("/bulk/f{i:05}.txt"), "txt", 1_000 + i as i64),
+                    needle,
+                )
+                .unwrap();
+        }
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+        reader
+    }
+
+    #[test]
+    fn verify_budget_is_the_documented_ceiling() {
+        // Pinned because the IPC guard is the same magnitude and the ADR argues
+        // from "same order of magnitude as SEARCH_GUARD"; changing it is a
+        // deliberate product decision, not a refactor side effect.
+        assert_eq!(VERIFY_BUDGET, 20_000);
+    }
+
+    #[test]
+    fn within_budget_the_total_is_exact() {
+        let reader = recall_heavy_reader(6, "候选样本");
+        let opts = SearchOptions {
+            limit: 100,
+            ..Default::default()
+        };
+        let (hits, total, lower_bound) = search_with_total(&reader, "候选样本", &opts).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(hits.len(), 6);
+        assert!(!lower_bound, "an unexhausted budget yields an exact total");
+        assert_eq!(
+            count(&reader, "候选样本", &opts).unwrap(),
+            total,
+            "count and search_with_total must agree (#69 parity)"
+        );
+    }
+
+    #[test]
+    fn over_budget_the_total_degrades_to_a_lower_bound() {
+        let reader = recall_heavy_reader(6, "候选样本");
+        let node = query::parse("候选样本").unwrap();
+        let searcher = reader.searcher();
+        let opts = SearchOptions {
+            limit: 100,
+            ..Default::default()
+        };
+        let capped = literal_search(&searcher, &node, &opts, 2).unwrap();
+        assert_eq!(capped.total, 2, "only the budgeted candidates were verified");
+        assert_eq!(capped.hits.len(), 2);
+        assert!(
+            capped.total_is_lower_bound,
+            "a truncated verification must say so, never look exact"
+        );
+        let exact = literal_search(&searcher, &node, &opts, 6).unwrap();
+        assert_eq!(exact.total, 6);
+        assert!(!exact.total_is_lower_bound, "budget == candidates is not exhaustion");
+        let over = literal_search(&searcher, &node, &opts, 7).unwrap();
+        assert_eq!(over.total, 6);
+        assert!(!over.total_is_lower_bound);
+    }
+
+    #[test]
+    fn fuzzy_never_reports_a_lower_bound() {
+        // The budget is a precise-mode concern: fuzzy is a plain DocSet pass,
+        // so its total is exact by construction (ADR-0003).
+        let reader = recall_heavy_reader(6, "候选样本");
+        let opts = SearchOptions {
+            mode: Mode::Fuzzy,
+            limit: 100,
+            ..Default::default()
+        };
+        let (_, total, lower_bound) = search_with_total(&reader, "候选样本", &opts).unwrap();
+        assert_eq!(total, 6);
+        assert!(!lower_bound);
+    }
+
+    #[test]
+    fn precise_snippet_prefers_the_line_holding_a_literal() {
+        // Item 7: the popup line is chosen by the literal atom, not by jieba
+        // term scoring — the two lines below score differently, and only the
+        // second one carries 「北京」.
+        let (_index, reader) = fixture_docs(&[
+            ("/d/s.md", 1_000, 10, "开头提到了天安门和长城的雪景\n正文里终于写到北京这座城市"),
+        ]);
+        let snip = snippet_for_path(&reader, "/d/s.md", "北京", &SearchOptions::default())
+            .expect("reader is fine")
+            .expect("matched");
+        assert!(
+            snip.text.contains("正文里终于写到北京"),
+            "must show the line carrying the literal: {:?}",
+            snip.text
+        );
+        assert_eq!(
+            snip.text.lines().count(),
+            1,
+            "the fragment is one line, not the whole body"
+        );
+        let marked: Vec<&str> = snip
+            .highlights
+            .iter()
+            .filter_map(|r| snip.text.get(r.clone()))
+            .collect();
+        assert_eq!(marked, vec!["北京"]);
+    }
+
+    #[test]
+    fn precise_snippet_falls_back_to_a_window_when_no_line_holds_the_atom() {
+        // Matched on the file *name* only: no body line carries the atom, so
+        // the popup degrades to the best whole-shard window — never empty, or a
+        // real hit would look like a miss.
+        let (_index, reader) = fixture_docs(&[("/d/report-2024.md", 1_000, 40, "季度营收同比增长十二个百分点\n现金流保持稳健")]);
+        let opts = SearchOptions::default();
+        let hits = search(&reader, "report-2024", &opts).unwrap();
+        assert_eq!(hits.len(), 1);
+        let snip = snippet_for_path(&reader, "/d/report-2024.md", "report-2024", &opts)
+            .expect("reader is fine")
+            .expect("matched");
+        assert!(
+            !snip.text.is_empty(),
+            "a name-only hit must still open a popup"
         );
     }
 

@@ -7,7 +7,7 @@ use crate::registry::FileRecord;
 use crate::shards::FileShard;
 use crate::schema::{
     build_schema, FIELD_CATEGORY, FIELD_CONTENT, FIELD_CONTENT_FUZZY, FIELD_EXT, FIELD_MTIME,
-    FIELD_LABEL, FIELD_NAME, FIELD_PATH, FIELD_SHARD, FIELD_SIZE,
+    FIELD_LABEL, FIELD_NAME, FIELD_NAME_FUZZY, FIELD_PATH, FIELD_SHARD, FIELD_SIZE,
 };
 
 /// Cached `Field` handles resolved once against the deterministic schema.
@@ -22,6 +22,7 @@ pub struct FieldSet {
     pub label: Field,
     pub content: Field,
     pub content_fuzzy: Field,
+    pub name_fuzzy: Field,
 }
 
 pub fn fields() -> &'static FieldSet {
@@ -40,6 +41,7 @@ pub fn fields() -> &'static FieldSet {
             label: get(FIELD_LABEL),
             content: get(FIELD_CONTENT),
             content_fuzzy: get(FIELD_CONTENT_FUZZY),
+            name_fuzzy: get(FIELD_NAME_FUZZY),
         }
     })
 }
@@ -76,7 +78,9 @@ pub fn build_shard_document(record: &FileRecord, shard: &FileShard) -> TantivyDo
         f.shard => shard.ordinal as i64,
         f.label => shard.label.clone(),
         f.content => shard.text.clone(),
-        f.content_fuzzy => shard.text.clone()
+        f.content_fuzzy => shard.text.clone(),
+        // #92: name-side recall surface for precise mode (ngram 1–2, index-only).
+        f.name_fuzzy => name_from_path(&record.path)
     )
 }
 
@@ -298,6 +302,8 @@ mod tests {
         assert_eq!(get_i64(FIELD_SIZE), record.size);
         assert_eq!(get_str(FIELD_CONTENT), "全文搜索引擎实现笔记");
         assert_eq!(get_str(FIELD_CONTENT_FUZZY), "全文搜索引擎实现笔记");
+        // #92: name_fuzzy carries the file name (recall surface, index-only).
+        assert_eq!(get_str(FIELD_NAME_FUZZY), "readme.md");
     }
 
     fn in_ram() -> Index {

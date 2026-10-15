@@ -107,19 +107,21 @@ fn marked(reader: &IndexReader, query: &str, mode: Mode, hit: &Hit) -> Vec<Strin
         .collect()
 }
 
-/// Done when #1 — the same word, three semantics: precise cuts jieba words,
-/// fuzzy cuts ngrams. The sets must not be interchangeable, otherwise the
-/// preview would highlight the wrong spans for one of the two modes.
+/// #92 — the two modes no longer highlight the same spans, and precise is now
+/// the *stricter* matcher: a literal substring implies every one of its
+/// n-grams is present, so precise hits are always a subset of fuzzy hits. Both
+/// facts are pinned here because the preview highlight is driven by whichever
+/// set the backend exports.
 #[test]
-fn highlight_terms_precise_and_fuzzy_split_the_same_word_differently() {
+fn precise_exports_the_literal_atom_and_fuzzy_exports_grams() {
     let (reader, root) = fixture("same-word");
     let query = "北京天安门";
 
-    // 精准: jieba words only.
+    // 精准: the atom itself — one mark, exactly what `contains` looks for.
     assert_eq!(
         export_terms(query, Mode::Precise),
-        vec!["北京".to_string(), "天安门".to_string()],
-        "precise highlights whole jieba words"
+        vec!["北京天安门".to_string()],
+        "precise highlights the literal atom as one unit"
     );
 
     // 模糊: ngram(1–2) of the same string.
@@ -134,43 +136,52 @@ fn highlight_terms_precise_and_fuzzy_split_the_same_word_differently() {
         "fuzzy highlights ngrams, so it can mark partial words"
     );
 
-    // The two modes must actually disagree, otherwise the assertions above are
-    // pinning the same behaviour twice.
     let precise: HashSet<String> = export_terms(query, Mode::Precise).into_iter().collect();
     let fuzzy: HashSet<String> = export_terms(query, Mode::Fuzzy).into_iter().collect();
     assert!(
         fuzzy.contains("京天") && !precise.contains("京天"),
-        "cross-boundary gram is fuzzy-only: precise must not mark inside a word"
-    );
-    assert!(
-        precise.contains("天安门") && !fuzzy.contains("天安门"),
-        "3-char word: precise marks it whole, fuzzy only has 1–2 char grams"
+        "cross-boundary gram is fuzzy-only: precise marks the literal, nothing finer"
     );
 
-    // The two modes do not even match the same documents: precise asks for the
-    // two jieba words anywhere (a.md and c.md), fuzzy asks for every ngram,
-    // including 京天, which only exists where the words are adjacent (a.md).
+    // Both modes now agree on *which file* 「北京天安门」 is in — c.md carries
+    // 北京 and 天安门 but not next to each other, so neither mode takes it.
     let precise_hits = search(&reader, query, &opts(Mode::Precise)).unwrap();
     assert_eq!(
         paths(&precise_hits),
-        HashSet::from([at(&root, "a.md"), at(&root, "c.md")]),
-        "precise: both jieba words anywhere in the document"
+        HashSet::from([at(&root, "a.md")]),
+        "precise: the literal must appear contiguously"
     );
     let fuzzy_hits = search(&reader, query, &opts(Mode::Fuzzy)).unwrap();
     assert_eq!(
         paths(&fuzzy_hits),
         HashSet::from([at(&root, "a.md")]),
-        "fuzzy: every gram must be present, so only the adjacent run matches"
+        "fuzzy: every gram must be present"
     );
 
-    // A cross-boundary fragment: fuzzy finds it, precise does not — and the
-    // term sets explain why (precise has no 京天 term to mark).
-    let fuzzy_only = search(&reader, "京天", &opts(Mode::Fuzzy)).unwrap();
-    assert!(!fuzzy_only.is_empty(), "fuzzy 京天 hits");
-    assert!(
-        search(&reader, "京天", &opts(Mode::Precise)).unwrap().is_empty(),
-        "precise 京天 misses, and its terms are what the preview would mark"
-    );
+    // The invariant #92 buys, stated once: a literal substring implies every
+    // one of its n-grams is present, so precise can never return a file fuzzy
+    // rejects. (ADR-0003 calls recall *complete*; this is the property that
+    // makes the budget a truncation of the count, never a source of misses
+    // inside the verified window.)
+    for q in ["北京", "安门", "北京天安门", "京天", "长城", "秋"] {
+        let precise_set = paths(&search(&reader, q, &opts(Mode::Precise)).unwrap());
+        let fuzzy_set = paths(&search(&reader, q, &opts(Mode::Fuzzy)).unwrap());
+        assert!(
+            precise_set.is_subset(&fuzzy_set),
+            "{q:?}: precise {precise_set:?} must be a subset of fuzzy {fuzzy_set:?}"
+        );
+    }
+
+    // 京天 spans the 北京|天安门 boundary. #92 exists so that precise can see
+    // it — crossing a word boundary is the whole point of the change.
+    for mode in [Mode::Precise, Mode::Fuzzy] {
+        let hits = paths(&search(&reader, "京天", &opts(mode)).unwrap());
+        assert_eq!(
+            hits,
+            HashSet::from([at(&root, "a.md")]),
+            "京天 occurs verbatim in a.md only — {mode:?}"
+        );
+    }
 
     fs::remove_dir_all(&root).unwrap();
 }
@@ -186,11 +197,8 @@ fn highlight_terms_syntax_expression_excludes_operators_and_not() {
     let precise = export_terms("ext:md & (北京 | 长城) & !旧版", Mode::Precise);
     assert_eq!(
         precise,
-        vec!["ext", ":", "md", "北京", "长城"]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>(),
-        "ext word is a normal term now; operators, parens and NOT still excluded"
+        vec!["ext:md", "北京", "长城"],
+        "each atom is one literal; operators, parens and NOT still excluded"
     );
 
     // Same expression under fuzzy: grams of every positive atom, still nothing
@@ -212,11 +220,8 @@ fn highlight_terms_syntax_expression_excludes_operators_and_not() {
     // (it is a word now), while the NOT subtree still yields nothing.
     assert_eq!(
         export_terms("ext:md", Mode::Precise),
-        vec!["ext", ":", "md"]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>(),
-        "ext:md exports its jieba tokens like any bare word"
+        vec!["ext:md"],
+        "ext:md is a word now: it exports as one literal atom"
     );
     for q in ["!旧版", "北京 & !旧版"] {
         assert!(
@@ -239,29 +244,27 @@ fn highlight_terms_syntax_expression_excludes_operators_and_not() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-/// Done when #3 — 引号短语整体高亮: in precise the phrase is ONE ordered-adjacency
-/// unit, fuzzy degrades it to unordered grams (mirroring `phrase_atom`).
+/// #92 — 引号短语 and a bare word are now the *same* atom: quotes only promise
+/// "this run is one literal", and one literal is all a bare word is too. The
+/// fuzzy side is unchanged (grams, so no whole-phrase term).
 #[test]
-fn highlight_terms_quoted_phrase_is_one_unit_in_precise() {
+fn highlight_terms_quoted_phrase_equals_the_bare_literal_in_precise() {
     let (reader, root) = fixture("phrase");
     let phrase = "\"北京天安门\"";
 
     assert_eq!(
         export_terms(phrase, Mode::Precise),
-        vec!["北京天安门".to_string()],
-        "the whole phrase highlights as a single unit"
-    );
-
-    // Not the jieba split a bare word would produce — that is the difference
-    // between the quoted and unquoted forms.
-    assert_eq!(
         export_terms("北京天安门", Mode::Precise),
-        vec!["北京".to_string(), "天安门".to_string()],
-        "unquoted words stay split"
+        "quotes are a hint about atom boundaries, nothing more"
+    );
+    assert_eq!(
+        export_terms("北京 天安门", Mode::Precise),
+        vec!["北京", "天安门"],
+        "bare juxtaposition is still two separate atoms (per-file AND)"
     );
 
     // Fuzzy degrades the phrase to unordered grams, so the whole-phrase term
-    // must NOT appear (mirrors phrase_atom's unordered AND).
+    // must NOT appear (mirrors the fuzzy atom builder).
     let fuzzy = export_terms(phrase, Mode::Fuzzy);
     assert!(
         !fuzzy.contains(&"北京天安门".to_string()),
@@ -269,13 +272,19 @@ fn highlight_terms_quoted_phrase_is_one_unit_in_precise() {
     );
     assert!(fuzzy.contains(&"北京".to_string()) && fuzzy.contains(&"安门".to_string()));
 
-    // The phrase still matches as an ordered query — and only where the two
-    // words are adjacent: c.md carries both 北京 and 天安门 but not next to
-    // each other, so the quoted form must drop it (the unquoted AND keeps it).
+    // Both forms match the same file — the phrase is still a *literal*, so
+    // c.md (北京 … 天安门, not adjacent) is out for the same reason the unquoted
+    // form leaves it out now.
     let hits = search(&reader, phrase, &opts(Mode::Precise)).unwrap();
-    assert_eq!(paths(&hits).len(), 1, "only a.md has them adjacent");
+    assert_eq!(paths(&hits), HashSet::from([at(&root, "a.md")]));
     let bare = search(&reader, "北京天安门", &opts(Mode::Precise)).unwrap();
-    assert_eq!(paths(&bare).len(), 2, "unquoted AND keeps both docs");
+    assert_eq!(paths(&bare), paths(&hits));
+
+    // …but a *spaced* phrase is a different literal, and only the line that
+    // spells it with a space satisfies it. Guards the "quotes keep spaces
+    // verbatim" half of the contract.
+    let spaced = search(&reader, "\"北京 天安门\"", &opts(Mode::Precise)).unwrap();
+    assert!(spaced.is_empty(), "no fixture spells 北京␣天安门: {spaced:?}");
 
     fs::remove_dir_all(&root).unwrap();
 }
@@ -299,11 +308,8 @@ fn highlight_terms_operator_only_query_returns_hits_without_terms() {
     assert_eq!(hits.len(), 0, "ext:md matches no fixture content or name");
     assert_eq!(
         export_terms("ext:md", Mode::Precise),
-        vec!["ext", ":", "md"]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>(),
-        "ext:md is a word now: it exports its jieba tokens"
+        vec!["ext:md"],
+        "ext:md is a word now: it exports as one literal atom"
     );
 
     fs::remove_dir_all(&root).unwrap();
@@ -321,7 +327,7 @@ fn highlight_terms_agree_with_snippet_highlight_ranges() {
 
     let terms: HashSet<String> = export_terms(query, Mode::Precise).into_iter().collect();
     let hits = search(&reader, query, &opts(Mode::Precise)).unwrap();
-    assert_eq!(hits.len(), 2);
+    assert_eq!(hits.len(), 1, "only a.md holds the literal contiguously");
     for hit in &hits {
         let marked = marked(&reader, query, Mode::Precise, hit);
         let snip = snippet_for_path(&reader, &hit.path, query, &opts(Mode::Precise))
@@ -333,8 +339,8 @@ fn highlight_terms_agree_with_snippet_highlight_ranges() {
             snip.text
         );
         assert!(
-            marked.contains(&"北京".to_string()) && marked.contains(&"天安门".to_string()),
-            "summary must mark both words: {marked:?}"
+            marked.contains(&"北京天安门".to_string()),
+            "summary must mark the literal atom: {marked:?}"
         );
         for slice in &marked {
             assert!(
