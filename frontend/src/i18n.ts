@@ -93,6 +93,7 @@ const zh = {
   etaSuffix: "预计 {s}s",
   relevanceNote: "按相关度排序",
   loading: "加载中…",
+  searching: "查询中…",
   openFile: "打开文件",
   close: "关闭",
   openDir: "打开所在目录",
@@ -286,6 +287,7 @@ const en: Record<TKey, string> = {
   etaSuffix: "~{s}s left",
   relevanceNote: "Sorted by relevance",
   loading: "Loading…",
+  searching: "Searching…",
   openFile: "Open file",
   close: "Close",
   openDir: "Open containing folder",
@@ -515,6 +517,9 @@ export function applyStaticText(): void {
   head(".col-type", "colType");
   head(".col-mtime", "colMtime");
   head(".col-size", "colSize");
+  // 查询中遮罩文案（票 #94）：语言切换即时生效，与 renderSearchOverlay 的每次刷新同源。
+  const so = document.getElementById("search-overlay-text");
+  if (so) so.textContent = t("searching");
   const pe = document.getElementById("preview-empty");
   if (pe) pe.textContent = t("previewHint");
 }

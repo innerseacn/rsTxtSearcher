@@ -38,6 +38,9 @@
   --r-sm: 6px;
   --r-md: 8px;
   --control-h: 36px;
+
+  /* 查询中遮罩（票 #94）：半透明面板色，旧结果在其下置灰保留 */
+  --overlay-bg: rgba(255, 255, 255, 0.72);
 }
 
 :root[data-theme="dark"] {
@@ -53,6 +56,7 @@
   --danger: #f14c4c;
   --mark-bg: #7a5d00;
   --mark-fg: #ffe9b3;
+  --overlay-bg: rgba(35, 38, 45, 0.72);
 }
 
 
@@ -72,6 +76,7 @@
     --danger: #f14c4c;
     --mark-bg: #7a5d00;
     --mark-fg: #ffe9b3;
+    --overlay-bg: rgba(35, 38, 45, 0.72);
   }
 }
 html, body { margin: 0; height: 100%; }
@@ -195,6 +200,10 @@ input:focus-visible,
 /* ---- layout ---- */
 #content { flex: 1; display: flex; min-height: 0; position: relative; }
 #main-view { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+
+/* 结果表容器（票 #94）：接住原先由 #main-view 直接给 #table-scroll 的 flex 布局，
+   同时作为查询中遮罩的定位上下文（遮罩只盖表头 + 行区，#result-meta 留在外面）。 */
+#results-area { position: relative; flex: 1; display: flex; flex-direction: column; min-height: 0; }
 
 /* ---- 结果筛选器（票 #73）----
    工具栏（名称/路径/筛选/清空）+ 展开面板（4 组）+ 生效条件 chips。
@@ -362,6 +371,28 @@ input:focus-visible,
   height: 26px; display: flex; align-items: center; padding: 0 var(--sp-3);
   font-size: var(--fs-sm); color: var(--muted);
   background: var(--panel); border-top: 1px solid var(--border);
+}
+
+/* ---- 查询中遮罩（票 #94）----
+   提交搜索后延迟 250ms 才出现（快查询无感），响应落地立即消失
+   （main.ts::renderSearchOverlay 驱动）。旧结果不清空，在半透明遮罩下
+   置灰保留；不占用查询反馈行（#30/#48 契约不变）。 */
+#search-overlay {
+  position: absolute; inset: 0; z-index: 5;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: var(--sp-2);
+  background: var(--overlay-bg);
+}
+#search-overlay-text { font-size: var(--fs-md); color: var(--muted); }
+.so-spinner {
+  width: 26px; height: 26px; border-radius: 50%;
+  border: 3px solid var(--border);
+  border-top-color: var(--accent);
+  animation: so-spin 0.8s linear infinite;
+}
+@keyframes so-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .so-spinner { animation-duration: 1.6s; }
 }
 
 /* ---- preview ---- */
