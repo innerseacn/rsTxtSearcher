@@ -98,11 +98,20 @@ fn fixtures() -> IndexReader {
 
 /// The whole contract of #69 in one assertion pair: same total as the old
 /// `count()`, same hits as the old `search()` — every field, same order.
+///
+/// #92 adds the third element: precise mode is literal verification, not a
+/// DocSet pass, so the lower-bound flag has to agree across entry points too —
+/// a `total` that silently means something different per caller is exactly the
+/// bug #69 was filed against.
 fn assert_parity(reader: &IndexReader, query: &str, opts: &SearchOptions) -> (Vec<Hit>, usize) {
-    let (new_hits, new_total) = search_with_total(reader, query, opts).expect(query);
+    let (new_hits, new_total, lower_bound) = search_with_total(reader, query, opts).expect(query);
     let old_total = count(reader, query, opts).expect(query);
     let old_hits = search(reader, query, opts).expect(query);
 
+    assert!(
+        !lower_bound,
+        "these fixtures are far below VERIFY_BUDGET, so the total must stay exact: {query:?}"
+    );
     assert_eq!(
         new_total, old_total,
         "total diverged from count() for {query:?} with {opts:?}"
@@ -122,7 +131,6 @@ fn assert_parity(reader: &IndexReader, query: &str, opts: &SearchOptions) -> (Ve
         assert_eq!(a.score, b.score, "hit[{i}] score");
         assert_eq!(a.matched_shards, b.matched_shards, "hit[{i}] matched_shards");
         assert_eq!(a.verified, b.verified, "hit[{i}] verified");
-        assert_eq!(a.early_stopped, b.early_stopped, "hit[{i}] early_stopped");
     }
     (new_hits, new_total)
 }

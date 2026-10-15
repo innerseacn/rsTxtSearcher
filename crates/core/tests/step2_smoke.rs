@@ -99,7 +99,9 @@ fn step2_end_to_end_smoke() {
         "precise 北京 -> d"
     );
 
-    // fuzzy substring across a word boundary, where precise must miss
+    // #92: precise is a literal substring too, so a query crossing a word
+    // boundary now hits in *both* modes — the old jieba precise missed it.
+    // What precise still refuses is a literal the text does not spell out.
     let hits = search(&reader, "京的", &SearchOptions { mode: Mode::Fuzzy, ..Default::default() }).unwrap();
     assert_eq!(
         paths(&hits),
@@ -107,9 +109,18 @@ fn step2_end_to_end_smoke() {
         "fuzzy 京的 -> d"
     );
     let hits = search(&reader, "京的", &precise).unwrap();
-    assert!(hits.is_empty(), "precise 京的 must miss");
+    assert_eq!(
+        paths(&hits),
+        HashSet::from([d.to_string_lossy().to_string()]),
+        "precise 京的 -> d (literal substring, #92)"
+    );
+    assert!(
+        search(&reader, "京的北", &precise).unwrap().is_empty(),
+        "precise still refuses a literal the body does not contain"
+    );
 
-    // name match via jieba token (d's filename contains 的 — splits safely)
+    // name match: the literal is a substring of the file name (name_fuzzy recall
+    // + name verification, #92)
     let hits = search(&reader, "纪要", &precise).unwrap();
     assert_eq!(
         paths(&hits),
@@ -118,8 +129,9 @@ fn step2_end_to_end_smoke() {
     );
 
     // #72: `ext:` is gone from the query language — `ext:md` is an ordinary
-    // word now, cut into ["ext", ":", "md"], which no content or filename here
-    // carries. Extension filtering lives in the result-layer filter (T6 #73).
+    // word now, and #92 matches it as one literal, which no content or filename
+    // here spells out. Extension filtering lives in the result-layer filter
+    // (T6 #73).
     let hits = search(&reader, "ext:md", &precise).unwrap();
     assert_eq!(hits.len(), 0, "ext:md must not select by extension");
 
