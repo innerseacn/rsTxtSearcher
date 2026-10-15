@@ -348,6 +348,40 @@ function renderFeedback(): void {
   fb.appendChild(detail);
 }
 
+// ---- 查询中遮罩（票 #94）----
+//
+// 提交搜索后等待期间：延迟 250ms 才显示半透明遮罩 + 居中 spinner（快查询全程
+// 无感、不闪烁），响应落地（loading 转 false）立即消失。旧结果不清空，置灰保
+// 留在遮罩下。遮罩只盖结果表区，查询反馈行（#30/#48 契约：只载解析错误与提示）
+// 一个字不碰。
+let searchOverlayTimer: number | undefined;
+let searchOverlayShown = false;
+
+function renderSearchOverlay(): void {
+  const overlay = el2("search-overlay");
+  const label = el2("search-overlay-text");
+  if (!overlay || !label) return;
+  if (state.loading) {
+    label.textContent = t("searching"); // 每次渲染刷新：语言切换即时生效
+    if (!searchOverlayShown && searchOverlayTimer === undefined) {
+      searchOverlayTimer = window.setTimeout(() => {
+        searchOverlayTimer = undefined;
+        if (!state.loading) return; // 250ms 内已落地：遮罩从未出现
+        searchOverlayShown = true;
+        overlay.hidden = false;
+      }, 250);
+    }
+    return;
+  }
+  // 响应落地：清掉未到期的定时器并立即收起（零延迟）。
+  window.clearTimeout(searchOverlayTimer);
+  searchOverlayTimer = undefined;
+  if (searchOverlayShown) {
+    searchOverlayShown = false;
+    overlay.hidden = true;
+  }
+}
+
 function renderAll(): void {
   table?.render();
   renderMeta();
@@ -356,6 +390,7 @@ function renderAll(): void {
   // keep the preview highlight in sync with the semantic terms of new results
   refreshPreviewHighlight();
   renderFeedback();
+  renderSearchOverlay();
   renderFilterBar();
   renderFilterChips();
   if (filterPanelOpen) renderFilterPanel();
