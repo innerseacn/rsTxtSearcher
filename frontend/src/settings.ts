@@ -22,15 +22,48 @@ const IV_KEYS: Record<string, TKey> = {
   daily: "ivDaily",
 };
 
-function section(titleKey: TKey, id: string): { sec: HTMLElement; inner: HTMLElement; h2: HTMLElement } {
+function section(
+  titleKey: TKey,
+  id: string,
+  registry: Record<string, () => void>,
+): { sec: HTMLElement; inner: HTMLElement; h2: HTMLElement } {
   const sec = document.createElement("div");
   sec.className = "set-section";
   sec.id = id;
   const h2 = document.createElement("h2");
   h2.textContent = t(titleKey);
+  // #88: every section collapses with the #57 exclude pattern — chevron,
+  // role=button, aria-expanded, Enter/Space, default collapsed on every open.
+  // Collapsed or not, the content stays in the DOM (hidden), so the global
+  // buildNext() save path reads values unchanged (no draft, no localStorage:
+  // #57 grilling Q2/Q6, kept in #88).
+  h2.classList.add("set-collapsible");
+  h2.setAttribute("role", "button");
+  h2.setAttribute("aria-expanded", "false");
+  h2.tabIndex = 0;
+  const chevron = document.createElement("span");
+  chevron.className = "set-chevron";
+  chevron.setAttribute("aria-hidden", "true");
+  h2.appendChild(chevron);
   const inner = document.createElement("div");
   inner.className = "set-inner";
+  inner.hidden = true;
+  const setOpen = (open: boolean): void => {
+    h2.setAttribute("aria-expanded", String(open));
+    inner.hidden = !open;
+    // offsets shift on toggle without a scroll event — tell the TOC scrollspy
+    // (#88) so the highlight never lags a collapse/expand
+    sec.dispatchEvent(new CustomEvent("setsec-toggle", { bubbles: true }));
+  };
+  h2.addEventListener("click", () => setOpen(h2.getAttribute("aria-expanded") !== "true"));
+  h2.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      setOpen(h2.getAttribute("aria-expanded") !== "true");
+    }
+  });
   sec.append(h2, inner);
+  registry[id] = () => setOpen(true);
   return { sec, inner, h2 };
 }
 
@@ -135,9 +168,12 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   layout.append(side, main);
   body.appendChild(layout);
 
+  // #88: section() registers an expand-target per id; TOC clicks run it first
+  const expanders: Record<string, () => void> = {};
+
   // ---- roots ----
+  const { sec: secRoots, inner: innerRoots } = section("secRoots", "sec-roots", expanders);
   const roots = [...cfg.include_roots];
-  const { sec: secRoots, inner: innerRoots } = section("secRoots", "sec-roots");
   const list = document.createElement("ul");
   list.id = "roots-list";
   const hint = document.createElement("div");
@@ -195,28 +231,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   // Collapsed or not, both textareas stay in the DOM — the global buildNext()
   // save path reads their values unchanged (no draft state, no persistence:
   // grilling Q2/Q6 — every settings open starts collapsed, no localStorage).
-  const { sec: secEx, inner: innerEx, h2: exH2 } = section("secExclude", "sec-exclude");
-  exH2.classList.add("set-collapsible");
-  exH2.setAttribute("role", "button");
-  exH2.setAttribute("aria-expanded", "false");
-  exH2.tabIndex = 0;
-  const exChevron = document.createElement("span");
-  exChevron.className = "set-chevron";
-  exChevron.setAttribute("aria-hidden", "true");
-  exH2.appendChild(exChevron);
-  const toggleEx = (): void => {
-    const open = exH2.getAttribute("aria-expanded") === "true";
-    exH2.setAttribute("aria-expanded", String(!open));
-    innerEx.hidden = open;
-  };
-  exH2.addEventListener("click", toggleEx);
-  exH2.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      toggleEx();
-    }
-  });
-  innerEx.hidden = true;
+  const { sec: secEx, inner: innerEx } = section("secExclude", "sec-exclude", expanders);
   const exDirs = textarea(cfg.exclude_dirs);
   const lblDirs = rowLabel("excludeDirsLabel");
   lblDirs.htmlFor = "ex-dirs";
@@ -239,7 +254,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   main.appendChild(secEx);
 
   // ---- interval ----
-  const { sec: secIv, inner: innerIv } = section("secInterval", "sec-interval");
+  const { sec: secIv, inner: innerIv } = section("secInterval", "sec-interval", expanders);
   const ivSel = select(
     Object.entries(IV_KEYS).map(([v, k]) => [v, t(k)] as [string, string]),
     cfg.scan_interval,
@@ -249,7 +264,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   main.appendChild(secIv);
 
   // ---- storage ----
-  const { sec: secSt, inner: innerSt } = section("secStorage", "sec-storage");
+  const { sec: secSt, inner: innerSt } = section("secStorage", "sec-storage", expanders);
   const dirRow = document.createElement("div");
   dirRow.className = "set-row";
   const dirSpan = document.createElement("span");
@@ -352,7 +367,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   main.appendChild(secSt);
 
   // ---- appearance ----
-  const { sec: secAp, inner: innerAp } = section("secAppearance", "sec-appearance");
+  const { sec: secAp, inner: innerAp } = section("secAppearance", "sec-appearance", expanders);
   const themeRow = document.createElement("div");
   themeRow.className = "set-row";
   const themeLbl = rowLabel("labelTheme");
@@ -394,7 +409,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   main.appendChild(secAp);
 
   // ---- service ----
-  const { sec: secSvc, inner: innerSvc } = section("secService", "sec-service");
+  const { sec: secSvc, inner: innerSvc } = section("secService", "sec-service", expanders);
   const svcRow = document.createElement("div");
   svcRow.className = "set-row";
   const statusSpan = document.createElement("span");
@@ -438,6 +453,9 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
     item.className = "set-toc-item";
     item.textContent = t(key);
     item.addEventListener("click", () => {
+      // #88: expand the target first, then re-measure — expansion shifts the
+      // offsets, so the offsetTop read must come after it
+      expanders[id]?.();
       const top = sec.offsetTop;
       if (Math.abs(main.scrollTop - top) < 1) setActiveToc(item);
       else main.scrollTo({ top, behavior: "smooth" });
@@ -447,19 +465,25 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
     toc.appendChild(item);
   });
   if (tocBtns[0]) setActiveToc(tocBtns[0]);
-  main.addEventListener(
-    "scroll",
-    () => {
-      let idx = 0;
-      for (let i = 0; i < sectionEls.length; i++) {
-        if (sectionEls[i].offsetTop <= main.scrollTop + 8) idx = i;
-      }
-      if (main.scrollTop + main.clientHeight >= main.scrollHeight - 2) idx = sectionEls.length - 1;
-      const btn = tocBtns[idx];
-      if (btn) setActiveToc(btn);
-    },
-    { passive: true },
-  );
+  const updateSpy = (): void => {
+    let idx = 0;
+    for (let i = 0; i < sectionEls.length; i++) {
+      if (sectionEls[i].offsetTop <= main.scrollTop + 8) idx = i;
+    }
+    // Collapsed layout may fit the viewport without scrolling (#88): only honor
+    // the bottom override when the column actually overflows, else the last
+    // section would light up at scrollTop 0.
+    if (
+      main.scrollHeight - main.clientHeight > 2 &&
+      main.scrollTop + main.clientHeight >= main.scrollHeight - 2
+    )
+      idx = sectionEls.length - 1;
+    const btn = tocBtns[idx];
+    if (btn) setActiveToc(btn);
+  };
+  main.addEventListener("scroll", updateSpy, { passive: true });
+  // collapse/expand shifts offsets without a scroll event — re-evaluate now (#88)
+  main.addEventListener("setsec-toggle", updateSpy);
 
   const buildNext = (): Config => ({
     include_roots: [...roots],

@@ -450,7 +450,10 @@ input:focus-visible,
 .set-close:hover { background: var(--accent-soft); color: var(--accent); }
 /* settings two-column (#56): fixed ~180px side (save + TOC) + scrolling main;
    only .set-main scrolls, so the save button stays visible without sticky */
-#settings-view { display: flex; flex-direction: column; overflow: hidden; }
+/* #88: settings drawer widens 520→720 so the ~180px TOC column is net-new
+   width: content column keeps ≥ its pre-two-column visible width
+   (720−24−180−16−24=476px ≥ 520−24−24=472px). Failure panel stays 520px. */
+#settings-view { display: flex; flex-direction: column; overflow: hidden; width: min(720px, 100%); }
 #settings-body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0; }
 .set-layout { flex: 1; min-height: 0; display: flex; gap: var(--sp-4); padding: var(--sp-4) 0 var(--sp-5) var(--sp-5); }
 .set-side { flex: none; width: 180px; display: flex; flex-direction: column; gap: var(--sp-3); }
@@ -525,30 +528,6 @@ input[type="checkbox"] { accent-color: var(--accent); }
 #set-saved { color: var(--accent); font-size: var(--fs-md); }
 #set-err { color: var(--danger); font-size: var(--fs-sm); white-space: pre-wrap; }
 
-/* ---- snippet hover popup (ticket 40) ---- */
-#snippet-pop {
-  position: fixed;
-  z-index: 30;
-  max-width: min(480px, calc(100vw - 24px));
-  max-height: 40vh;
-  overflow: hidden;
-  padding: var(--sp-2) var(--sp-3);
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);
-  font-size: var(--fs-md);
-  line-height: 20px;
-  color: var(--fg);
-  pointer-events: none; /* never intercepts hover / mouseout */
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-#snippet-pop mark {
-  background: var(--mark-bg);
-  color: var(--mark-fg);
-  border-radius: 2px;
-}
 /* ---- failure report (#41 E1: 失败上报管道) ---- */
 #failed-badge {
   margin-left: auto;
