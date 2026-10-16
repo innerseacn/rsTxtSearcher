@@ -25,6 +25,8 @@ export interface AppState {
   rows: Hit[];
   /** 后端护栏截断了结果集（#70）：`hits.length` 是上限而非命中数。 */
   truncated: boolean;
+  /** `total` 是下界而非精确命中数（#92 验证预算耗尽）：计数行渲染「≥ N」形态。 */
+  totalIsLowerBound: boolean;
   total: number;
   elapsedMs: number;
   terms: string[];
@@ -44,6 +46,7 @@ export const state: AppState = {
   hits: [],
   rows: [],
   truncated: false,
+  totalIsLowerBound: false,
   total: 0,
   elapsedMs: 0,
   terms: [],
@@ -124,6 +127,7 @@ export async function runSearch(): Promise<void> {
       hits: [],
       rows: [],
       truncated: false,
+      totalIsLowerBound: false,
       total: 0,
       elapsedMs: 0,
       terms: [],
@@ -140,6 +144,7 @@ export async function runSearch(): Promise<void> {
       hits: res.hits,
       rows: viewRows(res.hits, state.sort, state.filters),
       truncated: res.truncated,
+      totalIsLowerBound: res.total_is_lower_bound,
       total: res.total,
       elapsedMs: res.elapsed_ms,
       terms: res.terms,
@@ -155,6 +160,7 @@ export async function runSearch(): Promise<void> {
       hits: [],
       rows: [],
       truncated: false,
+      totalIsLowerBound: false,
       total: 0,
       terms: [],
       feedback: { kind: "error", code: String(e) },
