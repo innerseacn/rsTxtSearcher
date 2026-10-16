@@ -1,5 +1,6 @@
 //! Text extraction for text/code files, delimited tables (csv/tsv), spreadsheets
-//! (xlsx/xls), OOXML documents (docx/pptx) and PDFs.
+//! (xlsx/xls), OOXML documents (docx/pptx), legacy binary documents (doc/ppt)
+//! and PDFs.
 //!
 //! The three public functions here are thin wrappers over the format table in
 //! [`dispatch`]: `extract` / `extract_bytes` / `is_extractable` all ask the
@@ -12,6 +13,8 @@
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use rstxt_core::registry::FailReason;
 
@@ -20,6 +23,7 @@ const DETAIL_CAP: usize = 200;
 
 mod dispatch;
 mod office;
+mod ole;
 mod pdf;
 mod sheet;
 pub mod table;
@@ -42,7 +46,10 @@ pub struct Extracted {
 
 #[derive(Debug)]
 pub enum ExtractError {
-    /// Category has no extraction path yet (docx, images, archives, …) — not read.
+    /// No extraction path for this file: the category has no extractor
+    /// (images, archives, …), the format predates the supported one (Word 6/95)
+    /// or the document is encrypted and a password never reaches this layer —
+    /// never a per-file content failure, so the scanner skips it silently.
     Unsupported,
     /// Looks binary (NUL byte in the sniff window, no text BOM).
     Binary,
@@ -95,8 +102,8 @@ impl From<std::io::Error> for ExtractError {
 impl ExtractError {
     /// Failure class for the meta.db `status` column / failure report, or
     /// `None` when the error is not a per-file content failure worth recording
-    /// (`Unsupported` = no extractor yet, `Io` = the file vanished or cannot be
-    /// read right now — the scanner retries those on the next pass).
+    /// (`Unsupported` = no extraction path, `Io` = the file vanished or cannot
+    /// be read right now — the scanner retries those on the next pass).
     pub fn fail_reason(&self) -> Option<FailReason> {
         match self {
             ExtractError::TooLarge => Some(FailReason::TooLarge),
@@ -128,6 +135,24 @@ fn registry() -> &'static dispatch::ExtractorRegistry {
     REGISTRY.get_or_init(dispatch::default_registry)
 }
 
+/// Run one parse on a worker thread; `Err(Timeout)` once `timeout` passes.
+/// Shared by the container extractors (OOXML, OLE) so every wall-clock gate is
+/// abandoned the same way — the caller never observes partial output.
+pub(crate) fn run_with_timeout<F, T>(op: F, timeout: Duration) -> Result<T, ExtractError>
+where
+    F: FnOnce() -> Result<T, ExtractError> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(op());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => Err(ExtractError::Timeout),
+    }
+}
+
 /// Extract text from a file on disk (category-checked, capped read).
 pub fn extract(path: &Path) -> Result<Extracted, ExtractError> {
     registry().extract(path)
@@ -140,8 +165,8 @@ pub fn extract_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractErro
 
 /// Does this file have an extraction path? The single source of truth for
 /// "should the scanner bother" — dispatch lives in [`dispatch`], not in each
-/// caller. csv/tsv, xls/xlsx, docx, pptx and pdf count; ods/old-OLE/eml/
-/// archives do not.
+/// caller. csv/tsv, xls/xlsx, docx/pptx, doc/ppt and pdf count;
+/// ods/eml/archives do not.
 pub fn is_extractable(path: &Path) -> bool {
     registry().is_extractable(path)
 }
@@ -258,7 +283,8 @@ mod tests {
         assert_eq!(err, ExtractError::Unsupported);
         let err = extract(Path::new("/nonexistent/photo.png")).unwrap_err();
         assert_eq!(err, ExtractError::Unsupported);
-        // xlsx/xls are now supported (#44): garbage bytes must hit Parse, not Unsupported
+        // xlsx/xls (#44) and doc/ppt (#97) are supported: garbage bytes must
+        // hit Parse, not Unsupported
         let err = extract_bytes(b"anything", Path::new("/t/sheet.xlsx")).unwrap_err();
         assert!(
             matches!(err, ExtractError::Parse(_)),
@@ -268,6 +294,16 @@ mod tests {
         assert!(
             matches!(err, ExtractError::Parse(_)),
             "expected Parse for garbage xls, got {err:?}"
+        );
+        let err = extract_bytes(b"anything", Path::new("/t/old.doc")).unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Parse(_)),
+            "expected Parse for garbage doc, got {err:?}"
+        );
+        let err = extract_bytes(b"anything", Path::new("/t/old.ppt")).unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Parse(_)),
+            "expected Parse for garbage ppt, got {err:?}"
         );
     }
 
@@ -360,11 +396,13 @@ mod tests {
             assert_eq!(extract_bytes(b"stub", p), Err(ExtractError::Unsupported));
         }
         // …and so do the other formats without an extractor
-        for name in ["/t/a.doc", "/t/a.eml", "/t/a.zip"] {
+        for name in ["/t/a.odt", "/t/a.eml", "/t/a.zip"] {
             assert!(!is_extractable(Path::new(name)));
         }
         assert!(is_extractable(Path::new("/t/a.docx")));
+        assert!(is_extractable(Path::new("/t/a.doc")));
         assert!(is_extractable(Path::new("/t/a.pptx")));
+        assert!(is_extractable(Path::new("/t/a.ppt")));
         assert!(is_extractable(Path::new("/t/a.csv")));
         assert!(is_extractable(Path::new("/t/a.txt")));
         assert!(is_extractable(Path::new("/t/a.pdf")));

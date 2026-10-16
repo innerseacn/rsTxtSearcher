@@ -3681,6 +3681,7 @@ name = "rstxt-parsers"
 version = "0.1.0"
 dependencies = [
  "calamine",
+ "cfb",
  "chardetng",
  "encoding_rs",
  "quick-xml 0.41.0",

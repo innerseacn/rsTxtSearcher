@@ -20,10 +20,52 @@
       "sha256": "96f6ae56c3cec3992d97a969d499e5ce6230f951147b125802649a6f839d2804"
     },
     {
+      "bytes": 9728,
+      "path": "doc/cjk_doc.doc",
+      "role": "doc 正文抽取对拍（基准 = macOS textutil）",
+      "sha256": "f649cfaabe67410afeb25d4db1f41a9b093dc9a04e2bf7ffe51eca116c7990fd"
+    },
+    {
+      "bytes": 9728,
+      "path": "doc/encrypted.doc",
+      "role": "失败样本：fEncrypted 标记（期望 Unsupported/跳过）",
+      "sha256": "601ca366232a542930f382331a46cc730f1fd0882dc15dec7b680d8233908cc7"
+    },
+    {
+      "bytes": 9728,
+      "path": "doc/legacy.doc",
+      "role": "失败样本：Word 6/95 nFib（期望 Unsupported/跳过）",
+      "sha256": "3df96c9f49a0efdd7fd09d68af9afecfa5ce2234db9d4103829795798f20238b"
+    },
+    {
+      "bytes": 137,
+      "path": "doc/garbage.doc",
+      "role": "失败样本：错误魔数（期望 Parse）",
+      "sha256": "14a7a3b0bd4f7cf93ac6f5148e6aedd2dde389fb383835410abd5fdd8a6824d8"
+    },
+    {
       "bytes": 3718,
       "path": "pptx/cjk_slides.pptx",
       "role": "pptx 按 slide 顺序 contains 断言",
       "sha256": "1e74f1bf8eec785baadc703403be2d9d63944a4778df0811e7b670f5750484fe"
+    },
+    {
+      "bytes": 5632,
+      "path": "ppt/cjk_slides.ppt",
+      "role": "ppt 三种文本 atom（contains 断言）",
+      "sha256": "923f0b06d36eb9ffe20ec0d12b102fcc6082e92451078e9e84c1b54751e39118"
+    },
+    {
+      "bytes": 9728,
+      "path": "ppt/encrypted.ppt",
+      "role": "失败样本：EncryptedSummary（期望 Unsupported/跳过）",
+      "sha256": "956310bb4f01c92319c3f0d9fadd4a58261d241d3f7b5e90b626f243e69fce20"
+    },
+    {
+      "bytes": 137,
+      "path": "ppt/garbage.ppt",
+      "role": "失败样本：错误魔数（期望 Parse）",
+      "sha256": "3b8a0b71b7f2ee3544428c5ee80e5cbe45f0760f1d5c9ac26dd6fed3ff2b4637"
     },
     {
       "bytes": 2446,
@@ -44,10 +86,22 @@
       "sha256": "f36ea29499da9a6029c951bf82498063cca01fd10c5e02b9fd9823ed3d2abf39"
     },
     {
+      "bytes": 254,
+      "path": "doc/cjk_doc.txt",
+      "role": "textutil 字符级基准（人/工具生成，改内容须同步）",
+      "sha256": "d50001bfe1bfd5d3debb624a7dbb9f912cfb85d0650e531bcf2270be56e3c26f"
+    },
+    {
       "bytes": 141,
       "path": "pptx/cjk_slides.contains.txt",
       "role": "每行 = 一条期望子串，按 slide 顺序",
       "sha256": "5f3198b78b9c1dcbb4b05d4e4940d0d6a5d779d74c4dfb77b6b96878cd12fc22"
+    },
+    {
+      "bytes": 112,
+      "path": "ppt/cjk_slides.contains.txt",
+      "role": "每行 = 一条期望子串，按记录顺序",
+      "sha256": "7278bdab57f8061889dad6d78ab87298d68c153d78c6a0cbc89d45c1dcf36f00"
     },
     {
       "bytes": 371,

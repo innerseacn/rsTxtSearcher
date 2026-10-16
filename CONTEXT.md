@@ -65,16 +65,24 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 - 预览对 `.pdf` 加注"行号取自文本层"，避免行号语义混淆。
 - `ExtractError` 新增 `Parse` / `TooLarge` / `Timeout` 三个词汇（见「解析失败」「抽取护栏」）。
 
-## 抽取（Step 3，2026-10-01 范围缩编后 + 2026-10-02 增补 pdf）
+## doc/ppt 抽取（Phase A 增量，2026-10-16）
+
+- 旧二进制 Office（Word 97–2003 `.doc` / PowerPoint 97–2003 `.ppt`，OLE/CFB 容器）自 #97 起**真抽取**，实现在 `rstxt_parsers::ole`（vendored `cfb` 只负责容器读写，格式解析全在自家代码）。
+- 两条文本路径合同不同：`.doc` 读 FIB → CLX/Pcdt **piece table** → 逐 piece 解码（`fCompressed` 位二选一：CP1252 单字节 / UTF-16LE 双字节），**字符级契约**；`.ppt` 只做**线性 atom 扫描**（从 Document 容器递归下降，取 `TextCharsAtom`/`TextBytesAtom`/`CString` 三类文本记录），其余记录一律不解析。
+- 文本清理只在 doc 侧：piece 拼接后 `\r`→`\n`、`\x07`/`\x0B` 丢弃、Word 域（`\x13…\x14` 指令段丢弃、结果段保留）；ppt 侧每个 atom 原样（尾部 NUL 截掉）。
+- 四类结局，判定顺序即语义：**加密**（`.doc` fEncrypted/fObfuscated、`.ppt` EncryptedSummary 流存在）与 **Word 6/95**（`nFib < 0xC1`）→ `Unsupported`（静默跳过，同"没有抽取路径"）；**魔数不符/结构损坏**（非 CFB、CLX 越界、atom 溢出容器）→ `Parse`；加密/版本标记**先于结构解析**判——加密文件的结构必然面目全非，先判才能给出"跳过"而不是误报"坏了"。
+- 预览无需特判：`ipc.rs::serves_disk_text` 按 category（Word/Slides）自动落入 `source: extract`（ADR-0004 的容器语义）。
+
+## 抽取（Step 3，2026-10-01 范围缩编后 + 2026-10-02 增补 pdf / 2026-10-16 增补 doc/ppt）
 
 **抽取（Extraction）**
-把文件变成 UTF-8 文本交给索引层。覆盖 **text/code**（字节→文本，走解码管线）、**delimited sheet**（csv/tsv，与 text 同一解码管线）、**xlsx/xls**（calamine）、**docx/pptx**（zip + quick-xml）、**pdf**（unpdf 文本层）；eml/zip/7z/tar 与旧 OLE doc/ppt 仍后置到后续增量票（清单见 PLAN Step 3 行）。派发依据是 **category 而非内容嗅探**：同一段字节挂在 `.txt` 下走解码管线、挂在 `.pdf` 下走 PDF 路径。
+把文件变成 UTF-8 文本交给索引层。覆盖 **text/code**（字节→文本，走解码管线）、**delimited sheet**（csv/tsv，与 text 同一解码管线）、**xlsx/xls**（calamine）、**docx/pptx**（zip + quick-xml）、**doc/ppt**（OLE/CFB + cfb，见上节）、**pdf**（unpdf 文本层）；eml/zip/7z/tar 仍后置到后续增量票（清单见 PLAN Step 3 行）。派发依据是 **category 而非内容嗅探**：同一段字节挂在 `.txt` 下走解码管线、挂在 `.pdf` 下走 PDF 路径。
 
 **抽取可行性（Extractability）**
 "这个文件有没有抽取路径"的**单一事实源**是 `rstxt_parsers::is_extractable(path)`；它与 `extract` / `extract_bytes` 问同一张格式表（`parsers::dispatch::ExtractorRegistry`），三者不可能各说各话。调用方（扫描器）只问它，不自己复写一遍类目表——复制品会随每加一种格式而漂移。
 
 **类目派发（Category dispatch）**
-`rstxt_core::category::category_for_path(path)` 是**单一事实源**：注册表 `category` 值与 parsers 派发共用同一张表（ext 九类 + 无扩展名特殊名 Makefile/Dockerfile/LICENSE/.gitignore…）。派发**两步**——category 先筛注册表，再由该 category 下第一个 `handles(path)` 为真的抽取器接手（所以 `Category::Sheet` 里 csv 先于 xlsx、`Category::Word` 只接 docx 不接 doc）；两步都不命中 → `ExtractError::Unsupported`，**全程不打开文件**（故不存在扩展的误报 Io）。无扩展名且不在特殊名表 → `other` → 不抽取。加一种新格式 = 在 `dispatch::default_registry` 加一行注册，不再改三处 `match`。
+`rstxt_core::category::category_for_path(path)` 是**单一事实源**：注册表 `category` 值与 parsers 派发共用同一张表（ext 九类 + 无扩展名特殊名 Makefile/Dockerfile/LICENSE/.gitignore…）。派发**两步**——category 先筛注册表，再由该 category 下第一个 `handles(path)` 为真的抽取器接手（所以 `Category::Sheet` 里 csv 先于 xlsx，`Category::Word`/`Slides` 里 OOXML 与 OLE 抽取器按扩展名各接各的）；两步都不命中 → `ExtractError::Unsupported`，**全程不打开文件**（故不存在扩展的误报 Io）。无扩展名且不在特殊名表 → `other` → 不抽取。加一种新格式 = 在 `dispatch::default_registry` 加一行注册，不再改三处 `match`。
 
 **解码管线（Decode pipeline）**
 顺序不可换：① BOM 优先（`Encoding::for_bom`，UTF-8/16LE/16BE/32，UTF-16 BOM 含 NUL 必须先于嗅探）→ ② 前 8KB NUL 嗅探（命中且无 BOM → `Binary`）→ ③ chardetng 探测（`Iso2022JpDetection::Allow` + `Utf8Detection::Allow`）→ ④ encoding_rs lossy 解码。v1 政策：**无 BOM 的 UTF-16 视为二进制拒绝**（短文本探测不可靠）；纯 ASCII 判定 UTF-8。
@@ -83,7 +91,7 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 单文件读取上限 10 MiB（`parsers::MAX_BYTES`），超出返回 `Extracted.truncated=true`，截断点按字节切、尾部残缺字符由解码器容错。巨型文件保护，防单文件打爆索引内存。
 
 **解析失败（Parse failure）**
-容器格式（pdf / docx / pptx / xlsx / xls）的字节不是合法的该容器：magic 不符、结构损坏、加密无口令 → `ExtractError::Parse`。它与 `Binary`（文本路径的 NUL 嗅探）、`Unsupported`（根本没有抽取路径，读都没读）三者语义不同：**前两者一个在读之后判、一个在读之前判**，混为一谈会让"这个文件坏了"和"这个格式没做"在计数与提示上无法区分。
+容器格式（pdf / docx / pptx / xlsx / xls）的字节不是合法的该容器：magic 不符、结构损坏、加密无口令 → `ExtractError::Parse`（例外：doc/ppt 的加密与旧版是 `Unsupported`，见「doc/ppt 抽取」——能否解读先于字节好坏）。它与 `Binary`（文本路径的 NUL 嗅探）、`Unsupported`（根本没有抽取路径，读都没读）三者语义不同：**前两者一个在读之后判、一个在读之前判**，混为一谈会让"这个文件坏了"和"这个格式没做"在计数与提示上无法区分。
 
 **PDF 文本层（PDF text layer）**
 PDF 页面上的字符本身（由字体与字符映射表描述），与"页面看起来的样子"无关。本期**只索引文本层，不做 OCR**，因此纯扫描件抽出为空。字符映射的可靠性排序：`/ToUnicode` > 预定义 CJK CMap（Type0 + `/UniGB-UCS2-H`，在无 `/ToUnicode` 时是唯一出路）> 字体内置编码。选哪个库等于选这套映射能力，事实与理由记在 PLAN。
@@ -98,10 +106,11 @@ PDF 预览里的"行"= 抽取器按文本块切出的行（通常由字形 y 坐
 护栏按各格式自己的失败模式设，不共用一个数字：
 - text/code：**字节**上限 10 MiB → 截断（尾部残缺字符由解码器容错），`truncated=true`。
 - PDF：**只失败，不截断**（#47/#51 定案）。原先的「**字符**上限 2,000,000 → 截断」已删除：截断发生在 `unpdf` **完整解析之后**，峰值内存早已是全文，它不降低任何内存峰值，只丢掉尾部，而被截断的 PDF 在注册表里与正常文件一模一样——尾部不可搜且无任何提示。现行三条闸一律**拒收**、绝不部分入库：**文件**上限 64 MiB → `TooLarge`；**抽出字符**上限 20,000,000 → `TooLarge`（唯一真正约束峰值内存的一条，量级远高于现实：实测 64 MiB 级 PDF 约 16M 字符，只留给病态文件；PDF 的字节数与文本量不成比例，这也是它按字符而不按字节设闸的原因）；**墙钟**上限 5s → `Timeout`（PDF 解析没有我们够得着的取消点，只能把解析丢到独立线程后走人——被放弃的线程仍会跑完再死，期间占着那份 PDF 的内存）。失败经扫描器写入 `<数据目录>/logs/scan-failures.log` 并计入 `files_failed`；逐文件状态列随 #26 E1 落地。
+- doc/ppt（#97）：同样**只失败，不截断**。**文件**上限 128 MiB → `TooLarge`（piece table/atom 扫描的内存由文件字节数约束，不需要 PDF 那样的字符闸）；**墙钟**上限 120s → `Timeout`（体量比 PDF 大一个量级，预算相应放宽）。加密/旧版不在此列——那是 `Unsupported`，根本不计失败。
 
 **验证语料（fixtures/corpus/）**
 Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的真 GBK 字节）/ `utf16_bom.txt`（UTF-16BE + BOM）/ `sample.rs`。每个文件带可断言的唯一关键词；单元测试用内嵌字节字面量，真文件只给端到端冒烟用。**PDF 语料是例外**：`scripts/generate-pdf-fixtures.py` 确定性生成（无时间戳、固定对象号，产物可 byte 级复现并入库），判定基准是 **poppler `pdftotext`**——与应用实现完全独立的对照物。PDF 体积大、CJK PDF 还需内嵌字体，单元测试改用"读入库产物"而非内嵌字节字面量；断言用 `contains` 而非全等（unpdf 拥有自己的块/空白排布，但**字符**才是契约）。其中 `cjk_predefined.pdf`（Type0 + `/UniGB-UCS2-H`、**无** `/ToUnicode`）是整个 PDF 增量的试金石。
-**Office 语料**（`fixtures/corpus/office/`，#26 E5 / 票 #45）同理由 `scripts/generate-office-fixtures.py` 确定性生成（zip 成员时间戳钉在 DOS 纪元、BIFF8 定长记录、纯标准库），`--verify` 自证"重生成同字节 + 基准一致"。docx 基准由 macOS **`textutil -convert txt`** 产出并入库（与 PDF 基准同思路：**与应用实现独立的对照物**；仅空白排布归一，字符全等），改 fixture 文本后必须跑 `--refresh-textutil` 同步基准。xlsx/xls/pptx 用手工 `contains` 断言 + 锚点文件，docx/pptx 另备失败样本（截断 zip、错误魔数）；超闸值（64/128 MiB）与"合法但慢"的 Timeout 样本**只在测试运行时生成**，不入库（`fixtures/corpus/office/generated/` 已 gitignore）。xls 覆盖 BIFF8 的 65,536 行物理上限——自造 65536 行而非第三方真实样本，正是为了避开许可与出处问题。
+**Office 语料**（`fixtures/corpus/office/`，#26 E5 / 票 #45）同理由 `scripts/generate-office-fixtures.py` 确定性生成（zip 成员时间戳钉在 DOS 纪元、BIFF8 定长记录、纯标准库），`--verify` 自证"重生成同字节 + 基准一致"。文档基准由 macOS **`textutil -convert txt`** 产出并入库（与 PDF 基准同思路：**与应用实现独立的对照物**；仅空白排布归一，字符全等），改 fixture 文本后必须跑 `--refresh-textutil` 同步基准——docx 与 doc 各一份（`docx/cjk_doc.txt`、`doc/cjk_doc.txt`）。xlsx/xls/pptx 用手工 `contains` 断言 + 锚点文件，docx/pptx 另备失败样本（截断 zip、错误魔数）；doc/ppt（#97）另备三类边界样本——加密（fEncrypted 标记 / EncryptedSummary 流）、Word 6/95（nFib < 0xC1）、错误魔数——前两类期望静默跳过、末类期望 `Parse`，且 doc 语料覆盖 `\r` 段落与两个 fCompressed 分支。超闸值（64/128 MiB）与"合法但慢"的 Timeout 样本**只在测试运行时生成**，不入库（`fixtures/corpus/office/generated/` 已 gitignore）。xls 覆盖 BIFF8 的 65,536 行物理上限——自造 65536 行而非第三方真实样本，正是为了避开许可与出处问题。
 
 ## 扫描服务（Step 4）
 
@@ -135,7 +144,7 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 **界面（Step 5）**
 - 类目显示标签：registry/index 存英文 key（`text`…），UI 经 `categoryLabel()` 映射 zh/en（下拉选项与表格类型列共用；语言切换后 `applyStaticText` 重标选项、`renderAll` 重渲表格行）。
 - 结果加载：**一次全量**（后端护栏 20,000 为唯一上限）+ 虚拟滚动连续渲染——无无限滚动、无翻页、无 `loadMore`（票 #71）。计数行形态：命中数 / 筛选后 N / 共 M / 护栏截断时的「已取 N / 命中 M」/ 验证预算耗尽时的下界口径（「≥ N · 结果过多，请细化查询」，见「精准模式」）。
-- 预览数据源（票 #89/ADR-0004）：文本类读**磁盘原文**（256KB 分块 + `next_offset` 续读、UTF-8 边界切断、触底自动续读），磁盘不可读/非 UTF-8 退索引快照并顶部标注（`source: snapshot` + reason）；容器格式（pdf/docx/pptx/xlsx/xls）走 `source: extract` 一次性返回索引抽取文本；50KB 截断上限退役。行号按已加载文本累计换行、跨块连续（sticky 行号列 + 单一横滚容器）；命中导航 `⌃ n/m ⌄` + F3/Shift+F3（打开自动定位首命中、越过已载范围先续读）；打开文件/所在目录走 opener 插件（`open_path` 需 `/**` scope）。
+- 预览数据源（票 #89/ADR-0004）：文本类读**磁盘原文**（256KB 分块 + `next_offset` 续读、UTF-8 边界切断、触底自动续读），磁盘不可读/非 UTF-8 退索引快照并顶部标注（`source: snapshot` + reason）；容器格式（pdf/docx/pptx/doc/ppt/xlsx/xls）走 `source: extract` 一次性返回索引抽取文本；50KB 截断上限退役。行号按已加载文本累计换行、跨块连续（sticky 行号列 + 单一横滚容器）；命中导航 `⌃ n/m ⌄` + F3/Shift+F3（打开自动定位首命中、越过已载范围先续读）；打开文件/所在目录走 opener 插件（`open_path` 需 `/**` scope）。
 - 设置保存分级：`scan_relevant`（roots/excludes/interval…）触发 保存→服务重启→状态轮询联动；theme/language/hotkey 即时生效。
 - 状态双轮询：footer 与设置页各自 3s `service_status` 轮询；进度走 `scan_progress` 事件（200ms 节流，`done` 即隐藏进度条）。
 

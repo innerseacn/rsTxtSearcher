@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Office fixture generator for rsTxtSearcher (issue #45, #26 E5).
+"""Deterministic Office fixture generator for rsTxtSearcher (issue #45, #26 E5, #97).
 
 Lives in `scripts/` (tooling) rather than beside its output, for the same reason
 as `scripts/generate-pdf-fixtures.py`: `fixtures/corpus/` is scan-root *data*, so
@@ -30,15 +30,22 @@ Corpus layout (committed, small):
     fixtures/corpus/office/docx/cjk_doc.docx        + cjk_doc.txt (textutil ground truth)
     fixtures/corpus/office/docx/truncated.docx       Parse-failure sample
     fixtures/corpus/office/docx/garbage.docx         wrong-magic sample
+    fixtures/corpus/office/doc/cjk_doc.doc          + cjk_doc.txt (textutil ground truth)
+    fixtures/corpus/office/doc/encrypted.doc         Unsupported sample (fEncrypted)
+    fixtures/corpus/office/doc/legacy.doc            Unsupported sample (Word 6/95)
+    fixtures/corpus/office/doc/garbage.doc           wrong-magic sample (Parse)
     fixtures/corpus/office/pptx/cjk_slides.pptx      + cjk_slides.contains.txt
+    fixtures/corpus/office/ppt/cjk_slides.ppt        + cjk_slides.contains.txt
+    fixtures/corpus/office/ppt/encrypted.ppt         Unsupported sample (EncryptedSummary)
+    fixtures/corpus/office/ppt/garbage.ppt           wrong-magic sample (Parse)
     fixtures/corpus/office/xlsx/cjk_rows10.xlsx      + cjk_rows10.contains.txt
     fixtures/corpus/office/xls/rows_65536.xls        + rows_65536.anchors.txt
     fixtures/corpus/office/manifest.json             sizes + sha256 of all of the above
 
-Ground truth follows #26 Q6: docx is compared character-by-character against
+Ground truth follows #26 Q6: docx and doc are compared character-by-character against
 macOS `textutil -convert txt` output (committed next to the fixture); xlsx/xls
-and pptx carry hand-written `contains` annotations (one expected substring per
-row / per slide, in order).
+and pptx/ppt carry hand-written `contains` annotations (one expected substring per
+row / per slide / per text atom, in order).
 """
 
 import argparse
@@ -112,6 +119,28 @@ XLS_ANCHORS = {
     32_768: "中段锚点",
     XLS_ROWS: "行尾锚点",
 }
+
+# ---------------------------------------------------------------- doc content
+
+# Word 97-2003 binary sample. Two pieces on purpose: the fCompressed/CP1252
+# branch and the UTF-16LE branch must both appear inside the same document.
+DOC_TEXT = (
+    "rsTxtSearcher 的 .doc 抽取对拍样本\r"
+    "第一段：本文件用于验证 Word 97 二进制格式的字符级正确性。\r"
+    "第二段：办公室文档的 piece table 两个 fCompressed 分支都要覆盖。"
+)
+DOC_COMPRESSED = "compressed piece: café — “quoted” · 42%"
+
+# ---------------------------------------------------------------- ppt content
+
+# The three record types that carry text in a PowerPoint 97-2003 stream.
+REC_PPT_TEXT_CHARS = 0x0FA0  # TextCharsAtom, UTF-16LE
+REC_PPT_TEXT_BYTES = 0x0FA8  # TextBytesAtom, ANSI (read as CP1252)
+REC_PPT_CSTRING = 0x0FBA  # CString, counted UTF-16LE
+PPT_TITLE = "会议纪要"
+PPT_BODY = "budget: café — “slide” · 42%"
+PPT_SECOND = "第二页：季度目标与预算复核"
+PPT_NOTE = "备注 CString 文本"
 
 # ------------------------------------------------------------------- xml help
 
@@ -554,6 +583,7 @@ CFB_FREESECT = 0xFFFFFFFF
 CFB_ENDOFCHAIN = 0xFFFFFFFE
 CFB_NOSTREAM = 0xFFFFFFFF
 CFB_DIFAT_SLOTS = 109  # FAT-sector locations the 512-byte header can hold inline
+CFB_SIG = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 def _cfb_dir_entry(name, obj_type, start, size, left=CFB_NOSTREAM, right=CFB_NOSTREAM, child=CFB_NOSTREAM):
     raw_name = name.encode("utf-16-le") + b"\x00\x00"
     assert len(raw_name) <= 64, "directory entry name too long"
@@ -613,7 +643,10 @@ def write_cfb(path, streams):
             fat[sector] = CFB_ENDOFCHAIN if i == count - 1 else sector + 1
         offset += count
 
-    names = [n for n, _ in streams]
+    # MS-CFB 2.6.4 orders directory entries by name length, then upper-cased
+    # name. Readers validate that sibling chains ascend, so emit that order
+    # even though this writer builds a degenerate (chain) tree.
+    names = sorted((n for n, _ in streams), key=lambda n: (len(n), n.upper()))
     directory = _cfb_dir_entry(
         "Root Entry",
         5,
@@ -633,7 +666,7 @@ def write_cfb(path, streams):
     directory += b"\x00" * (CFB_SECTOR - len(directory))
 
     header = bytearray(CFB_SECTOR)
-    header[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    header[0:8] = CFB_SIG
     # minor, major, byte order, sector shift (9 = 512 B), mini sector shift (6 = 64 B)
     struct.pack_into("<HHHHH", header, 24, 0x003E, 0x0003, 0xFFFE, 9, 6)
     struct.pack_into("<I", header, 40, 0)  # directory sector count: always 0 in v3
@@ -657,6 +690,123 @@ def build_xls(path, nrows=XLS_ROWS, sheet_name="Sheet1"):
     globals_stream, _sheet_at = workbook_stream(sheet_name)
     write_cfb(path, [("Workbook", globals_stream + sheet_stream(nrows))])
 
+
+# ------------------------------------------------------------------ doc writer
+
+# FIB base (32 B) + csw (2) + FibRgW97 (28) + cslw (2) + FibRgLw97 (88) +
+# cbRgFcLcb (2) + FibRgFcLcb97[0..33] (264): the first byte piece text may
+# occupy. Even, as UTF-16 pieces must be 2-aligned.
+DOC_TEXT_OFFSET = 898
+DOC_FIB_W_IDENT = 0xA5EC
+DOC_FIB_N_FIB_WORD_97 = 0x00C1
+DOC_FLAG_F_ENCRYPTED = 0x0100
+DOC_FLAG_F_WHICH_TBL_STM = 0x0200
+DOC_CLX_INDEX = 33
+
+
+def doc_streams(
+    text, compressed, *, n_fib=DOC_FIB_N_FIB_WORD_97, flags=DOC_FLAG_F_WHICH_TBL_STM
+):
+    """`(WordDocument, 1Table)` streams of a Word 97 document with two pieces.
+
+    The FIB is the minimal shape Word 97 writers emit: FibRgW97/FibRgLw97 at
+    their fixed Word-97 widths, `ccpText` set, and `fcClx`/`lcbClx` pointing at
+    a single-Pcdt CLX. Piece 1 is UTF-16LE, piece 2 is compressed CP1252 —
+    both fCompressed branches in one file. `n_fib`/`flags` drive the Word 6/95
+    and encryption boundary samples.
+    """
+    p1 = text.encode("utf-16-le")
+    p2 = compressed.encode("cp1252")
+    cp1 = len(p1) // 2
+    fc2 = DOC_TEXT_OFFSET + len(p1)
+
+    plcpcd = struct.pack("<III", 0, cp1, cp1 + len(p2))
+    plcpcd += struct.pack("<HIH", 0, DOC_TEXT_OFFSET, 0)  # UTF-16LE piece
+    plcpcd += struct.pack("<HIH", 0, fc2 * 2 | (1 << 30), 0)  # CP1252 piece
+    clx = struct.pack("<BI", 0x02, len(plcpcd)) + plcpcd
+
+    fib = bytearray(DOC_TEXT_OFFSET)
+    struct.pack_into("<HHHHH", fib, 0, DOC_FIB_W_IDENT, n_fib, 0, 0x0804, 0)
+    struct.pack_into("<H", fib, 10, flags)
+    struct.pack_into("<H", fib, 12, 0x00BF)  # nFibBack
+    struct.pack_into("<H", fib, 32, 14)  # csw
+    struct.pack_into("<H", fib, 34, 0x0804)  # FibRgW97.lidFE
+    struct.pack_into("<H", fib, 62, 22)  # cslw
+    struct.pack_into("<I", fib, 76, cp1 + len(p2))  # FibRgLw97.ccpText
+    struct.pack_into("<H", fib, 152, 93)  # cbRgFcLcb
+    struct.pack_into("<II", fib, 154 + DOC_CLX_INDEX * 8, 0, len(clx))
+    word = (bytes(fib) + p1 + p2).ljust(4096, b"\x00")
+    return word, clx.ljust(4096, b"\x00")
+
+
+def build_doc(path, *, n_fib=DOC_FIB_N_FIB_WORD_97, encrypted=False):
+    """The committed `.doc` entries: the text sample and the boundary samples."""
+    flags = DOC_FLAG_F_WHICH_TBL_STM | (DOC_FLAG_F_ENCRYPTED if encrypted else 0)
+    word, table = doc_streams(DOC_TEXT, DOC_COMPRESSED, n_fib=n_fib, flags=flags)
+    write_cfb(path, [("WordDocument", word), ("1Table", table)])
+
+
+# ------------------------------------------------------------------ ppt writer
+
+PPT_RECORD_HEADER = 8
+PPT_CONTAINER_VER = 0x0F  # recVer of a container record
+REC_PPT_DOCUMENT = 1000
+REC_PPT_SLIDE = 1006
+REC_PPT_TEXT_HEADER = 0x0F9F
+
+
+def ppt_record(rec_type, payload, ver=0):
+    """One record: recVer/recInstance word, recType, recLen, payload."""
+    return struct.pack("<HHI", ver, rec_type, len(payload)) + payload
+
+
+def ppt_text_chars(text):
+    return ppt_record(REC_PPT_TEXT_CHARS, text.encode("utf-16-le"))
+
+
+def ppt_text_bytes(text):
+    return ppt_record(REC_PPT_TEXT_BYTES, text.encode("cp1252"))
+
+
+def ppt_cstring(text):
+    # cch counts the terminating NUL, per [MS-PPT] 2.2.1.
+    payload = struct.pack("<I", len(text) + 1)
+    return ppt_record(REC_PPT_CSTRING, payload + text.encode("utf-16-le") + b"\x00\x00")
+
+
+def ppt_slide(*records):
+    return ppt_record(REC_PPT_SLIDE, b"".join(records), ver=PPT_CONTAINER_VER)
+
+
+def build_ppt(path, *, encrypted=False):
+    """The committed `.ppt`: three text atom kinds across two slides in one Document.
+
+    `encrypted=True` additionally carries an `EncryptedSummary` stream — the
+    marker real password-protected presentations have, and the one the
+    extractor declines as Unsupported.
+    """
+    slides = [
+        ppt_slide(
+            ppt_record(REC_PPT_TEXT_HEADER, struct.pack("<I", 0)),
+            ppt_text_chars(PPT_TITLE),
+            ppt_record(REC_PPT_TEXT_HEADER, struct.pack("<I", 1)),
+            ppt_text_bytes(PPT_BODY),
+        ),
+        ppt_slide(
+            ppt_record(REC_PPT_TEXT_HEADER, struct.pack("<I", 0)),
+            ppt_text_chars(PPT_SECOND),
+            ppt_record(REC_PPT_TEXT_HEADER, struct.pack("<I", 1)),
+            ppt_cstring(PPT_NOTE),
+        ),
+    ]
+    document = ppt_record(REC_PPT_DOCUMENT, b"".join(slides), ver=PPT_CONTAINER_VER)
+    stream = document.ljust(4096, b"\x00")
+    streams = [("PowerPoint Document", stream)]
+    if encrypted:
+        streams.insert(0, ("EncryptedSummary", b"\x00" * 4096))
+    write_cfb(path, streams)
+
+
 # ------------------------------------------------------------- failure samples
 
 
@@ -667,13 +817,20 @@ def build_truncated_zip(path, source, keep=180):
     path.write_bytes(raw[:keep])
 
 
-def build_garbage(path):
-    """Right extension, wrong container entirely (no PK signature at all)."""
-    body = (
-        "This file is named .docx but is not a zip container.\n"
-        "It exists so the extractor reports Parse instead of silently indexing "
-        "the filename.\n"
-    )
+def build_garbage(path, kind="docx"):
+    """Right extension, wrong container entirely (no magic at all)."""
+    if kind == "docx":
+        body = (
+            "This file is named .docx but is not a zip container.\n"
+            "It exists so the extractor reports Parse instead of silently indexing "
+            "the filename.\n"
+        )
+    else:
+        body = (
+            f"This file is named .{kind} but is not an OLE container.\n"
+            "It exists so the extractor reports Parse instead of silently indexing "
+            "the filename.\n"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(body.encode("utf-8"))
 
@@ -764,22 +921,38 @@ FIXTURES = [
     ("docx/cjk_doc.docx", "docx 正文抽取对拍（基准 = macOS textutil）"),
     ("docx/truncated.docx", "失败样本：截断 zip（期望 Parse）"),
     ("docx/garbage.docx", "失败样本：错误魔数（期望 Parse）"),
+    ("doc/cjk_doc.doc", "doc 正文抽取对拍（基准 = macOS textutil）"),
+    ("doc/encrypted.doc", "失败样本：fEncrypted 标记（期望 Unsupported/跳过）"),
+    ("doc/legacy.doc", "失败样本：Word 6/95 nFib（期望 Unsupported/跳过）"),
+    ("doc/garbage.doc", "失败样本：错误魔数（期望 Parse）"),
     ("pptx/cjk_slides.pptx", "pptx 按 slide 顺序 contains 断言"),
+    ("ppt/cjk_slides.ppt", "ppt 三种文本 atom（contains 断言）"),
+    ("ppt/encrypted.ppt", "失败样本：EncryptedSummary（期望 Unsupported/跳过）"),
+    ("ppt/garbage.ppt", "失败样本：错误魔数（期望 Parse）"),
     ("xlsx/cjk_rows10.xlsx", "10 行 CJK 工作表（共享字符串表）"),
     ("xls/rows_65536.xls", "BIFF8 65536 行上限样本"),
 ]
 
 ANNOTATIONS = [
     ("docx/cjk_doc.txt", "textutil 字符级基准（人/工具生成，改内容须同步）"),
+    ("doc/cjk_doc.txt", "textutil 字符级基准（人/工具生成，改内容须同步）"),
     ("pptx/cjk_slides.contains.txt", "每行 = 一条期望子串，按 slide 顺序"),
+    ("ppt/cjk_slides.contains.txt", "每行 = 一条期望子串，按记录顺序"),
     ("xlsx/cjk_rows10.contains.txt", "每行 = 一条期望子串，按行列顺序"),
     ("xls/rows_65536.anchors.txt", "行号<TAB>锚点文本"),
 ]
 
 
+def ppt_contains_lines():
+    return [PPT_TITLE, PPT_BODY, PPT_SECOND, PPT_NOTE]
+
+
 def write_annotations(out):
     (out / "pptx" / "cjk_slides.contains.txt").write_text(
         "\n".join(pptx_contains_lines()) + "\n", encoding="utf-8"
+    )
+    (out / "ppt" / "cjk_slides.contains.txt").write_text(
+        "\n".join(ppt_contains_lines()) + "\n", encoding="utf-8"
     )
     (out / "xlsx" / "cjk_rows10.contains.txt").write_text(
         "\n".join(xlsx_contains_lines()) + "\n", encoding="utf-8"
@@ -837,13 +1010,22 @@ def generate(out):
     build_pptx(out / "pptx" / "cjk_slides.pptx")
     build_xlsx(out / "xlsx" / "cjk_rows10.xlsx", xlsx_corpus_rows())
     build_xls(out / "xls" / "rows_65536.xls")
+    build_doc(out / "doc" / "cjk_doc.doc")
+    build_ppt(out / "ppt" / "cjk_slides.ppt")
     # Failure samples derive from cjk_doc.docx, so they must be cut last.
     build_truncated_zip(out / "docx" / "truncated.docx", out / "docx" / "cjk_doc.docx")
     build_garbage(out / "docx" / "garbage.docx")
+    build_doc(out / "doc" / "encrypted.doc", encrypted=True)
+    build_doc(out / "doc" / "legacy.doc", n_fib=0x0065)
+    build_garbage(out / "doc" / "garbage.doc", kind="doc")
+    build_ppt(out / "ppt" / "encrypted.ppt", encrypted=True)
+    build_garbage(out / "ppt" / "garbage.ppt", kind="ppt")
     write_annotations(out)
-    # The docx baseline belongs to textutil, not to this script (#26 Q6): regenerating
-    # it here keeps `generate` a single command and keeps the determinism check honest.
+    # The textutil baselines belong to textutil, not to this script (#26 Q6):
+    # regenerating them here keeps `generate` a single command and keeps the
+    # determinism check honest.
     refresh_textutil_baseline(out / "docx" / "cjk_doc.docx", out / "docx" / "cjk_doc.txt")
+    refresh_textutil_baseline(out / "doc" / "cjk_doc.doc", out / "doc" / "cjk_doc.txt")
     return write_manifest(out)
 
 
@@ -919,7 +1101,7 @@ def read_pptx_slides(path):
 def read_cfb_stream(path, name):
     """Unwrap the named stream from a CFB container written by `write_cfb`."""
     raw = path.read_bytes()
-    assert raw[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "not a CFB container"
+    assert raw[:8] == CFB_SIG, "not a CFB container"
     sector_size = 2 ** struct.unpack_from("<H", raw, 30)[0]
     fat_sectors = struct.unpack_from("<I", raw, 44)[0]
     dir_sector = struct.unpack_from("<I", raw, 48)[0]
@@ -1023,6 +1205,57 @@ def read_xls(path):
     return grid
 
 
+def read_doc_text(path):
+    """Text of a fixture .doc through its own piece table + CLX."""
+    word = read_cfb_stream(path, "WordDocument")
+    table = read_cfb_stream(path, "1Table")
+    csw = struct.unpack_from("<H", word, 32)[0]
+    cslw = struct.unpack_from("<H", word, 34 + 2 * csw)[0]
+    clx_at = 34 + 2 * csw + 2 + 4 * cslw + 2 + DOC_CLX_INDEX * 8
+    fc_clx, lcb_clx = struct.unpack_from("<II", word, clx_at)
+    clx = table[fc_clx : fc_clx + lcb_clx]
+    assert clx[0] == 0x02, "expected a Pcdt (no Prc in these fixtures)"
+    plc = clx[5 : 5 + struct.unpack_from("<I", clx, 1)[0]]
+    n = (len(plc) - 4) // 12
+    cps = [struct.unpack_from("<I", plc, 4 * i)[0] for i in range(n + 1)]
+    out = []
+    for i in range(n):
+        fc_word = struct.unpack_from("<I", plc, 4 * (n + 1) + 8 * i + 2)[0]
+        fc, chars = fc_word & 0x3FFFFFFF, cps[i + 1] - cps[i]
+        if fc_word & (1 << 30):
+            out.append(word[fc // 2 : fc // 2 + chars].decode("cp1252"))
+        else:
+            out.append(word[fc : fc + 2 * chars].decode("utf-16-le"))
+    return "".join(out).replace("\r", "\n")
+
+
+def read_ppt_text(path):
+    """Text atoms of a fixture .ppt in record order (containers descend)."""
+    data = read_cfb_stream(path, "PowerPoint Document")
+    out, pos, limits = [], 0, [len(data)]
+    while limits:
+        limit = limits[-1]
+        if pos + PPT_RECORD_HEADER > limit:
+            limits.pop()
+            continue
+        ver_inst, rec_type, rec_len = struct.unpack_from("<HHI", data, pos)
+        pos += PPT_RECORD_HEADER
+        if ver_inst & 0x0F == PPT_CONTAINER_VER:
+            if rec_len:
+                limits.append(pos + rec_len)
+            continue
+        payload = data[pos : pos + rec_len]
+        if rec_type == REC_PPT_TEXT_CHARS:
+            out.append(payload.decode("utf-16-le"))
+        elif rec_type == REC_PPT_TEXT_BYTES:
+            out.append(payload.decode("cp1252"))
+        elif rec_type == REC_PPT_CSTRING:
+            cch = struct.unpack_from("<I", payload, 0)[0]
+            out.append(payload[4:].decode("utf-16-le").rstrip("\x00")[:cch])
+        pos += rec_len
+    return "\n".join(out)
+
+
 # --------------------------------------------------------------------- verify
 
 
@@ -1053,14 +1286,14 @@ def squeeze(text):
 
 
 def refresh_textutil_baseline(fixture, out_path):
-    """Re-derive the docx ground truth from macOS textutil (#26 Q6).
+    """Re-derive a docx/doc ground truth from macOS textutil (#26 Q6).
 
-    Deliberately not derivable from DOCX_TITLE/DOCX_PARAS: the baseline exists so
+    Deliberately not derivable from the content constants: the baseline exists so
     the corpus reader is checked against an *independent* implementation. Run this
     after changing the fixture text, then commit the refreshed baseline.
     """
     if shutil.which("textutil") is None:
-        raise SystemExit("textutil 不可用：无法刷新 docx 基准（仅 macOS）")
+        raise SystemExit("textutil 不可用：无法刷新 textutil 基准（仅 macOS）")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
@@ -1158,6 +1391,63 @@ def verify_pptx(chk, root):
         chk.eq("".join(texts), "".join(PPT_SLIDES[i - 1]), f"pptx slide {i} 文本（按顺序）")
 
 
+def verify_doc(chk, root):
+    fixture = root / "doc" / "cjk_doc.doc"
+    truth = root / "doc" / "cjk_doc.txt"
+    if not truth.exists():
+        print("  skip  doc 对拍：缺少 textutil 基准 fixtures/corpus/office/doc/cjk_doc.txt")
+        return
+    text = read_doc_text(fixture)
+    expected = truth.read_text(encoding="utf-8")
+    chk.eq(squeeze(text), squeeze(expected), "doc 抽取文本 == textutil 基准（空白归一后）")
+    chk.eq(len(text.replace("\n", "")), len(expected.replace("\n", "")), "doc 字符数一致")
+
+    # 变异测试式抽样：改一个 CJK 字（落在 UTF-16 piece 上），对拍必须变红。
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "mutated.doc"
+        word, table = doc_streams(DOC_TEXT.replace("对拍", "对拷", 1), DOC_COMPRESSED)
+        write_cfb(path, [("WordDocument", word), ("1Table", table)])
+        after = read_doc_text(path)
+    chk.check(squeeze(after) != squeeze(expected), "单字篡改后对拍判红（改「对拍」→「对拷」）")
+    chk.check(
+        "对拷" in squeeze(after) and "对拷" not in squeeze(expected),
+        "变异文本确实落进了样本",
+    )
+
+    # 边界样本标记：Rust 侧据此期望 Unsupported（加密 / Word 6-95），
+    # 以及错误魔数的 Parse 样本。
+    enc = read_cfb_stream(root / "doc" / "encrypted.doc", "WordDocument")
+    chk.check(
+        struct.unpack_from("<H", enc, 10)[0] & DOC_FLAG_F_ENCRYPTED,
+        "encrypted.doc 置位 fEncrypted",
+    )
+    legacy = read_cfb_stream(root / "doc" / "legacy.doc", "WordDocument")
+    chk.check(
+        struct.unpack_from("<H", legacy, 2)[0] < DOC_FIB_N_FIB_WORD_97,
+        "legacy.doc nFib < 0xC1（Word 6/95）",
+    )
+    chk.check(
+        (root / "doc" / "garbage.doc").read_bytes()[:8] != CFB_SIG,
+        "garbage.doc 无 CFB 魔数（期望 Parse）",
+    )
+
+
+def verify_ppt(chk, root):
+    text = read_ppt_text(root / "ppt" / "cjk_slides.ppt")
+    wants = (root / "ppt" / "cjk_slides.contains.txt").read_text(encoding="utf-8").splitlines()
+    missing = [w for w in wants if w not in text]
+    chk.check(not missing, "ppt 三种文本 atom 全部命中 contains 断言", f"missing {missing[:3]}")
+    positions = [text.find(w) for w in wants]
+    chk.check(positions == sorted(positions), "ppt 文本按记录顺序出现")
+
+    raw = (root / "ppt" / "encrypted.ppt").read_bytes()
+    chk.check("EncryptedSummary".encode("utf-16-le") in raw, "encrypted.ppt 含 EncryptedSummary 流")
+    chk.check(
+        (root / "ppt" / "garbage.ppt").read_bytes()[:8] != CFB_SIG,
+        "garbage.ppt 无 CFB 魔数（期望 Parse）",
+    )
+
+
 def verify_xls(chk, root):
     grid = read_xls(root / "xls" / "rows_65536.xls")
     chk.eq(len(grid), XLS_ROWS, "xls 行数 = BIFF8 上限 65536")
@@ -1202,6 +1492,10 @@ def verify():
     verify_xlsx(chk, CORPUS)
     print("== pptx 对拍（按 slide 顺序） ==")
     verify_pptx(chk, CORPUS)
+    print("== doc 对拍（textutil 基准 + 变异抽样） ==")
+    verify_doc(chk, CORPUS)
+    print("== ppt 对拍（三种文本 atom，按记录顺序） ==")
+    verify_ppt(chk, CORPUS)
     print("== xls 65536 行上限样本 ==")
     verify_xls(chk, CORPUS)
     print("== 超闸值样本 ==")
@@ -1228,7 +1522,7 @@ def main(argv=None):
     ap.add_argument(
         "--refresh-textutil",
         action="store_true",
-        help="re-derive docx/cjk_doc.txt from macOS textutil (run after editing the docx)",
+        help="re-derive the textutil baselines (docx + doc) from macOS textutil",
     )
     ap.add_argument("--verify", action="store_true", help="run the ground-truth gate and exit")
     args = ap.parse_args(argv)
@@ -1238,6 +1532,7 @@ def main(argv=None):
         refresh_textutil_baseline(
             root / "docx" / "cjk_doc.docx", root / "docx" / "cjk_doc.txt"
         )
+        refresh_textutil_baseline(root / "doc" / "cjk_doc.doc", root / "doc" / "cjk_doc.txt")
         return 0
 
     if args.verify:

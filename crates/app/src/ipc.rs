@@ -300,9 +300,9 @@ fn search_payload(reader: &tantivy::IndexReader, req: &SearchReq) -> Result<Sear
 pub enum PreviewSource {
     /// Byte-chunked read of the file on disk (UTF-8 text formats).
     Disk,
-    /// Container format (pdf/docx/pptx/xlsx/xls): the disk bytes are not text,
-    /// so the indexed extraction is the only readable preview — served one
-    /// shot, by design, with no staleness warning (ADR-0004).
+    /// Container format (pdf/docx/pptx/doc/ppt/xlsx/xls): the disk bytes are
+    /// not text, so the indexed extraction is the only readable preview —
+    /// served one shot, by design, with no staleness warning (ADR-0004).
     Extract,
     /// Disk read impossible: unreadable file or non-UTF-8 bytes. The text is
     /// the body stored at index time — its decode pipeline turns GBK et al.
@@ -1148,7 +1148,15 @@ mod tests {
     #[test]
     fn container_formats_serve_the_indexed_extract_and_ignore_disk_bytes() {
         let dir = scratch("extract");
-        for name in ["report.pdf", "report.docx", "deck.pptx", "book.xlsx", "old.xls"] {
+        for name in [
+            "report.pdf",
+            "report.docx",
+            "deck.pptx",
+            "report.doc",
+            "deck.ppt",
+            "book.xlsx",
+            "old.xls",
+        ] {
             let path = dir.join(name);
             // Real container bytes on disk are binary; the preview must not
             // read them — for these formats the extract *is* the readable text.

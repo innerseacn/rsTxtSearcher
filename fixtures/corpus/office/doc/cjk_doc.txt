@@ -1,0 +1,3 @@
+rsTxtSearcher 的 .doc 抽取对拍样本
+第一段：本文件用于验证 Word 97 二进制格式的字符级正确性。
+第二段：办公室文档的 piece table 两个 fCompressed 分支都要覆盖。compressed piece: café — “quoted” · 42%

@@ -60,17 +60,30 @@ pub fn is_delimited_sheet(path: &std::path::Path) -> bool {
     matches!(ext_lower(path).as_deref(), Some("csv" | "tsv"))
 }
 
-/// Is this a `.docx` (OOXML Word)? `.doc`, `.odt`, `.rtf`, `.pages` stay out
-/// until their extractor lands.
+/// Is this a `.docx` (OOXML Word)? The binary Word 97–2003 `.doc` is
+/// [`is_doc`]; `.odt`, `.rtf`, `.pages` stay out until their extractor lands.
 pub fn is_docx(path: &std::path::Path) -> bool {
     matches!(ext_lower(path).as_deref(), Some("docx"))
 }
 
-/// Is this a `.pptx` (OOXML PowerPoint)? `.ppt`, `.odp`, `.key` stay out
-/// until their extractor lands.
+/// Is this a legacy binary `.doc` (Word 97–2003, an OLE/CFB container)?
+/// `.odt`, `.rtf`, `.pages` stay out until their extractor lands.
+pub fn is_doc(path: &std::path::Path) -> bool {
+    matches!(ext_lower(path).as_deref(), Some("doc"))
+}
+
+/// Is this a `.pptx` (OOXML PowerPoint)? The binary PowerPoint 97–2003 `.ppt`
+/// is [`is_ppt`]; `.odp`, `.key` stay out until their extractor lands.
 pub fn is_pptx(path: &std::path::Path) -> bool {
     matches!(ext_lower(path).as_deref(), Some("pptx"))
 }
+
+/// Is this a legacy binary `.ppt` (PowerPoint 97–2003, an OLE/CFB
+/// container)? `.odp`, `.key` stay out until their extractor lands.
+pub fn is_ppt(path: &std::path::Path) -> bool {
+    matches!(ext_lower(path).as_deref(), Some("ppt"))
+}
+
 fn category_of_ext(ext_lower: &str) -> Category {
     match ext_lower {
         // text
@@ -131,6 +144,20 @@ mod tests {
         assert!(!is_pptx(Path::new("/t/a.ppt")));
         assert!(!is_pptx(Path::new("/t/a.odp")));
     }
+
+    #[test]
+    fn doc_and_ppt_predicates_match_extensions() {
+        assert!(is_doc(Path::new("/t/a.doc")));
+        assert!(is_doc(Path::new("/t/a.DOC")));
+        assert!(!is_doc(Path::new("/t/a.docx")));
+        assert!(!is_doc(Path::new("/t/a.odt")));
+
+        assert!(is_ppt(Path::new("/t/a.ppt")));
+        assert!(is_ppt(Path::new("/t/a.PPT")));
+        assert!(!is_ppt(Path::new("/t/a.pptx")));
+        assert!(!is_ppt(Path::new("/t/a.odp")));
+    }
+
     #[test]
     fn known_extensions_map_to_nine_categories() {
         assert_eq!(cat("/a/b.txt"), Category::Text);

@@ -7,16 +7,19 @@
 //! Dispatch is two steps, because a category is coarser than a format:
 //! `category_for_path` picks the *category*, then the first extractor registered
 //! for that category whose [`Extractor::handles`] accepts the path owns it
-//! (`csv` before `xlsx` inside `Category::Sheet`, `docx` but not `doc`).
+//! (`csv` before `xlsx` inside `Category::Sheet`; OOXML vs OLE splits
+//! `docx`/`doc` and `pptx`/`ppt` inside `Word`/`Slides`).
 //! Nothing touches the filesystem while dispatching, so an unroutable path is
 //! [`ExtractError::Unsupported`] without ever being opened — the contract the
 //! scanner relies on.
 
 use std::path::Path;
 
-use rstxt_core::category::{category_for_path, is_delimited_sheet, is_docx, is_pptx, Category};
+use rstxt_core::category::{
+    category_for_path, is_delimited_sheet, is_doc, is_docx, is_ppt, is_pptx, Category,
+};
 
-use crate::{office, pdf, sheet, ExtractError, Extracted};
+use crate::{office, ole, pdf, sheet, ExtractError, Extracted};
 
 /// One extraction path for one family of files.
 pub trait Extractor: Send + Sync {
@@ -190,9 +193,43 @@ impl Extractor for SlidesExtractor {
     }
 }
 
+/// Legacy binary Word documents (Word 97–2003 `.doc`, OLE/CFB).
+struct LegacyWordExtractor;
+
+impl Extractor for LegacyWordExtractor {
+    fn handles(&self, path: &Path) -> bool {
+        is_doc(path)
+    }
+
+    fn extract_file(&self, path: &Path) -> Result<Extracted, ExtractError> {
+        ole::extract_doc_file(path)
+    }
+
+    fn extract_bytes(&self, bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
+        ole::extract_doc_bytes(bytes)
+    }
+}
+
+/// Legacy binary presentations (PowerPoint 97–2003 `.ppt`, OLE/CFB).
+struct LegacySlidesExtractor;
+
+impl Extractor for LegacySlidesExtractor {
+    fn handles(&self, path: &Path) -> bool {
+        is_ppt(path)
+    }
+
+    fn extract_file(&self, path: &Path) -> Result<Extracted, ExtractError> {
+        ole::extract_ppt_file(path)
+    }
+
+    fn extract_bytes(&self, bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
+        ole::extract_ppt_bytes(bytes)
+    }
+}
+
 /// The production format table — the one place a new format is registered.
-/// `ods`/`numbers`/old-OLE/email/archives stay out until they can produce full
-/// text, so no file is ever indexed as an empty shell.
+/// `ods`/`numbers`/email/archives stay out until they can produce full text,
+/// so no file is ever indexed as an empty shell.
 pub fn default_registry() -> ExtractorRegistry {
     let mut r = ExtractorRegistry::new();
     r.register(Category::Text, Box::new(DecodeExtractor))
@@ -201,7 +238,9 @@ pub fn default_registry() -> ExtractorRegistry {
         .register(Category::Sheet, Box::new(WorkbookExtractor))
         .register(Category::Pdf, Box::new(PdfExtractor))
         .register(Category::Word, Box::new(WordExtractor))
-        .register(Category::Slides, Box::new(SlidesExtractor));
+        .register(Category::Word, Box::new(LegacyWordExtractor))
+        .register(Category::Slides, Box::new(SlidesExtractor))
+        .register(Category::Slides, Box::new(LegacySlidesExtractor));
     r
 }
 
@@ -312,7 +351,7 @@ mod tests {
             "/nonexistent/photo.png",
             "/nonexistent/report.eml",
             "/nonexistent/book.ods",
-            "/nonexistent/legacy.doc",
+            "/nonexistent/legacy.odt",
             "/nonexistent/archive.zip",
         ] {
             let path = Path::new(p);
