@@ -39,6 +39,11 @@ export interface Progress {
   files_skipped: number;
   files_removed: number;
   files_failed: number;
+  /** Files met this pass with no extractor (票 #98) — never part of
+   *  `files_failed`. */
+  files_unsupported: number;
+  unsupported_exts: number;
+  files_unsupported_removed: number;
   elapsed_secs: number;
   eta_secs: number | null;
   done: boolean;
@@ -49,6 +54,10 @@ export interface Status {
   progress: Progress | null;
   /** meta.db rows with status=failed — the failure report's headline number (#41) */
   failed_total: number;
+  /** Files with no extractor, and how many extensions that covers (票 #98). A
+   *  separate ledger: this is never folded into `failed_total`. */
+  unsupported_total: number;
+  unsupported_exts: number;
 }
 
 export interface FailedFile {
@@ -61,6 +70,37 @@ export interface FailedFile {
   detail: string | null;
   mtime: number;
   size: number;
+  /** When the failure was recorded (票 #98); `null` for rows written before the
+   *  column existed — rendered as unknown, not as a date we cannot know. */
+  failed_at: number | null;
+}
+
+/** One row of the coverage rollup (票 #98): how many files carry an extension
+ *  we have no extractor for, and when we last met one. */
+export interface UnsupportedExt {
+  /** Lowercase extension without the dot; "" for extensionless files. */
+  ext: string;
+  count: number;
+  last_seen: number;
+}
+
+/** One file the scanner has no extractor for (票 #98). */
+export interface UnsupportedFile {
+  name: string;
+  path: string;
+  ext: string;
+  size: number;
+  /** The file's own modification time, unix seconds. */
+  mtime: number;
+  /** When the scanner last saw it, unix seconds. */
+  seen_at: number;
+}
+
+export interface UnsupportedPage {
+  rows: UnsupportedFile[];
+  /** Files behind the extension in total — not the window size. */
+  total: number;
+  offset: number;
 }
 
 export interface Config {
@@ -126,6 +166,21 @@ export const scanNow = (): Promise<boolean> => invoke("scan_now");
 /** Files whose extraction failed, path-ordered (backend caps at 500 per call). */
 export const failedFiles = (limit?: number): Promise<FailedFile[]> =>
   invoke("failed_files", { limit: limit ?? null });
+
+/** The coverage rollup, biggest first (票 #98). Each `count` equals the size
+ *  of the drilldown behind it. */
+export const unsupportedExts = (): Promise<UnsupportedExt[]> =>
+  invoke("unsupported_exts");
+
+/** One window of the files behind a clicked extension (backend default page =
+ *  50). The CSV export asks for the whole extension in one call, so the exported
+ *  rows equal the count of the row that was clicked. */
+export const unsupportedFiles = (
+  ext: string,
+  offset = 0,
+  limit?: number,
+): Promise<UnsupportedPage> =>
+  invoke("unsupported_files", { ext, offset, limit: limit ?? null });
 
 export const dataDir = (): Promise<string> => invoke("data_dir");
 

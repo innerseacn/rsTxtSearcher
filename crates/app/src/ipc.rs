@@ -50,6 +50,8 @@ const TABLE_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const SEARCH_GUARD: usize = 20_000;
 /// Failure rows shipped to the UI per request (the count is exact regardless).
 const FAILED_FILES_LIMIT: usize = 500;
+/// Drilldown window per page (票 #98); the CSV export is not paged.
+const UNSUPPORTED_PAGE_LIMIT: usize = 50;
 
 // ---- IPC DTOs (service/core types stay serde-free) ----
 
@@ -60,6 +62,11 @@ pub struct ProgressOut {
     pub files_skipped: u64,
     pub files_removed: u64,
     pub files_failed: u64,
+    /// Files met this pass with no extractor (票 #98) — never folded into
+    /// `files_failed`.
+    pub files_unsupported: u64,
+    pub unsupported_exts: u64,
+    pub files_unsupported_removed: u64,
     pub elapsed_secs: f64,
     pub eta_secs: Option<f64>,
     pub done: bool,
@@ -73,6 +80,9 @@ impl From<&ScanProgress> for ProgressOut {
             files_skipped: p.files_skipped,
             files_removed: p.files_removed,
             files_failed: p.files_failed,
+            files_unsupported: p.files_unsupported,
+            unsupported_exts: p.unsupported_exts,
+            files_unsupported_removed: p.files_unsupported_removed,
             elapsed_secs: p.elapsed.as_secs_f64(),
             eta_secs: p.eta.map(|d| d.as_secs_f64()),
             done: p.done,
@@ -87,6 +97,10 @@ pub struct StatusOut {
     /// Rows in meta.db with `status = failed` — the failure pipeline's
     /// headline number (票 #41); the detail list comes from `failed_files`.
     pub failed_total: usize,
+    /// Files with no extractor, and how many extensions that covers (票 #98).
+    /// They are a separate ledger: the sum is never the failure count.
+    pub unsupported_total: usize,
+    pub unsupported_exts: usize,
 }
 
 /// One recorded extraction failure (meta.db `status = failed`). `reason` is a
@@ -102,31 +116,98 @@ pub struct FailedFileOut {
     pub detail: Option<String>,
     pub mtime: i64,
     pub size: i64,
+    /// When the failure was recorded (票 #98). `None` for a row written before
+    /// the column existed — the UI shows unknown rather than inventing a date.
+    pub failed_at: Option<i64>,
 }
+/// One row of the coverage rollup (票 #98).
+#[derive(Debug, Clone, Serialize)]
+pub struct UnsupportedExtOut {
+    /// Lowercase extension without the dot; `""` for extensionless files.
+    pub ext: String,
+    pub count: usize,
+    /// Unix seconds of the most recent sighting.
+    pub last_seen: i64,
+}
+
+/// One file the scanner has no extractor for (票 #98).
+#[derive(Debug, Clone, Serialize)]
+pub struct UnsupportedFileOut {
+    pub name: String,
+    pub path: String,
+    pub ext: String,
+    pub size: i64,
+    /// The file's own modification time, unix seconds.
+    pub mtime: i64,
+    /// When the scanner last saw it, unix seconds.
+    pub seen_at: i64,
+}
+
+impl From<rstxt_core::registry::UnsupportedFile> for UnsupportedFileOut {
+    fn from(f: rstxt_core::registry::UnsupportedFile) -> Self {
+        let name = std::path::Path::new(&f.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| f.path.clone());
+        UnsupportedFileOut {
+            name,
+            path: f.path,
+            ext: f.ext,
+            size: f.size,
+            mtime: f.mtime,
+            seen_at: f.seen_at,
+        }
+    }
+}
+
+/// One page of a drilldown.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnsupportedPageOut {
+    pub rows: Vec<UnsupportedFileOut>,
+    /// Files behind the extension in total, not the window size.
+    pub total: usize,
+    /// Offset the window starts at.
+    pub offset: usize,
+}
+
 impl StatusOut {
-    /// Snapshot needs the failure count, which lives in the registry, not in
-    /// `ServiceStatus` — so the count is injected here instead of faked.
-    pub fn new(status: &ServiceStatus, failed_total: usize) -> Self {
+    /// Snapshot needs the failure and coverage counts, which live in the
+    /// registry, not in `ServiceStatus` — so they are injected here instead of
+    /// faked.
+    pub fn new(
+        status: &ServiceStatus,
+        failed_total: usize,
+        unsupported: (usize, usize),
+    ) -> Self {
+        let (unsupported_total, unsupported_exts) = unsupported;
         match status {
             ServiceStatus::Idle => StatusOut {
                 state: "idle".into(),
                 progress: None,
                 failed_total,
+                unsupported_total,
+                unsupported_exts,
             },
             ServiceStatus::Watching => StatusOut {
                 state: "watching".into(),
                 progress: None,
                 failed_total,
+                unsupported_total,
+                unsupported_exts,
             },
             ServiceStatus::WatchingOff => StatusOut {
                 state: "watchingOff".into(),
                 progress: None,
                 failed_total,
+                unsupported_total,
+                unsupported_exts,
             },
             ServiceStatus::Scanning(p) => StatusOut {
                 state: "scanning".into(),
                 progress: Some(ProgressOut::from(p)),
                 failed_total,
+                unsupported_total,
+                unsupported_exts,
             },
         }
     }
@@ -711,11 +792,15 @@ pub async fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config)
 #[tauri::command]
 pub fn service_status(state: State<'_, AppState>) -> Result<StatusOut, String> {
 let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
-    let (status, failed_total) = match slot.as_ref() {
-        Some(s) => (s.status(), s.failed_count().unwrap_or(0)),
-        None => (ServiceStatus::Idle, 0),
+    let (status, failed_total, unsupported) = match slot.as_ref() {
+        Some(s) => (
+            s.status(),
+            s.failed_count().unwrap_or(0),
+            s.unsupported_totals().unwrap_or((0, 0)),
+        ),
+        None => (ServiceStatus::Idle, 0, (0, 0)),
     };
-    Ok(StatusOut::new(&status, failed_total))
+    Ok(StatusOut::new(&status, failed_total, unsupported))
 }
 
 /// Failure report: every file whose extraction failed, path-ordered, capped at
@@ -749,9 +834,72 @@ pub fn failed_files(state: State<'_, AppState>, limit: Option<usize>) -> Result<
                 detail: r.fail_detail,
                 mtime: r.mtime_i64,
                 size: r.size,
+                failed_at: r.failed_at,
             }
         })
         .collect())
+}
+
+/// Coverage report (票 #98): the per-extension rollup, biggest first. `count`
+/// is the number of files behind the extension — the same rows the drilldown
+/// pages through, so the aggregate can never disagree with it.
+#[tauri::command]
+pub fn unsupported_exts(state: State<'_, AppState>) -> Result<Vec<UnsupportedExtOut>, String> {
+    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    let Some(s) = slot.as_ref() else {
+        return Ok(Vec::new());
+    };
+    Ok(s
+        .unsupported_rollup()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|e| UnsupportedExtOut {
+            ext: e.ext,
+            count: e.count,
+            last_seen: e.last_seen,
+        })
+        .collect())
+}
+
+/// One page of the files behind a clicked extension. `total` is the extension's
+/// full count (not the window size) so the caller can render page controls.
+#[tauri::command]
+pub fn unsupported_files(
+    state: State<'_, AppState>,
+    ext: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<UnsupportedPageOut, String> {
+    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    let Some(s) = slot.as_ref() else {
+        return Ok(UnsupportedPageOut {
+            rows: Vec::new(),
+            total: 0,
+            offset: 0,
+        });
+    };
+    let offset = offset.unwrap_or(0);
+    let (rows, total) = s
+        .unsupported_files(&ext, offset, limit.unwrap_or(UNSUPPORTED_PAGE_LIMIT))
+        .map_err(|e| e.to_string())?;
+    Ok(UnsupportedPageOut {
+        rows: rows
+            .into_iter()
+            .map(|f| UnsupportedFileOut {
+                name: std::path::Path::new(&f.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| f.path.clone()),
+                path: f.path,
+                ext: f.ext,
+                size: f.size,
+                mtime: f.mtime,
+                seen_at: f.seen_at,
+            })
+            .collect(),
+        total,
+        offset,
+    })
 }
 
 #[tauri::command]
@@ -844,25 +992,36 @@ mod tests {
         assert_eq!(out.elapsed_secs, 3.0);
         assert_eq!(out.eta_secs, Some(9.0));
         assert!(out.done);
-        let st = StatusOut::new(&ServiceStatus::Scanning(p), 3);
+        let st = StatusOut::new(&ServiceStatus::Scanning(p), 3, (5, 2));
         assert_eq!(st.state, "scanning");
         assert!(st.progress.is_some());
-        assert_eq!(StatusOut::new(&ServiceStatus::Watching, 0).state, "watching");
+        assert_eq!(
+            StatusOut::new(&ServiceStatus::Watching, 0, (0, 0)).state,
+            "watching"
+        );
         // 票 #99: watcher switched off — a distinct state instead of claiming
         // 监控中 / "Watching" while events go unheeded.
         assert_eq!(
-            StatusOut::new(&ServiceStatus::WatchingOff, 0).state,
+            StatusOut::new(&ServiceStatus::WatchingOff, 0, (0, 0)).state,
             "watchingOff"
         );
-        assert_eq!(StatusOut::new(&ServiceStatus::Idle, 0).state, "idle");
+        assert_eq!(StatusOut::new(&ServiceStatus::Idle, 0, (0, 0)).state, "idle");
         // The failure count rides along with the status snapshot (票 #41), and it
         // must not depend on whether a scan is running.
         assert_eq!(st.failed_total, 3);
         assert_eq!(
-            StatusOut::new(&ServiceStatus::Idle, 7).failed_total,
+            StatusOut::new(&ServiceStatus::Idle, 7, (0, 0)).failed_total,
             7,
             "idle state still reports failures"
         );
+        // 票 #98: coverage rides along on its own fields — never folded into
+        // `failed_total`, and reported even when nothing failed.
+        assert_eq!(st.unsupported_total, 5);
+        assert_eq!(st.unsupported_exts, 2);
+        let covered = StatusOut::new(&ServiceStatus::Idle, 0, (9, 4));
+        assert_eq!(covered.failed_total, 0);
+        assert_eq!(covered.unsupported_total, 9);
+        assert_eq!(covered.unsupported_exts, 4);
     }
 
     #[test]
@@ -1053,6 +1212,7 @@ mod tests {
                         indexed_at: Some(1_700_000_000),
                         status: FileStatus::Indexed,
                         fail_detail: None,
+                        failed_at: None,
                     },
                     body,
                 )
@@ -1404,6 +1564,7 @@ fn guard_reader(n: usize) -> tantivy::IndexReader {
                     indexed_at: Some(1_700_000_000),
                     status: FileStatus::Indexed,
                     fail_detail: None,
+                    failed_at: None,
                 },
                 "护栏样本",
             )

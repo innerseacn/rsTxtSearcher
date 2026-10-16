@@ -57,6 +57,7 @@ fn fixture_docs(docs: &[(String, i64, i64, &str)]) -> (Index, IndexReader) {
             indexed_at: Some(*mtime),
             status: FileStatus::Indexed,
             fail_detail: None,
+            failed_at: None,
         };
         indexer.upsert(&rec, content).unwrap();
     }

@@ -1106,6 +1106,7 @@ mod tests {
             indexed_at: Some(mtime),
             status: FileStatus::Indexed,
             fail_detail: None,
+            failed_at: None,
         }
     }
 

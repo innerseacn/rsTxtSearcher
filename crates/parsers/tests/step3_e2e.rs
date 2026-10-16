@@ -34,6 +34,7 @@ fn record_for(path: &Path) -> FileRecord {
         indexed_at: None,
         status: FileStatus::Indexed,
         fail_detail: None,
+        failed_at: None,
     }
 }
 

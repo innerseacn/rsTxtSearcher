@@ -45,6 +45,7 @@ fn record_for(path: &Path, mtime_override: Option<i64>) -> FileRecord {
         indexed_at: Some(mtime),
         status: FileStatus::Indexed,
         fail_detail: None,
+        failed_at: None,
     }
 }
 

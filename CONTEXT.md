@@ -93,6 +93,12 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 **解析失败（Parse failure）**
 容器格式（pdf / docx / pptx / xlsx / xls）的字节不是合法的该容器：magic 不符、结构损坏、加密无口令 → `ExtractError::Parse`（例外：doc/ppt 的加密与旧版是 `Unsupported`，见「doc/ppt 抽取」——能否解读先于字节好坏）。它与 `Binary`（文本路径的 NUL 嗅探）、`Unsupported`（根本没有抽取路径，读都没读）三者语义不同：**前两者一个在读之后判、一个在读之前判**，混为一谈会让"这个文件坏了"和"这个格式没做"在计数与提示上无法区分。
 
+**不支持格式（Unsupported format）**
+白名单外、或有扩展名但抽取器自己拒收（如加密/旧版 doc/ppt）→ `ExtractError::Unsupported`。它**不是**失败：没有原因、没有解析器消息、不重试、源文件没坏、也无从「修好」。v1 之前这类文件被静默跳过，用户无从得知哪些格式从未进过索引（#98 决策）。现记两本互不相干的账：`unsupported_ext(ext, count, last_seen)` 是按扩展名的滚动聚合，`unsupported_file(ext, path, size, mtime, seen_at)` 是逐文件明细（**唯一事实源**，`count` 由它重算，故聚合与下钻永不相左）。
+
+**解析失败 vs 不支持格式（互斥账本）**
+`files.status='failed'` 与 `unsupported_file` 永不同时持有同一路径：白名单外扩展名不写 `files`；白名单内但抽取失败的文件会从覆盖账本里删掉（`record_failure` / 索引成功路径各调一次 `remove_unsupported`）；删除走 `remove_file` 时两本账一起清。判据是「**能否解读**」先于「字节好坏」：能解读但字节坏了 = 解析失败；压根没有解读路径 = 不支持格式（加密 doc/ppt 属后者，故 #97 把它当静默跳过，#98 才让它在面板上可见）。UI 两分区呈现，`files_failed` 与 `files_unsupported` 两个计数器永不相加。
+
 **PDF 文本层（PDF text layer）**
 PDF 页面上的字符本身（由字体与字符映射表描述），与"页面看起来的样子"无关。本期**只索引文本层，不做 OCR**，因此纯扫描件抽出为空。字符映射的可靠性排序：`/ToUnicode` > 预定义 CJK CMap（Type0 + `/UniGB-UCS2-H`，在无 `/ToUnicode` 时是唯一出路）> 字体内置编码。选哪个库等于选这套映射能力，事实与理由记在 PLAN。
 
@@ -124,7 +130,7 @@ Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的
 注册表与索引的主键是**配置里那个根的拼写**，不是文件级 `canonicalize` 的结果（票 #84）。同一文件经两条路进来时拼写不同——walkdir 按配置根拼路径，notify/FSEvents 报的是解析后的（macOS `/var/folders/…` → `/private/var/folders/…`，Linux 挂载点同理，Windows junction 每次事件都解析），照原样入库就是同一文件两行、且删除事件只删得掉解析那行、原拼写那行成幽灵。`Scanner::key_for` 在 `update_if_changed` / `remove_file` 单点把任一拼写重写成配置拼写。不用文件级 canonicalize 的理由：删除事件到达时文件已消失，canonicalize 失败，键恰好在最不该变的时候变；根重写是纯路径代数。**边界**：同一目录配成两个根（`/link` 与 `/real` 各一根）仍会各入一行——跨根去重不在本票范围。
 
 **双删规则（Double-delete rule）**
-已入库文件变更后再抽取失败（Binary/Io/Unsupported）→ registry 与 index 同步删除，防旧内容残留；从未入库的文件抽取失败 → 不入库。文件消失（metadata 失败）同理触发双删。
+已入库文件变更后再抽取失败（Binary/Io）→ registry 与 index 同步删除，防旧内容残留；从未入库的文件抽取失败 → 不入库。文件消失（metadata 失败）同理触发双删。#41 起失败本身**留行**（`status=failed`，只删索引条目）——「文件坏了」是必须可见的事实，不是残留；`Unsupported` 自 #98 起则完全不写 `files`，只进覆盖账本。
 
 **排除语义（Exclusion semantics）**
 - `skip_hidden`（默认 true）：**根以下的每一个路径成分**——点前缀目录在遍历入口剪枝，点前缀**文件**（根级 `.dotfile`/`.env`）在 `should_skip_file` 被挡（票 #81：开关必须真的管到文件名，设置文案才兑现）；两条路（walkdir 全量扫描与 notify 增量事件）都汇流到同一套 root 相对判定，notify 报的是符号链接解析后的路径，故 root 的两种拼写都要认。扫描根自身点前缀不算隐藏（加了隐藏目录当根，它里面的普通文件照常索引）。隐藏文件交由 category 表判断的部分（`.gitignore`/`.env` 是 text）只在 `skip_hidden=false` 时可达；`.DS_Store` 是 other 自然跳过。

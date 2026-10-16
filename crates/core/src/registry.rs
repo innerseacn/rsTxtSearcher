@@ -21,6 +21,42 @@ pub struct FileRecord {
     pub status: FileStatus,
     /// Parser message behind a `Failed(Parse)` row; `None` for every other status.
     pub fail_detail: Option<String>,
+    /// When the failure was recorded, unix seconds. `None` on an indexed row —
+    /// and on failure rows written before this column existed (票 #98), which
+    /// the panel renders as unknown rather than inventing a date for.
+    pub failed_at: Option<i64>,
+}
+
+/// One extension the scanner keeps meeting and cannot extract, rolled up
+/// (`票 #98`: the whitelist outside used to disappear silently, so a user had no
+/// way to learn which formats were never indexed). `count` is the number of
+/// [`UnsupportedFile`]s carrying `ext`; it is kept in step by
+/// [`Registry::record_unsupported`] / [`Registry::remove_unsupported`] and can
+/// be rebuilt from the file table with
+/// [`Registry::recompute_unsupported_counts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedExt {
+    /// Lowercase extension without the dot; `""` for an extensionless file.
+    pub ext: String,
+    pub count: usize,
+    /// Unix seconds of the most recent sighting of this extension.
+    pub last_seen: i64,
+}
+
+/// One file the scanner skipped for having no extractor (票 #98). Distinct from
+/// a `Failed` row in every way that matters: no reason, no parser message, no
+/// retry — and the two ledgers never hold the same path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedFile {
+    pub ext: String,
+    /// Same key spelling as `files.path` (the configured root spelling, #84).
+    pub path: String,
+    pub size: i64,
+    /// File modification time, unix seconds — the file's own stamp, unlike
+    /// `seen_at`.
+    pub mtime: i64,
+    /// When the scanner last saw it, unix seconds.
+    pub seen_at: i64,
 }
 
 /// Why an extraction failed. Mirrors the `ExtractError` variants that are
@@ -105,7 +141,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Column order shared by `row_to_record` and every SELECT in this module —
 /// one list so a new column cannot be added to one query and forgotten in another.
-const COLUMNS: &str = "path, ext, category, mtime_i64, size, indexed_at, status, fail_reason, fail_detail";
+const COLUMNS: &str =
+    "path, ext, category, mtime_i64, size, indexed_at, status, fail_reason, fail_detail, failed_at";
 pub struct Registry {
     conn: rusqlite::Connection,
 }
@@ -149,6 +186,32 @@ impl Registry {
                 PRAGMA user_version = 2;",
             )?;
         }
+        if version < 3 {
+            // 票 #98: the coverage report. `unsupported_file` is the source of
+            // truth (one row per path, rewritten on every sighting);
+            // `unsupported_ext` is its per-extension rollup, kept in step by
+            // record/remove and rebuildable. `files.failed_at` leaves existing
+            // failure rows NULL — they predate the column, and inventing a date
+            // for them would be a lie the UI cannot label as unknown.
+            conn.execute_batch(
+                "ALTER TABLE files ADD COLUMN failed_at INTEGER;
+                CREATE TABLE IF NOT EXISTS unsupported_ext (
+                    ext TEXT PRIMARY KEY NOT NULL,
+                    count INTEGER NOT NULL,
+                    last_seen INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS unsupported_file (
+                    ext TEXT NOT NULL,
+                    path TEXT PRIMARY KEY NOT NULL,
+                    size INTEGER NOT NULL,
+                    mtime INTEGER NOT NULL,
+                    seen_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS unsupported_file_by_ext
+                    ON unsupported_file(ext);
+                PRAGMA user_version = 3;",
+            )?;
+        }
         Ok(())
     }
 
@@ -159,8 +222,8 @@ impl Registry {
             FileStatus::Failed(reason) => ("failed", Some(reason.as_str())),
         };
         self.conn.execute(
-            "INSERT INTO files(path, ext, category, mtime_i64, size, indexed_at, status, fail_reason, fail_detail)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO files(path, ext, category, mtime_i64, size, indexed_at, status, fail_reason, fail_detail, failed_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(path) DO UPDATE SET
                ext = excluded.ext,
                category = excluded.category,
@@ -169,7 +232,8 @@ impl Registry {
                indexed_at = excluded.indexed_at,
                status = excluded.status,
                fail_reason = excluded.fail_reason,
-               fail_detail = excluded.fail_detail",
+               fail_detail = excluded.fail_detail,
+               failed_at = excluded.failed_at",
             rusqlite::params![
                 record.path,
                 record.ext,
@@ -179,7 +243,8 @@ impl Registry {
                 record.indexed_at,
                 status_key,
                 reason_key,
-                record.fail_detail
+                record.fail_detail,
+                record.failed_at
             ],
         )?;
         Ok(())
@@ -204,6 +269,7 @@ impl Registry {
             indexed_at: row.get(5)?,
             status,
             fail_detail,
+            failed_at: row.get(9)?,
         })
     }
 
@@ -242,7 +308,8 @@ impl Registry {
             "SELECT {COLUMNS} FROM files WHERE status = 'failed' ORDER BY path ASC"
         ))
     }
-/// How many rows are currently in a failed state — the number the status
+
+    /// How many rows are currently in a failed state — the number the status
     /// bar shows without shipping every row to the UI.
     pub fn count_failed(&self) -> Result<usize> {
         let n: i64 = self.conn.query_row(
@@ -257,6 +324,189 @@ impl Registry {
     pub fn remove(&self, path: &str) -> Result<bool> {
         let n = self.conn.execute("DELETE FROM files WHERE path = ?1", [path])?;
         Ok(n > 0)
+    }
+
+    /// Record that the scanner met a file it has no extractor for (票 #98).
+    ///
+    /// Idempotent per path: a second sighting of the same file only moves
+    /// `seen_at` and `size`, it must not inflate the rollup — otherwise the
+    /// aggregate and the drilldown would disagree on a rescan that changed
+    /// nothing, and the panel's headline number would be a lie. A file whose
+    /// extension changed (only reachable when an old build wrote it) moves its
+    /// vote from the old extension to the new one.
+    pub fn record_unsupported(&self, file: &UnsupportedFile) -> Result<()> {
+        let previous: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT ext FROM unsupported_file WHERE path = ?1",
+                [&file.path],
+                |r| r.get(0),
+            )
+            .ok();
+        self.conn.execute(
+            "INSERT INTO unsupported_file(ext, path, size, mtime, seen_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(path) DO UPDATE SET
+               ext = excluded.ext,
+               size = excluded.size,
+               mtime = excluded.mtime,
+               seen_at = excluded.seen_at",
+            rusqlite::params![file.ext, file.path, file.size, file.mtime, file.seen_at],
+        )?;
+        if previous.as_deref() != Some(file.ext.as_str()) {
+            // only a path we have not seen (or one that changed extension)
+            // changes the rollup
+            if let Some(old) = previous.as_deref() {
+                self.adjust_ext(old, -1)?;
+            }
+            self.adjust_ext(&file.ext, 1)?;
+        }
+        self.conn.execute(
+            "UPDATE unsupported_ext SET last_seen = MAX(last_seen, ?2) WHERE ext = ?1",
+            rusqlite::params![file.ext, file.seen_at],
+        )?;
+        Ok(())
+    }
+
+    /// One vote for `ext` in the rollup (creating the row on first sight).
+    fn adjust_ext(&self, ext: &str, delta: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO unsupported_ext(ext, count, last_seen) VALUES(?1, 0, 0)
+             ON CONFLICT(ext) DO NOTHING",
+            [ext],
+        )?;
+        self.conn.execute(
+            "UPDATE unsupported_ext SET count = MAX(0, count + ?2) WHERE ext = ?1",
+            rusqlite::params![ext, delta],
+        )?;
+        self.conn.execute("DELETE FROM unsupported_ext WHERE ext = ?1 AND count = 0", [ext])?;
+        Ok(())
+    }
+
+    /// Forget a file from the coverage report; returns the extension it was
+    /// filed under, or `None` when it was not recorded.
+    ///
+    /// The rollup is *recomputed* from the file table rather than decremented,
+    /// so repeated removals, a sweep that already deleted the row, and a
+    /// file that was counted under another extension all leave the aggregate
+    /// equal to the drilldown.
+    pub fn remove_unsupported(&self, path: &str) -> Result<Option<String>> {
+        let ext: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT ext FROM unsupported_file WHERE path = ?1",
+                [path],
+                |r| r.get(0),
+            )
+            .ok();
+        self.conn
+            .execute("DELETE FROM unsupported_file WHERE path = ?1", [path])?;
+        if let Some(ext) = &ext {
+            self.recompute_ext_count(ext)?;
+        }
+        Ok(ext)
+    }
+
+    fn recompute_ext_count(&self, ext: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE unsupported_ext
+             SET count = (SELECT COUNT(*) FROM unsupported_file WHERE ext = unsupported_ext.ext)
+             WHERE ext = ?1",
+            [ext],
+        )?;
+        self.conn
+            .execute("DELETE FROM unsupported_ext WHERE ext = ?1 AND count = 0", [ext])?;
+        Ok(())
+    }
+
+    /// Rebuild every rollup count from the file table — the belt to
+    /// [`Registry::record_unsupported`]'s braces: one statement per extension,
+    /// called after a deletion sweep so a long-lived database cannot drift
+    /// away from the drilldown it is supposed to summarize.
+    pub fn recompute_unsupported_counts(&self) -> Result<()> {
+        self.conn.execute(
+            "UPDATE unsupported_ext
+             SET count = (SELECT COUNT(*) FROM unsupported_file WHERE ext = unsupported_ext.ext)",
+            [],
+        )?;
+        self.conn
+            .execute("DELETE FROM unsupported_ext WHERE count = 0", [])?;
+        Ok(())
+    }
+
+    /// The per-extension rollup, biggest first, ties broken by extension so the
+    /// panel's order is stable across reloads.
+    pub fn list_unsupported_exts(&self) -> Result<Vec<UnsupportedExt>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ext, count, last_seen FROM unsupported_ext ORDER BY count DESC, ext ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(UnsupportedExt {
+                ext: r.get(0)?,
+                count: r.get::<_, i64>(1)? as usize,
+                last_seen: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// One window of the files behind `ext`, path-ordered — the drilldown
+    /// under a clicked row of [`Registry::list_unsupported_exts`].
+    pub fn unsupported_files(
+        &self,
+        ext: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<UnsupportedFile>> {
+        self.collect_unsupported(
+            "SELECT ext, path, size, mtime, seen_at FROM unsupported_file
+             WHERE ext = ?1 ORDER BY path ASC LIMIT ?2 OFFSET ?3",
+            rusqlite::params![ext, limit as i64, offset as i64],
+        )
+    }
+
+    /// Every unsupported file, path-ordered. The CSV export uses this so its row
+    /// count matches the aggregate it is derived from without paging through
+    /// the UI.
+    pub fn list_unsupported_files(&self) -> Result<Vec<UnsupportedFile>> {
+        self.collect_unsupported(
+            "SELECT ext, path, size, mtime, seen_at FROM unsupported_file ORDER BY path ASC",
+            [],
+        )
+    }
+
+    fn collect_unsupported<P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+    ) -> Result<Vec<UnsupportedFile>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |r| {
+            Ok(UnsupportedFile {
+                ext: r.get(0)?,
+                path: r.get(1)?,
+                size: r.get(2)?,
+                mtime: r.get(3)?,
+                seen_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// How many files the coverage report holds in total.
+    pub fn count_unsupported_files(&self) -> Result<usize> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM unsupported_file", [], |r| r.get(0))?;
+        Ok(n as usize)
     }
 
     /// Applied schema version (`PRAGMA user_version`).
@@ -288,6 +538,7 @@ mod tests {
             indexed_at: None,
             status: FileStatus::Indexed,
             fail_detail: None,
+            failed_at: None,
         }
     }
 
@@ -300,11 +551,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
 
         let r1 = Registry::open(&p).unwrap();
-        assert_eq!(r1.schema_version().unwrap(), 2);
+        assert_eq!(r1.schema_version().unwrap(), 3);
         drop(r1);
 
         let r2 = Registry::open(&p).unwrap();
-        assert_eq!(r2.schema_version().unwrap(), 2);
+        assert_eq!(r2.schema_version().unwrap(), 3);
         assert_eq!(r2.list().unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
@@ -473,7 +724,7 @@ mod tests {
         }
 
         let reg = Registry::open(&p).unwrap();
-        assert_eq!(reg.schema_version().unwrap(), 2);
+        assert_eq!(reg.schema_version().unwrap(), 3);
         let legacy = reg.get("/legacy/a.txt").unwrap().unwrap();
         assert_eq!(legacy.status, FileStatus::Indexed, "pre-migration rows read as indexed");
         assert_eq!(legacy.size, 12);
@@ -487,6 +738,226 @@ mod tests {
         assert_eq!(
             reg.get("/legacy/a.txt").unwrap().unwrap().status,
             FileStatus::Failed(FailReason::TooLarge)
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    fn unsupported(path: &str, ext: &str, seen_at: i64) -> UnsupportedFile {
+        UnsupportedFile {
+            ext: ext.to_string(),
+            path: path.to_string(),
+            size: 128,
+            mtime: 1_700_000_000,
+            seen_at,
+        }
+    }
+
+    #[test]
+    fn unsupported_files_roll_up_per_extension_with_the_file_count() {
+        let p = temp_db("unsupported-rollup");
+        let reg = Registry::open(&p).unwrap();
+        for (i, (path, ext)) in [
+            ("/a/one.rtf", "rtf"),
+            ("/a/two.rtf", "rtf"),
+            ("/a/three.rtf", "rtf"),
+            ("/b/mail.eml", "eml"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reg.record_unsupported(&unsupported(path, ext, 1_700_000_000 + i as i64))
+                .unwrap();
+        }
+
+        let rollup = reg.list_unsupported_exts().unwrap();
+        assert_eq!(rollup.len(), 2, "two extensions, not four files");
+        assert_eq!(rollup[0].ext, "rtf");
+        assert_eq!(rollup[0].count, 3, "rollup count equals the drilldown size");
+        assert_eq!(rollup[0].last_seen, 1_700_000_002);
+        assert_eq!(rollup[1].ext, "eml");
+        assert_eq!(rollup[1].count, 1);
+        assert_eq!(reg.count_unsupported_files().unwrap(), 4);
+
+        let drill = reg.unsupported_files("rtf", 0, 10).unwrap();
+        assert_eq!(
+            drill.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            vec!["/a/one.rtf", "/a/three.rtf", "/a/two.rtf"],
+            "drilldown is path-ordered and matches the aggregate"
+        );
+        assert_eq!(drill.len(), rollup[0].count);
+        assert_eq!(drill[0].mtime, 1_700_000_000, "the file keeps its own stamp");
+        assert_eq!(drill[0].seen_at, 1_700_000_000, "and when we saw it");
+
+        // paging must partition the same set, never duplicate or drop
+        let paged: Vec<String> = (0..3)
+            .flat_map(|page| {
+                reg.unsupported_files("rtf", page * 2, 2)
+                    .unwrap()
+                    .into_iter()
+                    .map(|f| f.path)
+            })
+            .collect();
+        assert_eq!(paged, vec!["/a/one.rtf", "/a/three.rtf", "/a/two.rtf"]);
+        assert_eq!(reg.list_unsupported_files().unwrap().len(), 4);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_resighting_does_not_inflate_the_rollup_but_moves_last_seen() {
+        let p = temp_db("unsupported-idempotent");
+        let reg = Registry::open(&p).unwrap();
+        reg.record_unsupported(&unsupported("/a/one.rtf", "rtf", 1_700_000_000))
+            .unwrap();
+        reg.record_unsupported(&unsupported("/a/one.rtf", "rtf", 1_700_000_900))
+            .unwrap();
+        reg.record_unsupported(&unsupported("/a/one.rtf", "rtf", 1_700_000_100))
+            .unwrap();
+
+        let rollup = reg.list_unsupported_exts().unwrap();
+        assert_eq!(rollup.len(), 1);
+        assert_eq!(
+            rollup[0].count, 1,
+            "an unchanged file seen three times is still one file"
+        );
+        assert_eq!(
+            rollup[0].last_seen, 1_700_000_900,
+            "last_seen only moves forward"
+        );
+        assert_eq!(
+            reg.unsupported_files("rtf", 0, 10).unwrap()[0].seen_at,
+            1_700_000_100,
+            "the file row is rewritten with the newest sighting"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn removing_an_unsupported_file_recomputes_the_rollup() {
+        let p = temp_db("unsupported-remove");
+        let reg = Registry::open(&p).unwrap();
+        for path in ["/a/one.rtf", "/a/two.rtf"] {
+            reg.record_unsupported(&unsupported(path, "rtf", 1_700_000_000))
+                .unwrap();
+        }
+        reg.record_unsupported(&unsupported("/b/mail.eml", "eml", 1_700_000_000))
+            .unwrap();
+
+        assert_eq!(reg.remove_unsupported("/a/one.rtf").unwrap().as_deref(), Some("rtf"));
+        let rollup = reg.list_unsupported_exts().unwrap();
+        assert_eq!(rollup.len(), 2);
+        assert_eq!(rollup[0].count, 1, "rtf shrinks to the row that is left");
+        assert_eq!(rollup[0].count, reg.unsupported_files("rtf", 0, 99).unwrap().len());
+
+        // the last one drops the extension out of the rollup entirely
+        assert_eq!(reg.remove_unsupported("/a/two.rtf").unwrap().as_deref(), Some("rtf"));
+        assert_eq!(
+            reg.list_unsupported_exts().unwrap().len(),
+            1,
+            "an extension with no files left is not reported"
+        );
+        assert_eq!(reg.count_unsupported_files().unwrap(), 1);
+        // removing twice is not a second decrement
+        assert_eq!(reg.remove_unsupported("/a/two.rtf").unwrap(), None);
+        assert_eq!(reg.unsupported_files("rtf", 0, 99).unwrap().len(), 0);
+
+        assert_eq!(
+            reg.list_unsupported_exts()
+                .unwrap()
+                .iter()
+                .map(|e| e.count)
+                .sum::<usize>(),
+            reg.count_unsupported_files().unwrap(),
+            "aggregate and file table agree after removals"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn recompute_repairs_a_drifted_rollup() {
+        let p = temp_db("unsupported-recompute");
+        let reg = Registry::open(&p).unwrap();
+        for path in ["/a/one.rtf", "/a/two.rtf", "/b/mail.eml"] {
+            let ext = if path.ends_with("rtf") { "rtf" } else { "eml" };
+            reg.record_unsupported(&unsupported(path, ext, 1_700_000_000))
+                .unwrap();
+        }
+        // simulate a database whose rollup disagrees with its file table
+        reg.conn
+            .execute("UPDATE unsupported_ext SET count = 99", [])
+            .unwrap();
+        reg.recompute_unsupported_counts().unwrap();
+        let rollup = reg.list_unsupported_exts().unwrap();
+        assert_eq!(rollup.len(), 2);
+        assert_eq!(rollup[0].ext, "rtf");
+        assert_eq!(rollup[0].count, 2);
+        assert_eq!(rollup[1].count, 1);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_failed_row_carries_its_timestamp_and_a_legacy_one_stays_empty() {
+        let p = temp_db("failed-at");
+        let reg = Registry::open(&p).unwrap();
+        let mut rec = sample("/a/broken.pdf");
+        rec.status = FileStatus::Failed(FailReason::Parse);
+        rec.failed_at = Some(1_700_000_500);
+        reg.upsert(&rec).unwrap();
+        assert_eq!(
+            reg.get(&rec.path).unwrap().unwrap().failed_at,
+            Some(1_700_000_500)
+        );
+
+        // indexed rows carry no failure time
+        let ok = sample("/a/fine.pdf");
+        reg.upsert(&ok).unwrap();
+        assert_eq!(reg.get(&ok.path).unwrap().unwrap().failed_at, None);
+
+        // a row written before the column reads as unknown, not as epoch
+        let legacy = reg.get(&rec.path).unwrap().unwrap();
+        let mut older = legacy.clone();
+        older.failed_at = None;
+        reg.upsert(&older).unwrap();
+        assert_eq!(reg.get(&rec.path).unwrap().unwrap().failed_at, None);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_version_2_database_gains_the_coverage_tables_and_failed_at() {
+        let p = temp_db("v2-migration");
+        {
+            let conn = rusqlite::Connection::open(&p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (
+                    path TEXT PRIMARY KEY NOT NULL,
+                    ext TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    mtime_i64 INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    indexed_at INTEGER,
+                    status TEXT NOT NULL DEFAULT 'indexed',
+                    fail_reason TEXT,
+                    fail_detail TEXT
+                );
+                INSERT INTO files VALUES('/legacy/broken.pdf','pdf','pdf',1700000000,12,NULL,
+                    'failed','parse','bad xref');
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        let reg = Registry::open(&p).unwrap();
+        assert_eq!(reg.schema_version().unwrap(), 3);
+        let legacy = reg.get("/legacy/broken.pdf").unwrap().unwrap();
+        assert_eq!(legacy.status, FileStatus::Failed(FailReason::Parse));
+        assert_eq!(
+            legacy.failed_at, None,
+            "a pre-migration failure has no date to report"
+        );
+        assert_eq!(reg.count_failed().unwrap(), 1);
+        assert_eq!(
+            reg.list_unsupported_exts().unwrap().len(),
+            0,
+            "the coverage tables start empty and are not backfilled from failures"
         );
         let _ = std::fs::remove_file(&p);
     }

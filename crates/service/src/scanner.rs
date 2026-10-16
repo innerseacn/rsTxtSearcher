@@ -8,7 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rstxt_core::category::category_for_path;
 use rstxt_core::indexer::Indexer;
-use rstxt_core::registry::{FailReason, FileRecord, FileStatus, Registry};
+use rstxt_core::registry::{
+    FailReason, FileRecord, FileStatus, Registry, UnsupportedFile,
+};
 use rstxt_core::shards::FileShard;
 use walkdir::{DirEntry, WalkDir};
 
@@ -21,6 +23,14 @@ pub struct ScanProgress {
     pub files_skipped: u64,
     pub files_removed: u64,
     pub files_failed: u64,
+    /// Files met this pass that no extractor can read (票 #98) — a coverage
+    /// fact, not an error, and never counted in `files_failed`.
+    pub files_unsupported: u64,
+    /// Distinct unsupported extensions met this pass.
+    pub unsupported_exts: u64,
+    /// Unsupported rows the deletion sweep dropped — reported apart from
+    /// `files_removed` so "indexed files went away" keeps its meaning.
+    pub files_unsupported_removed: u64,
     pub elapsed: Duration,
     /// Estimated time left, based on the previous registry count as total
     /// hint; `None` while the total is unknown (first scan).
@@ -36,6 +46,9 @@ impl ScanProgress {
             files_skipped: 0,
             files_removed: 0,
             files_failed: 0,
+            files_unsupported: 0,
+            unsupported_exts: 0,
+            files_unsupported_removed: 0,
             elapsed: Duration::ZERO,
             eta: None,
             done: false,
@@ -62,8 +75,12 @@ pub enum UpdateOutcome {
     UnchangedFailed,
     /// Previously indexed file removed from registry + index.
     Removed,
-    /// Nothing to do (unsupported category / vanished before registration).
+    /// Nothing to do (vanished before registration / unreadable).
     Ignored,
+    /// No extractor exists for this file's format (票 #98). Counted in the
+    /// coverage report (`unsupported_ext` / `unsupported_file`), never in the
+    /// failure report — the two ledgers hold disjoint paths.
+    Unsupported,
     /// Extraction failed: recorded as `status = Failed(reason)` in meta.db,
     /// absent from the index. Retried only when the signature changes.
     Failed,
@@ -214,14 +231,6 @@ impl Scanner {
             return Ok(UpdateOutcome::Ignored);
         }
 
-        if !rstxt_parsers::is_extractable(path) {
-            if self.registry.get(&path_str)?.is_some() {
-                self.remove_file(path)?;
-                return Ok(UpdateOutcome::Removed);
-            }
-            return Ok(UpdateOutcome::Ignored);
-        }
-
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(_) => {
@@ -239,6 +248,21 @@ impl Scanner {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let size = meta.len() as i64;
+
+        if !rstxt_parsers::is_extractable(path) {
+            // 票 #98: a format with no extractor is a coverage fact, not a
+            // failure — it is accounted in the coverage ledger and never in
+            // `files`/`status=failed`, so the two reports cannot cross-bill.
+            // The stat above is what lets the panel show size + mtime for a
+            // format we will never open. A stale row from an earlier build
+            // goes first (remove_file also prunes the coverage ledger, hence
+            // this order).
+            if self.registry.get(&path_str)?.is_some() {
+                self.remove_file(path)?;
+            }
+            self.record_unsupported(path, mtime, size)?;
+            return Ok(UpdateOutcome::Unsupported);
+        }
 
         let previous = self.registry.get(&path_str)?;
         if let Some(old) = &previous {
@@ -262,6 +286,9 @@ impl Scanner {
                 // change needed in the scanner.
                 let shards = vec![FileShard::single(&ext.text)];
                 self.indexer.upsert_shards(&rec, &shards)?;
+                // 票 #98: an extractable file leaves the coverage ledger, so a
+                // path is never counted as both unsupported and indexed.
+                self.registry.remove_unsupported(&rec.path)?;
                 self.registry.upsert(&rec)?;
                 self.pending_ops += 1;
                 self.maybe_commit()?;
@@ -269,9 +296,22 @@ impl Scanner {
             }
             Err(e) => {
                 let Some(reason) = e.fail_reason() else {
-                    // Not a recordable per-file content failure (the file
-                    // vanished / cannot be read, or has no extractor yet):
-                    // drop any stale row and let the next pass retry.
+                    // Two kinds share a missing `fail_reason` and must not be
+                    // treated alike (票 #98). `Unsupported` — the format has no
+                    // extractor, however we learned it: the whitelist gate
+                    // above never sees encrypted doc/ppt, but an extractor can
+                    // decline its own container, and dropping those on the
+                    // floor is what made the coverage report necessary. It goes
+                    // to the coverage ledger. `Io` — the file vanished or
+                    // cannot be read right now: nothing to record, drop any
+                    // stale row and retry next pass.
+                    if e.is_unsupported() {
+                        if previous.is_some() {
+                            self.remove_file(path)?;
+                        }
+                        self.record_unsupported(path, mtime, size)?;
+                        return Ok(UpdateOutcome::Unsupported);
+                    }
                     if previous.is_some() {
                         self.remove_file(path)?;
                         return Ok(UpdateOutcome::Removed);
@@ -306,13 +346,38 @@ impl Scanner {
         }
     }
 
-    /// Remove `path` from registry + index; returns whether it was registered.
+    /// Record a file the scanner cannot extract in the coverage ledger (票 #98).
+    ///
+    /// Idempotent per path (the registry only bumps the rollup when the path
+    /// is new), so a rescan that changed nothing leaves the aggregate exactly
+    /// as the UI last showed it. A file that has become extractable or has
+    /// been fixed is dropped from the same ledger, so a path is never counted
+    /// in both reports.
+    fn record_unsupported(&mut self, path: &Path, mtime: i64, size: i64) -> Result<(), ScanError> {
+        let path = &self.key_for(path);
+        self.registry.record_unsupported(&UnsupportedFile {
+            ext: ext_key(path),
+            path: path.to_string_lossy().into_owned(),
+            size,
+            mtime,
+            seen_at: now_unix(),
+        })?;
+        self.pending_ops += 1;
+        self.maybe_commit()
+    }
+
+    /// Remove `path` from registry + index + the coverage ledger; returns whether
+    /// it had a `files` row (an unsupported-only path is dropped too, but it
+    /// was never in the index, so it does not report as "removed").
     pub fn remove_file(&mut self, path: &Path) -> Result<bool, ScanError> {
         // 票 #84: same key as `update_if_changed`, or a delete event spelled
         // the resolved way would miss the row the walk wrote.
         let path = &self.key_for(path);
         let path_str = path.to_string_lossy().into_owned();
         let had = self.registry.remove(&path_str)?;
+        // 票 #98: the coverage ledger is swept by the same call, so a deleted
+        // file leaves neither report and its extension's count is recomputed.
+        self.registry.remove_unsupported(&path_str)?;
         self.indexer.remove(&path_str)?;
         self.pending_ops += 1;
         self.maybe_commit()?;
@@ -355,9 +420,14 @@ impl Scanner {
             .iter()
             .filter(|r| self.under_any_root(Path::new(&r.path)))
             .count() as u64;
+        // 票 #98: the coverage ledger is swept by the same `seen` set, so a
+        // deleted .rtf leaves the report instead of counting forever. Snapshotted
+        // before the walk, like the registry rows above.
+        let unsupported_rows = self.registry.list_unsupported_files()?;
 
         let mut progress = ScanProgress::zero();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut seen_unsupported_exts: HashSet<String> = HashSet::new();
         let mut last_emit: Option<Instant> = None;
 
         let mut cancelled = false;
@@ -390,6 +460,12 @@ impl Scanner {
                     }
                     Ok(UpdateOutcome::Removed) => progress.files_removed += 1,
                     Ok(UpdateOutcome::Failed) => progress.files_failed += 1,
+                    // 票 #98: a coverage fact, kept in its own counter so the
+                    // failure headline never absorbs it.
+                    Ok(UpdateOutcome::Unsupported) => {
+                        progress.files_unsupported += 1;
+                        seen_unsupported_exts.insert(ext_key(path));
+                    }
                     Ok(UpdateOutcome::Ignored) => {}
                     Err(_) => progress.files_failed += 1,
                 }
@@ -429,6 +505,26 @@ impl Scanner {
                 progress.files_removed += 1;
             }
         }
+
+        // 票 #98: same sweep, coverage ledger. Reported apart from
+        // `files_removed` — these files were never indexed, and folding them in
+        // would make "removed from the index" count files it never had.
+        for f in &unsupported_rows {
+            if seen.contains(&f.path) {
+                continue;
+            }
+            if self.under_any_root(Path::new(&f.path)) {
+                self.registry.remove_unsupported(&f.path)?;
+                self.pending_ops += 1;
+                progress.files_unsupported_removed += 1;
+            }
+        }
+        // the rollups are maintained incrementally; one recompute after the
+        // sweep keeps a long-lived database from drifting away from the
+        // drilldown it summarizes.
+        self.registry.recompute_unsupported_counts()?;
+
+        progress.unsupported_exts = seen_unsupported_exts.len() as u64;
 
         self.indexer.commit()?;
         self.pending_ops = 0;
@@ -496,6 +592,7 @@ impl Scanner {
             indexed_at: Some(now_unix()),
             status: FileStatus::Indexed,
             fail_detail: None,
+            failed_at: None,
         }
     }
 
@@ -513,10 +610,14 @@ impl Scanner {
         rec.status = FileStatus::Failed(reason);
         rec.fail_detail = detail;
         rec.indexed_at = None; // never indexed → no "indexed at" to report
+        rec.failed_at = Some(now_unix()); // 票 #98: the panel's per-file timestamp
         if previous.is_some_and(|p| !p.status.is_failed()) {
             self.indexer.remove(&rec.path)?;
             self.pending_ops += 1;
         }
+        // 票 #98: a file that failed to extract is never an unsupported one —
+        // drop it from the coverage ledger so the two reports stay disjoint.
+        self.registry.remove_unsupported(&rec.path)?;
         self.registry.upsert(&rec)?;
         self.pending_ops += 1;
         self.maybe_commit()
@@ -610,6 +711,14 @@ fn should_descend(cfg: &Config, entry: &DirEntry) -> bool {
         return false;
     }
     !cfg.exclude_dirs.iter().any(|d| d.eq_ignore_ascii_case(&name))
+}
+
+/// Lowercase extension without the dot — the key both ledgers group by.
+fn ext_key(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .unwrap_or_default()
 }
 
 fn now_unix() -> i64 {

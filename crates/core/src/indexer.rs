@@ -264,6 +264,7 @@ mod tests {
             indexed_at: Some(1_700_000_100),
             status: FileStatus::Indexed,
             fail_detail: None,
+            failed_at: None,
         }
     }
 
@@ -389,6 +390,7 @@ mod tests {
             indexed_at: None,
             status: FileStatus::Indexed,
             fail_detail: None,
+            failed_at: None,
         };
         indexer.upsert(&rec, "正文 ABC").unwrap();
         indexer.commit().unwrap();

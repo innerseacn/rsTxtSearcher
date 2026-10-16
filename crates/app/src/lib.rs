@@ -22,6 +22,8 @@ pub fn run() {
             ipc::config_set,
             ipc::service_status,
             ipc::failed_files,
+            ipc::unsupported_exts,
+            ipc::unsupported_files,
             ipc::scan_now,
             ipc::data_dir,
             ipc::pointer_status,

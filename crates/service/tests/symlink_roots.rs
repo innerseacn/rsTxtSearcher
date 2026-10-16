@@ -265,6 +265,7 @@ fn a_legacy_duplicate_row_is_swept_by_the_next_full_scan() {
                 indexed_at: None,
                 status: FileStatus::Indexed,
                 fail_detail: None,
+                failed_at: None,
             })
             .unwrap();
     }

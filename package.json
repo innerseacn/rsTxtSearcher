@@ -7,7 +7,8 @@
     "dev": "vite frontend",
     "build": "tsc -p frontend && vite build frontend",
     "preview": "vite preview frontend",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test:csv": "node --test frontend/test"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
