@@ -20,6 +20,10 @@ export interface SearchOut {
   /** True when the backend cut the result set at its guard (#70): `hits.length`
    *  is then the cap, not the match count. The UI says so out loud. */
   truncated: boolean;
+  /** True when `total` is only a lower bound, not an exact count: the precise-
+   *  mode verification budget ran out (#92), so more matches may exist beyond
+   *  `total`. The count row renders 「≥ N · 结果过多，请细化查询」 in this state. */
+  total_is_lower_bound: boolean;
   elapsed_ms: number;
   terms: string[];
 }
