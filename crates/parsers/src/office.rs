@@ -17,7 +17,6 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use quick_xml::escape;
@@ -25,25 +24,10 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use zip::ZipArchive;
 
-use crate::{ExtractError, Extracted};
+use crate::{run_with_timeout, ExtractError, Extracted};
 
 const OFFICE_TIMEOUT: Duration = Duration::from_secs(15);
 const OFFICE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-
-fn run_with_timeout<F, T>(op: F, timeout: Duration) -> Result<T, ExtractError>
-where
-    F: FnOnce() -> Result<T, ExtractError> + Send + 'static,
-    T: Send + 'static,
-{
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(op());
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(_) => Err(ExtractError::Timeout),
-    }
-}
 
 // ---- docx ----------------------------------------------------------------
 
@@ -325,11 +309,9 @@ mod tests {
     #[test]
     fn unsupported_extensions_are_not_extractable() {
         let mut names: Vec<&'static str> = vec![
-            "/t/a.doc",
             "/t/a.odt",
             "/t/a.rtf",
             "/t/a.pages",
-            "/t/a.ppt",
             "/t/a.odp",
             "/t/a.key",
         ];

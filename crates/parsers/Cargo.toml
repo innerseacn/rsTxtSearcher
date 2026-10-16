@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 calamine = "0.36.1"
+cfb = "0.14.0"
 chardetng = "1.0.0"
 encoding_rs = "0.8.42"
 quick-xml = "0.41"

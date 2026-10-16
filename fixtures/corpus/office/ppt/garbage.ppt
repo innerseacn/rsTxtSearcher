@@ -1,0 +1,2 @@
+This file is named .ppt but is not an OLE container.
+It exists so the extractor reports Parse instead of silently indexing the filename.
