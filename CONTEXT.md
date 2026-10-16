@@ -17,8 +17,8 @@
 **Schema 兼容预检（ensure_index_schema）**
 字段句柄按**序号**解析（序号取自编译期 `build_schema()`），磁盘 `meta.json` 携带的是**写入时**的 schema；两者漂移（#42 插入 `shard`/`label`，`content` 从序号 6 变 8）会让搜索在 `Schema::get_field_entry` 越界 panic——同步 Tauri 命令在主线程，整个应用直接 abort（2026-10-05 崩溃报告：`SnippetGenerator::create` → `tokenizer_for_field`）。故任何 `index/` 或 `meta.db` 打开之前必须过 `schema::ensure_index_schema` 预检（两处闸门：`setup_state`、`Service::start_in`）：不一致 → **同时**擦掉 `index/` + `meta.db`（注册表是增量扫描基准，留着旧基准则新索引永不重建），由启动全量扫描重建（ADR-0002：派生数据可丢，config.toml 不动），重建原因写 `<数据目录>/logs/startup.log`；一致 → 严格 no-op（`meta.json` 经 tantivy 序列化往返必须相等，否则每次启动都重建）。
 
-**正文存储（Q1a 决策）**
-PLAN 中 "external content 模式" 一词歧义，经 grill 定为：**正文副本存进 Tantivy store**（预览/snippet 直接读索引，不回源原文件）。回源方案留作二期空间优化。
+**正文存储（Q1a 决策；2026-10 预览回源修订见 ADR-0004）**
+PLAN 中 "external content 模式" 一词歧义，经 grill 定为：**正文副本存进 Tantivy store**。票 #89 起副本角色收敛为 **预览回退快照 + snippet 数据源**：文本类预览默认回源磁盘原文（分块读，ADR-0004），副本只在磁盘不可读/非 UTF-8 时顶上；容器格式（pdf/docx/…）与 snippet 仍只读索引副本。
 
 **精准模式（Precise）**
 每个原子按**字面量子串包含**匹配：原始文本包含查询子串即命中，两侧大小写折叠后比较——`aaa` 命中 `bbbaaaccc`，`京天` 命中 `北京天安门`（2026-10 定案，取代原「jieba 全词 AND」：token 相等既不子串、也不保序连续，与「精准」名实不符）。语法层不变（语法与模式解耦）：空格并列 = 多个字面量各自包含的 AND，**per-file 作用域**（各原子只需在同一文件各自出现，不要求同行）；`"引号短语"` = **一个连续字面量子串**（空格/标点原样保留、原文须连续出现——PhraseQuery 退役）；`& | ! ()` 照旧。name 字段两模式统一按字面量匹配（`aaa` 命中 `xaaaay.txt`），content/name 仍为 Should。**实现接缝**：Tantivy 无正文/name 子串检索，精确路径 = ngram 候选召回（`content_fuzzy` + 新加 `name_fuzzy`，子串存在 ⇒ 全部 1/2-gram 存在，召回完备）→ 逐候选回读存储正文/name 做 `contains`（大小写折叠比较）。候选集普遍大于真命中（查「搜索」召回所有含「搜」「索」二字的文件），全量验证对罕见字面量 ≈ 近乎全库扫描，故设**验证预算 20,000 候选分片**（与 SEARCH_GUARD 同数量级常量）：耗尽即返回——已验证命中照常展示，`total` 降级为**下界**（「≥ N」，计数行明示「结果过多，请细化查询」，延续 #70 绝不静默原则）；预算未耗尽则计数照旧精确。jieba 字段保留但退出精准查询（仅供 snippet 片段择优评分与 #33 预留的「正则」策略）。`name_fuzzy` 是 schema 变更 → 首启 `ensure_index_schema` 擦除重建（ADR-0002 机制，无需迁移代码）。
@@ -49,7 +49,7 @@ v1 四档：全部时间 / 今天 / 昨天 / 近60天（2026-10-02 #32 定案，
 ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code · word · sheet · slides · pdf · email · archive · other`。存英文 key，中文标签由 Step 5 UI 映射；图片/电子书等属二期。
 
 **摘要（Snippet）**
-命中后从 content 字段截取最佳片段：`fragment()`（片段文本）+ `highlighted()`（片段内字节范围）。**后端能力保留、UI 消费端已移除（票 #86）**：结果行悬停片段弹层（#40/#74：2s 计时器 + 独立命令 `snippet(path, query, mode)` 按需取 + `ipc.ts::snippetCached` 缓存链路）整链从前端删除，前端不再发起任何 `snippet` 请求；后端 `snippet` IPC 命令与 core 生成链路原样保留备用（预留未来详情视图摘要复用）。后端契约不变：`query` 复用 `core::export_terms` 对齐预览词条，mode 沿用当前搜索模式（未知值回退精准）；miss（文件已删/无命中分片）返回空 `text` 而非报错。精准模式的 `export_terms` 导出**字面量原子原文**（前端 `highlight_ranges` 与预览 `gi` 本就是子串扫描，天然对齐）；片段择优仍用 jieba term 评分，**取行**优先选包含查询中某字面量原子的行，找不到退化为整段最佳窗口。core 侧入口 `search.rs::snippet_for_path`（复用 `SnippetGenerator`，多分片文件取 `FileGroup.best_addr` 代表分片）。结果 Hit 仍携带 path/name/ext/category/mtime/size 等存储字段。
+命中后从 content 字段截取最佳片段：`fragment()`（片段文本）+ `highlighted()`（片段内字节范围）。**后端能力保留、UI 消费端已移除（票 #86）**：结果行悬停片段弹层（#40/#74：2s 计时器 + 独立命令 `snippet(path, query, mode)` 按需取 + `ipc.ts::snippetCached` 缓存链路）整链从前端删除，前端不再发起任何 `snippet` 请求；后端 `snippet` IPC 命令与 core 生成链路原样保留备用（预留未来详情视图摘要复用）。后端契约不变：`query` 复用 `core::export_terms` 对齐预览词条，mode 沿用当前搜索模式（未知值回退精准）；miss（文件已删/无命中分片）返回空 `text` 而非报错。精准模式的 `export_terms` 导出**字面量原子原文**（前端 `highlight_ranges` 与预览 `gi` 本就是子串扫描，天然对齐）；片段择优仍用 jieba term 评分，**取行**优先选包含查询中某字面量原子的行，找不到退化为整段最佳窗口。core 侧入口 `search.rs::snippet_for_path`（复用 `SnippetGenerator`，多分片文件取 `FileGroup.best_addr` 代表分片）。结果 Hit 仍携带 path/name/ext/category/mtime/size 等存储字段。预览已改回源磁盘（ADR-0004）后，snippet 是唯一仍**纯读索引副本**的正文消费口，不回源、不受预览路径影响。
 
 **数据目录（DataDir）**
 `$RSTXT_HOME`（非空时整路径覆盖），否则 `~/.rstxt`；index/、meta.db、logs/、config.toml 都在其下。
@@ -135,7 +135,7 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 **界面（Step 5）**
 - 类目显示标签：registry/index 存英文 key（`text`…），UI 经 `categoryLabel()` 映射 zh/en（下拉选项与表格类型列共用；语言切换后 `applyStaticText` 重标选项、`renderAll` 重渲表格行）。
 - 结果加载：**一次全量**（后端护栏 20,000 为唯一上限）+ 虚拟滚动连续渲染——无无限滚动、无翻页、无 `loadMore`（票 #71）。计数行形态：命中数 / 筛选后 N / 共 M / 护栏截断时的「已取 N / 命中 M」/ 验证预算耗尽时的下界口径（「≥ N · 结果过多，请细化查询」，见「精准模式」）。
-- 预览 = Tantivy store 快照（索引时点），行号/高亮在前端按 snippet 偏移切分；打开文件/所在目录走 opener 插件（`open_path` 需 `/**` scope）。
+- 预览数据源（票 #89/ADR-0004）：文本类读**磁盘原文**（256KB 分块 + `next_offset` 续读、UTF-8 边界切断、触底自动续读），磁盘不可读/非 UTF-8 退索引快照并顶部标注（`source: snapshot` + reason）；容器格式（pdf/docx/pptx/xlsx/xls）走 `source: extract` 一次性返回索引抽取文本；50KB 截断上限退役。行号按已加载文本累计换行、跨块连续（sticky 行号列 + 单一横滚容器）；命中导航 `⌃ n/m ⌄` + F3/Shift+F3（打开自动定位首命中、越过已载范围先续读）；打开文件/所在目录走 opener 插件（`open_path` 需 `/**` scope）。
 - 设置保存分级：`scan_relevant`（roots/excludes/interval…）触发 保存→服务重启→状态轮询联动；theme/language/hotkey 即时生效。
 - 状态双轮询：footer 与设置页各自 3s `service_status` 轮询；进度走 `scan_progress` 事件（200ms 节流，`done` 即隐藏进度条）。
 
@@ -180,3 +180,6 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 
 **预览高亮（Preview highlight）**
 前端在预览**全文**中标记命中的渲染，词元须对齐检索语义（随模式变化）；与**摘要（Snippet）**的 `highlighted()` 相对——后者是单个 ~150 字符 fragment 的**片段内**字节区间，定位不了整篇预览，两条数据链路不可互喂。
+
+**预览来源（Preview source，#89 决策，2026-10-16，ADR-0004）**
+`preview` IPC 响应 `{text, next_offset?, eof, source, reason?}` 携带来源标注：`disk` = 文本流分块读成功（正常路径，无标注）；`extract` = 容器格式的设计内路径（磁盘字节非文本，索引抽取文本即预览，无警告标注，PDF 保留「行号取自文本层」注）；`snapshot` = 回退，文本取索引时点副本且前端顶部标注——`reason: unreadable`（已删/无权限/移动）或 `reason: non_utf8`（磁盘字节非法 UTF-8，如 GBK 原文）。变更感知只靠既有 watcher（运行期 500ms 防抖）+ 启动增量扫描（关闭期），不建 per-file 重扫链路。

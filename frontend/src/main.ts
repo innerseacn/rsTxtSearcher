@@ -6,6 +6,8 @@ import {
   revealDir,
   serviceStatus,
   type Config,
+  type PreviewReason,
+  type PreviewSource,
 } from "./ipc";
 import { renderFailures } from "./failures";
 import { applyStaticText, feedbackText, setLang, t, type TKey } from "./i18n";
@@ -903,40 +905,229 @@ function highlightLine(line: string, terms: string[]): string {
   return html.replace(re, "<mark>$1</mark>");
 }
 
-/** Full text shown in the preview; null when there is nothing to re-render. */
-let previewText: string | null = null;
+/** One open preview pane. Rows mirror `text` 1:1 and grow chunk by chunk (#89). */
+interface PreviewSession {
+  path: string;
+  /** All text loaded so far (chunks concatenated, or a one-shot body). */
+  text: string;
+  /** Rows currently rendered; the last one may still grow with the next chunk. */
+  rowCount: number;
+  /** Byte offset for the next disk chunk; null at eof and for one-shots. */
+  nextOffset: number | null;
+  eof: boolean;
+  source: PreviewSource;
+  reason: PreviewReason | null;
+  loading: boolean;
+  /** A failed continuation request ends the auto-load loop (no retry storm). */
+  stalled: boolean;
+  error: string | null;
+}
+
+let pv: PreviewSession | null = null;
+/** Index of the highlighted match among the pane's marks; -1 = none yet. */
+let pvMatch = -1;
 /** `state.terms` reference used for the last preview render (change = new results). */
 let renderedTerms: string[] | null = null;
 
-function renderPreviewBody(text: string): void {
-  const body = document.getElementById("preview-body");
-  if (!body) return;
-  const terms = state.terms;
-  if (text === "") {
-    body.textContent = t("previewEmpty");
-    renderedTerms = terms;
-    return;
-  }
-  body.innerHTML = text
-    .split(/\r?\n/)
-    .map(
-      (line, i) =>
-        `<div class="pl"><span class="ln">${i + 1}</span><span class="lt">${highlightLine(line, terms)}</span></div>`,
-    )
-    .join("");
-  renderedTerms = terms;
+function pvBody(): HTMLElement | null {
+  return document.getElementById("preview-body");
 }
 
-/** Re-highlight the open preview when a new search response carries new terms. */
+/** All `<mark>`s of the loaded rows, in document order — the match list the
+ *  `n/m` counter and the navigation walk (`m` grows as chunks arrive, #89 C). */
+function pvMarks(): HTMLElement[] {
+  const body = pvBody();
+  return body ? Array.from(body.querySelectorAll<HTMLElement>("mark")) : [];
+}
+
+/** Lines of `text` for row rendering; CRLF and lone CR end a line (old render). */
+function previewLines(text: string): string[] {
+  return text.split(/\r?\n/).map((s) => (s.endsWith("\r") ? s.slice(0, -1) : s));
+}
+
+function previewRowHtml(no: number, line: string): string {
+  return `<div class="pl"><span class="ln">${no}</span><span class="lt">${highlightLine(line, state.terms)}</span></div>`;
+}
+
+/** Re-renders every row from `session.text`; keeps the scroll position. */
+function renderPreviewRows(session: PreviewSession): void {
+  const body = pvBody();
+  if (!body) return;
+  const scrollTop = body.scrollTop;
+  const scrollLeft = body.scrollLeft;
+  const lines = previewLines(session.text);
+  body.innerHTML = lines.map((line, i) => previewRowHtml(i + 1, line)).join("");
+  session.rowCount = lines.length;
+  renderedTerms = state.terms;
+  body.scrollTop = scrollTop;
+  body.scrollLeft = scrollLeft;
+  markCurrentMatch();
+}
+
+/** Appends `chunk` to the rendered rows: the previously-last row absorbs the
+ *  chunk's head (it was an incomplete line) and every following line becomes a
+ *  new numbered row — so line numbers stay continuous across chunks (#89 D). */
+function extendPreviewRows(session: PreviewSession, chunk: string): void {
+  const body = pvBody();
+  if (!body) return;
+  const lines = previewLines(chunk);
+  const oldCount = session.rowCount;
+  let html = "";
+  if (oldCount === 0) {
+    body.textContent = ""; // drop the 「加载中…」 placeholder with the first chunk
+    html += previewRowHtml(1, lines[0]);
+    session.rowCount = 1;
+  } else {
+    const rawTail = session.text.slice(session.text.lastIndexOf("\n") + 1);
+    const tail = rawTail.endsWith("\r") ? rawTail.slice(0, -1) : rawTail;
+    const lt = body.children[oldCount - 1]?.querySelector(".lt");
+    if (lt) lt.innerHTML = highlightLine(tail + lines[0], state.terms);
+  }
+  for (let i = 1; i < lines.length; i++) {
+    html += previewRowHtml(session.rowCount + i, lines[i]);
+  }
+  session.rowCount += lines.length - 1;
+  if (html) body.insertAdjacentHTML("beforeend", html);
+  renderedTerms = state.terms;
+  markCurrentMatch();
+}
+
+/** Re-applies the current-match class after rows were (re)rendered. */
+function markCurrentMatch(): void {
+  const marks = pvMarks();
+  if (pvMatch >= marks.length) pvMatch = marks.length - 1;
+  marks.forEach((m, i) => m.classList.toggle("pv-current", i === pvMatch));
+  renderPreviewNav();
+}
+
+/** Highlights match #idx (0-based) and scrolls it to the middle of the pane. */
+function pvShowMatch(idx: number): void {
+  const marks = pvMarks();
+  if (marks.length === 0) {
+    pvMatch = -1;
+    renderPreviewNav();
+    return;
+  }
+  pvMatch = Math.min(Math.max(idx, 0), marks.length - 1);
+  marks.forEach((m, i) => m.classList.toggle("pv-current", i === pvMatch));
+  marks[pvMatch].scrollIntoView({ block: "center", inline: "nearest" });
+  renderPreviewNav();
+}
+
+function renderPreviewNav(): void {
+  const count = document.getElementById("preview-nav-count");
+  if (!count) return;
+  const total = pvMarks().length;
+  const cur = pvMatch >= 0 && pvMatch < total ? pvMatch + 1 : 0;
+  count.textContent = `${cur}/${total}`;
+}
+
+/** Source label on top of the pane (#89 A): disk needs none; extract carries
+ *  the format's own note; snapshot says why the index copy is on screen. */
+function updatePreviewSourceNote(session: PreviewSession): void {
+  const note = document.getElementById("preview-source-note");
+  if (!note) return;
+  if (session.source !== "snapshot") {
+    note.hidden = true;
+    return;
+  }
+  note.textContent =
+    session.reason === "non_utf8" ? t("previewSourceNonUtf8") : t("previewSourceUnavailable");
+  note.hidden = false;
+}
+
+/** Loads the next disk chunk (or a whole one-shot response) into `session`.
+ *  Returns false when nothing new arrived (eof, failure, superseded). */
+async function pvLoadMore(session: PreviewSession): Promise<boolean> {
+  if (session.loading || session.eof || session.stalled || pv !== session) return false;
+  session.loading = true;
+  try {
+    const res = await preview(session.path, session.nextOffset ?? 0);
+    if (pv !== session) return false;
+    if (res.text == null) {
+      session.eof = true;
+      session.nextOffset = null;
+      session.source = res.source;
+      session.reason = res.reason ?? null;
+      updatePreviewSourceNote(session);
+      return false;
+    }
+    if (res.source !== "disk") {
+      // extract / snapshot one-shot (first load, or a mid-stream fallback):
+      // the whole body replaces whatever was on screen.
+      session.text = res.text;
+      session.nextOffset = null;
+      session.eof = res.eof;
+      session.source = res.source;
+      session.reason = res.reason ?? null;
+      updatePreviewSourceNote(session);
+      pvMatch = -1;
+      renderPreviewRows(session);
+      return true;
+    }
+    extendPreviewRows(session, res.text);
+    session.text += res.text;
+    session.nextOffset = res.next_offset ?? null;
+    session.eof = res.eof;
+    return true;
+  } catch (e) {
+    session.stalled = true;
+    session.error = String(e);
+    return false;
+  } finally {
+    session.loading = false;
+  }
+}
+
+function pvPrevMatch(): void {
+  const marks = pvMarks();
+  if (marks.length === 0) return;
+  pvShowMatch(pvMatch <= 0 ? marks.length - 1 : pvMatch - 1);
+}
+
+/** Next match: when the current one is the last loaded, continues the file
+ *  first (#89 C); wraps to the first after eof, like the counter reset. */
+async function pvNextMatch(): Promise<void> {
+  const session = pv;
+  if (!session) return;
+  let marks = pvMarks();
+  const next = pvMatch < 0 ? 0 : pvMatch + 1;
+  while (next >= marks.length && pv === session && !session.eof && !session.stalled) {
+    await pvLoadMore(session);
+    marks = pvMarks();
+  }
+  if (marks.length === 0) return;
+  pvShowMatch(next >= marks.length ? 0 : next);
+}
+
+/** Open-preview auto-locate (#89 C): keep reading until the first match shows
+ *  up or the file ends; no match at all → stay at the top. */
+async function pvLocateFirstMatch(session: PreviewSession): Promise<void> {
+  let marks = pvMarks();
+  while (marks.length === 0 && pv === session && !session.eof && !session.stalled) {
+    await pvLoadMore(session);
+    marks = pvMarks();
+  }
+  if (pv !== session) return;
+  if (marks.length > 0) pvShowMatch(0);
+  else renderPreviewNav();
+}
+
+/** Re-highlight the open preview when a new search response carries new terms;
+ *  the highlight restarts at the first loaded hit. */
 function refreshPreviewHighlight(): void {
-  if (previewText !== null && renderedTerms !== state.terms) {
-    renderPreviewBody(previewText);
+  if (pv && pv.text !== "" && renderedTerms !== state.terms) {
+    pvMatch = -1;
+    renderPreviewRows(pv);
+    if (pvMarks().length > 0) pvShowMatch(0);
+    else renderPreviewNav();
   }
 }
 
 async function showPreview(path: string, ext: string): Promise<void> {
-  // a new preview takes over: drop the re-render cache until it resolves
-  previewText = null;
+  // a new preview takes over; the old session stops emitting via `pv !== session`
+  pv = null;
+  pvMatch = -1;
   renderedTerms = null;
   const pane = el("preview-view");
   document.getElementById("preview-actions")?.remove();
@@ -965,6 +1156,34 @@ async function showPreview(path: string, ext: string): Promise<void> {
     note.textContent = t("pdfTextLayerNote");
     meta.appendChild(note);
   }
+  const sourceNote = document.createElement("span");
+  sourceNote.id = "preview-source-note";
+  sourceNote.className = "preview-note";
+  sourceNote.hidden = true;
+  meta.appendChild(sourceNote);
+
+  // hit navigation (票 #89 C): ⌃ / n/m / ⌄ — F3 and Shift+F3 mirror the buttons.
+  const nav = document.createElement("div");
+  nav.className = "preview-nav";
+  const prevBtn = document.createElement("button");
+  prevBtn.id = "preview-nav-prev";
+  prevBtn.type = "button";
+  prevBtn.textContent = "⌃";
+  prevBtn.title = t("previewNavPrev");
+  prevBtn.setAttribute("aria-label", t("previewNavPrev"));
+  prevBtn.addEventListener("click", () => pvPrevMatch());
+  const countEl = document.createElement("span");
+  countEl.id = "preview-nav-count";
+  countEl.textContent = "0/0";
+  const nextBtn = document.createElement("button");
+  nextBtn.id = "preview-nav-next";
+  nextBtn.type = "button";
+  nextBtn.textContent = "⌄";
+  nextBtn.title = t("previewNavNext");
+  nextBtn.setAttribute("aria-label", t("previewNavNext"));
+  nextBtn.addEventListener("click", () => void pvNextMatch());
+  nav.append(prevBtn, countEl, nextBtn);
+
   const report = document.createElement("span");
   report.id = "preview-action-err";
   const openBtn = document.createElement("button");
@@ -986,7 +1205,7 @@ async function showPreview(path: string, ext: string): Promise<void> {
   const btns = document.createElement("div");
   btns.className = "preview-btns";
   btns.append(openBtn, dirBtn);
-  top.append(meta, btns);
+  top.append(meta, nav, btns);
   actions.append(top, report);
   pane.appendChild(actions);
 
@@ -994,24 +1213,47 @@ async function showPreview(path: string, ext: string): Promise<void> {
   body.id = "preview-body";
   body.textContent = t("loading");
   pane.appendChild(body);
-  try {
-    const res = await preview(path);
-    if (document.getElementById("preview-body") !== body) return; // a newer preview superseded this one
-    if (res.truncated) {
-      const note = document.createElement("span");
-      note.className = "preview-note";
-      note.textContent = t("previewTruncated");
-      meta.appendChild(note);
-    }
-    if (res.text == null) {
-      body.textContent = t("previewEmpty");
-      return;
-    }
-    previewText = res.text;
-    renderPreviewBody(res.text);
-  } catch (e) {
-    body.textContent = String(e);
+
+  const session: PreviewSession = {
+    path,
+    text: "",
+    rowCount: 0,
+    nextOffset: 0,
+    eof: false,
+    source: "disk",
+    reason: null,
+    loading: false,
+    stalled: false,
+    error: null,
+  };
+  pv = session;
+  // bottom of the pane = keep reading (#89 D); fires again as the text grows.
+  body.addEventListener("scroll", () => {
+    if (pv !== session) return;
+    if (body.scrollTop + body.clientHeight >= body.scrollHeight - 48) void pvLoadMore(session);
+  });
+
+  await pvLoadMore(session);
+  if (pv !== session) return; // a newer preview superseded this one
+  if (session.text === "") {
+    body.textContent = session.error ?? t("previewEmpty");
+    renderPreviewNav();
+    return;
   }
+  void pvLocateFirstMatch(session);
+}
+
+/** F3 / Shift+F3 walk the open preview's hits (#89 C), mirroring the title-bar
+ *  buttons; preventDefault keeps the webview's find affordance away. */
+function wirePreviewNav(): void {
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "F3" || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (!pv || !pvBody()) return;
+    if (!el("settings-view").hidden || !el("failures-view").hidden) return;
+    e.preventDefault();
+    if (e.shiftKey) pvPrevMatch();
+    else void pvNextMatch();
+  });
 }
 
 function wireTable(): void {
@@ -1086,6 +1328,7 @@ window.addEventListener("DOMContentLoaded", () => {
     wireNav();
     wireFailures();
     wireTable();
+    wirePreviewNav();
     wireProgress();
     await renderStatus();
     renderAll();

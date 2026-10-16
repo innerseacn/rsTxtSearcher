@@ -73,13 +73,25 @@ export interface Config {
 export const search = (req: SearchReq): Promise<SearchOut> =>
   invoke("search", { req });
 
+/** Where the preview text came from (票 #89, ADR-0004): byte-chunked disk read,
+ *  the indexed extraction of a container format (by design), or the index-time
+ *  snapshot (disk unreadable / non-UTF-8 — see `reason`). */
+export type PreviewSource = "disk" | "extract" | "snapshot";
+export type PreviewReason = "unreadable" | "non_utf8";
+
 export interface PreviewOut {
+  /** Chunk text for `disk`; the whole body one-shot for `extract`/`snapshot`. */
   text: string | null;
-  truncated: boolean;
+  /** Byte offset to pass back for the next disk chunk; absent at eof. */
+  next_offset?: number;
+  eof: boolean;
+  source: PreviewSource;
+  /** Only when `source === "snapshot"`. */
+  reason?: PreviewReason;
 }
 
-export const preview = (path: string): Promise<PreviewOut> =>
-  invoke("preview", { path });
+export const preview = (path: string, offset?: number): Promise<PreviewOut> =>
+  invoke("preview", { path, offset: offset ?? null });
 
 export const configGet = (): Promise<Config> => invoke("config_get");
 
