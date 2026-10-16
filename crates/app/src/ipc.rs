@@ -118,6 +118,11 @@ impl StatusOut {
                 progress: None,
                 failed_total,
             },
+            ServiceStatus::WatchingOff => StatusOut {
+                state: "watchingOff".into(),
+                progress: None,
+                failed_total,
+            },
             ServiceStatus::Scanning(p) => StatusOut {
                 state: "scanning".into(),
                 progress: Some(ProgressOut::from(p)),
@@ -689,6 +694,16 @@ pub async fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config)
         let replacement = start_service(&app, &cfg, &data_dir)?;
         let mut slot = state.service.lock().map_err(|_| "service lock poisoned")?;
         *slot = Some(replacement);
+    } else if old.watch_enabled != cfg.watch_enabled {
+        // 票 #99: the watcher toggle is not scan-relevant — flip it in place so
+        // the change lands without paying a full service restart (and without
+        // disturbing a running scan). Held under the restart lock so a
+        // concurrent restart cannot interleave with the flip.
+        let _restart = state.restart.lock().map_err(|_| "restart lock poisoned")?;
+        let mut slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+        if let Some(service) = slot.as_mut() {
+            service.set_watching(cfg.watch_enabled).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -833,6 +848,12 @@ mod tests {
         assert_eq!(st.state, "scanning");
         assert!(st.progress.is_some());
         assert_eq!(StatusOut::new(&ServiceStatus::Watching, 0).state, "watching");
+        // 票 #99: watcher switched off — a distinct state instead of claiming
+        // 监控中 / "Watching" while events go unheeded.
+        assert_eq!(
+            StatusOut::new(&ServiceStatus::WatchingOff, 0).state,
+            "watchingOff"
+        );
         assert_eq!(StatusOut::new(&ServiceStatus::Idle, 0).state, "idle");
         // The failure count rides along with the status snapshot (票 #41), and it
         // must not depend on whether a scan is running.
@@ -926,6 +947,22 @@ mod tests {
         assert!(
             scan_relevant(&a) != scan_relevant(&b),
             "interval change restarts scheduler"
+        );
+    }
+
+    /// 票 #99: the watcher toggle must **not** ride the scan-relevant restart —
+    /// `config_set` flips it in place via `Service::set_watching`; only then is
+    /// the change near-instant and independent of a running scan.
+    #[test]
+    fn watch_toggle_is_not_scan_relevant() {
+        let a = Config::default();
+        let b = Config {
+            watch_enabled: false,
+            ..Default::default()
+        };
+        assert!(
+            scan_relevant(&a) == scan_relevant(&b),
+            "the watcher toggle flips in place, not through a restart"
         );
     }
 

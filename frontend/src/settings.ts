@@ -410,6 +410,20 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
 
   // ---- service ----
   const { sec: secSvc, inner: innerSvc } = section("secService", "sec-service", expanders);
+  // #99: watcher on/off — applied in place on save (no service restart), so
+  // the scan interval below stays the periodic-scan knob, independent of this.
+  const watchRow = document.createElement("div");
+  watchRow.className = "set-row";
+  const watchChk = document.createElement("input");
+  watchChk.type = "checkbox";
+  watchChk.id = "watch-enabled";
+  watchChk.checked = cfg.watch_enabled;
+  const watchLbl = rowLabel("labelWatchEnabled");
+  watchLbl.htmlFor = "watch-enabled";
+  watchRow.append(watchChk, watchLbl);
+  const watchHint = document.createElement("div");
+  watchHint.className = "set-hint";
+  watchHint.textContent = t("watchHint");
   const svcRow = document.createElement("div");
   svcRow.className = "set-row";
   const statusSpan = document.createElement("span");
@@ -423,7 +437,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
     void scanNow().then(() => loadStatus(statusSpan));
   });
   svcRow.appendChild(scanBtn);
-  innerSvc.appendChild(svcRow);
+  innerSvc.append(watchRow, watchHint, svcRow);
   main.appendChild(secSvc);
   void loadStatus(statusSpan);
 
@@ -491,6 +505,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
     exclude_patterns: splitLines(exPat.value),
     skip_hidden: skipChk.checked,
     scan_interval: ivSel.value,
+    watch_enabled: watchChk.checked,
     theme: themeSel.value as Config["theme"],
     language: langSel.value as Config["language"],
     hotkey: cfg.hotkey,

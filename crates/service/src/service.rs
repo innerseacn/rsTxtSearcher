@@ -24,6 +24,9 @@ pub enum ServiceStatus {
     Scanning(ScanProgress),
     /// No scan running; file watching is active.
     Watching,
+    /// No scan running and the file watcher is switched off (票 #99): only the
+    /// periodic scan and the manual trigger update the index.
+    WatchingOff,
 }
 
 #[derive(Debug)]
@@ -94,6 +97,9 @@ pub struct Service {
     on_progress: ProgressFn,
     scan_thread: Mutex<Option<JoinHandle<()>>>,
     watcher: Option<Watcher>,
+    /// Kept so a runtime re-enable ([`Service::set_watching`]) starts the
+    /// watcher on the same log path the initial start would have used (票 #99).
+    watch_log: PathBuf,
     scheduler: Option<Scheduler>,
     stop: Arc<AtomicBool>,
     /// Cached failure snapshot; see [`FailedSnapshot`].
@@ -143,15 +149,21 @@ impl Service {
         let stop = Arc::new(AtomicBool::new(false));
         let on_progress: ProgressFn = Arc::new(on_progress);
 
-        // Unwatchable roots are skipped + logged inside `Watcher::start`; a
-        // missing or unreadable root must not keep the service (and therefore
-        // the whole app) from starting.
-        let watcher = Watcher::start(
-            &roots,
-            scanner.clone(),
-            &data_dir.join("logs").join("watcher.log"),
-        )
-        .map_err(|e| ServiceError::Io(std::io::Error::other(e)))?;
+        // 票 #99: `watch_enabled = false` starts the service without a watcher;
+        // the scheduler and the initial scan are untouched, so the index still
+        // gets built — changes just wait for a scan instead of an event.
+        let watch_log = data_dir.join("logs").join("watcher.log");
+        let watcher = if cfg.watch_enabled {
+            // Unwatchable roots are skipped + logged inside `Watcher::start`; a
+            // missing or unreadable root must not keep the service (and therefore
+            // the whole app) from starting.
+            Some(
+                Watcher::start(&roots, scanner.clone(), &watch_log)
+                    .map_err(|e| ServiceError::Io(std::io::Error::other(e)))?,
+            )
+        } else {
+            None
+        };
 
         let scheduler = Scheduler::start(cfg.scan_interval.duration(), {
             let sched_scanner = scanner.clone();
@@ -185,7 +197,8 @@ impl Service {
             last_progress,
             on_progress,
             scan_thread: Mutex::new(None),
-            watcher: Some(watcher),
+            watcher,
+            watch_log,
             scheduler: Some(scheduler),
             stop,
             failed_cache: Mutex::new(FailedSnapshot::default()),
@@ -213,10 +226,40 @@ impl Service {
                 .unwrap_or_default();
             ServiceStatus::Scanning(p)
         } else if !self.roots.is_empty() {
-            ServiceStatus::Watching
+            if self.watcher.is_some() {
+                ServiceStatus::Watching
+            } else {
+                ServiceStatus::WatchingOff
+            }
         } else {
             ServiceStatus::Idle
         }
+    }
+
+    /// 票 #99: flip file-event watching at runtime without rebuilding the
+    /// service — scheduler and index stay untouched, which is what makes the
+    /// settings switch take effect immediately. Reuses the same
+    /// [`Watcher::start`] / [`Watcher::stop`] paths as service start and
+    /// shutdown; stopping drops the debounce queue together with the watcher
+    /// thread, so no queued event lands after the switch went off (changes
+    /// from the off window are later picked up by the periodic scan, the
+    /// manual trigger, or the next startup scan).
+    pub fn set_watching(&mut self, enabled: bool) -> Result<(), ServiceError> {
+        match (enabled, self.watcher.is_some()) {
+            (true, false) => {
+                self.watcher = Some(
+                    Watcher::start(&self.roots, self.scanner.clone(), &self.watch_log)
+                        .map_err(|e| ServiceError::Io(std::io::Error::other(e)))?,
+                );
+            }
+            (false, true) => {
+                if let Some(w) = self.watcher.take() {
+                    w.stop();
+                }
+            }
+            _ => {} // already in the requested state
+        }
+        Ok(())
     }
 
     /// Number of files whose extraction failed and is recorded in meta.db

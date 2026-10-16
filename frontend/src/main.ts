@@ -1428,7 +1428,9 @@ async function renderStatus(): Promise<void> {
         ? t("stateScanning")
         : st.state === "watching"
           ? t("stateWatching")
-          : t("stateIdle");
+          : st.state === "watchingOff"
+            ? t("stateWatchingOff")
+            : t("stateIdle");
     const badge = el("failed-badge");
     if (st.failed_total > 0) {
       badge.hidden = false;

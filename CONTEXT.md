@@ -129,6 +129,13 @@ Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的
 **去抖（Debounce）**
 notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 旧→删 / 新→更新；drain 用 `try_lock`——绝不阻塞在全量扫描持有的锁上，未及处理的事件留在队列下一拍再按幂等单点消化（代价：stop 时可能丢最后一个事件，下轮扫描兜底）。
 
+**扫描触发（Scan triggers，票 #99）**
+索引更新的四条入口，互相独立，全部汇流到「幂等单点」：
+- **启动增量续扫**：`Service::start_in` 起一轮全量扫描；`mtime+size` 未变的文件按「增量判据」跳过。关闭期/停机期落下的改动主要靠它兜底。
+- **事件监控**：`Watcher` 递归监听各扫描根，按路径 500ms 去抖（「去抖」）后即时入索引——改动秒级可搜。由 `watch_enabled`（config.toml，默认 true = 既有行为）控制；设置页「服务」分区可运行期开关（`Service::set_watching`，**不重建服务、不动索引**）：开→关 停 watcher 线程、去抖队列随线程丢弃（无事后补发）；关→开 复用既有 `Watcher::start` 路径即时重起。关闭窗口内的改动交给周期/手动/下轮启动扫描。
+- **周期重扫**：scheduler 按 `scan_interval` 自服务启动起每隔一个间隔触发一轮全量扫描（首拍 = 启动 + 一个间隔，不即时；50ms 切片检查停止位，shutdown 及时）。与事件监控独立：监控开着它照跑（补漏纠偏），监控关着它是主要自动通道。
+- **手动触发**：设置页「立即扫描」（`scan_now` IPC）随时触发一轮全量扫描；已有扫描进行中则合并（coalesce，不排队）。
+
 **默认扫描根为空（Q1c，2026-10-01 用户选定）**
 开箱不索引任何目录，`include_roots` 由 Step 5 设置页配置；默认排除名单（node_modules/vendor/Library/…）在加入根后生效。
 
@@ -136,7 +143,7 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 - 类目显示标签：registry/index 存英文 key（`text`…），UI 经 `categoryLabel()` 映射 zh/en（下拉选项与表格类型列共用；语言切换后 `applyStaticText` 重标选项、`renderAll` 重渲表格行）。
 - 结果加载：**一次全量**（后端护栏 20,000 为唯一上限）+ 虚拟滚动连续渲染——无无限滚动、无翻页、无 `loadMore`（票 #71）。计数行形态：命中数 / 筛选后 N / 共 M / 护栏截断时的「已取 N / 命中 M」/ 验证预算耗尽时的下界口径（「≥ N · 结果过多，请细化查询」，见「精准模式」）。
 - 预览数据源（票 #89/ADR-0004）：文本类读**磁盘原文**（256KB 分块 + `next_offset` 续读、UTF-8 边界切断、触底自动续读），磁盘不可读/非 UTF-8 退索引快照并顶部标注（`source: snapshot` + reason）；容器格式（pdf/docx/pptx/xlsx/xls）走 `source: extract` 一次性返回索引抽取文本；50KB 截断上限退役。行号按已加载文本累计换行、跨块连续（sticky 行号列 + 单一横滚容器）；命中导航 `⌃ n/m ⌄` + F3/Shift+F3（打开自动定位首命中、越过已载范围先续读）；打开文件/所在目录走 opener 插件（`open_path` 需 `/**` scope）。
-- 设置保存分级：`scan_relevant`（roots/excludes/interval…）触发 保存→服务重启→状态轮询联动；theme/language/hotkey 即时生效。
+- 设置保存分级：`scan_relevant`（roots/excludes/interval）触发 保存→服务重启→状态轮询联动；`watch_enabled` 原地翻转（`Service::set_watching`，不重启，见「扫描触发」）；theme/language/hotkey 即时生效。
 - 状态双轮询：footer 与设置页各自 3s `service_status` 轮询；进度走 `scan_progress` 事件（200ms 节流，`done` 即隐藏进度条）。
 
 ## 排序（票 #28 决策，2026-10-03）
