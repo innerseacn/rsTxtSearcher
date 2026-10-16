@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use rstxt_core::indexer::Indexer;
-use rstxt_core::registry::{self, FileRecord, Registry};
+use rstxt_core::registry::{self, FileRecord, Registry, UnsupportedExt, UnsupportedFile};
 use tantivy::Index;
 
 use crate::config::{self, Config};
@@ -83,10 +83,18 @@ const SCAN_CANCEL_GRACE: Duration = Duration::from_secs(30);
 /// Last failure rows/count handed to the UI (票 #55). A running scan owns the
 /// scanner mutex for its whole duration, so `failed_count` / `failed_files`
 /// cannot block on it — while it is taken they answer from here.
+///
+/// 票 #98 extends the same contract to the coverage report: the aggregate is
+/// cached next to the failure rows, so the panel's headline number keeps
+/// answering during a scan instead of freezing the UI thread.
 #[derive(Default)]
 struct FailedSnapshot {
     count: usize,
     rows: Vec<FileRecord>,
+    unsupported_files: usize,
+    unsupported_exts: usize,
+    unsupported_rollup: Vec<UnsupportedExt>,
+    unsupported_rows: Vec<UnsupportedFile>,
 }
 
 pub struct Service {
@@ -308,6 +316,88 @@ impl Service {
             .unwrap_or_else(PoisonError::into_inner)
             .rows = rows.clone();
         Ok(rows)
+    }
+
+    /// How many files the scanner met that no extractor can read, and how many
+    /// extensions that covers (票 #98). Both exact, both non-blocking for the
+    /// same reason as [`Service::failed_count`].
+    pub fn unsupported_totals(&self) -> Result<(usize, usize), ServiceError> {
+        let Some(scanner) = self.scanner_try() else {
+            let cache = self
+                .failed_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            return Ok((cache.unsupported_files, cache.unsupported_exts));
+        };
+        let files = scanner.registry().count_unsupported_files()?;
+        let exts = scanner.registry().list_unsupported_exts()?.len();
+        let mut cache = self
+            .failed_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.unsupported_files = files;
+        cache.unsupported_exts = exts;
+        Ok((files, exts))
+    }
+
+    /// The per-extension coverage rollup, biggest first. Non-blocking; the
+    /// cached copy answers while a scan owns the scanner.
+    pub fn unsupported_rollup(&self) -> Result<Vec<UnsupportedExt>, ServiceError> {
+        let Some(scanner) = self.scanner_try() else {
+            return Ok(self
+                .failed_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unsupported_rollup
+                .clone());
+        };
+        let rollup = scanner.registry().list_unsupported_exts()?;
+        self.failed_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unsupported_rollup = rollup.clone();
+        Ok(rollup)
+    }
+
+    /// One window of the files behind `ext` — the drilldown under a clicked
+    /// rollup row. `Ok((rows, total))`: the window can be short near the end
+    /// of the list, so the caller needs the total to render page controls.
+    ///
+    /// Non-blocking like its siblings: a scan in flight answers from the last
+    /// known file list, which is the same "here is what we knew" contract the
+    /// failure panel already accepted (票 #55).
+    pub fn unsupported_files(
+        &self,
+        ext: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<UnsupportedFile>, usize), ServiceError> {
+        let window = |all: &[UnsupportedFile]| -> (Vec<UnsupportedFile>, usize) {
+            let matching: Vec<&UnsupportedFile> = all.iter().filter(|f| f.ext == ext).collect();
+            let total = matching.len();
+            let rows = matching
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect();
+            (rows, total)
+        };
+        let Some(scanner) = self.scanner_try() else {
+            let cache = self
+                .failed_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            return Ok(window(&cache.unsupported_rows));
+        };
+        let all = scanner.registry().list_unsupported_files()?;
+        let (rows, total) = window(&all);
+        let mut cache = self
+            .failed_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.unsupported_rows = all;
+        Ok((rows, total))
     }
 
     /// Non-blocking handle to the scanner: `None` while a scan owns it.

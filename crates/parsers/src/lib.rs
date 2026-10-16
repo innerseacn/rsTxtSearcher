@@ -114,6 +114,18 @@ impl ExtractError {
         }
     }
 
+    /// Whether this is the coverage-report case: the format has no extractor,
+    /// so there is nothing to retry and nothing to fix in the file.
+    ///
+    /// Kept beside [`ExtractError::fail_reason`] so the scanner's fork reads
+    /// from one place: `None` from `fail_reason()` splits "cannot read the
+    /// file" (`Io`, retried next pass) from "no extractor for this format"
+    /// (recorded in the coverage report, #98). Before this predicate the two
+    /// shared one `else` branch and every `Unsupported` was silently dropped.
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, ExtractError::Unsupported)
+    }
+
     /// Short human-readable detail stored next to the reason; `None` for the
     /// non-reportable kinds above.
     pub fn fail_detail(&self) -> Option<String> {
@@ -463,6 +475,28 @@ mod tests {
         assert_eq!(
             ExtractError::Io(std::io::Error::other("gone")).fail_reason(),
             None
+        );
+
+        // ... but only one of those two is the coverage report (票 #98): the
+        // scanner must be able to tell them apart without a second match.
+        assert!(ExtractError::Unsupported.is_unsupported());
+        assert!(
+            !ExtractError::Io(std::io::Error::other("gone")).is_unsupported(),
+            "an unreadable file is retried, never reported as unsupported"
+        );
+        for reportable in [
+            ExtractError::TooLarge,
+            ExtractError::Timeout,
+            ExtractError::Binary,
+        ] {
+            assert!(
+                !reportable.is_unsupported(),
+                "a real failure must not land in the coverage ledger"
+            );
+        }
+        assert!(
+            !ExtractError::Parse("bad xref".into()).is_unsupported(),
+            "a broken container must not land in the coverage ledger"
         );
 
         let detail = ExtractError::Parse("x".repeat(500)).fail_detail().unwrap();

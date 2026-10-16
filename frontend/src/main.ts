@@ -1412,9 +1412,13 @@ function wireProgress(): void {
     }
     bar.hidden = false;
     const eta = p.eta_secs != null ? t("etaSuffix", { s: Math.ceil(p.eta_secs) }) : "—";
+    // 票 #98: the two verdicts are visible while the scan runs, in the same
+    // line as the counters — 不支持 must never look like a failure.
     text.textContent = t("scanLine", {
       seen: p.files_seen,
       indexed: p.files_indexed,
+      failed: p.files_failed,
+      unsupported: p.files_unsupported,
       eta,
     });
   });
@@ -1431,11 +1435,20 @@ async function renderStatus(): Promise<void> {
           : st.state === "watchingOff"
             ? t("stateWatchingOff")
             : t("stateIdle");
+    // 票 #98: the badge is the door to both sections, so a corpus with only
+    // unsupported formats still opens the report. Two ledgers, one badge, and
+    // the numbers stay separate.
     const badge = el("failed-badge");
-    if (st.failed_total > 0) {
+    const { failed_total: failedTotal, unsupported_total: unsupportedTotal } = st;
+    if (failedTotal > 0 || unsupportedTotal > 0) {
       badge.hidden = false;
       badge.setAttribute("aria-expanded", String(!el("failures-view").hidden));
-      badge.textContent = t("failedBadge", { n: st.failed_total });
+      badge.textContent =
+        failedTotal > 0 && unsupportedTotal > 0
+          ? t("failedBadgeMixed", { failed: failedTotal, unsupported: unsupportedTotal })
+          : failedTotal > 0
+            ? t("failedBadge", { n: failedTotal })
+            : t("unsupportedBadgeShort", { n: unsupportedTotal });
     } else {
       badge.hidden = true;
     }

@@ -28,6 +28,7 @@ fn record(path: &str, ext: &str, mtime: i64) -> FileRecord {
         indexed_at: Some(mtime),
         status: FileStatus::Indexed,
         fail_detail: None,
+        failed_at: None,
     }
 }
 

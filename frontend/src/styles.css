@@ -713,3 +713,74 @@ input[type="checkbox"] { accent-color: var(--accent); }
   border-left: 2px solid var(--accent-soft);
 }
 .fb-line { line-height: 16px; overflow-wrap: anywhere; }
+
+/* ---- failure + coverage report, second section (票 #98) ----
+   Section A (解析失败) keeps the #41 row shape and gains a timestamp; section B
+   (不支持格式) is a count-per-extension table that drills down to the files. */
+.fail-summary {
+  color: var(--fg); font-size: var(--fs-sm);
+  margin: 0 0 var(--sp-3);
+}
+.fail-section { margin-bottom: var(--sp-5); }
+.fail-section-head {
+  position: sticky; top: 0; z-index: 1;
+  display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+  padding: var(--sp-2) 0;
+  background: var(--panel); border-bottom: 1px solid var(--border);
+}
+.fail-section-head h2 { font-size: var(--fs-md); margin: 0; font-weight: 600; }
+.fail-export, .fail-sort {
+  height: 24px; padding: 0 var(--sp-2); flex: none;
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--input); color: var(--muted);
+  font-size: var(--fs-xs); font-family: inherit; cursor: pointer;
+}
+.fail-export:hover, .fail-sort:hover { border-color: var(--accent); color: var(--accent); }
+.fail-sort.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.fail-sortbar { display: flex; gap: var(--sp-1); margin: var(--sp-2) 0; }
+.fail-list { display: flex; flex-direction: column; }
+.fail-when {
+  font-size: var(--fs-xs); color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.fail-reason-unsupported {
+  background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent);
+}
+.cov-cols, .cov-ext-row {
+  display: grid;
+  grid-template-columns: 1fr 56px 1fr 16px;
+  gap: var(--sp-2); align-items: center;
+}
+.cov-cols {
+  padding: var(--sp-1) var(--sp-3);
+  color: var(--muted); font-size: var(--fs-xs);
+}
+.cov-cols span:nth-child(2), .cov-count { text-align: right; font-variant-numeric: tabular-nums; }
+.cov-ext-row {
+  width: 100%; text-align: left; padding: var(--sp-2) var(--sp-3);
+  margin-bottom: var(--sp-1);
+  border: 1px solid var(--border); border-radius: var(--r-md);
+  background: var(--input); color: inherit;
+  font-size: var(--fs-md); font-family: inherit; cursor: pointer;
+}
+.cov-ext-row:hover { border-color: var(--accent); background: var(--accent-soft); }
+.cov-ext { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cov-count { font-size: var(--fs-md); font-weight: 600; }
+.cov-seen {
+  font-size: var(--fs-xs); color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cov-drill { color: var(--muted); font-size: var(--fs-md); text-align: right; }
+.cov-nav {
+  display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap;
+  margin-top: var(--sp-3);
+}
+.cov-nav button {
+  height: 24px; padding: 0 var(--sp-2);
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--input); color: inherit; font-size: var(--fs-xs); cursor: pointer;
+}
+.cov-nav button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.cov-nav button:disabled { opacity: 0.45; cursor: not-allowed; }
+.cov-pageinfo { font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
