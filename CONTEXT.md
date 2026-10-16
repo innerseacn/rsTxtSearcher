@@ -183,3 +183,9 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 
 **预览来源（Preview source，#89 决策，2026-10-16，ADR-0004）**
 `preview` IPC 响应 `{text, next_offset?, eof, source, reason?}` 携带来源标注：`disk` = 文本流分块读成功（正常路径，无标注）；`extract` = 容器格式的设计内路径（磁盘字节非文本，索引抽取文本即预览，无警告标注，PDF 保留「行号取自文本层」注）；`snapshot` = 回退，文本取索引时点副本且前端顶部标注——`reason: unreadable`（已删/无权限/移动）或 `reason: non_utf8`（磁盘字节非法 UTF-8，如 GBK 原文）。变更感知只靠既有 watcher（运行期 500ms 防抖）+ 启动增量扫描（关闭期），不建 per-file 重扫链路。
+
+## 复刻方案（AnyTXT → rsTxtSearcher）
+
+- 方案文档：docs/research/anytxt-replication-plan.md（2026-10-16 锁定，v1 收口版）
+- 执行票：Phase A = #97（doc/ppt 抽取）/ #98（失败上报增强）/ #99（监控开关）；grilling 存证 = #96；Phase B 存档 = #100
+- 基线研究：docs/research/anytxt-baseline.md（RE 证据）
