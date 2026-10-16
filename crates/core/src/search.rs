@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use tantivy::collector::{
     Count, DocSetCollector, FruitHandle, MultiCollector, MultiFruit, TopDocs,
 };
@@ -358,6 +359,14 @@ fn node_satisfied(node: &Node, satisfied: &HashSet<String>) -> bool {
 /// per file. `budget` is the number of candidate *shards* whose stored body may
 /// be read back; running past it yields a lower-bound total rather than a
 /// silent cut (ADR-0003).
+///
+/// Verification is parallel (#95): candidates are verified on the rayon pool
+/// and the ordered collect keeps hits in rank order, so the output is
+/// byte-for-byte identical to the serial loop (`hits` order = rank order,
+/// same `total` / `total_is_lower_bound` semantics, same first-error
+/// precedence). The pool is the caller's rayon context — a 1-thread pool
+/// reproduces the pre-#95 serial behaviour exactly, which is what the
+/// consistency test rides on.
 fn literal_search(
     searcher: &tantivy::Searcher,
     node: &Node,
@@ -377,26 +386,39 @@ fn literal_search(
         v
     };
     let groups = aggregate_groups(searcher, &ranked)?;
+    // #95: verify candidates in parallel. `par_iter().map().collect()` over an
+    // indexed iterator reassembles in input order, so `verified` lines up with
+    // `groups` — the serial loop below it is a pure ordered filter, identical
+    // to the pre-#95 code by construction (including which error surfaces
+    // first: collection finishes, then the `?` walks in rank order).
+    let verified: Vec<Result<Option<Hit>, SearchError>> = groups
+        .par_iter()
+        .map(|g| {
+            let doc: TantivyDocument = searcher.doc(g.best_addr)?;
+            let satisfied = verify_file(searcher, g, &doc, &atoms)?;
+            if !node_satisfied(node, &satisfied) {
+                return Ok(None);
+            }
+            Ok(Some(Hit {
+                path: g.path.clone(),
+                name: doc_str(&doc, fields().name),
+                ext: doc_str(&doc, fields().ext),
+                category: doc_str(&doc, fields().category),
+                mtime_i64: doc_i64(&doc, fields().mtime),
+                size: doc_i64(&doc, fields().size),
+                score: g.best_score.unwrap_or(0.0),
+                matched_shards: g.matched_shards,
+                verified: true,
+            }))
+        })
+        .collect();
     let mut hits = Vec::new();
     let mut total = 0usize;
-    for g in &groups {
-        let doc: TantivyDocument = searcher.doc(g.best_addr)?;
-        let satisfied = verify_file(searcher, g, &doc, &atoms)?;
-        if !node_satisfied(node, &satisfied) {
-            continue;
+    for item in verified {
+        if let Some(hit) = item? {
+            total += 1;
+            hits.push(hit);
         }
-        total += 1;
-        hits.push(Hit {
-            path: g.path.clone(),
-            name: doc_str(&doc, fields().name),
-            ext: doc_str(&doc, fields().ext),
-            category: doc_str(&doc, fields().category),
-            mtime_i64: doc_i64(&doc, fields().mtime),
-            size: doc_i64(&doc, fields().size),
-            score: g.best_score.unwrap_or(0.0),
-            matched_shards: g.matched_shards,
-            verified: true,
-        });
     }
     let window = hits
         .into_iter()
@@ -1679,6 +1701,218 @@ mod tests {
         let (_, total, lower_bound) = search_with_total(&reader, "候选样本", &opts).unwrap();
         assert_eq!(total, 6);
         assert!(!lower_bound);
+    }
+
+    // ---- #95 parallel verification ----
+
+    /// Field-by-field comparison: #95 requires serial and parallel runs to be
+    /// identical, so scores compare bit-for-bit (`PartialEq` would let two
+    /// different NaN payloads pass).
+    fn assert_hits_identical(a: &[Hit], b: &[Hit], ctx: &str) {
+        assert_eq!(a.len(), b.len(), "{ctx}: hit count");
+        for (x, y) in a.iter().zip(b) {
+            assert_eq!(x.path, y.path, "{ctx}: path");
+            assert_eq!(x.name, y.name, "{ctx}: name");
+            assert_eq!(x.ext, y.ext, "{ctx}: ext");
+            assert_eq!(x.category, y.category, "{ctx}: category");
+            assert_eq!(x.mtime_i64, y.mtime_i64, "{ctx}: mtime");
+            assert_eq!(x.size, y.size, "{ctx}: size");
+            assert_eq!(x.score.to_bits(), y.score.to_bits(), "{ctx}: score");
+            assert_eq!(x.matched_shards, y.matched_shards, "{ctx}: matched_shards");
+            assert_eq!(x.verified, y.verified, "{ctx}: verified");
+        }
+    }
+
+    /// Real on-disk (mmap-backed) temp index with the shapes that make the
+    /// verify stage non-trivial: content hits, a name-only hit, a NOT atom, an
+    /// OR branch and a multi-shard file whose literal lives in shard 2 only.
+    fn on_disk_parallel_fixture() -> (tempfile::TempDir, IndexReader) {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::create_in_dir(dir.path(), build_schema()).unwrap();
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        for i in 0..48 {
+            let mut rec = record(&format!("/pd/f{i:03}.txt"), "txt", 1_000 + i as i64);
+            rec.size = 16;
+            indexer
+                .upsert(&rec, &format!("并行验证 关键词 样本{i:02}"))
+                .unwrap();
+        }
+        indexer
+            .upsert(&record("/pd/关键词-only.txt", "txt", 2_000), "无关内容")
+            .unwrap();
+        indexer
+            .upsert(&record("/pd/old.txt", "txt", 3_000), "旧版 关键词")
+            .unwrap();
+        indexer
+            .upsert(&record("/pd/new.txt", "txt", 4_000), "新版 关键词")
+            .unwrap();
+        indexer
+            .upsert_shards(
+                &record("/pd/sharded.xlsx", "xlsx", 5_000),
+                &[
+                    FileShard { ordinal: 0, label: "S1".into(), text: "第一分片".into() },
+                    FileShard { ordinal: 1, label: "S1".into(), text: "第二分片 关键词".into() },
+                ],
+            )
+            .unwrap();
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+        (dir, reader)
+    }
+
+    #[test]
+    fn parallel_verification_is_byte_identical_to_serial() {
+        // #95 acceptance: the same query — including a budget-exhausting one —
+        // under a 1-thread rayon pool and under a 4-thread pool must produce
+        // identical hits (rank order, every field), total and lower-bound flag.
+        let (_dir, reader) = on_disk_parallel_fixture();
+        let searcher = reader.searcher();
+        let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let parallel = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+
+        let cases: &[(&str, usize)] = &[
+            ("关键词", VERIFY_BUDGET),
+            ("关键词", 7), // budget exhausted → the lower-bound path must agree too
+            ("关键词 & !旧版", VERIFY_BUDGET),
+            ("关键词 | 第一分片", VERIFY_BUDGET),
+            ("关键词 & 并行", VERIFY_BUDGET),
+            ("nothing-matches-this", VERIFY_BUDGET),
+        ];
+        for &(query, budget) in cases {
+            let node = query::parse(query).unwrap();
+            let opts = SearchOptions {
+                limit: 100,
+                ..Default::default()
+            };
+            let a = serial
+                .install(|| literal_search(&searcher, &node, &opts, budget))
+                .unwrap();
+            let b = parallel
+                .install(|| literal_search(&searcher, &node, &opts, budget))
+                .unwrap();
+            assert_eq!(a.total, b.total, "{query:?}@{budget}: total");
+            assert_eq!(
+                a.total_is_lower_bound, b.total_is_lower_bound,
+                "{query:?}@{budget}: lower-bound flag"
+            );
+            assert_hits_identical(&a.hits, &b.hits, &format!("{query:?}@{budget}"));
+        }
+    }
+
+    /// #95 calibration: synthetic ≥50k-shard corpus + a query that exhausts the
+    /// 20k [`VERIFY_BUDGET`], timed under a 1-thread pool (pre-#95 serial
+    /// behaviour) vs the default pool (what a user gets). Re-run (release mode
+    /// is the meaningful one — debug inflates the serial side of grouping):
+    /// `cargo test --release --offline -p rstxt-core calibrate_verify_parallel -- --ignored --nocapture`
+    /// (`RAYON_NUM_THREADS=1` produces the serial number too — the default
+    /// global pool honours it.)
+    #[test]
+    #[ignore = "#95: manual calibration path, builds a 60k-doc index"]
+    fn calibrate_verify_parallel() {
+        const DOCS: usize = 60_000;
+        const NEEDLE: &str = "标定样本";
+        // ~2KB bodies, all containing the needle: every one of the 60k shards
+        // is a candidate and the 20k budget is filled, so the timed stage is
+        // the read-back + case-fold + `contains` verification loop.
+        let body = format!("{NEEDLE} {}", "填充内容并行验证".repeat(100));
+
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::create_in_dir(dir.path(), build_schema()).unwrap();
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        for i in 0..DOCS {
+            let mut rec = record(&format!("/cal/f{i:06}.txt"), "txt", 1_000 + i as i64);
+            rec.size = body.len() as i64;
+            indexer.upsert(&rec, &body).unwrap();
+        }
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+
+        let searcher = reader.searcher();
+        let node = query::parse(NEEDLE).unwrap();
+        let opts = SearchOptions {
+            limit: 100,
+            ..Default::default()
+        };
+        let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let parallel = rayon::ThreadPoolBuilder::new().build().unwrap();
+        let threads = parallel.current_num_threads();
+
+        let run = |pool: &rayon::ThreadPool| {
+            let t = std::time::Instant::now();
+            let out = pool
+                .install(|| literal_search(&searcher, &node, &opts, VERIFY_BUDGET))
+                .unwrap();
+            (out, t.elapsed())
+        };
+
+        let (_warm, _) = run(&parallel); // warm caches before timing
+        let (serial_out, serial_time) = run(&serial);
+        let (parallel_out, parallel_time) = run(&parallel);
+
+        assert_eq!(serial_out.total, parallel_out.total);
+        assert_eq!(
+            serial_out.total_is_lower_bound,
+            parallel_out.total_is_lower_bound
+        );
+        assert!(
+            parallel_out.total_is_lower_bound,
+            "the synthetic query must fill the budget"
+        );
+        assert_eq!(parallel_out.total, VERIFY_BUDGET);
+        assert_hits_identical(&serial_out.hits, &parallel_out.hits, "calibration");
+
+        println!(
+            "#95 calibration | docs={DOCS} body_bytes={} budget={VERIFY_BUDGET} total={} \
+             lower_bound={} threads={threads} serial_ms={} parallel_ms={} speedup={:.2}x",
+            body.len(),
+            parallel_out.total,
+            parallel_out.total_is_lower_bound,
+            serial_time.as_millis(),
+            parallel_time.as_millis(),
+            serial_time.as_secs_f64() / parallel_time.as_secs_f64(),
+        );
+
+        // Stage breakdown, so the numbers say *where* the wall clock goes.
+        let recall = recall_query(&node);
+        let t = std::time::Instant::now();
+        let ranked = rank(&searcher, recall.as_ref(), VERIFY_BUDGET + 1).unwrap();
+        let rank_us = t.elapsed().as_micros();
+        let t = std::time::Instant::now();
+        let groups = aggregate_groups(&searcher, &ranked[..VERIFY_BUDGET]).unwrap();
+        let agg_us = t.elapsed().as_micros();
+        let t = std::time::Instant::now();
+        let atoms = {
+            let mut v = Vec::new();
+            collect_literals(&node, &mut v);
+            v
+        };
+        let collect_us = t.elapsed().as_micros();
+        let verify_only = |pool: &rayon::ThreadPool| {
+            let t = std::time::Instant::now();
+            let satisfied = pool.install(|| {
+                groups
+                    .par_iter()
+                    .map(|g| {
+                        let doc: TantivyDocument = searcher.doc(g.best_addr).unwrap();
+                        let satisfied = verify_file(&searcher, g, &doc, &atoms).unwrap();
+                        node_satisfied(&node, &satisfied)
+                    })
+                    .collect::<Vec<bool>>()
+            });
+            assert_eq!(satisfied.iter().filter(|v| **v).count(), VERIFY_BUDGET);
+            (satisfied.len(), t.elapsed().as_micros())
+        };
+        let (_, verify_serial_us) = verify_only(&serial);
+        let (_, verify_parallel_us) = verify_only(&parallel);
+        println!(
+            "#95 stage breakdown | rank_us={rank_us} aggregate_us={agg_us} \
+             collect_literals_us={collect_us} verify_serial_us={verify_serial_us} \
+             verify_parallel_us={verify_parallel_us}"
+        );
     }
 
     #[test]

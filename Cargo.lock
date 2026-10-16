@@ -3669,8 +3669,10 @@ version = "0.1.0"
 dependencies = [
  "jieba-rs",
  "jiff",
+ "rayon",
  "rusqlite",
  "tantivy",
+ "tempfile",
 ]
 
 [[package]]

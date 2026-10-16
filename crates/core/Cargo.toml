@@ -6,8 +6,10 @@ edition.workspace = true
 
 [dependencies]
 jieba-rs = "0.11.0"
+rayon = "1.12.0"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 tantivy = "0.26.2"
 
 [dev-dependencies]
 jiff = "0.2.37"
+tempfile = "3.27.0"
