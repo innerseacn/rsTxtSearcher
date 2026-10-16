@@ -399,7 +399,7 @@ input:focus-visible,
 #preview-view {
   width: 38%; max-width: 560px;
   border-left: 1px solid var(--border);
-  background: var(--panel); overflow: auto;
+  background: var(--panel); overflow: hidden;
   display: flex; flex-direction: column;
 }
 #preview-empty {
@@ -425,6 +425,12 @@ input:focus-visible,
   font-size: var(--fs-xs); color: var(--muted); opacity: 0.85;
   margin-top: 2px;
 }
+.preview-nav { flex: none; display: flex; align-items: center; gap: var(--sp-1); }
+#preview-nav-count {
+  min-width: 44px; text-align: center;
+  font-size: var(--fs-xs); color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 .preview-btns { flex: none; display: flex; gap: var(--sp-1); }
 #preview-actions button {
   padding: 3px var(--sp-2); font-size: var(--fs-sm); font-family: inherit;
@@ -434,15 +440,24 @@ input:focus-visible,
 #preview-actions button:hover { border-color: var(--accent); color: var(--accent); }
 #preview-action-err { display: block; color: var(--danger); font-size: var(--fs-xs); }
 #preview-action-err:empty { display: none; }
-#preview-body { padding: var(--sp-3) var(--sp-4) var(--sp-5); }
+/* One scroll container for both axes (#89 D): long lines scroll horizontally
+   here, while the line numbers stay pinned to the left edge (sticky). */
+#preview-body {
+  flex: 1; min-height: 0; overflow: auto;
+  padding: var(--sp-3) 0 var(--sp-5);
+}
 #preview-body, .pl .lt { font-family: var(--mono); font-size: var(--fs-sm); }
 .pl { display: flex; line-height: 20px; }
 .pl .ln {
-  flex: none; width: 44px; text-align: right; padding-right: 10px;
+  position: sticky; left: 0; flex: none;
+  width: 52px; text-align: right; padding-right: 10px;
   color: var(--muted); user-select: none; opacity: 0.7;
+  background: var(--panel);
 }
-.pl .lt { flex: 1; white-space: pre; overflow-x: auto; }
+.pl .lt { flex: none; white-space: pre; padding-right: var(--sp-4); }
 .pl mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 2px; }
+/* current hit in the ⌃ n/m ⌄ walk (#89 C): a ring keeps it apart from plain marks */
+.pl mark.pv-current { outline: 2px solid var(--accent); outline-offset: -1px; }
 
 #status-bar {
   display: flex; align-items: center;
