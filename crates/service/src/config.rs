@@ -90,6 +90,11 @@ pub struct Config {
     /// dot-directory you added as a root still indexes its plain files.
     pub skip_hidden: bool,
     pub scan_interval: ScanInterval,
+    /// Runtime file-event watching (票 #99): `true` (the default) keeps the
+    /// notify watcher indexing changes within seconds; `false` stops the watch
+    /// and lets the periodic scan / manual 「立即扫描」 pick changes up. The
+    /// switch never touches the index itself.
+    pub watch_enabled: bool,
     #[serde(default)]
     pub theme: Theme,
     #[serde(default)]
@@ -132,6 +137,7 @@ impl Default for Config {
             .collect(),
             skip_hidden: true,
             scan_interval: ScanInterval::ThirtyMinutes,
+            watch_enabled: true,
             theme: Theme::default(),
             language: Language::default(),
             hotkey: String::new(),
@@ -215,6 +221,7 @@ mod tests {
         assert!(cfg.include_roots.is_empty(), "Q1c: empty by default");
         assert!(cfg.skip_hidden);
         assert_eq!(cfg.scan_interval, ScanInterval::ThirtyMinutes);
+        assert!(cfg.watch_enabled, "watcher on by default (#99 keeps v1 behavior)");
         for d in ["node_modules", "target", "vendor", "Library", ".Trash", "log", "tmp"] {
             assert!(cfg.exclude_dirs.iter().any(|x| x == d), "missing dir {d}");
         }
@@ -237,6 +244,7 @@ mod tests {
         assert_eq!(cfg.include_roots, vec![PathBuf::from("/data/docs")]);
         assert!(cfg.skip_hidden, "missing field falls back to default");
         assert_eq!(cfg.scan_interval, ScanInterval::ThirtyMinutes);
+        assert!(cfg.watch_enabled, "config without the key keeps watching (#99)");
         assert_eq!(cfg.exclude_dirs, Config::default().exclude_dirs);
     }
 
@@ -251,6 +259,7 @@ exclude_dirs = ["keepme"]
 exclude_patterns = [".zz"]
 skip_hidden = false
 scan_interval = "4h"
+watch_enabled = false
 "#,
         )
         .unwrap();
@@ -260,6 +269,7 @@ scan_interval = "4h"
         assert_eq!(cfg.exclude_patterns, vec![".zz".to_string()]);
         assert!(!cfg.skip_hidden);
         assert_eq!(cfg.scan_interval, ScanInterval::FourHours);
+        assert!(!cfg.watch_enabled);
     }
 
     #[test]
@@ -279,6 +289,7 @@ scan_interval = "4h"
             exclude_patterns: vec![".qq".into()],
             skip_hidden: false,
             scan_interval: ScanInterval::Daily,
+            watch_enabled: false,
             ..Config::default()
         };
         save(&cfg, &path).unwrap();

@@ -172,6 +172,10 @@ fn run(
         }
 
         if stop.load(Ordering::SeqCst) {
+            // #99: switching watching off stops here — `pending` (the 500ms
+            // debounce queue) dies with this stack frame, so no event captured
+            // before the stop lands after it. The off window is closed by the
+            // periodic/manual/startup scans instead.
             break;
         }
 

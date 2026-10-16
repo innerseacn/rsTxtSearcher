@@ -45,7 +45,7 @@ export interface Progress {
 }
 
 export interface Status {
-  state: "idle" | "scanning" | "watching";
+  state: "idle" | "scanning" | "watching" | "watchingOff";
   progress: Progress | null;
   /** meta.db rows with status=failed — the failure report's headline number (#41) */
   failed_total: number;
@@ -69,6 +69,7 @@ export interface Config {
   exclude_patterns: string[];
   skip_hidden: boolean;
   scan_interval: string;
+  watch_enabled: boolean;
   theme: "system" | "light" | "dark";
   language: "zh" | "en";
   hotkey: string;
