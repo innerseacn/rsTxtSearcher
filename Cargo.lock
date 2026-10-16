@@ -3653,6 +3653,7 @@ name = "rstxt-app"
 version = "0.1.0"
 dependencies = [
  "rstxt-core",
+ "rstxt-parsers",
  "rstxt-service",
  "serde",
  "serde_json",

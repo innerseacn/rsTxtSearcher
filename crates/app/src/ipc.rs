@@ -8,6 +8,9 @@ use rstxt_core::search::{
     export_terms, search_with_total as core_search_with_total, Hit, Mode, SearchError,
     SearchOptions,
 };
+use rstxt_parsers::table::{
+    delimited_rows_window, delimiter_for_ext, workbook_rows_window, RowsWindow,
+};
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::ScanProgress;
 use rstxt_service::service::{Service, ServiceStatus};
@@ -29,6 +32,17 @@ pub struct AppState {
 /// the next one with the previous `next_offset` (票 #89, ADR-0004). 256KB
 /// streams a long file to the bottom in seconds without one huge IPC payload.
 const PREVIEW_CHUNK: usize = 256 * 1024;
+/// Rows shipped per table-preview window (票 #90): enough to overscan a tall
+/// viewport so scrolling stays ahead of the fetch, small enough that one
+/// window stays tens of KB even for wide sheets.
+const TABLE_WINDOW_ROWS: usize = 500;
+/// Workbook reparse budget for one table window. Extraction may take 120s
+/// once; an on-demand preview must not pin the request that long.
+const TABLE_WINDOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Delimited files larger than this fall back to the snapshot — the same
+/// ceiling the workbook extractor uses. A bigger csv is not going to render
+/// as a table anyway.
+const TABLE_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// Absolute row cap for one search response (#70): the server always fetches one
 /// full window (no backend paging, no client `limit`), and this is the only
 /// ceiling. Over the cap → exactly `SEARCH_GUARD` rows + `truncated: true` +
@@ -386,6 +400,146 @@ fn one_shot(
         text: get_stored_content(reader, path),
         next_offset: None,
         eof: true,
+        source,
+        reason,
+    }
+}
+
+// ---- table preview windows (票 #90) ----
+
+/// One window of the preview table view: `rows` is the grid
+/// `[offset, offset + rows.len())` of the sheet.
+#[derive(Debug, Clone, Serialize)]
+pub struct TablePreviewOut {
+    /// Cell strings per row; rows may differ in width — the frontend pads,
+    /// nothing collapses.
+    pub rows: Vec<Vec<String>>,
+    /// Row index for the next window; absent at eof.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+    pub eof: bool,
+    pub source: PreviewSource,
+    /// Only when `source: snapshot`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<PreviewReason>,
+}
+
+#[tauri::command]
+pub fn preview_table(
+    state: State<'_, AppState>,
+    path: String,
+    offset: Option<u64>,
+) -> Result<TablePreviewOut, String> {
+    let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
+    let _ = reader.reload();
+    Ok(table_preview_of(&reader, &path, offset))
+}
+
+/// Body of [`preview_table`], split out like [`preview_of`] so the window /
+/// fallback contract is testable without a Tauri `State`.
+///
+/// Same source taxonomy as the text preview (ADR-0004): csv/tsv are byte
+/// text — read from disk, split quote-aware; xlsx/xls are containers —
+/// reparsed from the disk bytes as `extract` (ADR-0004 assigns the table
+/// view its own reparse); files that cannot be read / decoded / reparsed
+/// serve the index-time body as `snapshot`, with the reason preserved.
+/// Every source windows — no one-shot, so scrolling past a fallback keeps
+/// working.
+fn table_preview_of(
+    reader: &tantivy::IndexReader,
+    path: &str,
+    offset: Option<u64>,
+) -> TablePreviewOut {
+    let start = offset.unwrap_or(0) as usize;
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if let Some(delim) = delimiter_for_ext(&ext) {
+        match read_table_text(path) {
+            Ok(text) => from_window(
+                delimited_rows_window(&text, delim, start, TABLE_WINDOW_ROWS),
+                PreviewSource::Disk,
+                None,
+            ),
+            Err(reason) => snapshot_window(reader, path, delim, start, reason),
+        }
+    } else {
+        match read_table_bytes(path) {
+            Ok(bytes) => {
+                let window = workbook_rows_window(
+                    &bytes,
+                    &ext,
+                    start,
+                    TABLE_WINDOW_ROWS,
+                    TABLE_WINDOW_TIMEOUT,
+                );
+                match window {
+                    Ok(window) => from_window(window, PreviewSource::Extract, None),
+                    // A workbook that indexed once can still fail to reparse
+                    // (corrupted since, past the char ceiling): the index-time
+                    // copy is the readable one.
+                    Err(_) => snapshot_window(reader, path, '\t', start, PreviewReason::Unreadable),
+                }
+            }
+            Err(reason) => snapshot_window(reader, path, '\t', start, reason),
+        }
+    }
+}
+
+/// Byte text for the delimited table path; `Err` is the snapshot reason.
+fn read_table_text(path: &str) -> Result<String, PreviewReason> {
+    let bytes = read_table_bytes(path)?;
+    String::from_utf8(bytes).map_err(|_| PreviewReason::NonUtf8)
+}
+
+/// Bytes for the table path under [`TABLE_MAX_FILE_BYTES`]; `Err` is the
+/// snapshot reason.
+fn read_table_bytes(path: &str) -> Result<Vec<u8>, PreviewReason> {
+    let meta = std::fs::metadata(path).map_err(|_| PreviewReason::Unreadable)?;
+    if meta.len() > TABLE_MAX_FILE_BYTES {
+        return Err(PreviewReason::Unreadable);
+    }
+    std::fs::read(path).map_err(|_| PreviewReason::Unreadable)
+}
+
+/// Window of the index-time body parsed as a delimited sheet: csv/tsv keep
+/// their delimiter, a workbook's stored lines are tab-joined. No body stored
+/// → an empty grid, but still the honest source + reason.
+fn snapshot_window(
+    reader: &tantivy::IndexReader,
+    path: &str,
+    delim: char,
+    start: usize,
+    reason: PreviewReason,
+) -> TablePreviewOut {
+    match get_stored_content(reader, path) {
+        Some(text) => from_window(
+            delimited_rows_window(&text, delim, start, TABLE_WINDOW_ROWS),
+            PreviewSource::Snapshot,
+            Some(reason),
+        ),
+        None => TablePreviewOut {
+            rows: Vec::new(),
+            next_offset: None,
+            eof: true,
+            source: PreviewSource::Snapshot,
+            reason: Some(reason),
+        },
+    }
+}
+
+fn from_window(
+    window: RowsWindow,
+    source: PreviewSource,
+    reason: Option<PreviewReason>,
+) -> TablePreviewOut {
+    TablePreviewOut {
+        next_offset: window.next_row.map(|row| row as u64),
+        eof: window.next_row.is_none(),
+        rows: window.rows,
         source,
         reason,
     }
@@ -1023,6 +1177,153 @@ mod tests {
         let out = preview_of(&reader, &p, None);
         assert_eq!(out.source, PreviewSource::Disk, "csv is line-oriented text");
         assert_eq!(out.text.as_deref(), Some("fresh,磁盘,内容\n"), "disk wins over the index");
+    }
+
+    // ---- table preview windows (票 #90) ----
+
+    fn table_grid(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|row| row.iter().map(|s| s.to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn csv_table_window_splits_quoted_delimiters_from_disk() {
+        let dir = scratch("table-csv");
+        let path = dir.join("名单.csv");
+        std::fs::write(&path, "姓名,备注\n张三,\"负责,索引\"\n李四,\"两\n行\"\n").unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("table-csv-index", &[]);
+
+        let out = table_preview_of(&reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Disk);
+        assert_eq!(out.reason, None);
+        assert!(out.eof, "three rows fit in one window");
+        assert_eq!(out.next_offset, None);
+        assert_eq!(
+            out.rows,
+            table_grid(&[
+                &["姓名", "备注"],
+                &["张三", "负责,索引"],
+                &["李四", "两\n行"],
+            ])
+        );
+    }
+
+    #[test]
+    fn table_windows_advance_by_offset_and_end_exactly_at_eof() {
+        let dir = scratch("table-window");
+        let path = dir.join("big.csv");
+        let body: String = (0..TABLE_WINDOW_ROWS + 2)
+            .map(|i| format!("r{i},v{i}\n"))
+            .collect();
+        std::fs::write(&path, &body).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("table-window-index", &[]);
+
+        let first = table_preview_of(&reader, &p, None);
+        assert_eq!(first.source, PreviewSource::Disk);
+        assert_eq!(first.rows.len(), TABLE_WINDOW_ROWS);
+        assert!(!first.eof);
+        assert_eq!(first.next_offset, Some(TABLE_WINDOW_ROWS as u64));
+        let expect = |i: usize| [format!("r{i}"), format!("v{i}")];
+        assert_eq!(first.rows[0], expect(0));
+        let last = TABLE_WINDOW_ROWS - 1;
+        assert_eq!(first.rows[last], expect(last));
+
+        let second = table_preview_of(&reader, &p, first.next_offset);
+        assert_eq!(second.rows.len(), 2);
+        assert!(second.eof);
+        assert_eq!(second.next_offset, None);
+        assert_eq!(second.rows[0], expect(TABLE_WINDOW_ROWS));
+        assert_eq!(second.rows[1], expect(TABLE_WINDOW_ROWS + 1));
+
+        let past = table_preview_of(&reader, &p, Some(10_000));
+        assert!(past.rows.is_empty() && past.eof && past.next_offset.is_none());
+    }
+
+    #[test]
+    fn xlsx_table_window_reparses_the_container_from_disk() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/corpus/office/xlsx/cjk_rows10.xlsx");
+        let p = fixture.to_string_lossy().to_string();
+        let reader = preview_reader("table-xlsx-index", &[]);
+
+        let out = table_preview_of(&reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Extract, "container reparsed from disk");
+        assert_eq!(out.reason, None);
+        assert!(out.eof, "11 rows fit in one window");
+        assert_eq!(out.rows.len(), 11);
+        assert_eq!(out.rows[0], ["编号", "姓名", "部门", "备注"]);
+        assert_eq!(out.rows[1][1], "张伟");
+    }
+
+    #[test]
+    fn unreadable_sheet_windows_the_snapshot_and_names_the_reason() {
+        let dir = scratch("table-ghost");
+        let p = dir.join("gone.xlsx").to_string_lossy().to_string();
+        let body = "编号\t姓名\n1\t张三\n2\t李四\n";
+        let reader = preview_reader("table-ghost-index", &[(&p, body)]);
+
+        let out = table_preview_of(&reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+        assert!(out.eof && out.next_offset.is_none());
+        assert_eq!(
+            out.rows,
+            table_grid(&[&["编号", "姓名"], &["1", "张三"], &["2", "李四"]])
+        );
+
+        // The window contract applies to snapshots too: a body past one
+        // window keeps advancing instead of dying at the first page.
+        let big: String = (0..TABLE_WINDOW_ROWS + 1)
+            .map(|i| format!("r{i}\t索引\n"))
+            .collect();
+        let p2 = dir.join("gone-big.xlsx").to_string_lossy().to_string();
+        let reader2 = preview_reader("table-ghost-big-index", &[(&p2, &big)]);
+        let first = table_preview_of(&reader2, &p2, None);
+        assert_eq!(first.source, PreviewSource::Snapshot);
+        assert_eq!(first.rows.len(), TABLE_WINDOW_ROWS);
+        assert!(!first.eof);
+        assert_eq!(first.next_offset, Some(TABLE_WINDOW_ROWS as u64));
+
+        // Nothing on disk, nothing in the index: empty grid, same honesty.
+        let missing = dir.join("never.xlsx").to_string_lossy().to_string();
+        let out = table_preview_of(&reader, &missing, None);
+        assert!(out.rows.is_empty() && out.eof);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+    }
+
+    #[test]
+    fn non_utf8_csv_windows_the_decoded_snapshot() {
+        let dir = scratch("table-gbk");
+        let path = dir.join("gbk.csv");
+        // 「中文,x」 in GBK — undecodable as UTF-8 byte text.
+        std::fs::write(&path, [0xD6u8, 0xD0, 0xCE, 0xC4, b',', b'x']).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("table-gbk-index", &[(&p, "中文,x\n")]);
+
+        let out = table_preview_of(&reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::NonUtf8));
+        assert_eq!(out.rows, table_grid(&[&["中文", "x"]]));
+    }
+
+    #[test]
+    fn oversize_delimited_file_falls_back_to_the_snapshot_window() {
+        let dir = scratch("table-oversize");
+        let path = dir.join("huge.csv");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(TABLE_MAX_FILE_BYTES + 1).unwrap(); // sparse: no bytes written
+        drop(file);
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("table-oversize-index", &[(&p, "a,b\n")]);
+
+        let out = table_preview_of(&reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+        assert_eq!(out.rows, table_grid(&[&["a", "b"]]));
     }
 
 // ---- search guard / truncation (#70) ----

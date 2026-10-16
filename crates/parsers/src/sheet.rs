@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use calamine::{Reader, ReaderRef, Xls, Xlsx};
 
+use crate::table::{RowSink, RowsWindow};
 use crate::{ExtractError, Extracted};
 
 /// Wall-clock ceiling for extracting one workbook.
@@ -138,6 +139,7 @@ fn extract_xls_within(
                     .map_err(|e| ExtractError::Parse(e.to_string()))?;
                 for row in range.rows() {
                     text.push_str(&xls_row_line(row));
+                    text.push('\n');
                 }
             }
             if text.chars().count() > max_chars {
@@ -157,6 +159,82 @@ fn extract_xls_within(
     }
 }
 
+// ---- row windows for the table preview (#90) ----
+
+/// A `[start, start + max_rows)` slice of an xlsx workbook, cell by cell.
+///
+/// One extra row past the window is probed to tell "more rows" from eof; it
+/// is dropped, only [`RowsWindow::next_row`] remembers it exists. Rows before
+/// `start` are skipped without materializing their cells, so a 65k-row sheet
+/// never builds 65k row vecs just to show its middle.
+pub(crate) fn xlsx_rows_window(
+    bytes: &[u8],
+    start: usize,
+    max_rows: usize,
+    timeout: Duration,
+) -> Result<RowsWindow, ExtractError> {
+    windowed(timeout, bytes, move |input| {
+        let mut workbook = Xlsx::new(Cursor::new(input))
+            .map_err(|e: calamine::XlsxError| ExtractError::Parse(e.to_string()))?;
+        let mut sink = RowSink::new(start, max_rows);
+        'sheets: for sheet_name in workbook.sheet_names() {
+            let range = workbook
+                .worksheet_range_ref(&sheet_name)
+                .map_err(|e| ExtractError::Parse(e.to_string()))?;
+            for row in range.rows() {
+                if !sink.row(xlsx_row_cells(row)) {
+                    break 'sheets;
+                }
+            }
+        }
+        Ok(sink.finish())
+    })
+}
+
+/// The xls twin of [`xlsx_rows_window`].
+pub(crate) fn xls_rows_window(
+    bytes: &[u8],
+    start: usize,
+    max_rows: usize,
+    timeout: Duration,
+) -> Result<RowsWindow, ExtractError> {
+    windowed(timeout, bytes, move |input| {
+        let mut workbook = Xls::new(Cursor::new(input))
+            .map_err(|e: calamine::XlsError| ExtractError::Parse(e.to_string()))?;
+        let mut sink = RowSink::new(start, max_rows);
+        'sheets: for sheet_name in workbook.sheet_names() {
+            let range = workbook
+                .worksheet_range(&sheet_name)
+                .map_err(|e| ExtractError::Parse(e.to_string()))?;
+            for row in range.rows() {
+                if !sink.row(xls_row_cells(row)) {
+                    break 'sheets;
+                }
+            }
+        }
+        Ok(sink.finish())
+    })
+}
+
+/// Run a window build on its own thread under a wall-clock `timeout`,
+/// mirroring the `extract_*_within` guard: a workbook that takes the
+/// extraction down must not pin a preview request either.
+fn windowed(
+    timeout: Duration,
+    bytes: &[u8],
+    work: impl FnOnce(Vec<u8>) -> Result<RowsWindow, ExtractError> + Send + 'static,
+) -> Result<RowsWindow, ExtractError> {
+    let input = bytes.to_vec();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work(input));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => Err(ExtractError::Timeout),
+    }
+}
+
 // ---- cell-to-string helpers ----
 
 /// One worksheet row → one indexed line (#87).
@@ -169,15 +247,26 @@ fn join_row(cells: impl IntoIterator<Item = String>) -> String {
     cells.into_iter().collect::<Vec<_>>().join("\t")
 }
 
-/// The row line for the xlsx path (`DataRef` cells borrowed from the sheet).
-fn xlsx_row_line(row: &[calamine::DataRef<'_>]) -> String {
-    join_row(row.iter().map(cell_ref_to_str))
+/// The cells of one xlsx row as strings (`DataRef` cells are borrowed from
+/// the sheet; the table preview keeps the columns, not the joined line, #90).
+pub(crate) fn xlsx_row_cells(row: &[calamine::DataRef<'_>]) -> Vec<String> {
+    row.iter().map(cell_ref_to_str).collect()
 }
 
-/// The row line for the xls path (`Data` cells; `Data::Empty` displays as an
-/// empty string, i.e. the placeholder column).
+/// The row line for the xlsx path.
+fn xlsx_row_line(row: &[calamine::DataRef<'_>]) -> String {
+    join_row(xlsx_row_cells(row))
+}
+
+/// The cells of one xls row as strings (`Data::Empty` displays as an empty
+/// string, i.e. the placeholder column).
+pub(crate) fn xls_row_cells(row: &[calamine::Data]) -> Vec<String> {
+    row.iter().map(ToString::to_string).collect()
+}
+
+/// The row line for the xls path.
 fn xls_row_line(row: &[calamine::Data]) -> String {
-    join_row(row.iter().map(ToString::to_string))
+    join_row(xls_row_cells(row))
 }
 
 /// Convert a borrowed xlsx cell (`DataRef`) to a `String`.
@@ -349,6 +438,20 @@ mod tests {
             );
         }
         assert!(!out.truncated);
+        // The #87 refactor dropped the xls row newline (the xlsx twin kept
+        // it), merging the whole sheet into one indexed line. This pins the
+        // fix: anchors two rows apart must land on two lines — the table
+        // preview's snapshot fallback splits exactly these lines into a grid.
+        let lines: Vec<&str> = out.text.lines().collect();
+        let first = lines
+            .iter()
+            .position(|l| l.contains("行首锚点"))
+            .expect("row 1 anchor must be findable");
+        let second = lines
+            .iter()
+            .position(|l| l.contains("次行锚点"))
+            .expect("row 2 anchor must be findable");
+        assert_eq!(second, first + 1, "xls rows must stay newline-separated");
     }
 
     #[test]
@@ -391,6 +494,62 @@ mod tests {
             matches!(err, ExtractError::Parse(_)),
             "expected Parse, got {err:?}"
         );
+    }
+
+    // -- row windows for the table preview (#90) --
+
+    #[test]
+    fn xlsx_window_skips_the_head_and_probes_the_tail() {
+        let bytes = std::fs::read(fixture("xlsx/cjk_rows10.xlsx")).unwrap();
+
+        let head = xlsx_rows_window(&bytes, 0, 1, SHEET_TIMEOUT).expect("window");
+        assert_eq!(head.rows.len(), 1);
+        assert_eq!(
+            head.rows[0].iter().map(String::as_str).collect::<Vec<_>>(),
+            ["编号", "姓名", "部门", "备注"]
+        );
+        assert_eq!(head.next_row, Some(1), "one probe row past the window");
+
+        let w = xlsx_rows_window(&bytes, 1, 2, SHEET_TIMEOUT).expect("window");
+        assert_eq!(w.rows.len(), 2);
+        assert_eq!(w.rows[0][0], "1");
+        assert_eq!(w.rows[0][1], "张伟", "0-based row 1 is the first data row");
+        assert_eq!(w.next_row, Some(3));
+
+        let whole = xlsx_rows_window(&bytes, 0, 1_000, SHEET_TIMEOUT).expect("window");
+        assert_eq!(whole.rows.len(), 11, "header + 10 data rows");
+        assert_eq!(whole.next_row, None);
+
+        let past = xlsx_rows_window(&bytes, 99, 4, SHEET_TIMEOUT).expect("window");
+        assert!(past.rows.is_empty() && past.next_row.is_none());
+    }
+
+    #[test]
+    fn xlsx_window_times_out_instead_of_stalling_the_caller() {
+        let bytes = std::fs::read(fixture("xlsx/cjk_rows10.xlsx")).unwrap();
+        let err = xlsx_rows_window(&bytes, 0, 2, Duration::ZERO).expect_err("zero timeout fires");
+        assert_eq!(err, ExtractError::Timeout);
+    }
+
+    #[test]
+    fn xls_window_reads_a_middle_slice_without_materializing_the_head() {
+        let bytes = std::fs::read(fixture("xls/rows_65536.xls")).unwrap();
+
+        let w = xls_rows_window(&bytes, 32_767, 2, SHEET_TIMEOUT).expect("window");
+        assert_eq!(w.rows.len(), 2);
+        assert_eq!(
+            w.rows[0].iter().map(String::as_str).collect::<Vec<_>>(),
+            ["32768", "中段锚点"],
+            "1-based row 32768 is the middle anchor"
+        );
+        assert_eq!(w.next_row, Some(32_769));
+
+        let tail = xls_rows_window(&bytes, 65_535, 2, SHEET_TIMEOUT).expect("window");
+        assert_eq!(
+            tail.rows[0].iter().map(String::as_str).collect::<Vec<_>>(),
+            ["65536", "行尾锚点"]
+        );
+        assert_eq!(tail.next_row, None);
     }
 
     // -- million-row stress (ignored: needs generator) --
