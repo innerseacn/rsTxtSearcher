@@ -97,6 +97,23 @@ export interface PreviewOut {
 export const preview = (path: string, offset?: number): Promise<PreviewOut> =>
   invoke("preview", { path, offset: offset ?? null });
 
+/** One window of the table preview (票 #90): `rows` is the grid
+ *  `[offset, offset + rows.length)`. Same source/reason vocabulary as
+ *  `PreviewOut`; every source windows, so scrolling past a `snapshot`
+ *  fallback keeps advancing. */
+export interface TablePreviewOut {
+  rows: string[][];
+  /** Row index to pass back for the next window; absent at eof. */
+  next_offset?: number;
+  eof: boolean;
+  source: PreviewSource;
+  /** Only when `source === "snapshot"`. */
+  reason?: PreviewReason;
+}
+
+export const previewTable = (path: string, offset?: number): Promise<TablePreviewOut> =>
+  invoke("preview_table", { path, offset: offset ?? null });
+
 export const configGet = (): Promise<Config> => invoke("config_get");
 
 export const configSet = (cfg: Config): Promise<void> => invoke("config_set", { cfg });

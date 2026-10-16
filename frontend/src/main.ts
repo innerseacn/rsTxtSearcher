@@ -3,6 +3,7 @@ import {
   onProgress,
   openFile,
   preview,
+  previewTable,
   revealDir,
   serviceStatus,
   type Config,
@@ -908,15 +909,28 @@ function highlightLine(line: string, terms: string[]): string {
   return html.replace(re, "<mark>$1</mark>");
 }
 
-/** One open preview pane. Rows mirror `text` 1:1 and grow chunk by chunk (#89). */
+/** Extensions the table view lays out as a grid (票 #90); everything else
+ *  opens straight in the text stream. */
+const TABLE_EXTS = new Set(["csv", "tsv", "xlsx", "xls"]);
+
+/** One open preview pane. In `text` mode rows mirror `text` 1:1 and grow
+ *  chunk by chunk (#89); in `table` mode rows are the sheet grid and grow
+ *  window by window (#90). */
 interface PreviewSession {
   path: string;
+  mode: "text" | "table";
   /** All text loaded so far (chunks concatenated, or a one-shot body). */
   text: string;
   /** Rows currently rendered; the last one may still grow with the next chunk. */
   rowCount: number;
   /** Byte offset for the next disk chunk; null at eof and for one-shots. */
   nextOffset: number | null;
+  /** Every table row loaded so far (mode `table`, 票 #90). */
+  rows: string[][];
+  /** Row index for the next table window; null at eof. */
+  nextRow: number | null;
+  /** Widest row loaded so far; pad cells keep every column visible (#87/#90). */
+  cols: number;
   eof: boolean;
   source: PreviewSource;
   reason: PreviewReason | null;
@@ -995,6 +1009,68 @@ function extendPreviewRows(session: PreviewSession, chunk: string): void {
   markCurrentMatch();
 }
 
+/** One table cell: same term marking as text lines, so the `n/m` counter and
+ *  the ⌃/⌄ walk keep working inside cells (#90). */
+function tableCellHtml(cell: string): string {
+  return `<td>${highlightLine(cell, state.terms)}</td>`;
+}
+
+/** One table row: sticky row number + cells, padded to `cols` with real
+ *  (empty) cells so missing values never collapse the grid (#87/#90). */
+function tableRowHtml(no: number, cells: string[], cols: number): string {
+  let html = `<tr><td class="pv-rowno">${no}</td>`;
+  for (const cell of cells) html += tableCellHtml(cell);
+  for (let i = cells.length; i < cols; i++) html += `<td class="pv-pad"></td>`;
+  return html + "</tr>";
+}
+
+/** Re-renders every table row from `session.rows`; keeps the scroll position. */
+function renderTableRows(session: PreviewSession): void {
+  const body = pvBody();
+  if (!body) return;
+  const scrollTop = body.scrollTop;
+  const scrollLeft = body.scrollLeft;
+  const html = session.rows.map((cells, i) => tableRowHtml(i + 1, cells, session.cols)).join("");
+  body.innerHTML = `<table class="pv-table"><tbody>${html}</tbody></table>`;
+  renderedTerms = state.terms;
+  body.scrollTop = scrollTop;
+  body.scrollLeft = scrollLeft;
+  markCurrentMatch();
+}
+
+/** Appends a window of rows; widens earlier rows when this window is wider. */
+function extendTableRows(session: PreviewSession, fresh: string[][]): void {
+  const body = pvBody();
+  if (!body) return;
+  let tbody = body.querySelector<HTMLElement>(".pv-table tbody");
+  if (!tbody) {
+    body.innerHTML = `<table class="pv-table"><tbody></tbody></table>`;
+    tbody = body.querySelector<HTMLElement>(".pv-table tbody");
+  }
+  if (!tbody) return;
+  const oldCols = session.cols;
+  const firstRow = session.rows.length;
+  for (const cells of fresh) session.rows.push(cells);
+  for (const cells of fresh) session.cols = Math.max(session.cols, cells.length);
+  let html = "";
+  fresh.forEach((cells, i) => {
+    html += tableRowHtml(firstRow + i + 1, cells, session.cols);
+  });
+  tbody.insertAdjacentHTML("beforeend", html);
+  if (session.cols > oldCols) {
+    // A later window revealed wider rows: every earlier row gains placeholder
+    // cells so all rows keep the same column count.
+    const need = 1 + session.cols;
+    for (const tr of Array.from(tbody.children)) {
+      for (let pad = tr.children.length; pad < need; pad++) {
+        tr.insertAdjacentHTML("beforeend", `<td class="pv-pad"></td>`);
+      }
+    }
+  }
+  renderedTerms = state.terms;
+  markCurrentMatch();
+}
+
 /** Re-applies the current-match class after rows were (re)rendered. */
 function markCurrentMatch(): void {
   const marks = pvMarks();
@@ -1045,6 +1121,7 @@ async function pvLoadMore(session: PreviewSession): Promise<boolean> {
   if (session.loading || session.eof || session.stalled || pv !== session) return false;
   session.loading = true;
   try {
+    if (session.mode === "table") return await pvLoadTableWindow(session);
     const res = await preview(session.path, session.nextOffset ?? 0);
     if (pv !== session) return false;
     if (res.text == null) {
@@ -1080,6 +1157,29 @@ async function pvLoadMore(session: PreviewSession): Promise<boolean> {
   } finally {
     session.loading = false;
   }
+}
+
+/** Next row window of a table preview (#90): the source/reason vocabulary is
+ *  the text path's, but the payload is a grid and `next_offset` is a row
+ *  index. Every source windows, so a `snapshot` fallback keeps advancing. */
+async function pvLoadTableWindow(session: PreviewSession): Promise<boolean> {
+  const res = await previewTable(session.path, session.nextRow ?? 0);
+  if (pv !== session) return false;
+  session.source = res.source;
+  session.reason = res.reason ?? null;
+  session.eof = res.eof;
+  session.nextRow = res.next_offset ?? null;
+  updatePreviewSourceNote(session);
+  if (res.rows.length === 0) {
+    if (session.rows.length === 0) {
+      const body = pvBody();
+      if (body) body.textContent = t("previewEmpty");
+    }
+    renderPreviewNav();
+    return false;
+  }
+  extendTableRows(session, res.rows);
+  return true;
 }
 
 function pvPrevMatch(): void {
@@ -1119,19 +1219,27 @@ async function pvLocateFirstMatch(session: PreviewSession): Promise<void> {
 /** Re-highlight the open preview when a new search response carries new terms;
  *  the highlight restarts at the first loaded hit. */
 function refreshPreviewHighlight(): void {
-  if (pv && pv.text !== "" && renderedTerms !== state.terms) {
+  if (!pv || renderedTerms === state.terms) return;
+  if (pv.mode === "table") {
+    if (pv.rows.length === 0) return;
+    pvMatch = -1;
+    renderTableRows(pv);
+  } else {
+    if (pv.text === "") return;
     pvMatch = -1;
     renderPreviewRows(pv);
-    if (pvMarks().length > 0) pvShowMatch(0);
-    else renderPreviewNav();
   }
+  if (pvMarks().length > 0) pvShowMatch(0);
+  else renderPreviewNav();
 }
 
-async function showPreview(path: string, ext: string): Promise<void> {
+async function showPreview(path: string, ext: string, mode?: "text" | "table"): Promise<void> {
   // a new preview takes over; the old session stops emitting via `pv !== session`
   pv = null;
   pvMatch = -1;
   renderedTerms = null;
+  const canTable = TABLE_EXTS.has(ext.toLowerCase());
+  const view: "text" | "table" = mode ?? (canTable ? "table" : "text");
   const pane = el("preview-view");
   document.getElementById("preview-actions")?.remove();
   document.getElementById("preview-body")?.remove();
@@ -1208,7 +1316,27 @@ async function showPreview(path: string, ext: string): Promise<void> {
   const btns = document.createElement("div");
   btns.className = "preview-btns";
   btns.append(openBtn, dirBtn);
-  top.append(meta, nav, btns);
+
+  // 表格/原文 toggle (票 #90): sheet formats open as a grid by default; the
+  // text view stays the chunked stream ("原文"), extract-backed for xlsx/xls.
+  let viewToggle: HTMLElement | null = null;
+  if (canTable) {
+    viewToggle = document.createElement("div");
+    viewToggle.className = "preview-modes";
+    const mkBtn = (m: "table" | "text", key: TKey): void => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = t(key);
+      btn.classList.toggle("active", view === m);
+      btn.addEventListener("click", () => {
+        if (view !== m) void showPreview(path, ext, m);
+      });
+      viewToggle?.appendChild(btn);
+    };
+    mkBtn("table", "previewModeTable");
+    mkBtn("text", "previewModeText");
+  }
+  top.append(meta, ...(viewToggle ? [viewToggle] : []), nav, btns);
   actions.append(top, report);
   pane.appendChild(actions);
 
@@ -1219,9 +1347,13 @@ async function showPreview(path: string, ext: string): Promise<void> {
 
   const session: PreviewSession = {
     path,
+    mode: view,
     text: "",
     rowCount: 0,
     nextOffset: 0,
+    rows: [],
+    nextRow: 0,
+    cols: 0,
     eof: false,
     source: "disk",
     reason: null,
@@ -1238,7 +1370,7 @@ async function showPreview(path: string, ext: string): Promise<void> {
 
   await pvLoadMore(session);
   if (pv !== session) return; // a newer preview superseded this one
-  if (session.text === "") {
+  if (session.mode === "table" ? session.rows.length === 0 : session.text === "") {
     body.textContent = session.error ?? t("previewEmpty");
     renderPreviewNav();
     return;

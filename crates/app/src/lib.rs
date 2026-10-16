@@ -17,6 +17,7 @@ pub fn run() {
             ipc::search,
             ipc::snippet,
             ipc::preview,
+            ipc::preview_table,
             ipc::config_get,
             ipc::config_set,
             ipc::service_status,

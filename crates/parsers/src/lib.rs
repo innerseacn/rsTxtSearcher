@@ -22,6 +22,7 @@ mod dispatch;
 mod office;
 mod pdf;
 mod sheet;
+pub mod table;
 
 /// Hard cap on bytes read from a file (10 MiB); longer files are truncated.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
