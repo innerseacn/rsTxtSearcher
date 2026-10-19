@@ -1,3 +1,4 @@
+pub mod agent_api;
 pub mod category;
 pub mod ext_group;
 pub mod indexer;

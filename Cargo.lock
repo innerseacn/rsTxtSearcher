@@ -3649,6 +3649,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rstxt-agent"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rstxt-core",
+ "serde",
+ "serde_json",
+ "tantivy",
+]
+
+[[package]]
 name = "rstxt-app"
 version = "0.1.0"
 dependencies = [
