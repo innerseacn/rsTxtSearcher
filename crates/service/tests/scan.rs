@@ -58,6 +58,7 @@ impl World {
             files_skipped: 0,
             files_removed: 0,
             files_failed: 0,
+            files_errors: 0,
             files_unsupported: 0,
             unsupported_exts: 0,
             files_unsupported_removed: 0,
@@ -222,6 +223,7 @@ fn file_turned_binary_loses_index_entry_but_is_recorded_failed() {
     // 失败要可上报（票 #41）：行留在 meta.db 里带 status=failed，
     // 只是旧文本从索引里消失——不能让搜索返回过期内容。
     assert_eq!(progress.files_failed, 1);
+    assert_eq!(progress.files_errors, 0, "a parser refusal is not a scan error");
     assert_eq!(progress.files_removed, 0);
     assert_eq!(w.registered().len(), 1);
     assert!(w.failed().len() == 1, "failure recorded for the report");
@@ -328,6 +330,10 @@ fn a_declined_pdf_is_counted_logged_and_never_partially_indexed() {
     assert_eq!(
         progress.files_failed, 1,
         "a declined file must be counted, not dropped: {progress:?}"
+    );
+    assert_eq!(
+        progress.files_errors, 0,
+        "a parser refusal is not a scan error: {progress:?}"
     );
     // Contract after merging #41 (registry-recorded failures) with #51 (never
     // silent): the declined file gets a meta.db row with status=failed — that

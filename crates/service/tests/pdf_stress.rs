@@ -79,6 +79,7 @@ impl World {
             files_skipped: 0,
             files_removed: 0,
             files_failed: 0,
+            files_errors: 0,
             files_unsupported: 0,
             unsupported_exts: 0,
             files_unsupported_removed: 0,
