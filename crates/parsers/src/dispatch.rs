@@ -86,6 +86,28 @@ impl ExtractorRegistry {
     }
 }
 
+#[cfg(feature = "ocr")]
+impl ExtractorRegistry {
+    /// Add the OCR branch (`Category::Other`, image paths only). Call this
+    /// only when an engine is configured: without it the registry is untouched
+    /// and images stay [`ExtractError::Unsupported`], so the feature can be
+    /// compiled while an engine is still being chosen.
+    ///
+    /// This is the pipeline-visibility seam: a registry is OCR-capable exactly
+    /// when this was called, and [`ExtractorRegistry::is_extractable`] then
+    /// answers for image paths accordingly.
+    pub fn register_ocr(
+        &mut self,
+        engine: std::sync::Arc<dyn crate::ocr::OcrEngine>,
+        languages: &[crate::ocr::OcrLanguage],
+    ) -> &mut Self {
+        self.register(
+            Category::Other,
+            Box::new(crate::ocr::OcrExtractor::new(engine, languages)),
+        )
+    }
+}
+
 impl Default for ExtractorRegistry {
     fn default() -> Self {
         Self::new()

@@ -4,6 +4,13 @@ version.workspace = true
 description = "Text extraction for txt/code, Office, PDF, eml, archives"
 edition.workspace = true
 
+[features]
+default = []
+# Registry adapter for image OCR. Off by default and dependency-free today;
+# the real engine lands behind this feature in a later ticket (see
+# docs/ocr-engine-selection.md).
+ocr = []
+
 [dependencies]
 calamine = "0.36.1"
 cfb = "0.14.0"
