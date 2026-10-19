@@ -1,0 +1,146 @@
+/** Pure helpers behind the preview tool set (票 #104): the in-preview find
+ *  highlighter, the position histogram and the phrase co-occurrence scan.
+ *
+ *  Kept DOM-free on purpose: the preview pane is the only caller, and the
+ *  matching / bucketing rules are worth pinning without a browser
+ *  (`frontend/test/preview-tools.test.ts` runs them on plain node, like csv.ts).
+ *  The outer-query highlight and the inner-find highlight are two independent
+ *  literal scans whose runs are merged per character, so overlapping matches
+ *  never bleed into each other. */
+
+/** One run of a line with a constant (outer hit, inner find) state. */
+export interface Segment {
+  text: string;
+  /** Covered by an outer (query) term — the classic yellow mark. */
+  hit: boolean;
+  /** Covered by the in-preview find term — the secondary overlay. */
+  inner: boolean;
+}
+
+export function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function escapeHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** All non-overlapping `[start, end)` ranges of `term` in `text` — literal,
+ *  case-folded (empty term → none). */
+export function matchRanges(text: string, term: string): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  if (!term) return out;
+  const re = new RegExp(escapeRegExp(term), "gi");
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+    out.push([m.index, m.index + m[0].length]);
+    if (m.index === re.lastIndex) re.lastIndex++; // zero-width guard
+  }
+  return out;
+}
+
+/** Per-character classification of `line` into coalesced (hit, inner) runs.
+ *  Overlapping outer / inner matches stay exact because each character is
+ *  classified independently before the runs are merged. */
+export function classifyLine(line: string, outerTerms: string[], innerTerm: string): Segment[] {
+  const n = line.length;
+  if (n === 0) return [];
+  const hit = new Uint8Array(n);
+  const inner = new Uint8Array(n);
+  for (const term of outerTerms) {
+    for (const [s, e] of matchRanges(line, term)) {
+      for (let i = s; i < e; i++) hit[i] = 1;
+    }
+  }
+  if (innerTerm) {
+    for (const [s, e] of matchRanges(line, innerTerm)) {
+      for (let i = s; i < e; i++) inner[i] = 1;
+    }
+  }
+  const segs: Segment[] = [];
+  let start = 0;
+  for (let i = 1; i <= n; i++) {
+    if (i === n || hit[i] !== hit[start] || inner[i] !== inner[start]) {
+      segs.push({ text: line.slice(start, i), hit: hit[start] === 1, inner: inner[start] === 1 });
+      start = i;
+    }
+  }
+  return segs;
+}
+
+/** `classifyLine` rendered as HTML: outer marks carry `pv-hit`, find marks
+ *  carry `pv-inner`, coincident runs carry both (`pv-both`). */
+export function highlightHtml(line: string, outerTerms: string[], innerTerm: string): string {
+  return classifyLine(line, outerTerms, innerTerm)
+    .map((s) => {
+      const t = escapeHtml(s.text);
+      if (s.hit && s.inner) return `<mark class="pv-hit pv-inner pv-both">${t}</mark>`;
+      if (s.hit) return `<mark class="pv-hit">${t}</mark>`;
+      if (s.inner) return `<mark class="pv-inner">${t}</mark>`;
+      return t;
+    })
+    .join("");
+}
+
+/** Number of position buckets the distribution histogram uses. */
+export const DIST_BUCKETS = 10;
+
+/** Bucket index (0..buckets-1) for a 0..1 ratio; clamped and NaN-safe. */
+export function bucketOf(ratio: number, buckets = DIST_BUCKETS): number {
+  if (!Number.isFinite(ratio)) return 0;
+  return Math.max(0, Math.min(buckets - 1, Math.floor(ratio * buckets)));
+}
+
+export function bucketCounts(ratios: number[], buckets = DIST_BUCKETS): number[] {
+  const counts = new Array<number>(buckets).fill(0);
+  for (const r of ratios) counts[bucketOf(r, buckets)]++;
+  return counts;
+}
+
+export interface PhraseLine {
+  /** 1-based line number. */
+  line: number;
+  /** Distinct query terms present on the line, in argument order. */
+  terms: string[];
+}
+
+/** Lines (1-based) holding at least two distinct `terms` as case-folded
+ *  substrings — the co-occurrence list behind the phrase tool. */
+export function phraseLines(lines: string[], terms: string[]): PhraseLine[] {
+  const out: PhraseLine[] = [];
+  const needles = terms.filter((t) => t.length > 0);
+  if (needles.length < 2) return out;
+  for (let i = 0; i < lines.length; i++) {
+    const hay = lines[i].toLowerCase();
+    const present: string[] = [];
+    for (const n of needles) {
+      if (hay.includes(n.toLowerCase())) present.push(n);
+    }
+    if (present.length >= 2) out.push({ line: i + 1, terms: present });
+  }
+  return out;
+}
+
+/** Pair tallies over `phraseLines` output, biggest first. */
+export function phrasePairs(rows: PhraseLine[]): Array<{ pair: string; n: number }> {
+  const tally = new Map<string, number>();
+  for (const row of rows) {
+    for (let i = 0; i < row.terms.length; i++) {
+      for (let j = i + 1; j < row.terms.length; j++) {
+        const key = `${row.terms[i]}\u0000${row.terms[j]}`;
+        tally.set(key, (tally.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  return Array.from(tally.entries())
+    .map(([key, n]) => ({ pair: key.replace("\u0000", " + "), n }))
+    .sort((a, b) => b.n - a.n || a.pair.localeCompare(b.pair));
+}
+
+/** A window of `text` around `[start, end)`, trimmed and ellipsized. */
+export function snippet(text: string, start: number, end: number, window = 40): string {
+  const from = Math.max(0, start - window);
+  const to = Math.min(text.length, end + window);
+  const head = from > 0 ? "…" : "";
+  const tail = to < text.length ? "…" : "";
+  return `${head}${text.slice(from, to)}${tail}`;
+}
