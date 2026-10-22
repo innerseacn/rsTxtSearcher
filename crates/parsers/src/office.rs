@@ -281,14 +281,26 @@ mod tests {
     #[test]
     fn docx_that_never_finishes_hits_timeout() {
         let bytes = make_slow_docx_bytes(200_000);
-        let err = extract_with_timeout(&bytes, OFFICE_MAX_FILE_BYTES, Duration::ZERO).unwrap_err();
+        let err = extract_with_timeout(
+            &bytes,
+            OFFICE_MAX_FILE_BYTES,
+            Duration::ZERO,
+            docx_bytes_to_text,
+        )
+        .unwrap_err();
         assert_eq!(err, ExtractError::Timeout);
     }
 
     #[test]
     fn pptx_that_never_finishes_hits_timeout() {
         let bytes = make_slow_pptx_bytes(200_000);
-        let err = extract_with_timeout(&bytes, OFFICE_MAX_FILE_BYTES, Duration::ZERO).unwrap_err();
+        let err = extract_with_timeout(
+            &bytes,
+            OFFICE_MAX_FILE_BYTES,
+            Duration::ZERO,
+            pptx_bytes_to_text,
+        )
+        .unwrap_err();
         assert_eq!(err, ExtractError::Timeout);
     }
 
@@ -338,10 +350,14 @@ mod tests {
     }
 
     /// Run the timeout-gated path directly (mirrors pdf::extract_pdf_within).
+    ///
+    /// `parse` is per-format: the pptx test must not be handed the docx parse
+    /// (it would fail on `word/document.xml` before the budget expires — #117).
     fn extract_with_timeout(
         bytes: &[u8],
         max_bytes: u64,
         timeout: Duration,
+        parse: fn(&[u8]) -> Result<Extracted, ExtractError>,
     ) -> Result<Extracted, ExtractError> {
         if bytes.len() as u64 > max_bytes {
             return Err(ExtractError::TooLarge);
@@ -350,7 +366,7 @@ mod tests {
         // The production extract_word_bytes already wraps its parse in a worker
         // thread; we exercise the same path by giving it a tiny timeout.
         let bytes = bytes.to_vec();
-        run_with_timeout(move || docx_bytes_to_text(&bytes), timeout)
+        run_with_timeout(move || parse(&bytes), timeout)
     }
     // ---- slow-docx / slow-pptx builders for Timeout tests ---------------------
 
