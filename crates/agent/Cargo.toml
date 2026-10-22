@@ -1,0 +1,16 @@
+[package]
+name = "rstxt-agent"
+version.workspace = true
+description = "Read-only agent interface: CLI + MCP (stdio) over the rstxt index"
+edition.workspace = true
+
+[[bin]]
+name = "rstxt-agent"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+rstxt-core = { path = "../core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tantivy = "0.26.2"
