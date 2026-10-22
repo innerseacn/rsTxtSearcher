@@ -1,18 +1,28 @@
-//! 窗口生命周期骨架 —— 「关窗 = 隐藏到托盘」在票 #114 实现（ADR-0005 决策 5）。
-//!
-//! 骨架期 `hide_instead_of_close` 只被单测引用；#114 接线后移除本模块的
-//! `allow(dead_code)`。本票不挂窗口事件钩子。
-#![allow(dead_code)] // 骨架期：真实接线在后续票，接线后删除本行
+//! 窗口生命周期（ADR-0005 决策 5）：关窗 = 隐藏到托盘，应用继续常驻；
+//! 真退出只从托盘菜单发生。
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager, WindowEvent};
 
 /// 关窗动作的产品语义：隐藏而非退出（退出只从托盘菜单发生）。
 pub fn hide_instead_of_close() -> bool {
     true
 }
 
-/// 占位：票 #114 在这里挂 `WindowEvent::CloseRequested` 钩子。
-pub fn setup(_app: &AppHandle) {}
+/// 挂主窗口的 `CloseRequested` 钩子：拦下关闭请求并隐藏。
+pub fn setup(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let handle = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            if hide_instead_of_close() {
+                api.prevent_close();
+                let _ = handle.hide();
+            }
+        }
+    });
+}
 
 #[cfg(test)]
 mod tests {
