@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- 票 #116: rstxt://search?q=…&path=…&ext=… —— 让其他应用/脚本能唤起搜索。
+       Tauri 没有 URL scheme 的配置项，只能把这段并进 bundle 的 Info.plist
+       （tauri.conf.json → bundle.macOS.infoPlist）。dev 模式不打包，scheme 不生效。 -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>com.rstxt.searcher</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>rstxt</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

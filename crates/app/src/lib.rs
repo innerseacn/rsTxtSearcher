@@ -9,11 +9,13 @@ mod window;
 /// App entry: wires plugins, service state, and the IPC surface.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        // Single-instance must be the first plugin (ADR-0005 决策 4). The
-        // callback is intentionally empty: forwarding to the running instance
-        // is ticket #116's job.
-        .plugin(tauri_plugin_single_instance::init(|_app, _argv, _cwd| {}))
+    let app = tauri::Builder::default()
+        // Single-instance must be the first plugin (ADR-0005 决策 4). A second
+        // start hands its argv to the running instance and exits there; the
+        // request reaches the frontend through `launch::forward_args` (票 #116).
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            launch::forward_args(app, argv);
+        }))
         // No shortcuts are registered here — #115 owns the real binding.
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         // Launch-at-login is only read/written by #115; init writes nothing.
@@ -32,7 +34,7 @@ pub fn run() {
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             autostart::setup(&handle)
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            launch::handle(&handle, launch::LaunchRequest::empty());
+            launch::setup(&handle);
             window::setup(&handle);
             Ok(())
         })
@@ -55,8 +57,16 @@ pub fn run() {
             ipc::pointer_status,
             ipc::clear_pointer_previous,
             ipc::relocate_storage,
-            ipc::restart_app
+            ipc::restart_app,
+            ipc::pending_launch
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app, event| match event {
+        // macOS 把 `rstxt://` URL 当 Apple Event 送来（冷启动与已运行都走这里）。
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+        tauri::RunEvent::Opened { urls } => launch::handle_urls(app, &urls),
+        _ => {}
+    });
 }

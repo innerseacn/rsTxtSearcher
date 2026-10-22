@@ -257,6 +257,10 @@ const zh = {
   previewToolsPhraseSingle: "共现统计需要两个以上关键词",
   previewToolsPhraseNone: "没有同一行内共现的关键词",
   previewToolsPhraseSummary: "共 {n} 行含共现",
+  launchErrWrongScheme: "不是 rstxt:// 链接（收到 “{scheme}”）",
+  launchErrMissingAction: "链接缺少动作，正确格式：rstxt://search?q=关键词",
+  launchErrUnknownAction: "不支持的动作 “{action}”，只支持 search",
+  launchErrMalformedUrl: "链接无法解析：{detail}",
 } as const;
 
 export type TKey = keyof typeof zh;
@@ -521,6 +525,10 @@ const en: Record<TKey, string> = {
   previewToolsPhraseSingle: "Co-occurrence needs at least two keywords",
   previewToolsPhraseNone: "No line holds two keywords together",
   previewToolsPhraseSummary: "{n} lines with co-occurrence",
+  launchErrWrongScheme: "Not an rstxt:// link (got “{scheme}”)",
+  launchErrMissingAction: "The link has no action; use rstxt://search?q=…",
+  launchErrUnknownAction: "Unsupported action “{action}”; only search is supported",
+  launchErrMalformedUrl: "Cannot parse the link: {detail}",
 };
 
 let lang: Lang = "zh";
@@ -566,6 +574,21 @@ export function categoryLabel(cat: string): string {
 export type Feedback = { kind: "error"; code: string } | { kind: "hint"; key: TKey };
 
 const UNEXPECTED_PREFIX = "parse:unexpected_token:";
+
+/** 外部唤起失败（票 #116）：`launch:<原因>` 后面可带一段细节（scheme / action /
+ *  解析原因）。细节里可能有冒号，所以只切前两段当码。 */
+const LAUNCH_KEYS: Record<string, TKey> = {
+  "launch:wrong_scheme": "launchErrWrongScheme",
+  "launch:missing_action": "launchErrMissingAction",
+  "launch:unknown_action": "launchErrUnknownAction",
+  "launch:malformed_url": "launchErrMalformedUrl",
+};
+/** 哪个码要把细节塞进占位符，以及塞进哪一个。 */
+const LAUNCH_VARS: Record<string, string> = {
+  "launch:wrong_scheme": "scheme",
+  "launch:unknown_action": "action",
+  "launch:malformed_url": "detail",
+};
 const ERR_KEYS: Record<string, TKey> = {
   "parse:unterminated_quote": "errUnterminatedQuote",
   "parse:unbalanced_paren": "errUnbalancedParen",
@@ -581,6 +604,15 @@ export function feedbackText(f: Feedback): string {
   if (key) return t(key);
   if (f.code.startsWith(UNEXPECTED_PREFIX)) {
     return t("errUnexpectedToken", { tok: f.code.slice(UNEXPECTED_PREFIX.length) });
+  }
+  if (f.code.startsWith("launch:")) {
+    const parts = f.code.split(":");
+    const key = `${parts[0]}:${parts[1] ?? ""}`;
+    const textKey = LAUNCH_KEYS[key];
+    if (!textKey) return f.code;
+    const detail = parts.slice(2).join(":");
+    const varName = LAUNCH_VARS[key];
+    return varName ? t(textKey, { [varName]: detail }) : t(textKey);
   }
   return f.code;
 }

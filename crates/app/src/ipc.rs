@@ -17,6 +17,8 @@ use rstxt_service::service::{Service, ServiceStatus};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::launch::{self, LaunchMessage};
+
 pub(crate) struct AppState {
     pub service: Mutex<Option<Service>>,
     /// Serializes service restarts (票 #55): two saves in flight must not both
@@ -343,6 +345,14 @@ pub fn setup_state(app: &AppHandle) -> Result<(), String> {
 }
 
 // ---- commands ----
+
+/// 前端 boot 时取走冷启动的唤起请求（`--search` / `--ext` / `--path` 或一条
+/// `rstxt://` URL，票 #116）。取走即标记前端就绪：此后的唤起走 `launch_request`
+/// 事件，不再存起来 —— 冷启动那一刻前端还没监听者，emit 出去的事件会被丢掉。
+#[tauri::command]
+pub fn pending_launch(app: AppHandle) -> Option<LaunchMessage> {
+    launch::take_pending(&app)
+}
 
 #[tauri::command]
 pub fn ping() -> String {
