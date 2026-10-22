@@ -23,6 +23,11 @@ pub struct ScanProgress {
     pub files_skipped: u64,
     pub files_removed: u64,
     pub files_failed: u64,
+    /// Internal scan errors (registry/SQL/Tantivy) that abort a per-file op —
+    /// NOT extraction failures. Counted here so "N 个解析失败" does not absorb
+    /// DB/index failures (票 #101). Mirrors `files_failed`: the two ledgers stay
+    /// disjoint; the failure headline never absorbs internal errors.
+    pub files_errors: u64,
     /// Files met this pass that no extractor can read (票 #98) — a coverage
     /// fact, not an error, and never counted in `files_failed`.
     pub files_unsupported: u64,
@@ -46,6 +51,7 @@ impl ScanProgress {
             files_skipped: 0,
             files_removed: 0,
             files_failed: 0,
+            files_errors: 0,
             files_unsupported: 0,
             unsupported_exts: 0,
             files_unsupported_removed: 0,
@@ -61,6 +67,44 @@ impl ScanProgress {
         }
         let remaining = total_hint - processed;
         Some(elapsed.mul_f64(remaining as f64 / processed as f64))
+    }
+
+    /// Attribute one per-file outcome to exactly one ledger (票 #101).
+    ///
+    /// `Ok(Failed)` is an extraction failure: the parser declined the file, so
+    /// it belongs to `files_failed` (and to the failure report). `Err(..)` is
+    /// the scanner itself failing — registry/SQL/Tantivy — and belongs to
+    /// `files_errors`: it says nothing about the file's parseability, and
+    /// counting it as a parse failure makes "N 个解析失败" lie. The two never
+    /// cross-bill. Coverage outcomes stay in their own counters too (票 #98).
+    fn record_outcome(
+        &mut self,
+        path: &Path,
+        outcome: Result<UpdateOutcome, ScanError>,
+        seen_unsupported_exts: &mut HashSet<String>,
+    ) {
+        match outcome {
+            Ok(UpdateOutcome::Indexed) => self.files_indexed += 1,
+            Ok(UpdateOutcome::Unchanged) | Ok(UpdateOutcome::UnchangedFailed) => {
+                self.files_skipped += 1
+            }
+            Ok(UpdateOutcome::Removed) => self.files_removed += 1,
+            Ok(UpdateOutcome::Failed) => self.files_failed += 1,
+            Ok(UpdateOutcome::Unsupported) => {
+                self.files_unsupported += 1;
+                seen_unsupported_exts.insert(ext_key(path));
+            }
+            Ok(UpdateOutcome::Ignored) => {}
+            Err(err) => {
+                self.files_errors += 1;
+                // 票 #101: still never silent (#51), but the failure headline
+                // must not absorb internal errors — log them on their own line.
+                eprintln!(
+                    "rstxt: internal scan error for {}: {err} (not a parse failure)",
+                    path.to_string_lossy()
+                );
+            }
+        }
     }
 }
 
@@ -453,22 +497,8 @@ impl Scanner {
                 // hold the same spelling the registry does.
                 seen.insert(self.key_for(path).to_string_lossy().into_owned());
                 progress.files_seen += 1;
-                match self.update_if_changed(path) {
-                    Ok(UpdateOutcome::Indexed) => progress.files_indexed += 1,
-                    Ok(UpdateOutcome::Unchanged) | Ok(UpdateOutcome::UnchangedFailed) => {
-                        progress.files_skipped += 1
-                    }
-                    Ok(UpdateOutcome::Removed) => progress.files_removed += 1,
-                    Ok(UpdateOutcome::Failed) => progress.files_failed += 1,
-                    // 票 #98: a coverage fact, kept in its own counter so the
-                    // failure headline never absorbs it.
-                    Ok(UpdateOutcome::Unsupported) => {
-                        progress.files_unsupported += 1;
-                        seen_unsupported_exts.insert(ext_key(path));
-                    }
-                    Ok(UpdateOutcome::Ignored) => {}
-                    Err(_) => progress.files_failed += 1,
-                }
+                let outcome = self.update_if_changed(path);
+                progress.record_outcome(path, outcome, &mut seen_unsupported_exts);
                 if last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
                     progress.elapsed = start.elapsed();
                     let processed = progress.files_indexed + progress.files_skipped;
@@ -726,4 +756,49 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstxt_core::registry;
+
+    /// A scan error whose origin is the registry, not the parser (票 #101).
+    /// Tests build it directly: a real SQLite/Tantivy fault cannot be injected
+    /// without touching `rstxt-core`, so the invariant is pinned at the exact
+    /// classification point the scan loop calls.
+    fn internal_error() -> ScanError {
+        ScanError::Registry(registry::Error::Io(std::io::Error::other(
+            "simulated registry failure",
+        )))
+    }
+
+    #[test]
+    fn internal_scan_error_never_counts_as_a_parse_failure() {
+        let mut progress = ScanProgress::zero();
+        let mut exts = HashSet::new();
+
+        progress.record_outcome(Path::new("/scanned/a.txt"), Err(internal_error()), &mut exts);
+
+        assert_eq!(progress.files_errors, 1, "registry fault has its own ledger");
+        assert_eq!(
+            progress.files_failed, 0,
+            "nothing was parsed, so nothing failed to parse"
+        );
+    }
+
+    #[test]
+    fn parse_failure_never_counts_as_an_internal_error() {
+        let mut progress = ScanProgress::zero();
+        let mut exts = HashSet::new();
+
+        progress.record_outcome(
+            Path::new("/scanned/b.txt"),
+            Ok(UpdateOutcome::Failed),
+            &mut exts,
+        );
+
+        assert_eq!(progress.files_failed, 1, "parser declined this file");
+        assert_eq!(progress.files_errors, 0, "the scanner itself did not fail");
+    }
 }

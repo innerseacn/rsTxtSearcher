@@ -99,6 +99,9 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 **解析失败 vs 不支持格式（互斥账本）**
 `files.status='failed'` 与 `unsupported_file` 永不同时持有同一路径：白名单外扩展名不写 `files`；白名单内但抽取失败的文件会从覆盖账本里删掉（`record_failure` / 索引成功路径各调一次 `remove_unsupported`）；删除走 `remove_file` 时两本账一起清。判据是「**能否解读**」先于「字节好坏」：能解读但字节坏了 = 解析失败；压根没有解读路径 = 不支持格式（加密 doc/ppt 属后者，故 #97 把它当静默跳过，#98 才让它在面板上可见）。UI 两分区呈现，`files_failed` 与 `files_unsupported` 两个计数器永不相加。
 
+**内部扫描错误（Internal scan error）**
+`update_if_changed` 自身返回 `Err`（registry / SQL / Tantivy），不是文件抽取失败：文件可能完全正常，只是扫描器写不进注册表或索引。它独立计入 `ScanProgress.files_errors` 并单独打一条 stderr warn，绝不进 `files_failed`（#101 决策）。**互斥**：`files_failed` 只由 `UpdateOutcome::Failed`（抽取器拒收）抬升，`files_errors` 只由 `Err(ScanError)` 抬升，两者永不相加；内部错误只落在 service 内，本期不上报 UI。
+
 **PDF 文本层（PDF text layer）**
 PDF 页面上的字符本身（由字体与字符映射表描述），与"页面看起来的样子"无关。本期**只索引文本层，不做 OCR**，因此纯扫描件抽出为空。字符映射的可靠性排序：`/ToUnicode` > 预定义 CJK CMap（Type0 + `/UniGB-UCS2-H`，在无 `/ToUnicode` 时是唯一出路）> 字体内置编码。选哪个库等于选这套映射能力，事实与理由记在 PLAN。
 
