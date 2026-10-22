@@ -22,11 +22,22 @@ use rstxt_core::registry::FailReason;
 const DETAIL_CAP: usize = 200;
 
 mod dispatch;
+pub mod ocr;
 mod office;
 mod ole;
 mod pdf;
 mod sheet;
 pub mod table;
+
+/// Whether this build has the OCR extractor glue (the `ocr` cargo feature).
+/// The trait and fake engine in [`ocr`] are always available; only the
+/// registry adapter is gated so a default build links no OCR engine at all.
+pub const OCR_FEATURE_ENABLED: bool = cfg!(feature = "ocr");
+
+/// The format table is normally an implementation detail; the OCR integration
+/// ticket constructs one with an engine installed, so expose it with the gate.
+#[cfg(feature = "ocr")]
+pub use dispatch::ExtractorRegistry;
 
 /// Hard cap on bytes read from a file (10 MiB); longer files are truncated.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
