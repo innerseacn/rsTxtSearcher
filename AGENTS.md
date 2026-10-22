@@ -15,7 +15,7 @@
 
 ## Layout (exists since Step 1)
 
-Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: schema/tokenizers, meta.db registry, indexer, query parser, search+snippets, category table — `category_for_path` lives here), `crates/parsers` (`rstxt-parsers`: registry-based dispatch (`dispatch::ExtractorRegistry` + `Extractor::handles`) covering text/code (chardetng+encoding_rs), csv/tsv, xlsx/xls (calamine), docx/pptx (zip + quick-xml), pdf (`unpdf` text layer); `is_extractable` is what the scanner consults), `crates/service` (`rstxt-service`: config/walkdir scanner/notify watcher/scheduler/Service handle), `crates/agent` (`rstxt-agent`: 只读 CLI + MCP stdio 双轨，复用 `rstxt-core::agent_api`，索引/meta.db/config 零写入，无扫描入口); frontend in `frontend/` (Vite + vanilla TypeScript, no UI framework, no test runner — the `tsc` inside `npm run build` is the typecheck). Workspace tests: 413 green as of 2026-10-21 (recount with `cargo test --offline -- --workspace`). meta.db is at `user_version 3` (`files.failed_at` + the coverage tables `unsupported_ext` / `unsupported_file`, ticket #98) — migration is the `Registry::migrate` ladder, no data backfill. Frontend stays framework-free; the one exception is `npm run test:csv` (`node --test frontend/test`, pure functions in `frontend/src/csv.ts` — no new dependency).
+Cargo workspace with `crates/app` (Tauri binary, productName `rsTxtSearcher`, identifier `com.rstxt.searcher`), `crates/core` (`rstxt-core`: schema/tokenizers, meta.db registry, indexer, query parser, search+snippets, category table — `category_for_path` lives here), `crates/parsers` (`rstxt-parsers`: registry-based dispatch (`dispatch::ExtractorRegistry` + `Extractor::handles`) covering text/code (chardetng+encoding_rs), csv/tsv, xlsx/xls (calamine), docx/pptx (zip + quick-xml), pdf (`unpdf` text layer); `is_extractable` is what the scanner consults), `crates/service` (`rstxt-service`: config/walkdir scanner/notify watcher/scheduler/Service handle), `crates/agent` (`rstxt-agent`: 只读 CLI + MCP stdio 双轨，复用 `rstxt-core::agent_api`，索引/meta.db/config 零写入，无扫描入口); frontend in `frontend/` (Vite + vanilla TypeScript, no UI framework, no test runner — the `tsc` inside `npm run build` is the typecheck). Workspace tests: 441 green as of 2026-10-22 (recount with `cargo test --offline -- --workspace`). meta.db is at `user_version 3` (`files.failed_at` + the coverage tables `unsupported_ext` / `unsupported_file`, ticket #98) — migration is the `Registry::migrate` ladder, no data backfill. Frontend stays framework-free; the one exception is `npm run test:csv` (`node --test frontend/test`, pure functions in `frontend/src/csv.ts` — no new dependency).
 
 Verified commands:
 
@@ -23,7 +23,7 @@ Verified commands:
 npm install             # first time; npm registry flaky → retry with ally tunnel env (see Network)
 npm run build           # tsc typecheck + vite → frontend/dist
 cargo build --offline   # all cargo builds are offline via vendored sources
-cargo test --offline                        # whole workspace (413 tests)
+cargo test --offline                        # whole workspace (441 tests)
 cargo test --offline -p rstxt-core <substr> # one crate, or one test by name substring
 cargo clippy --offline --all-targets -- -D warnings  # lint gate = CI (warnings are errors; rustfmt not in CI)
 npm run tauri dev       # dev window with live frontend
