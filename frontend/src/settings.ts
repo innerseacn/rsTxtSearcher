@@ -1,5 +1,7 @@
 import { ask, open as pickDirectory } from "@tauri-apps/plugin-dialog";
 import {
+  autostartGet,
+  autostartSet,
   configGet,
   configSet,
   dataDir,
@@ -399,13 +401,21 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   hkRow.className = "set-row";
   const hkLbl = rowLabel("labelHotkey");
   hkLbl.htmlFor = "hk-in";
+  // 票 #115: 可编辑的全局热键；空串 = 禁用。冲突 / 非法组合在保存时经
+  // config_set（内部 hotkey::apply）报错，不会静默失败。
   const hkIn = document.createElement("input");
   hkIn.className = "set-input";
   hkIn.id = "hk-in";
-  hkIn.disabled = true;
+  hkIn.type = "text";
+  hkIn.autocomplete = "off";
+  hkIn.spellcheck = false;
+  hkIn.placeholder = "CommandOrControl+Shift+Space";
   hkIn.value = cfg.hotkey;
   hkRow.append(hkLbl, hkIn);
-  innerAp.append(themeRow, langRow, hkRow);
+  const hkHint = document.createElement("div");
+  hkHint.className = "set-hint";
+  hkHint.textContent = t("hotkeyHint");
+  innerAp.append(themeRow, langRow, hkRow, hkHint);
   main.appendChild(secAp);
 
   // ---- service ----
@@ -437,7 +447,46 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
     void scanNow().then(() => loadStatus(statusSpan));
   });
   svcRow.appendChild(scanBtn);
-  innerSvc.append(watchRow, watchHint, svcRow);
+  // 票 #115: 开机自启 —— 系统状态（不进 config.toml）：切换即时生效，随后读回
+  // 系统真实状态（用户手改系统登录项也如实反映），失败时报错不静默。
+  const autoRow = document.createElement("div");
+  autoRow.className = "set-row";
+  const autoChk = document.createElement("input");
+  autoChk.type = "checkbox";
+  autoChk.id = "autostart-enabled";
+  const autoLbl = rowLabel("labelAutostart");
+  autoLbl.htmlFor = "autostart-enabled";
+  autoRow.append(autoChk, autoLbl);
+  const autoHint = document.createElement("div");
+  autoHint.className = "set-hint";
+  autoHint.textContent = t("autostartHint");
+  const autoErr = document.createElement("div");
+  autoErr.className = "set-hint";
+  autoErr.hidden = true;
+  const applyAutostart = async (): Promise<void> => {
+    autoErr.hidden = true;
+    autoChk.disabled = true;
+    try {
+      await autostartSet(autoChk.checked);
+      autoChk.checked = await autostartGet(); // 以系统读回的状态为准
+    } catch (e) {
+      autoErr.textContent = t("autostartFailed") + String(e);
+      autoErr.hidden = false;
+      autoChk.checked = !autoChk.checked;
+    } finally {
+      autoChk.disabled = false;
+    }
+  };
+  autoChk.addEventListener("change", () => void applyAutostart());
+  void autostartGet()
+    .then((v) => {
+      autoChk.checked = v;
+    })
+    .catch((e) => {
+      autoErr.textContent = t("autostartFailed") + String(e);
+      autoErr.hidden = false;
+    });
+  innerSvc.append(watchRow, watchHint, autoRow, autoHint, autoErr, svcRow);
   main.appendChild(secSvc);
   void loadStatus(statusSpan);
 
@@ -508,7 +557,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
     watch_enabled: watchChk.checked,
     theme: themeSel.value as Config["theme"],
     language: langSel.value as Config["language"],
-    hotkey: cfg.hotkey,
+    hotkey: hkIn.value.trim(),
   });
 
   const initialJson = JSON.stringify(buildNext());

@@ -112,6 +112,7 @@ export interface Config {
   watch_enabled: boolean;
   theme: "system" | "light" | "dark";
   language: "zh" | "en";
+  /** Global-hotkey accelerator (票 #115). Empty string = hotkey disabled. */
   hotkey: string;
 }
 
@@ -158,6 +159,13 @@ export const previewTable = (path: string, offset?: number): Promise<TablePrevie
 export const configGet = (): Promise<Config> => invoke("config_get");
 
 export const configSet = (cfg: Config): Promise<void> => invoke("config_set", { cfg });
+
+/** Live OS autostart state (票 #115) — read back from the system, not a cached flag. */
+export const autostartGet = (): Promise<boolean> => invoke("autostart_get");
+
+/** Turn OS autostart on/off immediately (票 #115). */
+export const autostartSet = (enabled: boolean): Promise<void> =>
+  invoke("autostart_set", { enabled });
 
 export const serviceStatus = (): Promise<Status> => invoke("service_status");
 
