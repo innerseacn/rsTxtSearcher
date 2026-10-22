@@ -754,6 +754,11 @@ pub fn config_get(state: State<'_, AppState>) -> Result<Config, String> {
 #[tauri::command]
 pub async fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config) -> Result<(), String> {
     let old = config::load(&state.config_path).unwrap_or_default();
+    // 票 #115: 热键改动立即重绑定（不重启）。先 apply 再落盘：非法 / 被占用的
+    // 组合在这里就报错，既不写坏配置，也由 hotkey::apply 回滚到旧绑定。
+    if old.hotkey != cfg.hotkey {
+        crate::hotkey::apply(&app, &cfg.hotkey)?;
+    }
     config::save(&cfg, &state.config_path).map_err(|e| e.to_string())?;
     if scan_relevant(&old) != scan_relevant(&cfg) {
         let data_dir = state
@@ -787,6 +792,19 @@ pub async fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config)
         }
     }
     Ok(())
+}
+
+/// Read back the live OS autostart state (票 #115): reflects a login item the
+/// user added or removed by hand, not a remembered flag.
+#[tauri::command]
+pub fn autostart_get(app: AppHandle) -> Result<bool, String> {
+    crate::autostart::is_enabled(&app)
+}
+
+/// Turn OS autostart on/off immediately (票 #115); idempotent.
+#[tauri::command]
+pub fn autostart_set(app: AppHandle, enabled: bool) -> Result<(), String> {
+    crate::autostart::set_enabled(&app, enabled)
 }
 
 #[tauri::command]

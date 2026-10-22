@@ -99,9 +99,19 @@ pub struct Config {
     pub theme: Theme,
     #[serde(default)]
     pub language: Language,
-    #[serde(default)]
+    /// Global-hotkey accelerator (票 #115, ADR-0005 决策 6). A missing field
+    /// defaults to [`DEFAULT_HOTKEY`] (via the container-level `default`); an
+    /// **explicitly empty** string means the user disabled the hotkey — those
+    /// two states stay distinct (a persisted `hotkey = ""` is not re-defaulted).
+    /// No field-level `#[serde(default)]` here on purpose: that would fall back
+    /// to `String::default()` (`""`) and erase the default.
     pub hotkey: String,
 }
+
+/// The ADR-0005 default global hotkey, in Tauri `global-shortcut` accelerator
+/// syntax. A config that never wrote the field loads as this; the settings page
+/// (票 #115) can change it, and `""` disables registration entirely.
+pub const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+Space";
 
 impl Default for Config {
     fn default() -> Self {
@@ -140,7 +150,7 @@ impl Default for Config {
             watch_enabled: true,
             theme: Theme::default(),
             language: Language::default(),
-            hotkey: String::new(),
+            hotkey: DEFAULT_HOTKEY.to_string(),
         }
     }
 }
@@ -337,7 +347,26 @@ watch_enabled = false
         let cfg = load(&path).unwrap();
         assert_eq!(cfg.theme, Theme::System, "system-following default");
         assert_eq!(cfg.language, Language::Zh, "Chinese default");
-        assert_eq!(cfg.hotkey, "", "hotkey unset until Step6 wires it");
+        assert_eq!(
+            cfg.hotkey, DEFAULT_HOTKEY,
+            "absent hotkey falls back to the ADR default, not empty"
+        );
+    }
+
+    #[test]
+    fn explicit_empty_hotkey_means_disabled() {
+        // 用户显式存空串 = 禁用；与「字段缺失 → 默认」是两种状态，必须分得开。
+        let path = tmp_path("hotkey-disabled");
+        std::fs::write(&path, "hotkey = \"\"\n").unwrap();
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.hotkey, "", "explicit empty stays empty (disabled)");
+        assert_ne!(cfg.hotkey, DEFAULT_HOTKEY);
+    }
+
+    #[test]
+    fn default_hotkey_is_the_adr_accelerator() {
+        assert_eq!(DEFAULT_HOTKEY, "CommandOrControl+Shift+Space");
+        assert_eq!(Config::default().hotkey, DEFAULT_HOTKEY);
     }
 
     #[test]

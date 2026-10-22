@@ -44,6 +44,8 @@ pub fn run() {
             ipc::preview_table,
             ipc::config_get,
             ipc::config_set,
+            ipc::autostart_get,
+            ipc::autostart_set,
             ipc::service_status,
             ipc::failed_files,
             ipc::unsupported_exts,
