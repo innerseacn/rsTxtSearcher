@@ -1,12 +1,15 @@
 import {
   configGet,
+  onLaunchRequest,
   onProgress,
   openFile,
+  pendingLaunch,
   preview,
   previewTable,
   revealDir,
   serviceStatus,
   type Config,
+  type LaunchMessage,
   type PreviewReason,
   type PreviewSource,
 } from "./ipc";
@@ -1906,6 +1909,51 @@ function wireProgress(): void {
   });
 }
 
+// ---- 外部唤起（票 #116）----
+//
+// 命令行参数与 `rstxt://` URL 在 Rust 侧已经归一成同一个请求，这里只负责把它落
+// 到既有的 UI 上：查询进 `#q`，`path`/`ext` 进结果筛选器的两个既有维度（票
+// #73，不另造一套过滤 UI），然后跑一次搜索。没有关键词时不发搜索 —— 筛选只收窄
+// 已有结果、从不构成一次查询（票 #59）。
+
+function applyLaunchSearch(req: {
+  query: string | null;
+  path: string | null;
+  ext: string | null;
+}): void {
+  const q = el<HTMLInputElement>("q");
+  if (req.query) q.value = req.query;
+  state.query = q.value;
+  const filters = { ...state.filters };
+  if (req.path) filters.path = req.path;
+  if (req.ext) filters.exts = [req.ext];
+  setFilters(filters);
+  syncFilterInputs();
+  if (state.query.trim()) void runSearch();
+}
+
+function applyLaunchMessage(message: LaunchMessage): void {
+  if (message.kind === "search") {
+    applyLaunchSearch(message);
+    return;
+  }
+  // 认不出来的 URL 不能静默吞掉：走查询反馈行（既有 UI），机器码由
+  // feedbackText 翻成双语文案。
+  const code = message.detail ? `${message.code}:${message.detail}` : message.code;
+  patch({ feedback: { kind: "error", code } });
+}
+
+async function wireLaunch(): Promise<void> {
+  // 先挂监听再取冷启动请求：取走即标记前端就绪，之后的唤起 Rust 侧直接 emit。
+  await onLaunchRequest(applyLaunchMessage);
+  try {
+    const pending = await pendingLaunch();
+    if (pending) applyLaunchMessage(pending);
+  } catch (e) {
+    console.error("pending launch failed", e);
+  }
+}
+
 async function renderStatus(): Promise<void> {
   try {
     const st = await serviceStatus();
@@ -1962,6 +2010,7 @@ window.addEventListener("DOMContentLoaded", () => {
     wireTable();
     wirePreviewNav();
     wireProgress();
+    await wireLaunch();
     await renderStatus();
     renderAll();
     // keep status indicators fresh (service states change without events)

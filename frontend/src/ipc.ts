@@ -217,6 +217,20 @@ export const restartApp = (): Promise<void> => invoke("restart_app");
 export const onProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("scan_progress", (e) => cb(e.payload));
 
+/** 一次外部唤起（票 #116）：命令行参数 `--search/--ext/--path` 与
+ *  `rstxt://search?q=…&path=…&ext=…` 归一成同一个请求；认不出来的 URL 是
+ *  `error`，机器码走 `feedbackText` 的双语分支。 */
+export type LaunchMessage =
+  | { kind: "search"; query: string | null; path: string | null; ext: string | null }
+  | { kind: "error"; code: string; detail: string };
+
+/** 冷启动的那一次唤起：Rust 侧在前端就绪前先存着，boot 时由这里取走（取走即
+ *  标记就绪，之后的唤起走 `launch_request` 事件）。没有则返回 null。 */
+export const pendingLaunch = (): Promise<LaunchMessage | null> => invoke("pending_launch");
+
+export const onLaunchRequest = (cb: (m: LaunchMessage) => void): Promise<UnlistenFn> =>
+  listen<LaunchMessage>("launch_request", (e) => cb(e.payload));
+
 export const openFile = (path: string): Promise<void> => openPath(path);
 
 export const revealDir = (path: string): Promise<void> => revealItemInDir(path);
