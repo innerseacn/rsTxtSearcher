@@ -21,6 +21,9 @@
   --danger: #c0392b;
   --mark-bg: #ffe08a;
   --mark-fg: #1b1b1f;
+  --inner-bg: #b7f0c4;
+  --inner-fg: #10251a;
+  --inner-line: #2f9e58;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
 
   --sp-1: 4px;
@@ -56,6 +59,9 @@
   --danger: #f14c4c;
   --mark-bg: #7a5d00;
   --mark-fg: #ffe9b3;
+  --inner-bg: #14532d;
+  --inner-fg: #b7f0c4;
+  --inner-line: #4ade80;
   --overlay-bg: rgba(35, 38, 45, 0.72);
 }
 
@@ -76,6 +82,9 @@
     --danger: #f14c4c;
     --mark-bg: #7a5d00;
     --mark-fg: #ffe9b3;
+    --inner-bg: #14532d;
+    --inner-fg: #b7f0c4;
+    --inner-line: #4ade80;
     --overlay-bg: rgba(35, 38, 45, 0.72);
   }
 }
@@ -478,6 +487,81 @@ input:focus-visible,
 }
 .pv-table mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 2px; }
 .pv-table mark.pv-current { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+/* find-layer highlight (票 #104 layer 2): a green family kept distinct from the
+   yellow outer marks; a run that both layers cover keeps the yellow background
+   and gains a green underline (`.pv-both`). */
+.pl mark.pv-inner,
+.pv-table mark.pv-inner { background: var(--inner-bg); color: var(--inner-fg); border-radius: 2px; }
+.pl mark.pv-both,
+.pv-table mark.pv-both {
+  background: var(--mark-bg); color: var(--mark-fg);
+  box-shadow: inset 0 -2px 0 var(--inner-line);
+}
+.pl mark.pv-inner-current,
+.pv-table mark.pv-inner-current { outline: 2px dashed var(--inner-line); outline-offset: -1px; }
+
+/* ---- preview tools row (票 #104): find + hits / distribution / co-occurrence ---- */
+.preview-tools {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1);
+  margin-top: var(--sp-2);
+}
+#preview-find {
+  flex: 1 1 140px; min-width: 100px;
+  padding: 3px var(--sp-2); font-size: var(--fs-sm); font-family: inherit;
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--input); color: inherit;
+}
+#preview-find:focus { outline: none; border-color: var(--accent); }
+#preview-find-count {
+  min-width: 44px; text-align: center;
+  font-size: var(--fs-xs); color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.preview-tool-tabs { margin-left: auto; display: flex; gap: var(--sp-1); }
+.preview-tool-tabs button.active {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--accent);
+}
+#preview-tool-panel {
+  flex: none; max-height: 40%; overflow: auto;
+  border-bottom: 1px solid var(--border); background: var(--panel);
+  padding: var(--sp-2) var(--sp-4);
+}
+.tool-note { font-size: var(--fs-xs); color: var(--muted); padding: 2px 0; }
+.tool-list { display: flex; flex-direction: column; gap: 1px; }
+.tool-row {
+  display: flex; gap: var(--sp-2); align-items: baseline;
+  width: 100%; text-align: left; cursor: pointer;
+  padding: 2px var(--sp-2); font-family: inherit; font-size: var(--fs-sm);
+  border: 1px solid transparent; border-radius: var(--r-sm);
+  background: transparent; color: inherit;
+}
+.tool-row:hover { background: var(--accent-soft); }
+.tool-row.current { border-color: var(--accent); background: var(--accent-soft); }
+.tool-row .th-line {
+  flex: none; min-width: 56px; text-align: right;
+  font-family: var(--mono); font-size: var(--fs-xs); color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.tool-row .th-snip {
+  flex: 1; min-width: 0; font-family: var(--mono);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tool-row .th-terms { flex: 1; min-width: 0; }
+.tool-hist { padding: var(--sp-2) 0; }
+.hist-bars {
+  display: flex; align-items: flex-end; gap: 2px;
+  height: 96px; padding: 0 var(--sp-1);
+}
+.hist-col {
+  flex: 1; display: flex; flex-direction: column; justify-content: flex-end;
+  align-items: center; gap: 2px; height: 100%;
+  padding: 0; border: none; background: transparent; cursor: pointer;
+}
+.hist-col:disabled { cursor: default; opacity: 0.5; }
+.hist-n { font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
+.hist-bar { width: 100%; background: var(--accent); border-radius: 2px 2px 0 0; }
+.hist-col:not(:disabled):hover .hist-bar { filter: brightness(1.15); }
 
 #status-bar {
   display: flex; align-items: center;

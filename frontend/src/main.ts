@@ -11,7 +11,7 @@ import {
   type PreviewSource,
 } from "./ipc";
 import { renderFailures } from "./failures";
-import { applyStaticText, feedbackText, setLang, t, type TKey } from "./i18n";
+import { applyStaticText, feedbackText, getLang, setLang, t, type TKey } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
   clearAllFilters,
@@ -40,6 +40,15 @@ import {
   type TimePreset,
 } from "./filters";
 import { VirtualTable } from "./table";
+import {
+  DIST_BUCKETS,
+  bucketCounts,
+  bucketOf,
+  highlightHtml,
+  phraseLines,
+  phrasePairs,
+  snippet,
+} from "./preview-tools";
 
 let table: VirtualTable | null = null;
 
@@ -395,6 +404,7 @@ function renderAll(): void {
   renderSortHeads();
   // keep the preview highlight in sync with the semantic terms of new results
   refreshPreviewHighlight();
+  applyPreviewI18n();
   renderFeedback();
   renderSearchOverlay();
   renderFilterBar();
@@ -895,18 +905,11 @@ function wireFailures(): void {
   });
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
+/** A line rendered with both highlight layers (票 #104): the outer query terms
+ *  (`pv-hit`) and the in-preview find term (`pv-inner`); a run that both hit
+ *  gets `pv-both`. The split is exact per character (see preview-tools.ts). */
 function highlightLine(line: string, terms: string[]): string {
-  let html = line
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-  if (terms.length === 0) return html;
-  const re = new RegExp(`(${terms.map(escapeRegExp).join("|")})`, "gi");
-  return html.replace(re, "<mark>$1</mark>");
+  return highlightHtml(line, terms, pvInnerTerm);
 }
 
 /** Extensions the table view lays out as a grid (票 #90); everything else
@@ -945,16 +948,125 @@ let pv: PreviewSession | null = null;
 let pvMatch = -1;
 /** `state.terms` reference used for the last preview render (change = new results). */
 let renderedTerms: string[] | null = null;
+/** In-preview find term (票 #104 layer 2); empty = find off. */
+let pvInnerTerm = "";
+/** Index of the highlighted find match among `pvInnerMarks()`; -1 = none. */
+let pvInnerMatch = -1;
+/** Debounce handle for the find input. */
+let pvFindTimer: number | undefined;
+/** Language the preview chrome was last built with (drives the i18n refresh). */
+let previewLang: string = getLang();
+/** Which tool panel is open under the preview toolbar; null = none. */
+type PreviewTool = "hits" | "dist" | "phrase";
+let previewTool: PreviewTool | null = null;
+/** Signature of the last tool-panel render — skips rebuilds on nav-only changes. */
+let previewToolSig = "";
+/** Hit-list buttons in render order, for the current-match ring. */
+let previewHitButtons: HTMLButtonElement[] = [];
+/** Cap the rendered hit / co-occurrence entries; every count stays whole. */
+const PREVIEW_LIST_MAX = 200;
 
 function pvBody(): HTMLElement | null {
   return document.getElementById("preview-body");
 }
 
-/** All `<mark>`s of the loaded rows, in document order — the match list the
- *  `n/m` counter and the navigation walk (`m` grows as chunks arrive, #89 C). */
+/** All outer `<mark class="pv-hit">`s of the loaded rows, in document order —
+ *  the single hit set behind the `n/m` counter, the ⌃/⌄ walk, the hit list and
+ *  the histogram (票 #89 C / #104). The find layer lives in `pvInnerMarks`. */
 function pvMarks(): HTMLElement[] {
   const body = pvBody();
-  return body ? Array.from(body.querySelectorAll<HTMLElement>("mark")) : [];
+  return body ? Array.from(body.querySelectorAll<HTMLElement>("mark.pv-hit")) : [];
+}
+
+/** Find-layer marks (`mark.pv-inner`) — the domain of 预览内再搜索 (票 #104). */
+function pvInnerMarks(): HTMLElement[] {
+  const body = pvBody();
+  return body ? Array.from(body.querySelectorAll<HTMLElement>("mark.pv-inner")) : [];
+}
+
+/** A mark's row line number plus its line text and the match offset inside it —
+ *  shared by the hit list, the histogram and the co-occurrence jump. */
+function markTextContext(
+  mark: HTMLElement,
+): { line: number; text: string; start: number; end: number } | null {
+  const pl = mark.closest<HTMLElement>(".pl");
+  if (pl) {
+    const ln = pl.querySelector<HTMLElement>(".ln");
+    const lt = pl.querySelector<HTMLElement>(".lt");
+    if (!lt) return null;
+    const range = document.createRange();
+    range.selectNodeContents(lt);
+    range.setEndBefore(mark);
+    const start = range.toString().length;
+    return {
+      line: ln ? Number(ln.textContent) || 0 : 0,
+      text: lt.textContent ?? "",
+      start,
+      end: start + (mark.textContent?.length ?? 0),
+    };
+  }
+  const td = mark.closest<HTMLElement>("td");
+  const tr = mark.closest<HTMLElement>("tr");
+  if (!td || !tr) return null;
+  const rn = tr.querySelector<HTMLElement>(".pv-rowno");
+  const range = document.createRange();
+  range.selectNodeContents(td);
+  range.setEndBefore(mark);
+  const start = range.toString().length;
+  return {
+    line: rn ? Number(rn.textContent) || 0 : 0,
+    text: td.textContent ?? "",
+    start,
+    end: start + (mark.textContent?.length ?? 0),
+  };
+}
+
+interface PreviewHit {
+  /** Index in `pvMarks()` order — what `pvShowMatch` takes. */
+  index: number;
+  line: number;
+  /** 0..1 position in the loaded content — drives the histogram buckets. */
+  ratio: number;
+  snippet: string;
+}
+
+/** The hit set the `n/m` counter also uses (`pvMarks`), enriched with position.
+ *  Single source of truth: hit list, histogram and nav all read this. */
+function collectPreviewHits(): PreviewHit[] {
+  const marks = pvMarks();
+  const total = pv?.mode === "table" ? pv.rows.length : (pv?.rowCount ?? 0);
+  const out: PreviewHit[] = [];
+  marks.forEach((mark, index) => {
+    const ctx = markTextContext(mark);
+    if (!ctx) return;
+    const ratio = total > 0 ? (ctx.line - 0.5) / total : 0;
+    out.push({
+      index,
+      line: ctx.line,
+      ratio: Math.max(0, Math.min(1, ratio)),
+      snippet: snippet(ctx.text, ctx.start, ctx.end),
+    });
+  });
+  return out;
+}
+
+/** Jumps to the first outer hit on `line` (co-occurrence rows are line-based). */
+function pvJumpToLine(line: number): void {
+  const marks = pvMarks();
+  for (let i = 0; i < marks.length; i++) {
+    const ctx = markTextContext(marks[i]);
+    if (ctx && ctx.line === line) {
+      pvShowMatch(i);
+      return;
+    }
+  }
+}
+
+/** Loaded preview body as plain lines — text stream, or table rows joined. */
+function previewToolLines(session: PreviewSession): string[] {
+  return session.mode === "table"
+    ? session.rows.map((cells) => cells.join(" "))
+    : previewLines(session.text);
 }
 
 /** Lines of `text` for row rendering; CRLF and lone CR end a line (old render). */
@@ -1076,6 +1188,9 @@ function markCurrentMatch(): void {
   const marks = pvMarks();
   if (pvMatch >= marks.length) pvMatch = marks.length - 1;
   marks.forEach((m, i) => m.classList.toggle("pv-current", i === pvMatch));
+  const inner = pvInnerMarks();
+  if (pvInnerMatch >= inner.length) pvInnerMatch = inner.length - 1;
+  inner.forEach((m, i) => m.classList.toggle("pv-inner-current", i === pvInnerMatch));
   renderPreviewNav();
 }
 
@@ -1095,10 +1210,362 @@ function pvShowMatch(idx: number): void {
 
 function renderPreviewNav(): void {
   const count = document.getElementById("preview-nav-count");
+  if (count) {
+    const total = pvMarks().length;
+    const cur = pvMatch >= 0 && pvMatch < total ? pvMatch + 1 : 0;
+    count.textContent = `${cur}/${total}`;
+  }
+  renderPreviewFindNav();
+  refreshPreviewTool();
+}
+
+function renderPreviewFindNav(): void {
+  const count = document.getElementById("preview-find-count");
   if (!count) return;
-  const total = pvMarks().length;
-  const cur = pvMatch >= 0 && pvMatch < total ? pvMatch + 1 : 0;
+  const total = pvInnerMarks().length;
+  const cur = pvInnerMatch >= 0 && pvInnerMatch < total ? pvInnerMatch + 1 : 0;
   count.textContent = `${cur}/${total}`;
+}
+
+/** Applies a new find term: re-renders rows so the `pv-inner` marks appear or
+ *  disappear, then jumps to the first one. */
+function applyInnerTerm(term: string): void {
+  if (term === pvInnerTerm) return;
+  pvInnerTerm = term;
+  pvInnerMatch = -1;
+  previewToolSig = "";
+  const session = pv;
+  if (!session) return;
+  if (session.mode === "table") {
+    if (session.rows.length > 0) renderTableRows(session);
+  } else if (session.text !== "") {
+    renderPreviewRows(session);
+  }
+  if (pvInnerMarks().length > 0) pvShowInnerMatch(0);
+  else renderPreviewFindNav();
+}
+
+function pvShowInnerMatch(idx: number): void {
+  const marks = pvInnerMarks();
+  if (marks.length === 0) {
+    pvInnerMatch = -1;
+    renderPreviewFindNav();
+    return;
+  }
+  pvInnerMatch = Math.min(Math.max(idx, 0), marks.length - 1);
+  marks.forEach((m, i) => m.classList.toggle("pv-inner-current", i === pvInnerMatch));
+  marks[pvInnerMatch].scrollIntoView({ block: "center", inline: "nearest" });
+  renderPreviewFindNav();
+}
+
+function pvInnerPrev(): void {
+  const marks = pvInnerMarks();
+  if (marks.length === 0) return;
+  pvShowInnerMatch(pvInnerMatch <= 0 ? marks.length - 1 : pvInnerMatch - 1);
+}
+
+/** Next find match, growing the loaded text first when the current one is the
+ *  last loaded — parity with the outer ⌄ walk (#89 C). */
+async function pvInnerNext(): Promise<void> {
+  const session = pv;
+  if (!session) return;
+  let marks = pvInnerMarks();
+  const next = pvInnerMatch < 0 ? 0 : pvInnerMatch + 1;
+  while (next >= marks.length && pv === session && !session.eof && !session.stalled) {
+    await pvLoadMore(session);
+    marks = pvInnerMarks();
+  }
+  if (marks.length === 0) return;
+  pvShowInnerMatch(next >= marks.length ? 0 : next);
+}
+
+function toolNote(text: string): HTMLElement {
+  const div = document.createElement("div");
+  div.className = "tool-note";
+  div.textContent = text;
+  return div;
+}
+
+/** Rebuilds (or, when nothing changed, just re-rings) the open tool panel. The
+ *  signature folds in the hit count and terms, so chunk loads and language
+ *  switches rebuild while plain ⌃/⌄ navigation only moves the ring. */
+function refreshPreviewTool(): void {
+  const panel = document.getElementById("preview-tool-panel");
+  if (!panel) return;
+  const tabs = document.querySelector(".preview-tool-tabs");
+  if (tabs) {
+    tabs.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((b) => {
+      const tool = b.dataset.tool as PreviewTool;
+      b.classList.toggle("active", previewTool === tool);
+      if (tool === "hits") b.textContent = t("previewToolHits", { n: pvMarks().length });
+      else b.textContent = t(tool === "dist" ? "previewToolDist" : "previewToolPhrase");
+    });
+  }
+  if (previewTool === null) {
+    panel.hidden = true;
+    panel.textContent = "";
+    previewToolSig = "";
+    previewHitButtons = [];
+    return;
+  }
+  const sig = [
+    pv?.path ?? "",
+    pvMarks().length,
+    previewTool,
+    pvInnerTerm,
+    state.terms.join("\u0001"),
+    pv?.eof ? "e" : "",
+    pv?.mode ?? "",
+  ].join("|");
+  if (sig === previewToolSig) {
+    syncPreviewHitRing();
+    return;
+  }
+  previewToolSig = sig;
+  panel.hidden = false;
+  panel.textContent = "";
+  if (previewTool === "hits") renderHitsPanel(panel);
+  else if (previewTool === "dist") renderDistPanel(panel);
+  else renderPhrasePanel(panel);
+  syncPreviewHitRing();
+}
+
+function syncPreviewHitRing(): void {
+  previewHitButtons.forEach((btn, i) => btn.classList.toggle("current", i === pvMatch));
+}
+
+function renderHitsPanel(panel: HTMLElement): void {
+  const hits = collectPreviewHits();
+  previewHitButtons = [];
+  if (hits.length === 0) {
+    panel.appendChild(toolNote(t("previewToolsNoHits")));
+    return;
+  }
+  const list = document.createElement("div");
+  list.className = "tool-list";
+  const shown = Math.min(hits.length, PREVIEW_LIST_MAX);
+  for (let i = 0; i < shown; i++) {
+    const h = hits[i];
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tool-row";
+    const ln = document.createElement("span");
+    ln.className = "th-line";
+    ln.textContent = t("previewToolsLine", { n: h.line });
+    const sn = document.createElement("span");
+    sn.className = "th-snip";
+    sn.innerHTML = highlightHtml(h.snippet, state.terms, pvInnerTerm);
+    btn.append(ln, sn);
+    btn.addEventListener("click", () => pvShowMatch(h.index));
+    list.appendChild(btn);
+    previewHitButtons.push(btn);
+  }
+  panel.appendChild(list);
+  if (hits.length > shown) panel.appendChild(toolNote(t("previewToolsMore", { n: hits.length - shown })));
+  if (pv && !pv.eof) panel.appendChild(toolNote(t("previewToolsPartial")));
+}
+
+function renderDistPanel(panel: HTMLElement): void {
+  const hits = collectPreviewHits();
+  if (hits.length === 0) {
+    panel.appendChild(toolNote(t("previewToolsNoHits")));
+    return;
+  }
+  const counts = bucketCounts(
+    hits.map((h) => h.ratio),
+    DIST_BUCKETS,
+  );
+  const peak = Math.max(...counts, 1);
+  panel.appendChild(toolNote(t("previewToolsDistSummary", { n: hits.length })));
+  const hist = document.createElement("div");
+  hist.className = "tool-hist";
+  const bars = document.createElement("div");
+  bars.className = "hist-bars";
+  for (let b = 0; b < DIST_BUCKETS; b++) {
+    const col = document.createElement("button");
+    col.type = "button";
+    col.className = "hist-col";
+    col.disabled = counts[b] === 0;
+    const from = Math.round((b * 100) / DIST_BUCKETS);
+    const to = Math.round(((b + 1) * 100) / DIST_BUCKETS);
+    col.title = t("previewToolsBucket", { from, to, n: counts[b] });
+    const val = document.createElement("span");
+    val.className = "hist-n";
+    val.textContent = counts[b] > 0 ? String(counts[b]) : "";
+    const bar = document.createElement("span");
+    bar.className = "hist-bar";
+    bar.style.height = `${Math.max(counts[b] > 0 ? 6 : 0, Math.round((counts[b] / peak) * 100))}%`;
+    col.append(val, bar);
+    const first = hits.find((h) => bucketOf(h.ratio, DIST_BUCKETS) === b);
+    col.addEventListener("click", () => {
+      if (first) pvShowMatch(first.index);
+    });
+    bars.appendChild(col);
+  }
+  hist.appendChild(bars);
+  panel.appendChild(hist);
+  if (pv && !pv.eof) panel.appendChild(toolNote(t("previewToolsPartial")));
+}
+
+function renderPhrasePanel(panel: HTMLElement): void {
+  const session = pv;
+  if (!session) return;
+  if (state.terms.length < 2) {
+    panel.appendChild(toolNote(t("previewToolsPhraseSingle")));
+    return;
+  }
+  const rows = phraseLines(previewToolLines(session), state.terms);
+  if (rows.length === 0) {
+    panel.appendChild(toolNote(t("previewToolsPhraseNone")));
+    return;
+  }
+  const pairs = phrasePairs(rows);
+  const summary = t("previewToolsPhraseSummary", { n: rows.length });
+  panel.appendChild(
+    toolNote(pairs.length > 0 ? `${summary} · ${pairs.map((p) => `${p.pair} ×${p.n}`).join("、")}` : summary),
+  );
+  const list = document.createElement("div");
+  list.className = "tool-list";
+  const shown = Math.min(rows.length, PREVIEW_LIST_MAX);
+  for (let i = 0; i < shown; i++) {
+    const row = rows[i];
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tool-row tool-phrase";
+    const ln = document.createElement("span");
+    ln.className = "th-line";
+    ln.textContent = t("previewToolsLine", { n: row.line });
+    const tm = document.createElement("span");
+    tm.className = "th-terms";
+    tm.textContent = row.terms.join(" + ");
+    btn.append(ln, tm);
+    btn.addEventListener("click", () => pvJumpToLine(row.line));
+    list.appendChild(btn);
+  }
+  panel.appendChild(list);
+  if (rows.length > shown) panel.appendChild(toolNote(t("previewToolsMore", { n: rows.length - shown })));
+  if (!session.eof) panel.appendChild(toolNote(t("previewToolsPartial")));
+}
+
+/** Installs the second toolbar row: in-preview find + the three tool tabs. */
+function buildPreviewTools(): HTMLElement {
+  const tools = document.createElement("div");
+  tools.className = "preview-tools";
+
+  const find = document.createElement("input");
+  find.id = "preview-find";
+  find.type = "text";
+  find.autocomplete = "off";
+  find.spellcheck = false;
+  find.value = pvInnerTerm;
+  find.placeholder = t("previewFindPlaceholder");
+  find.setAttribute("aria-label", t("previewFindPlaceholder"));
+  find.addEventListener("input", () => {
+    window.clearTimeout(pvFindTimer);
+    const value = find.value;
+    pvFindTimer = window.setTimeout(() => applyInnerTerm(value.trim()), 180);
+  });
+  find.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      window.clearTimeout(pvFindTimer);
+      applyInnerTerm(find.value.trim());
+      if (e.shiftKey) pvInnerPrev();
+      else void pvInnerNext();
+    } else if (e.key === "Escape") {
+      find.value = "";
+      applyInnerTerm("");
+    }
+  });
+
+  const prev = document.createElement("button");
+  prev.id = "preview-find-prev";
+  prev.type = "button";
+  prev.textContent = "⌃";
+  prev.title = t("previewFindPrev");
+  prev.setAttribute("aria-label", t("previewFindPrev"));
+  prev.addEventListener("click", () => pvInnerPrev());
+
+  const count = document.createElement("span");
+  count.id = "preview-find-count";
+  count.textContent = "0/0";
+
+  const next = document.createElement("button");
+  next.id = "preview-find-next";
+  next.type = "button";
+  next.textContent = "⌄";
+  next.title = t("previewFindNext");
+  next.setAttribute("aria-label", t("previewFindNext"));
+  next.addEventListener("click", () => void pvInnerNext());
+
+  const clear = document.createElement("button");
+  clear.id = "preview-find-clear";
+  clear.type = "button";
+  clear.textContent = "✕";
+  clear.title = t("previewFindClear");
+  clear.setAttribute("aria-label", t("previewFindClear"));
+  clear.addEventListener("click", () => {
+    find.value = "";
+    applyInnerTerm("");
+  });
+
+  const tabs = document.createElement("div");
+  tabs.className = "preview-tool-tabs";
+  const mkTab = (tool: PreviewTool, key: TKey): void => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.tool = tool;
+    btn.textContent = t(key, { n: 0 });
+    btn.addEventListener("click", () => {
+      previewTool = previewTool === tool ? null : tool;
+      previewToolSig = "";
+      refreshPreviewTool();
+    });
+    tabs.appendChild(btn);
+  };
+  mkTab("hits", "previewToolHits");
+  mkTab("dist", "previewToolDist");
+  mkTab("phrase", "previewToolPhrase");
+
+  tools.append(find, prev, count, next, clear, tabs);
+  return tools;
+}
+
+/** Re-applies the preview chrome's zh/en strings on the live pane, rebuilding
+ *  the tool panel only when the language actually changed (票 #104 i18n). */
+function applyPreviewI18n(): void {
+  if (!pvBody()) return;
+  const setTitle = (id: string, key: TKey): void => {
+    const node = document.getElementById(id);
+    if (!node) return;
+    node.title = t(key);
+    node.setAttribute("aria-label", t(key));
+  };
+  setTitle("preview-nav-prev", "previewNavPrev");
+  setTitle("preview-nav-next", "previewNavNext");
+  setTitle("preview-find-prev", "previewFindPrev");
+  setTitle("preview-find-next", "previewFindNext");
+  setTitle("preview-find-clear", "previewFindClear");
+  const find = document.getElementById("preview-find");
+  if (find instanceof HTMLInputElement) {
+    find.placeholder = t("previewFindPlaceholder");
+    find.setAttribute("aria-label", t("previewFindPlaceholder"));
+  }
+  const open = document.getElementById("preview-open");
+  if (open) open.textContent = t("openFile");
+  const dir = document.getElementById("preview-dir");
+  if (dir) dir.textContent = t("openDir");
+  const modeTable = document.getElementById("preview-mode-table");
+  if (modeTable) modeTable.textContent = t("previewModeTable");
+  const modeText = document.getElementById("preview-mode-text");
+  if (modeText) modeText.textContent = t("previewModeText");
+  if (pv) updatePreviewSourceNote(pv);
+  const lang = getLang();
+  if (lang !== previewLang) {
+    previewLang = lang;
+    previewToolSig = "";
+  }
+  refreshPreviewTool();
 }
 
 /** Source label on top of the pane (#89 A): disk needs none; extract carries
@@ -1238,10 +1705,17 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
   pv = null;
   pvMatch = -1;
   renderedTerms = null;
+  pvInnerTerm = "";
+  pvInnerMatch = -1;
+  window.clearTimeout(pvFindTimer);
+  previewTool = null;
+  previewToolSig = "";
+  previewHitButtons = [];
   const canTable = TABLE_EXTS.has(ext.toLowerCase());
   const view: "text" | "table" = mode ?? (canTable ? "table" : "text");
   const pane = el("preview-view");
   document.getElementById("preview-actions")?.remove();
+  document.getElementById("preview-tool-panel")?.remove();
   document.getElementById("preview-body")?.remove();
   const hint = document.getElementById("preview-empty");
   if (hint) hint.hidden = true;
@@ -1298,6 +1772,7 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
   const report = document.createElement("span");
   report.id = "preview-action-err";
   const openBtn = document.createElement("button");
+  openBtn.id = "preview-open";
   openBtn.type = "button";
   openBtn.textContent = t("openFile");
   openBtn.addEventListener("click", () => {
@@ -1306,6 +1781,7 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
     });
   });
   const dirBtn = document.createElement("button");
+  dirBtn.id = "preview-dir";
   dirBtn.type = "button";
   dirBtn.textContent = t("openDir");
   dirBtn.addEventListener("click", () => {
@@ -1325,6 +1801,7 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
     viewToggle.className = "preview-modes";
     const mkBtn = (m: "table" | "text", key: TKey): void => {
       const btn = document.createElement("button");
+      btn.id = m === "table" ? "preview-mode-table" : "preview-mode-text";
       btn.type = "button";
       btn.textContent = t(key);
       btn.classList.toggle("active", view === m);
@@ -1337,8 +1814,13 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
     mkBtn("text", "previewModeText");
   }
   top.append(meta, ...(viewToggle ? [viewToggle] : []), nav, btns);
-  actions.append(top, report);
+  actions.append(top, buildPreviewTools(), report);
   pane.appendChild(actions);
+
+  const toolPanel = document.createElement("div");
+  toolPanel.id = "preview-tool-panel";
+  toolPanel.hidden = true;
+  pane.appendChild(toolPanel);
 
   const body = document.createElement("div");
   body.id = "preview-body";
