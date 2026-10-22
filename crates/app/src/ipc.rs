@@ -17,7 +17,7 @@ use rstxt_service::service::{Service, ServiceStatus};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-pub struct AppState {
+pub(crate) struct AppState {
     pub service: Mutex<Option<Service>>,
     /// Serializes service restarts (票 #55): two saves in flight must not both
     /// build a replacement service — the loser would leak a live watcher and
@@ -91,7 +91,7 @@ impl From<&ScanProgress> for ProgressOut {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct StatusOut {
+pub(crate) struct StatusOut {
     pub state: String,
     pub progress: Option<ProgressOut>,
     /// Rows in meta.db with `status = failed` — the failure pipeline's
