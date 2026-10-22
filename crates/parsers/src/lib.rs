@@ -161,11 +161,20 @@ fn registry() -> &'static dispatch::ExtractorRegistry {
 /// Run one parse on a worker thread; `Err(Timeout)` once `timeout` passes.
 /// Shared by the container extractors (OOXML, OLE) so every wall-clock gate is
 /// abandoned the same way — the caller never observes partial output.
+///
+/// A budget that has already expired (`Duration::ZERO`) returns `Timeout`
+/// without starting the parse: otherwise a parse that fails fast can win the
+/// race against `recv_timeout` and hand the caller its error instead (#117).
+/// Production callers always pass a real budget, so this only pins the
+/// degenerate case.
 pub(crate) fn run_with_timeout<F, T>(op: F, timeout: Duration) -> Result<T, ExtractError>
 where
     F: FnOnce() -> Result<T, ExtractError> + Send + 'static,
     T: Send + 'static,
 {
+    if timeout.is_zero() {
+        return Err(ExtractError::Timeout);
+    }
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(op());
@@ -518,5 +527,49 @@ mod tests {
         );
         assert!(detail.chars().count() <= DETAIL_CAP + 1);
         assert_eq!(ExtractError::TooLarge.fail_detail().unwrap(), "too large");
+    }
+
+    // ---- timeout gate (#117) ---------------------------------------------
+
+    #[test]
+    fn expired_budget_returns_timeout_without_running_the_parse() {
+        // A zero budget must be deterministic: no worker thread, so a parse
+        // that fails instantly can never beat `recv_timeout` to the caller.
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        let err: Result<Extracted, ExtractError> = run_with_timeout(
+            move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Extracted {
+                    text: "never observed".into(),
+                    truncated: false,
+                })
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(err.unwrap_err(), ExtractError::Timeout);
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "an expired budget must not start the parse"
+        );
+    }
+
+    #[test]
+    fn slow_parse_is_abandoned_at_the_deadline() {
+        // The closure cannot finish inside the budget (it blocks on a channel
+        // nobody fills), so `Timeout` is deterministic here too.
+        let (tx, rx) = mpsc::channel::<()>();
+        let err: Result<Extracted, ExtractError> = run_with_timeout(
+            move || {
+                let _ = rx.recv_timeout(Duration::from_secs(30));
+                Ok(Extracted {
+                    text: "never observed".into(),
+                    truncated: false,
+                })
+            },
+            Duration::from_millis(50),
+        );
+        drop(tx);
+        assert_eq!(err.unwrap_err(), ExtractError::Timeout);
     }
 }
