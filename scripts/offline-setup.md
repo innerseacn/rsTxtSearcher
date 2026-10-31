@@ -66,9 +66,11 @@ rustup component add rustfmt clippy
 ```powershell
 winget install --id Rustlang.Rustup --exact --source winget
 winget install --id OpenJS.NodeJS.LTS --exact --source winget
+winget install --id Python.Python.3.13 --exact --source winget --scope user
 # VS Build Tools 需要管理员/UAC；winget 静默安装可能返回 0x8000ffff，失败就用官方安装器手动装
 winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --source winget `
   --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+# 然后在 Visual Studio Installer 里补 Windows 11 SDK (10.0.22621.0)
 rustup default stable-x86_64-pc-windows-msvc
 git config --global core.autocrlf false
 ```

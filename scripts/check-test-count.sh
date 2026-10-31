@@ -2,7 +2,8 @@
 # 2026-10 retro #5 — test-count drift check (WARN-ONLY, never blocks).
 #
 # Runs `cargo test --offline`, sums "N passed" over every "test result:" line
-# and compares against scripts/test-count-baseline.txt.
+# and compares against scripts/test-count-baseline.txt (Windows: the -windows
+# file, because the 4 symlink-root tests are Unix-only).
 #   - cargo test itself fails  -> propagate the failure (the gate still fails).
 #   - count drifts             -> warning only; real increments are allowed,
 #     but the baseline number must be updated explicitly in the same commit.
@@ -12,7 +13,10 @@
 set -uo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-baseline_file="$here/test-count-baseline.txt"
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) baseline_file="$here/test-count-baseline-windows.txt" ;;
+  *) baseline_file="$here/test-count-baseline.txt" ;;
+esac
 out="$(mktemp)"
 trap 'rm -f "$out"' EXIT
 

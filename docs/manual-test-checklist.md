@@ -186,7 +186,7 @@
 ## E. Windows 原生首跑（2026-11，ADR-0006）
 
 - [ ] **工具链与基线（触发词：Windows / toolchain / 首跑）** — 在 Windows 侧检出 `D:\dev\rsTxtSearcher`（不是 `\\wsl$\` 路径），确认 `cargo -V`、`node -v`、`npm -v` 可用，`where link.exe` 指向 MSVC 的链接器（不是 Git 的 GNU link）；先跑 `cargo test --offline --workspace`、`cargo clippy --offline --all-targets -- -D warnings`、`npm ci && npm run build` 三条基线。
-  期望：三条全绿；若 `link.exe` 报 GNU 版本，说明 VS Build Tools 的 VCTools workload 没装好，先修工具链，不要改代码绕过。
+  期望：三条全绿；Windows 上 4 个 symlink 测试为 Unix-only，故 `cargo test` 计数为 439（Linux/macOS 为 443）。若 `link.exe` 报 GNU 版本，说明 VS Build Tools 的 VCTools workload 没装好，先修工具链，不要改代码绕过。
 - [ ] **开发窗口 + 扫描/搜索/预览（触发词：Windows / tauri dev / 首跑）** — PowerShell 里 `$env:RSTXT_HOME='D:\tmp\rstxt-win'; npm run tauri dev`；设置页加一个临时根（放中英文 txt/md 各一个），点「立即扫描」，搜中文与英文词，点结果看预览。
   期望：窗口正常打开、中文不方框；扫描完成后能命中中英文；预览正文与行号正常；托盘出现。
 - [ ] **托盘状态与关窗（触发词：Windows / 托盘 / 关窗）** — 扫描时悬停托盘图标看 tooltip；点窗口关闭按钮；再从托盘菜单打开窗口。
