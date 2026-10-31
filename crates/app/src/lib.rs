@@ -1,6 +1,9 @@
 mod autostart;
 mod hotkey;
 mod ipc;
+// URL-scheme helpers stay compiled for macOS and unit tests; Windows deep-link
+// is a deferred platform capability (ADR-0006), so they are dead code there.
+#[allow(dead_code)]
 mod launch;
 mod relocate;
 mod tray;
@@ -63,10 +66,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|app, event| match event {
+    app.run(|_app, event| match event {
         // macOS 把 `rstxt://` URL 当 Apple Event 送来（冷启动与已运行都走这里）。
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-        tauri::RunEvent::Opened { urls } => launch::handle_urls(app, &urls),
+        tauri::RunEvent::Opened { urls } => launch::handle_urls(_app, &urls),
         _ => {}
     });
 }
