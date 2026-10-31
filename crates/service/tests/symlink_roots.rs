@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! #84 — a scan root that is itself a symlink: the walk and the notify watcher
 //! spell the same file differently (raw root vs symlink-resolved root), so one
 //! file used to leave two registry rows / two index docs.
