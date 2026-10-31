@@ -142,6 +142,43 @@ mod tests {
     /// scanner, where the production timeout does apply.
     const STRESS_BUDGET: Duration = Duration::from_secs(120);
 
+    /// A working Python 3, named `python3` on Unix and usually `python` on
+    /// Windows. The Microsoft Store alias is not a real interpreter: it exits
+    /// non-zero with no `Python ...` version line, so probe before trusting it.
+    #[cfg(not(windows))]
+    fn python_candidates() -> Vec<PathBuf> {
+        vec!["python3".into(), "python".into()]
+    }
+
+    #[cfg(windows)]
+    fn python_candidates() -> Vec<PathBuf> {
+        let mut candidates: Vec<PathBuf> = vec!["python3".into(), "python".into()];
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            for version in ["Python313", "Python312", "Python311"] {
+                candidates.push(
+                    PathBuf::from(&local)
+                        .join("Programs")
+                        .join("Python")
+                        .join(version)
+                        .join("python.exe"),
+                );
+            }
+        }
+        candidates
+    }
+
+    fn python_command() -> Option<PathBuf> {
+        python_candidates().into_iter().find(|candidate| {
+            std::process::Command::new(candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).contains("Python")
+                })
+        })
+    }
+
     /// Generate the stress samples into a private temp dir via the deterministic
     /// generator in `scripts/` (which must stay out of the corpus directory:
     /// next to its output it would be indexed along with the documents it
@@ -153,7 +190,13 @@ mod tests {
 
         let generator =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/generate-pdf-fixtures.py");
-        let out = std::process::Command::new("python3")
+        let python = python_command().unwrap_or_else(|| {
+            panic!(
+                "python3 or python is required to generate the stress sample ({})",
+                generator.display()
+            )
+        });
+        let out = std::process::Command::new(python)
             .arg(&generator)
             .arg("--stress")
             .arg(&dir)
@@ -162,7 +205,7 @@ mod tests {
             .output()
             .unwrap_or_else(|e| {
                 panic!(
-                    "python3 is required to generate the stress sample ({}): {e}",
+                    "python3 or python is required to generate the stress sample ({}): {e}",
                     generator.display()
                 )
             });

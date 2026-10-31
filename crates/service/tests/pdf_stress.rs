@@ -127,6 +127,42 @@ impl World {
     }
 }
 
+/// A working Python 3, named `python3` on Unix and usually `python` on
+/// Windows. The Microsoft Store alias is not a real interpreter: it exits
+/// non-zero with no `Python ...` version line, so probe before trusting it.
+#[cfg(not(windows))]
+fn python_candidates() -> Vec<PathBuf> {
+    vec!["python3".into(), "python".into()]
+}
+
+#[cfg(windows)]
+fn python_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec!["python3".into(), "python".into()];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        for version in ["Python313", "Python312", "Python311"] {
+            candidates.push(
+                PathBuf::from(&local)
+                    .join("Programs")
+                    .join("Python")
+                    .join(version)
+                    .join("python.exe"),
+            );
+        }
+    }
+    candidates
+}
+
+fn python_command() -> Option<PathBuf> {
+    python_candidates().into_iter().find(|candidate| {
+        Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Python")
+            })
+    })
+}
+
 /// Generate both stress samples into a temp dir *outside* the scan root, so the
 /// scanner only ever sees the copies the test makes.
 fn generate_stress() -> PathBuf {
@@ -136,7 +172,13 @@ fn generate_stress() -> PathBuf {
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let generator = repo_root.join("scripts/generate-pdf-fixtures.py");
-    let out = Command::new("python3")
+    let python = python_command().unwrap_or_else(|| {
+        panic!(
+            "python3 or python is required to generate the stress samples ({})",
+            generator.display()
+        )
+    });
+    let out = Command::new(python)
         .arg(&generator)
         .arg("--stress")
         .arg(&dir)
@@ -146,7 +188,7 @@ fn generate_stress() -> PathBuf {
         .output()
         .unwrap_or_else(|e| {
             panic!(
-                "python3 is required to generate the stress samples ({}): {e}",
+                "python3 or python is required to generate the stress samples ({}): {e}",
                 generator.display()
             )
         });
