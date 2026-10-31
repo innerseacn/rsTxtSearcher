@@ -186,8 +186,15 @@ fn unwatchable_scan_root_does_not_block_service_start() {
     service.stop();
 
     let logged = fs::read_to_string(w.data.join("logs").join("watcher.log")).unwrap_or_default();
+    // notify reports a platform-specific reason: FSEvents says "No path was
+    // found", while Windows says the path is neither a file nor a directory.
+    let reason = if cfg!(windows) {
+        "neither a file nor a directory"
+    } else {
+        "No path was found"
+    };
     assert!(
-        logged.contains("gone") && logged.contains("No path was found"),
+        logged.contains("gone") && logged.contains(reason),
         "the bad root is recorded in watcher.log, got: {logged:?}"
     );
 }
