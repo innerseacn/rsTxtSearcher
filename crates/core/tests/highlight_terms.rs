@@ -317,7 +317,7 @@ fn highlight_terms_operator_only_query_returns_hits_without_terms() {
 }
 
 /// The contract tying the two highlight chains together: whatever the popup
-/// marks must be a term the preview is allowed to mark too. (Per CONTEXT.md the
+/// marks must be a term the preview is allowed to mark too. (Per GLOSSARY.md the
 /// two chains cannot feed each other — `snippet_for_path` ranges are byte
 /// ranges inside one ~150-char fragment, `export_terms` are the semantic units — but
 /// they must agree on *which* words count as a match.)
@@ -352,7 +352,7 @@ fn highlight_terms_agree_with_snippet_highlight_ranges() {
     }
 
     // Fuzzy: terms are always exported; the summary is allowed to be empty
-    // (known limitation, CONTEXT.md #29 — the fuzzy snippet has no candidates),
+    // (known limitation, GLOSSARY.md #29 — the fuzzy snippet has no candidates),
     // but any range it does produce must still be inside the fuzzy term set.
     let fuzzy_terms: HashSet<String> = export_terms(query, Mode::Fuzzy).into_iter().collect();
     let fuzzy_hits = search(&reader, query, &opts(Mode::Fuzzy)).unwrap();

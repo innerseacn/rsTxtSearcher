@@ -1,4 +1,4 @@
-# CONTEXT.md — rsTxtSearcher 领域词汇表
+# GLOSSARY.md — rsTxtSearcher 领域词汇表
 
 > 单一上下文仓库（无多 app 切分）。术语在每次领域决策敲定时随手追加；ADR 只在"难逆转 + 反直觉 + 真权衡"三条同时满足时另立（见 `docs/agents/domain.md`）。
 > 现行锁定决策的原始记录在 `PLAN.md`，本文件不复述架构，只定义**术语语义**。

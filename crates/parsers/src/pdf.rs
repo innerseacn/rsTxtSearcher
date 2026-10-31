@@ -1,6 +1,6 @@
 //! PDF text extraction.
 //!
-//! Scope decisions live in `CONTEXT.md` under "PDF 文本层"; the short version:
+//! Scope decisions live in `GLOSSARY.md` under "PDF 文本层"; the short version:
 //! only the *text layer* is indexed (no OCR), pages are concatenated into one
 //! continuous text with no page markers, and three guards keep a hostile or
 //! merely enormous PDF from taking the scan down with it. None of them

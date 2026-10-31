@@ -159,7 +159,7 @@ fn default_home() -> PathBuf {
 ///
 /// Refuses a missing index (never creates one), refuses a schema that differs
 /// from [`crate::schema::build_schema`] (field handles are positional; reading
-/// through a drifted schema is the crash documented in CONTEXT.md), and
+/// through a drifted schema is the crash documented in GLOSSARY.md), and
 /// registers the tokenizers on the handle exactly like every other open path.
 pub fn open_index_reader(index_dir: &Path) -> Result<tantivy::IndexReader, AgentError> {
     if !index_dir.join("meta.json").is_file() {

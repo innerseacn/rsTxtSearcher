@@ -15,7 +15,7 @@ export interface AppState {
   query: string;
   mode: Mode;
   /** 结果筛选器状态（票 #73）：纯客户端谓词，永不进 `SearchReq`、不持久化。
-   *  维度与语义见 `filters.ts`，词条见 CONTEXT.md「结果筛选」。 */
+   *  维度与语义见 `filters.ts`，词条见 GLOSSARY.md「结果筛选」。 */
   filters: FilterState;
   /** 后端返回的全量结果集，恒为引擎默认序（相关度主 + mtime 次）。永不原地改写——
    *  相关度态就是把这份数组原样交给 view。 */

@@ -297,7 +297,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   dirRow.append(dirSpan, openDirBtn, changeBtn);
   innerSt.append(dirRow, relocMsg);
   // ---- old data dir / pointer residue (票 #52, #50 decision a) ----
-  // Two concepts, deliberately two rows (CONTEXT.md "旧目录清理"): the old
+  // Two concepts, deliberately two rows (GLOSSARY.md "旧目录清理"): the old
   // data dir is the abandoned home (its index is garbage), while pointer
   // `previous` is ADR-0002's fallback slot (a lifeline). Merge them and users
   // delete the straw they may need; hide the pointer and it becomes state

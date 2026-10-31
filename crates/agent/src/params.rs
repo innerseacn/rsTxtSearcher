@@ -7,7 +7,7 @@
 use serde::Deserialize;
 
 /// Search modes the index understands. `precise` is literal substring
-/// verification, `fuzzy` is n-gram recall (CONTEXT.md「精准模式」/「模糊模式」).
+/// verification, `fuzzy` is n-gram recall (GLOSSARY.md「精准模式」/「模糊模式」).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Precise,
@@ -81,7 +81,7 @@ pub struct SortSpec {
 ///
 /// `groups` is the **extension group** vocabulary (`document` / `sheet` /
 /// `image` / `other`), not the index `category` field — the two must not be
-/// mixed (CONTEXT.md「扩展名分组」).
+/// mixed (GLOSSARY.md「扩展名分组」).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Filters {
     #[serde(default)]

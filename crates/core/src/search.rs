@@ -22,7 +22,7 @@ use crate::tokenizer;
 /// 「搜索」 recalls every file containing 「搜」 or 「索」), so an unbounded
 /// verification is close to a full-library body scan. Exhausting the budget
 /// returns what was verified and flips `total` to a **lower bound** — never a
-/// silent cut (ADR-0003, CONTEXT.md「精准模式」). Same order of magnitude as the
+/// silent cut (ADR-0003, GLOSSARY.md「精准模式」). Same order of magnitude as the
 /// IPC result guard.
 pub const VERIFY_BUDGET: usize = 20_000;
 
@@ -189,7 +189,7 @@ fn text_atom(text: &str, mode: Mode) -> Box<dyn Query> {
 ///
 /// Since #92 this is **not** a search path any more: precise matching is a
 /// literal `contains` check (#92 item 2/8), so the jieba fields only survive as
-/// the snippet ranking signal — CONTEXT.md「高亮与预览」: 「片段择优仍用 jieba
+/// the snippet ranking signal — GLOSSARY.md「高亮与预览」: 「片段择优仍用 jieba
 /// term 评分」. It picks which window of a shard the hover popup shows; it never
 /// decides whether a file matches. A quoted phrase is just its literal text
 /// here too: PhraseQuery is retired (#92 item 3).
@@ -505,7 +505,7 @@ pub fn build_query(node: &Node, mode: Mode) -> Box<dyn Query> {
 /// field conditions are client-side result predicates (#68 §5), so there is no
 /// "filter-only" request shape left that could legitimately carry no text.
 /// This is what keeps the UI's "no browse mode" contract (#59) enforced in the
-/// backend too — see CONTEXT.md「过滤（Filter）」.
+/// backend too — see GLOSSARY.md「过滤（Filter）」.
 fn compose_query(query_str: &str, opts: &SearchOptions) -> Result<Box<dyn Query>, SearchError> {
     let trimmed = query_str.trim();
     if trimmed.is_empty() {
@@ -706,7 +706,7 @@ fn hits_from_ranked(
 /// A file's snippet, cut on demand for the hover popup (#74): `text` is a
 /// `SnippetGenerator` fragment of the stored content; `highlights` are UTF-8
 /// byte ranges inside it marked with the query's [`export_terms`] vocabulary —
-/// the same terms the preview highlight uses (CONTEXT.md「高亮与预览」).
+/// the same terms the preview highlight uses (GLOSSARY.md「高亮与预览」).
 pub struct PathSnippet {
     pub text: String,
     pub highlights: Vec<std::ops::Range<usize>>,

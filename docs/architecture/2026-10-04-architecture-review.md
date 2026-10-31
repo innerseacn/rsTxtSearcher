@@ -1,7 +1,7 @@
 # Architecture Review — 2026-10-04
 
 > **Scope:** `rstxt-core` / `rstxt-parsers` / `rstxt-app` (Tauri IPC frontend excluded from this review)
-> **Method:** hot-spot analysis of last 50 commits + CONTEXT.md + ADRs
+> **Method:** hot-spot analysis of last 50 commits + GLOSSARY.md + ADRs
 > **Trigger:** user request to surface deepening opportunities before the next feature wave
 > **Full HTML report:** `/tmp/architecture-review-20261004-000303.html`
 

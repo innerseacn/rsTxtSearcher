@@ -219,7 +219,7 @@ impl StatusOut {
 pub struct SearchReq {
     pub query: String,
     /// "fuzzy" | "precise" — the mode only picks the matching strategy; the
-    /// boolean/phrase parser is always active (see CONTEXT.md「查询语法」)
+    /// boolean/phrase parser is always active (see GLOSSARY.md「查询语法」)
     pub mode: String,
 }
 
@@ -233,7 +233,7 @@ pub struct HitOut {
     pub size: i64,
     /// Result-filter group key (`document`/`sheet`/`image`/`other`, #68 §6).
     /// NOT the index `category` field — the two vocabularies are independent
-    /// and must not be mixed (see CONTEXT.md「扩展名分组」).
+    /// and must not be mixed (see GLOSSARY.md「扩展名分组」).
     pub ext_group: String,
 }
 
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn ext_group_is_attached_per_hit_and_is_not_the_category_field() {
         // `/guard/f*.txt` — category `text`, group `document`. The two keys come
-        // from different tables on purpose; conflating them is what CONTEXT.md
+        // from different tables on purpose; conflating them is what GLOSSARY.md
         // 「扩展名分组」 warns against.
         let reader = guard_reader(3);
         let out = search_payload(&reader, &guard_req()).unwrap();
@@ -1703,7 +1703,7 @@ fn snippet_payload_follows_the_active_search_mode() {
     let precise = snippet_payload(&reader, "/tmp/m.txt", "北京天安门", "precise").unwrap();
     assert!(!precise.highlights.is_empty(), "precise marks jieba words");
 
-    // 模糊模式没有片段候选（CONTEXT.md「摘要」+ #29 Q7）: empty = popup stays
+    // 模糊模式没有片段候选（GLOSSARY.md「摘要」+ #29 Q7）: empty = popup stays
     // closed. The frontend keys off `text` being empty for exactly this.
     let fuzzy = snippet_payload(&reader, "/tmp/m.txt", "北京天安门", "fuzzy").unwrap();
     assert!(
@@ -1723,7 +1723,7 @@ fn snippet_payload_follows_the_active_search_mode() {
 #[test]
 fn snippet_payload_marks_stay_inside_the_preview_term_vocabulary() {
     // The two highlight chains (popup fragment ranges vs preview `export_terms`)
-    // cannot feed each other (CONTEXT.md), but they must agree on *which*
+    // cannot feed each other (GLOSSARY.md), but they must agree on *which*
     // words count as a match — otherwise the popup marks something the preview
     // never would (#74).
     let reader = preview_reader(

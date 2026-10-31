@@ -191,7 +191,7 @@ get a response, including malformed ones.
 | `~/.rstxt-location` | read in the resolver | pointer rewrite, `data-dir.log` fallback line |
 
 If the index schema and the compiled schema differ, the agent refuses to read
-(field handles are positional — CONTEXT.md records the crash this prevents) and
+(field handles are positional — GLOSSARY.md records the crash this prevents) and
 asks you to open the app once.
 
 Automated proof: `crates/agent/tests/cli_mcp.rs` snapshots every file (bytes +

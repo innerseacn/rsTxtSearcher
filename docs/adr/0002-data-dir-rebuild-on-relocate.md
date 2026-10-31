@@ -17,7 +17,7 @@
 
 ## Consequences
 
-- `paths.rs` 解析顺序变为：`$RSTXT_HOME` > 数据目录外固定位置的指针文件 > `~/.rstxt`（指针必须住在数据目录之外，否则 config.toml 鸡生蛋；具体路径实现票定）；`CONTEXT.md` 的 DataDir 条目（现为「`$RSTXT_HOME` 否则 `~/.rstxt`」）随实现票同步。
+- `paths.rs` 解析顺序变为：`$RSTXT_HOME` > 数据目录外固定位置的指针文件 > `~/.rstxt`（指针必须住在数据目录之外，否则 config.toml 鸡生蛋；具体路径实现票定）；`GLOSSARY.md` 的 DataDir 条目（现为「`$RSTXT_HOME` 否则 `~/.rstxt`」）随实现票同步。
 - 旧数据目录**不自动删除**：成功重建后原样保留，由用户手动清理（自动删除另开增量票再议）。
 - 旧目录中的 `config.toml` 成为过期快照；指针始终以新目录为准，再次改址时重复「复制 + 翻指针」流程。
 - `PLAN.md:124` 措辞**不改**：选项 b 兑现了「存储路径」承诺，语义细节以本 ADR 为准。

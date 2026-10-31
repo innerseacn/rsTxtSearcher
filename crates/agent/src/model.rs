@@ -15,7 +15,7 @@ pub struct HitOut {
     pub ext: String,
     pub category: String,
     /// Result-filter group (`document`/`sheet`/`image`/`other`) — NOT the
-    /// index `category` field (CONTEXT.md「扩展名分组」).
+    /// index `category` field (GLOSSARY.md「扩展名分组」).
     pub ext_group: String,
     pub mtime: i64,
     pub size: i64,

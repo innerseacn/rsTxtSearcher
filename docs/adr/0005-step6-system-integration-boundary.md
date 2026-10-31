@@ -35,4 +35,4 @@
 - 关闭窗口不再退出应用 → 前端与窗口生命周期语义变化（隐藏而非销毁），退出只从托盘菜单发生。
 - 应用需要注册 `rstxt://` URL scheme（macOS 需 `Info.plist` 里的 `CFBundleURLTypes`，Tauri 侧在 `tauri.conf.json` 配置），冷启动时也要处理「启动即带 URL/参数」的情形。
 - 四个实现面（托盘 / 热键 / 自启 / 参数+URL）**共用 `crates/app/src/lib.rs` 与根 `Cargo.toml`** → 必须串行或先做骨架票隔离文件冲突（见 map #107 的排布）。
-- 术语与既有约定见 `CONTEXT.md`；本轮只落决策，实现另开执行票。
+- 术语与既有约定见 `GLOSSARY.md`；本轮只落决策，实现另开执行票。
