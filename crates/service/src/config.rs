@@ -135,6 +135,9 @@ impl Default for Config {
                 "cache",
                 "log",
                 "dump",
+                // Windows system directories that are never useful to index.
+                "$RECYCLE.BIN",
+                "System Volume Information",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -232,7 +235,17 @@ mod tests {
         assert!(cfg.skip_hidden);
         assert_eq!(cfg.scan_interval, ScanInterval::ThirtyMinutes);
         assert!(cfg.watch_enabled, "watcher on by default (#99 keeps v1 behavior)");
-        for d in ["node_modules", "target", "vendor", "Library", ".Trash", "log", "tmp"] {
+        for d in [
+            "node_modules",
+            "target",
+            "vendor",
+            "Library",
+            ".Trash",
+            "log",
+            "tmp",
+            "$RECYCLE.BIN",
+            "System Volume Information",
+        ] {
             assert!(cfg.exclude_dirs.iter().any(|x| x == d), "missing dir {d}");
         }
         for p in [".db", ".sqlite", ".dat"] {

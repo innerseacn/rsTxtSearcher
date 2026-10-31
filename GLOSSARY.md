@@ -209,6 +209,23 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 **预览来源（Preview source，#89 决策，2026-10-16，ADR-0004）**
 `preview` IPC 响应 `{text, next_offset?, eof, source, reason?}` 携带来源标注：`disk` = 文本流分块读成功（正常路径，无标注）；`extract` = 容器格式的设计内路径（磁盘字节非文本，索引抽取文本即预览，无警告标注，PDF 保留「行号取自文本层」注）；`snapshot` = 回退，文本取索引时点副本且前端顶部标注——`reason: unreadable`（已删/无权限/移动）或 `reason: non_utf8`（磁盘字节非法 UTF-8，如 GBK 原文）。变更感知只靠既有 watcher（运行期 500ms 防抖）+ 启动增量扫描（关闭期），不建 per-file 重扫链路。
 
+## 跨平台开发（2026-11-01 决策，ADR-0006）
+
+**Windows 原生成品（Windows native build）**
+最终交付给 Windows 用户的 Win32 + WebView2 桌面应用。它索引 Windows 盘符和普通 UNC 路径；Linux/WSL 构建不是 Windows 交付物。区分于「WSL2 开发壳」。
+
+**WSL2 开发壳（WSL development shell）**
+在这台 Win11 机器上只承担 Rust 测试、clippy、脚本与前端构建的 Linux 环境。它不产出 Windows 安装包，也不以 WSLg 里的 Linux GUI 作为 Windows 成品。
+
+**双检出（Dual checkout）**
+同一仓库在两个文件系统各有一份工作副本：Windows 侧（`D:\dev\rsTxtSearcher`）跑原生 MSVC 构建与 `npm run tauri dev`，WSL 侧（`~/work/rsTxtSearcher`）跑 Linux 测试。两边通过 git 同步；不把 `/mnt/c` 或 `\\wsl$\` 当作常规构建目录。
+
+**延迟平台能力（Deferred platform capability）**
+Windows 首版明确不做、但代码路径保留的系统集成：`rstxt://` URL scheme 与开机自启。macOS 侧继续使用；Windows 设置页隐藏自启开关，等独立 ticket 恢复。
+
+**Windows 路径键归一（Windows path-key normalization）**
+Windows 上把配置拼写保留为显示/主键，但前缀比较按大小写不敏感处理，以吸收盘符大小写与 junction 解析差异。v1 不引入文件 ID；`skip_hidden` 仍按点前缀，不读 Windows hidden 属性。
+
 ## 复刻方案（AnyTXT → rsTxtSearcher）
 
 - 方案文档：docs/research/anytxt-replication-plan.md（2026-10-16 锁定，v1 收口版）

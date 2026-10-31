@@ -13,3 +13,6 @@ tantivy = "0.26.2"
 [dev-dependencies]
 jiff = "0.2.37"
 tempfile = "3.27.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

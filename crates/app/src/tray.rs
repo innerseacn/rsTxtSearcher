@@ -209,7 +209,10 @@ pub fn setup(app: &AppHandle) {
             loop {
                 let title = current_title(&handle);
                 if title != last {
+                    // macOS shows the menu-bar title; Windows has no tray title,
+                    // so the tooltip carries the same status there.
                     let _ = tray.set_title(Some(&title));
+                    let _ = tray.set_tooltip(Some(title.as_str()));
                     last = title;
                 }
                 std::thread::sleep(REFRESH);

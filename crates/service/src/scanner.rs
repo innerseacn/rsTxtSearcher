@@ -672,6 +672,41 @@ struct RootSpelling {
     resolved: Option<PathBuf>,
 }
 
+/// `path.strip_prefix(base)`, case-insensitively on Windows.
+///
+/// Windows paths are case-insensitive at the filesystem level, but Rust's
+/// `Path::strip_prefix` compares components byte-for-byte. A watcher event may
+/// report `C:\Users\...` while `config.toml` says `c:\users\...`; without
+/// this helper the event would miss the root and create a second registry row.
+/// The remainder keeps the reported spelling; only the prefix comparison is
+/// case-folded, and the result is joined onto the configured spelling.
+fn strip_prefix_ci(path: &Path, base: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let path_components: Vec<_> = path.components().collect();
+        let base_components: Vec<_> = base.components().collect();
+        if path_components.len() < base_components.len() {
+            return None;
+        }
+        for (path_component, base_component) in path_components.iter().zip(&base_components) {
+            let path_part = path_component.as_os_str().to_string_lossy().to_lowercase();
+            let base_part = base_component.as_os_str().to_string_lossy().to_lowercase();
+            if path_part != base_part {
+                return None;
+            }
+        }
+        let mut rest = PathBuf::new();
+        for component in &path_components[base_components.len()..] {
+            rest.push(component.as_os_str());
+        }
+        Some(rest)
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(base).ok().map(Path::to_path_buf)
+    }
+}
+
 impl RootSpelling {
     fn new(configured: &Path) -> Self {
         let resolved = std::fs::canonicalize(configured)
@@ -686,11 +721,11 @@ impl RootSpelling {
     /// `path` rewritten onto the configured spelling, or `None` when `path` is
     /// not under this root at all.
     fn configured_path(&self, path: &Path) -> Option<PathBuf> {
-        if let Ok(rel) = path.strip_prefix(&self.configured) {
+        if let Some(rel) = strip_prefix_ci(path, &self.configured) {
             return Some(self.configured.join(rel));
         }
         let resolved = self.resolved.as_ref()?;
-        let rel = path.strip_prefix(resolved).ok()?;
+        let rel = strip_prefix_ci(path, resolved)?;
         Some(self.configured.join(rel))
     }
 
@@ -705,11 +740,11 @@ impl RootSpelling {
 
     /// Whether `path` is under this root in any spelling.
     fn owns(&self, path: &Path) -> bool {
-        path.starts_with(&self.configured)
+        strip_prefix_ci(path, &self.configured).is_some()
             || self
                 .resolved
                 .as_ref()
-                .is_some_and(|resolved| path.starts_with(resolved))
+                .is_some_and(|resolved| strip_prefix_ci(path, resolved).is_some())
     }
 }
 
@@ -722,7 +757,7 @@ impl RootSpelling {
 /// of them is not ours to judge → `false`.
 fn hidden_below<T: AsRef<Path>>(path: &Path, roots: &[T]) -> bool {
     roots.iter().any(|root| {
-        path.strip_prefix(root.as_ref()).is_ok_and(|rel| {
+        strip_prefix_ci(path, root.as_ref()).is_some_and(|rel| {
             rel.components()
                 .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
         })
@@ -785,6 +820,21 @@ mod tests {
             progress.files_failed, 0,
             "nothing was parsed, so nothing failed to parse"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_root_matching_is_case_insensitive() {
+        let configured = Path::new(r"c:\Users\Inner\Docs");
+        let root = RootSpelling::new(configured);
+        let event_path = Path::new(r"C:\users\inner\docs\a.txt");
+
+        assert_eq!(
+            root.configured_path(event_path),
+            Some(PathBuf::from(r"c:\Users\Inner\Docs\a.txt")),
+            "a differently-cased event path must key back to the configured spelling"
+        );
+        assert!(root.owns(event_path));
     }
 
     #[test]

@@ -88,7 +88,7 @@ fn copy_config(current: &Path, new_dir: &Path) -> Result<(), String> {
             dst.display()
         ));
     }
-    if let Err(e) = fs::rename(&tmp, &dst) {
+    if let Err(e) = paths::replace_file(&tmp, &dst) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("cannot install {}: {e}", dst.display()));
     }
@@ -154,6 +154,35 @@ mod tests {
         assert!(
             !new.join("logs").exists(),
             "healthy resolution logs nothing"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relocation_replaces_existing_config_in_target() {
+        let root = tmp_root("replace-config");
+        let old = root.join("old");
+        let new = root.join("new");
+        let pointer = root.join("home").join(".rstxt-location");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("config.toml"), b"theme = 'dark'\n").unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join("config.toml"), b"theme = 'light'\n").unwrap();
+        write_pointer(
+            &pointer,
+            &Relocation {
+                current: old.clone(),
+                previous: None,
+            },
+        )
+        .unwrap();
+
+        relocate_in(&new, None, &pointer).expect("relocate over an existing config");
+
+        assert_eq!(
+            fs::read(new.join("config.toml")).unwrap(),
+            b"theme = 'dark'\n",
+            "the source config must replace the target's existing one"
         );
         let _ = fs::remove_dir_all(&root);
     }

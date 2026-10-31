@@ -183,3 +183,22 @@
 - 生成器/脚本放 `scripts/`，**不要**丢进 `fixtures/corpus/`（会被索引搜到，污染结果）。
 - vendor 相关改动后跑一次 AGENTS.md 的自检：`comm -23 <(find vendor -type f|sort) <(git ls-files vendor|sort)` 应无输出。
 - `rstxt://` URL scheme（#116）**只在打包产物里注册**：Tauri 没有 scheme 配置项，只能把 `CFBundleURLTypes` 并进 bundle 的 Info.plist（`crates/app/Info.plist`）。所以 `npm run tauri dev` 下 scheme 不生效，验 URL 相关手测项必须先 `npm run tauri build` 打出 `.app` 再测。
+## E. Windows 原生首跑（2026-11，ADR-0006）
+
+- [ ] **工具链与基线（触发词：Windows / toolchain / 首跑）** — 在 Windows 侧检出 `D:\dev\rsTxtSearcher`（不是 `\\wsl$\` 路径），确认 `cargo -V`、`node -v`、`npm -v` 可用，`where link.exe` 指向 MSVC 的链接器（不是 Git 的 GNU link）；先跑 `cargo test --offline --workspace`、`cargo clippy --offline --all-targets -- -D warnings`、`npm ci && npm run build` 三条基线。
+  期望：三条全绿；若 `link.exe` 报 GNU 版本，说明 VS Build Tools 的 VCTools workload 没装好，先修工具链，不要改代码绕过。
+- [ ] **开发窗口 + 扫描/搜索/预览（触发词：Windows / tauri dev / 首跑）** — PowerShell 里 `$env:RSTXT_HOME='D:\tmp\rstxt-win'; npm run tauri dev`；设置页加一个临时根（放中英文 txt/md 各一个），点「立即扫描」，搜中文与英文词，点结果看预览。
+  期望：窗口正常打开、中文不方框；扫描完成后能命中中英文；预览正文与行号正常；托盘出现。
+- [ ] **托盘状态与关窗（触发词：Windows / 托盘 / 关窗）** — 扫描时悬停托盘图标看 tooltip；点窗口关闭按钮；再从托盘菜单打开窗口。
+  期望：tooltip 显示「索引中 / 已完成 / 空闲 / 待处理 N」之一，不是固定 `rsTxtSearcher`；关窗只隐藏到托盘、进程不退；托盘「打开窗口」能恢复。
+- [ ] **全局热键 + 单实例（触发词：Windows / 热键 / 单实例）** — 默认 `Ctrl+Shift+Space` 唤起并聚焦搜索框；先输入 `abc` 不提交，切到别的窗口再按热键，确认输入还在；再启动第二个实例（同一条命令）。
+  期望：热键唤回并聚焦 `#q`，输入不丢；第二实例不新开窗口、不增加进程，已有窗口被唤到前台。
+- [ ] **自启开关隐藏（触发词：Windows / autostart / 隐藏）** — 打开设置页「服务」分区。
+  期望：Windows 上不出现「开机自启」勾选框；macOS 上仍出现。后端 `autostart_get/set` 命令保留，不报错。
+- [ ] **Windows 路径大小写 + 增删改（触发词：Windows / 路径 / 大小写 / junction）** — 根用 `c:\...` 小写盘符配置，实际磁盘路径为 `C:\...`；扫描后在同一文件上做改名、编辑、删除，各等一轮 watcher。
+  期望：同一文件只出现一行（不因盘符/大小写产生重复行）；改名/编辑/删除后结果正确更新，删除后无幽灵行；不出现重复的 registry 行。
+- [ ] **CRLF + UTF-16LE BOM（触发词：Windows / CRLF / UTF-16）** — 放一个 CRLF 的 `crlf.txt`（含可搜中文）和一个 UTF-16LE 带 BOM 的 `utf16.txt`；扫描后搜中文并预览。
+  期望：两者都能命中；预览行尾不显示 `\r`；UTF-16 内容正常解码（BOM-less UTF-16 仍按 binary 跳过，属已知策略）。
+- [ ] **默认排除 + 存储迁移（触发词：Windows / RECYCLE.BIN / relocate）** — 根下放 `$RECYCLE.BIN` 与 `System Volume Information` 各一个文件；再在设置页把存储路径改到一个**已有 config.toml** 的目录，重启后确认配置被新目录覆盖且指针指向新目录。
+  期望：两个系统目录不进入结果/覆盖度；迁移成功、旧目录保留；启动后索引在新目录重建。
+- 已知限制（不在本轮验收）：>260 字符长路径、被 Office 独占锁定的文件（显示 failed 行即可）、`\\wsl$\` / WSL 内文件索引、UNC 网络盘的实时监控。

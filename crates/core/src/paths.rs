@@ -58,10 +58,20 @@ pub fn pointer_path() -> PathBuf {
     home_dir().join(POINTER_FILE_NAME)
 }
 
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())
+/// Home directory, with the Windows-native variable first.
+///
+/// On Windows `HOME` may be inherited from MSYS/Git Bash and point at a
+/// Unix-style path that Windows APIs cannot open; `USERPROFILE` is the
+/// authoritative value there. Unix keeps `HOME` first.
+pub fn home_dir() -> PathBuf {
+    let vars: [&str; 2] = if cfg!(windows) {
+        ["USERPROFILE", "HOME"]
+    } else {
+        ["HOME", "USERPROFILE"]
+    };
+    vars.iter()
+        .filter_map(std::env::var_os)
+        .find(|h| !h.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -149,6 +159,41 @@ pub fn read_pointer(path: &Path) -> PointerFile {
     }
 }
 
+/// Replace `to` with `from` atomically. On Unix this is a plain rename;
+/// on Windows `std::fs::rename` refuses to overwrite an existing target, so
+/// use `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`.
+#[cfg(windows)]
+pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    let from = wide(from);
+    let to = wide(to);
+    let ok = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
 /// Atomic write: temp file beside the target, then rename over it.
 pub fn write_pointer(path: &Path, relocation: &Relocation) -> std::io::Result<()> {
     let current = relocation.current.to_str().ok_or_else(invalid_utf8)?;
@@ -167,7 +212,7 @@ pub fn write_pointer(path: &Path, relocation: &Relocation) -> std::io::Result<()
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, path) {
+    if let Err(e) = replace_file(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -278,6 +323,44 @@ mod tests {
             },
         )
         .expect("write pointer");
+    }
+
+    #[test]
+    fn write_pointer_replaces_existing_target() {
+        let home = tmp_home("pointer-replace");
+        let pointer = pointer_of(&home);
+        write_pointer(
+            &pointer,
+            &Relocation {
+                current: home.join("first"),
+                previous: None,
+            },
+        )
+        .unwrap();
+        write_pointer(
+            &pointer,
+            &Relocation {
+                current: home.join("second"),
+                previous: Some(home.join("first")),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_pointer(&pointer),
+            PointerFile::Has(Relocation {
+                current: home.join("second"),
+                previous: Some(home.join("first")),
+            }),
+            "the second write must overwrite the existing pointer"
+        );
+        let leftovers: Vec<String> = fs::read_dir(&home)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "tmp file leaked: {leftovers:?}");
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -393,7 +476,7 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "tmp file leaked: {leftovers:?}");
         let _ = fs::remove_dir_all(&home);
-}
+    }
 
     #[test]
     fn pointer_status_reports_both_slots_and_reachability() {

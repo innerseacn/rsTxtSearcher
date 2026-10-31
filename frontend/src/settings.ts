@@ -449,6 +449,8 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   svcRow.appendChild(scanBtn);
   // 票 #115: 开机自启 —— 系统状态（不进 config.toml）：切换即时生效，随后读回
   // 系统真实状态（用户手改系统登录项也如实反映），失败时报错不静默。
+  // Windows v1 明确延后自启：整行隐藏，后端命令与 config 字段保留；macOS 照旧。
+  const hideAutostart = /Windows/i.test(navigator.userAgent);
   const autoRow = document.createElement("div");
   autoRow.className = "set-row";
   const autoChk = document.createElement("input");
@@ -486,7 +488,11 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
       autoErr.textContent = t("autostartFailed") + String(e);
       autoErr.hidden = false;
     });
-  innerSvc.append(watchRow, watchHint, autoRow, autoHint, autoErr, svcRow);
+  if (hideAutostart) {
+    innerSvc.append(watchRow, watchHint, svcRow);
+  } else {
+    innerSvc.append(watchRow, watchHint, autoRow, autoHint, autoErr, svcRow);
+  }
   main.appendChild(secSvc);
   void loadStatus(statusSpan);
 

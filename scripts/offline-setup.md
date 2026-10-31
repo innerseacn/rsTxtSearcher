@@ -58,3 +58,42 @@ rustup component add rustfmt clippy
 - 新增：`tauri-plugin-dialog` 2.8.1（cargo，Q5 流程）+ `@tauri-apps/plugin-dialog` 2.8.1（npm）
 - `cargo vendor` 后总量 **838 MB**；npm 侧 `package-lock.json` 更新（cache 快照随之刷新）
 - 验证：`cargo build --offline`、`cargo test --offline`（109 绿）、`npm run build`
+
+## 2026-11-01 · Windows 11 + WSL2 开发环境（ADR-0006）
+
+### Windows 宿主（原生 MSVC 构建）
+
+```powershell
+winget install --id Rustlang.Rustup --exact --source winget
+winget install --id OpenJS.NodeJS.LTS --exact --source winget
+# VS Build Tools 需要管理员/UAC；winget 静默安装可能返回 0x8000ffff，失败就用官方安装器手动装
+winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --source winget `
+  --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+rustup default stable-x86_64-pc-windows-msvc
+git config --global core.autocrlf false
+```
+
+- 检出放 `D:\dev\rsTxtSearcher`，不要从 `\\wsl$\` 或 `/mnt/c` 直接构建。
+- 验证：`cargo -V`、`node -v`、`npm -v`、`where link.exe`（必须是 MSVC `link.exe`，不是 Git 的 GNU link）。
+- 打开新的 PowerShell 让 PATH 生效；当前安装后旧 shell 可能仍找不到 `cargo/node`。
+
+### WSL2（开发壳，不产出 Windows 安装包）
+
+```sh
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  pkg-config build-essential libwebkit2gtk-4.1-dev libgtk-3-dev \
+  libayatana-appindicator3-dev librsvg2-dev libssl-dev
+# 安装真正的 Node 26（当前 `node` 可能指向 Bun shim）
+# 本机 2026-11-01 已装到 ~/.local/node-v26.13.0：
+export PATH="$HOME/.local/node-v26.13.0/bin:$PATH"
+npm ci
+cargo test --offline -p rstxt-core -p rstxt-service -p rstxt-agent -p rstxt-parsers
+```
+
+- WSL 的 app crate 测试需要上述 GTK/WebKit 开发包；未安装时只跑非 app crate。
+- 前端验证：`npm run build`；Node 26 是 CI 基线。
+
+### 打包工具（后置）
+
+`vendor/` 只覆盖 cargo 依赖，不包含 Windows NSIS/WiX 安装器工具；做 Windows 安装包时首次可能需要联网下载 Tauri bundler 工具，需单独缓存/验证。

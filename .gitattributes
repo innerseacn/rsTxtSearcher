@@ -1,0 +1,24 @@
+# Cross-platform checkouts: keep source text LF in every working tree.
+* text=auto eol=lf
+
+# Vendored crates are checksum-verified by cargo. Any line-ending conversion
+# changes bytes and breaks `cargo vendor` checksums, so never touch them.
+vendor/** -text
+
+# Binary fixtures and assets must never be normalized.
+*.pdf -text
+*.doc -text
+*.docx -text
+*.xls -text
+*.xlsx -text
+*.ppt -text
+*.pptx -text
+*.png -text
+*.ico -text
+*.icns -text
+*.zip -text
+*.7z -text
+*.gz -text
+*.tgz -text
+*.db -text
+*.sqlite -text

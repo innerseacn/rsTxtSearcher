@@ -148,11 +148,7 @@ fn readonly_data_dir() -> PathBuf {
 }
 
 fn default_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::paths::home_dir()
 }
 
 /// Open the Tantivy index for reads only.

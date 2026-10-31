@@ -60,7 +60,7 @@ impl World {
     fn wait_for(&self, query: &str, present: bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if !self.hits(query).is_empty() == present {
+            if self.hits(query).is_empty() != present {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(100));
