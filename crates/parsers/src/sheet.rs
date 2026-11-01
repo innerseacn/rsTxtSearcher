@@ -1,4 +1,8 @@
-//! Spreadsheet extraction (xlsx / xls).
+//! Spreadsheet extraction (xlsx / xls / et).
+//!
+//! `.et` is WPS Spreadsheets' save-as name for the BIFF8 `.xls` container
+//! (CFB + `Workbook` stream), so it is an alias of the xls path, not a fourth
+//! parser (#128).
 //!
 //! xlsx uses calamine's `worksheet_range_ref` for lazy sheet access: shared
 //! strings stay in the workbook and cells are borrowed references, not copies.
@@ -41,11 +45,11 @@ const SHEET_MAX_EXTRACTED_CHARS: usize = 20_000_000;
 
 // ---- public entry points (called from dispatch.rs) ----
 
-/// Does this path name a binary workbook (xlsx/xls)? The registry asks this
+/// Does this path name a binary workbook (xlsx/xls/et)? The registry asks this
 /// before routing a `Category::Sheet` path here — `ods`/`numbers` are the same
 /// category and have no extractor.
 pub(crate) fn is_workbook(path: &Path) -> bool {
-    matches!(ext_lower(path).as_deref(), Some("xlsx" | "xls"))
+    matches!(ext_lower(path).as_deref(), Some("xlsx" | "xls" | "et"))
 }
 
 pub(crate) fn extract_sheet_file(path: &Path) -> Result<Extracted, ExtractError> {
@@ -54,7 +58,7 @@ pub(crate) fn extract_sheet_file(path: &Path) -> Result<Extracted, ExtractError>
     }
     match ext_lower(path).as_deref() {
         Some("xlsx") => extract_xlsx_file(path),
-        Some("xls") => extract_xls_file(path),
+        Some("xls" | "et") => extract_xls_file(path),
         _ => Err(ExtractError::Unsupported),
     }
 }
@@ -62,7 +66,7 @@ pub(crate) fn extract_sheet_file(path: &Path) -> Result<Extracted, ExtractError>
 pub(crate) fn extract_sheet_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
     match ext_lower(path).as_deref() {
         Some("xlsx") => extract_xlsx_within(bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT),
-        Some("xls") => extract_xls_within(bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT),
+        Some("xls" | "et") => extract_xls_within(bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT),
         _ => Err(ExtractError::Unsupported),
     }
 }
@@ -339,6 +343,33 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/corpus/office")
             .join(name)
+    }
+
+    #[test]
+    fn is_workbook_accepts_the_wps_et_alias_only() {
+        for ok in ["xls/a.et", "xls/A.ET", "xls/a.xls", "xls/a.XLS", "xls/a.xlsx"] {
+            assert!(is_workbook(Path::new(ok)), "{ok} must be a workbook");
+        }
+        // `ett` (a different WPS extension) and look-alikes stay out (#128).
+        for no in ["xls/a.ett", "xls/a.etx", "xls/a.et.", "xls/a"] {
+            assert!(!is_workbook(Path::new(no)), "{no} must not be a workbook");
+        }
+    }
+
+    #[test]
+    fn et_alias_extracts_through_the_xls_path() {
+        let path = fixture("xls/cjk.et");
+        let from_file = extract_sheet_file(&path).expect("cjk.et must extract as an xls");
+        assert!(!from_file.truncated);
+        assert!(
+            from_file.text.contains("行首锚点") && from_file.text.contains("次行锚点"),
+            "CJK cells must survive the alias path, got {:?}",
+            from_file.text
+        );
+
+        let bytes = std::fs::read(&path).unwrap();
+        let from_bytes = extract_sheet_bytes(&bytes, &path).expect("in-memory et must extract");
+        assert_eq!(from_bytes.text, from_file.text, "file and byte paths agree");
     }
 
     // -- xlsx --

@@ -381,4 +381,63 @@ mod tests {
             assert_eq!(r.extract(path), Err(ExtractError::Unsupported), "{p}");
         }
     }
+
+    fn office_fixture(rel: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/corpus/office")
+            .join(rel)
+    }
+
+    /// #128: `.wps`/`.et` are container aliases — same extractors, no new code
+    /// path. `.wps` rides `LegacyWordExtractor` (`is_doc`), `.et` rides
+    /// `WorkbookExtractor` (`sheet::is_workbook`).
+    #[test]
+    fn wps_and_et_aliases_extract_through_the_default_registry() {
+        let r = default_registry();
+        for p in ["/t/report.wps", "/t/REPORT.WPS", "/t/book.et", "/t/BOOK.ET"] {
+            assert!(r.is_extractable(Path::new(p)), "{p} must be extractable");
+        }
+
+        let word = r
+            .extract(&office_fixture("doc/cjk.wps"))
+            .expect(".wps must extract as a Word 97 document");
+        assert!(
+            word.text.contains("对拍") && word.text.contains("rsTxtSearcher"),
+            "expected the doc body, got {:?}",
+            word.text
+        );
+
+        let sheet = r
+            .extract(&office_fixture("xls/cjk.et"))
+            .expect(".et must extract as a BIFF8 workbook");
+        assert!(
+            sheet.text.contains("行首锚点"),
+            "expected the sheet body, got {:?}",
+            sheet.text
+        );
+    }
+
+    /// Neither CFB nor ZIP (old Kingsoft-private layout) must stay a visible
+    /// Parse failure, never Unsupported — the scanner reports it, nothing is
+    /// silently skipped. Container sniffing itself belongs to #127.
+    #[test]
+    fn non_cfb_wps_and_et_stay_parse_failures() {
+        let r = default_registry();
+        let garbage = std::fs::read(office_fixture("doc/garbage.doc")).unwrap();
+        let err = r
+            .extract_bytes(&garbage, Path::new("/t/legacy.wps"))
+            .unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Parse(_)),
+            "expected Parse for a non-CFB .wps, got {err:?}"
+        );
+
+        let err = r
+            .extract_bytes(b"not a workbook at all", Path::new("/t/legacy.et"))
+            .unwrap_err();
+        assert!(
+            matches!(err, ExtractError::Parse(_)),
+            "expected Parse for a non-CFB .et, got {err:?}"
+        );
+    }
 }

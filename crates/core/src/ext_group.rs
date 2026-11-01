@@ -44,7 +44,7 @@ pub const EXT_GROUPS: [(ExtGroup, &[&str]); 4] = [
         ExtGroup::Sheet,
         &[
             "xls", "xlsx", "xlsm", "xlsb", "xlt", "xltx", "ods", "fods", "csv", "tsv", "tab",
-            "numbers",
+            "numbers", "et",
         ],
     ),
     (
@@ -160,9 +160,11 @@ mod tests {
 
     #[test]
     fn sheet_extensions_match_the_ticket_draft() {
-        for ext in ["xls", "xlsx", "ods", "csv", "tsv", "numbers"] {
+        // `et` is WPS Spreadsheets' alias for the xls container (#128).
+        for ext in ["xls", "xlsx", "ods", "csv", "tsv", "numbers", "et"] {
             assert_eq!(group(ext), ExtGroup::Sheet, "{ext}");
         }
+        assert_eq!(group("ET"), ExtGroup::Sheet);
     }
 
     #[test]
