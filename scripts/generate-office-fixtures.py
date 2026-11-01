@@ -32,6 +32,7 @@ Corpus layout (committed, small):
     fixtures/corpus/office/docx/garbage.docx         wrong-magic sample
     fixtures/corpus/office/doc/cjk_doc.doc          + cjk_doc.txt (textutil ground truth)
     fixtures/corpus/office/doc/liar_docx.doc         OOXML bytes behind a .doc name (#127)
+    fixtures/corpus/office/doc/cjk.wps              byte twin of cjk_doc.doc (#128 alias)
     fixtures/corpus/office/doc/encrypted.doc         Unsupported sample (fEncrypted)
     fixtures/corpus/office/doc/legacy.doc            Unsupported sample (Word 6/95)
     fixtures/corpus/office/doc/garbage.doc           wrong-magic sample (Parse)
@@ -42,6 +43,8 @@ Corpus layout (committed, small):
     fixtures/corpus/office/xlsx/cjk_rows10.xlsx      + cjk_rows10.contains.txt
     fixtures/corpus/office/xls/rows_65536.xls        + rows_65536.anchors.txt
     fixtures/corpus/office/xls/liar_xls.xlsx         CFB/BIFF8 bytes behind a .xlsx name (#127)
+    fixtures/corpus/office/xls/cjk_small.xls         small BIFF8 sample
+    fixtures/corpus/office/xls/cjk.et                byte twin of cjk_small.xls (#128 alias)
     fixtures/corpus/office/manifest.json             sizes + sha256 of all of the above
 
 Ground truth follows #26 Q6: docx and doc are compared character-by-character against
@@ -122,10 +125,11 @@ XLS_ANCHORS = {
     XLS_ROWS: "行尾锚点",
 }
 
-# Lying-extension sample (#127): a small BIFF8 workbook saved as `.xlsx`. 200
-# rows clears `write_cfb`'s whole-sector assertion with margin, and it carries
-# both early anchors so the CJK ground truth is real rather than assumed.
-LIAR_XLS_ROWS = 200
+# Small BIFF8 workbook shared by the two alias/lying samples below: 200 rows
+# clears `write_cfb`'s whole-sector assertion with margin, carries the early CJK
+# anchors, and stays a few KiB in git. `xls/liar_xls.xlsx` is these bytes behind
+# a `.xlsx` name (#127); `xls/cjk.et` mirrors them behind a `.et` name (#128).
+SMALL_XLS_ROWS = 200
 
 # ---------------------------------------------------------------- doc content
 
@@ -713,7 +717,7 @@ def build_liar_docx(path, source):
 
 def build_liar_xls(path):
     """A `.xlsx` whose bytes are a CFB/BIFF8 workbook — the reverse lie."""
-    build_xls(path, nrows=LIAR_XLS_ROWS)
+    build_xls(path, nrows=SMALL_XLS_ROWS)
 
 
 # ------------------------------------------------------------------ doc writer
@@ -948,6 +952,7 @@ FIXTURES = [
     ("docx/garbage.docx", "失败样本：错误魔数（期望 Parse）"),
     ("doc/cjk_doc.doc", "doc 正文抽取对拍（基准 = macOS textutil）"),
     ("doc/liar_docx.doc", "撒谎扩展名样本：.doc 实为 OOXML docx（期望嗅探回退）"),
+    ("doc/cjk.wps", "WPS 文字别名（与 doc/cjk_doc.doc 同字节，#128）"),
     ("doc/encrypted.doc", "失败样本：fEncrypted 标记（期望 Unsupported/跳过）"),
     ("doc/legacy.doc", "失败样本：Word 6/95 nFib（期望 Unsupported/跳过）"),
     ("doc/garbage.doc", "失败样本：错误魔数（期望 Parse）"),
@@ -958,6 +963,8 @@ FIXTURES = [
     ("xlsx/cjk_rows10.xlsx", "10 行 CJK 工作表（共享字符串表）"),
     ("xls/rows_65536.xls", "BIFF8 65536 行上限样本"),
     ("xls/liar_xls.xlsx", "撒谎扩展名样本：.xlsx 实为 CFB/BIFF8 xls（期望嗅探回退）"),
+    ("xls/cjk_small.xls", "小 BIFF8 样本（xls/cjk.et 的字节孪生）"),
+    ("xls/cjk.et", "WPS 表格别名（与 xls/cjk_small.xls 同字节，#128）"),
 ]
 
 ANNOTATIONS = [
@@ -1037,7 +1044,13 @@ def generate(out):
     build_pptx(out / "pptx" / "cjk_slides.pptx")
     build_xlsx(out / "xlsx" / "cjk_rows10.xlsx", xlsx_corpus_rows())
     build_xls(out / "xls" / "rows_65536.xls")
+    build_xls(out / "xls" / "cjk_small.xls", nrows=SMALL_XLS_ROWS)
     build_doc(out / "doc" / "cjk_doc.doc")
+    # WPS aliases are byte twins, never a second writer (#128): `.wps` is the
+    # same CFB + WordDocument container as `.doc`, `.et` the same CFB + Workbook
+    # as `.xls`. That identity is the whole point of the sample, so copy bytes.
+    shutil.copyfile(out / "doc" / "cjk_doc.doc", out / "doc" / "cjk.wps")
+    shutil.copyfile(out / "xls" / "cjk_small.xls", out / "xls" / "cjk.et")
     build_ppt(out / "ppt" / "cjk_slides.ppt")
     # Lying extensions (#127) derive from samples built above, so they come after.
     build_liar_docx(out / "doc" / "liar_docx.doc", out / "docx" / "cjk_doc.docx")
@@ -1536,13 +1549,33 @@ def verify_liars(chk, root):
         "liar_xls.xlsx 扩展名 .xlsx、魔数 CFB（撒谎样本）",
     )
     grid = read_xls(liar_xls)
-    chk.eq(len(grid), LIAR_XLS_ROWS, "liar_xls.xlsx BIFF8 行数")
+    chk.eq(len(grid), SMALL_XLS_ROWS, "liar_xls.xlsx BIFF8 行数")
     for row in (1, 2):
         chk.eq(
             grid.get(row, {}).get(1),
             XLS_ANCHORS[row],
             f"liar_xls.xlsx 行 {row} CJK 锚点",
         )
+
+
+def verify_wps_aliases(chk, root):
+    """#128: `.wps`/`.et` must be byte twins of the doc/xls samples, and the
+    corpus's own readers must still recover their CJK body."""
+    doc, xls = root / "doc", root / "xls"
+    wps = doc / "cjk.wps"
+    doc_bytes = (doc / "cjk_doc.doc").read_bytes()
+    chk.eq(wps.read_bytes(), doc_bytes, "doc/cjk.wps 与 doc/cjk_doc.doc 同字节")
+    text = read_doc_text(wps)
+    chk.check(
+        "rsTxtSearcher" in text and "对拍" in text, "cjk.wps 可读出 CJK 正文（doc 容器）"
+    )
+    chk.eq(squeeze(text), squeeze(read_doc_text(doc / "cjk_doc.doc")), ".wps 与 .doc 抽取一致")
+
+    et = xls / "cjk.et"
+    chk.eq(et.read_bytes(), (xls / "cjk_small.xls").read_bytes(), "xls/cjk.et 与 xls/cjk_small.xls 同字节")
+    grid = read_xls(et)
+    chk.eq(grid.get(1, {}).get(1), "行首锚点", "cjk.et 可读出 CJK（第 1 行锚点）")
+    chk.eq(grid.get(2, {}).get(0), 2, "cjk.et 第 2 行数值列")
 
 
 def verify_oversize(chk):
@@ -1587,6 +1620,8 @@ def verify():
     verify_xls(chk, CORPUS)
     print("== 撒谎扩展名样本（容器嗅探，#127） ==")
     verify_liars(chk, CORPUS)
+    print("== WPS 别名样本（.wps / .et，#128） ==")
+    verify_wps_aliases(chk, CORPUS)
     print("== 超闸值样本 ==")
     verify_oversize(chk)
     print(f"\n{chk.checks - len(chk.failures)}/{chk.checks} checks passed")

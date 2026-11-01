@@ -67,9 +67,12 @@ pub fn is_docx(path: &std::path::Path) -> bool {
 }
 
 /// Is this a legacy binary `.doc` (Word 97–2003, an OLE/CFB container)?
-/// `.odt`, `.rtf`, `.pages` stay out until their extractor lands.
+///
+/// `.wps` is WPS Writer's save-as name for the very same container (CFB +
+/// `WordDocument` + `0Table`/`1Table`), so it rides this extractor unchanged
+/// (#128). `.odt`, `.rtf`, `.pages` stay out until their extractor lands.
 pub fn is_doc(path: &std::path::Path) -> bool {
-    matches!(ext_lower(path).as_deref(), Some("doc"))
+    matches!(ext_lower(path).as_deref(), Some("doc" | "wps"))
 }
 
 /// Is this a `.pptx` (OOXML PowerPoint)? The binary PowerPoint 97–2003 `.ppt`
@@ -98,9 +101,10 @@ fn category_of_ext(ext_lower: &str) -> Category {
         | "cfg" | "conf" | "lua" | "r" | "dart" | "vue" | "swift" | "scala" | "cs"
         | "vb" | "pl" | "pm" | "ex" | "exs" | "erl" | "hs" | "ml" | "m" | "asm"
         | "gradle" | "properties" | "gitignore" | "env" => Category::Code,
-        // documents
-        "doc" | "docx" | "odt" | "rtf" | "pages" => Category::Word,
-        "xls" | "xlsx" | "csv" | "tsv" | "ods" | "numbers" => Category::Sheet,
+        // documents. `wps`/`et` are WPS Office's names for the `.doc`/`.xls`
+        // containers — aliases, not new formats (#128).
+        "doc" | "docx" | "odt" | "rtf" | "pages" | "wps" => Category::Word,
+        "xls" | "xlsx" | "csv" | "tsv" | "ods" | "numbers" | "et" => Category::Sheet,
         "ppt" | "pptx" | "odp" | "key" => Category::Slides,
         "pdf" => Category::Pdf,
         "eml" | "mbox" => Category::Email,
@@ -159,6 +163,20 @@ mod tests {
     }
 
     #[test]
+    fn wps_extensions_are_office_aliases_not_new_formats() {
+        // #128: .wps is the same CFB container as .doc, .et the same as .xls.
+        assert_eq!(cat("/a/b.wps"), Category::Word);
+        assert_eq!(cat("/a/b.et"), Category::Sheet);
+        assert!(is_doc(Path::new("/a/b.wps")));
+        assert!(is_doc(Path::new("/a/A.WPS")));
+        assert!(!is_doc(Path::new("/a/b.et")));
+        assert!(
+            !is_delimited_sheet(Path::new("/a/b.et")),
+            ".et is a binary workbook, not csv/tsv"
+        );
+    }
+
+    #[test]
     fn known_extensions_map_to_nine_categories() {
         assert_eq!(cat("/a/b.txt"), Category::Text);
         assert_eq!(cat("/a/b.md"), Category::Text);
@@ -169,8 +187,10 @@ mod tests {
         assert_eq!(cat("/a/b.html"), Category::Code);
         assert_eq!(cat("/a/b.docx"), Category::Word);
         assert_eq!(cat("/a/b.doc"), Category::Word);
+        assert_eq!(cat("/a/b.wps"), Category::Word);
         assert_eq!(cat("/a/b.xls"), Category::Sheet);
         assert_eq!(cat("/a/b.xlsx"), Category::Sheet);
+        assert_eq!(cat("/a/b.et"), Category::Sheet);
         assert_eq!(cat("/a/b.csv"), Category::Sheet);
         assert_eq!(cat("/a/b.pptx"), Category::Slides);
         assert_eq!(cat("/a/b.ppt"), Category::Slides);
@@ -191,6 +211,8 @@ mod tests {
         assert_eq!(cat("/a/B.RS"), Category::Code);
         assert_eq!(cat("/a/B.PDF"), Category::Pdf);
         assert_eq!(cat("/a/B.DOCX"), Category::Word);
+        assert_eq!(cat("/a/B.WPS"), Category::Word);
+        assert_eq!(cat("/a/B.ET"), Category::Sheet);
     }
 
     #[test]

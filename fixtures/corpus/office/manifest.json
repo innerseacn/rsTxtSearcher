@@ -33,6 +33,12 @@
     },
     {
       "bytes": 9728,
+      "path": "doc/cjk.wps",
+      "role": "WPS 文字别名（与 doc/cjk_doc.doc 同字节，#128）",
+      "sha256": "f649cfaabe67410afeb25d4db1f41a9b093dc9a04e2bf7ffe51eca116c7990fd"
+    },
+    {
+      "bytes": 9728,
       "path": "doc/encrypted.doc",
       "role": "失败样本：fEncrypted 标记（期望 Unsupported/跳过）",
       "sha256": "601ca366232a542930f382331a46cc730f1fd0882dc15dec7b680d8233908cc7"
@@ -89,6 +95,18 @@
       "bytes": 8704,
       "path": "xls/liar_xls.xlsx",
       "role": "撒谎扩展名样本：.xlsx 实为 CFB/BIFF8 xls（期望嗅探回退）",
+      "sha256": "9341d76e0249c4c28a260a19823c78870f58d19d3ce818c611d1754a1898527a"
+    },
+    {
+      "bytes": 8704,
+      "path": "xls/cjk_small.xls",
+      "role": "小 BIFF8 样本（xls/cjk.et 的字节孪生）",
+      "sha256": "9341d76e0249c4c28a260a19823c78870f58d19d3ce818c611d1754a1898527a"
+    },
+    {
+      "bytes": 8704,
+      "path": "xls/cjk.et",
+      "role": "WPS 表格别名（与 xls/cjk_small.xls 同字节，#128）",
       "sha256": "9341d76e0249c4c28a260a19823c78870f58d19d3ce818c611d1754a1898527a"
     },
     {
