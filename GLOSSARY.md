@@ -91,13 +91,13 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 单文件读取上限 10 MiB（`parsers::MAX_BYTES`），超出返回 `Extracted.truncated=true`，截断点按字节切、尾部残缺字符由解码器容错。巨型文件保护，防单文件打爆索引内存。
 
 **解析失败（Parse failure）**
-容器格式（pdf / docx / pptx / xlsx / xls）的字节不是合法的该容器：magic 不符、结构损坏、加密无口令 → `ExtractError::Parse`（例外：doc/ppt 的加密与旧版是 `Unsupported`，见「doc/ppt 抽取」——能否解读先于字节好坏）。它与 `Binary`（文本路径的 NUL 嗅探）、`Unsupported`（根本没有抽取路径，读都没读）三者语义不同：**前两者一个在读之后判、一个在读之前判**，混为一谈会让"这个文件坏了"和"这个格式没做"在计数与提示上无法区分。
+容器格式（pdf / docx / pptx / xlsx / xls）的字节不是合法的该容器：magic 不符、结构损坏 → `ExtractError::Parse`（例外：加密自 #129 起是独立的 `Encrypted`；Word 6/95 旧版仍是 `Unsupported`，见「doc/ppt 抽取」——能否解读先于字节好坏）。它与 `Binary`（文本路径的 NUL 嗅探）、`Unsupported`（根本没有抽取路径，读都没读）、`Encrypted`（有解读路径，缺的是口令）四者语义不同：**前两者一个在读之后判、一个在读之前判**，混为一谈会让"这个文件坏了"和"这个格式没做"在计数与提示上无法区分。
 
 **不支持格式（Unsupported format）**
-白名单外、或有扩展名但抽取器自己拒收（如加密/旧版 doc/ppt）→ `ExtractError::Unsupported`。它**不是**失败：没有原因、没有解析器消息、不重试、源文件没坏、也无从「修好」。v1 之前这类文件被静默跳过，用户无从得知哪些格式从未进过索引（#98 决策）。现记两本互不相干的账：`unsupported_ext(ext, count, last_seen)` 是按扩展名的滚动聚合，`unsupported_file(ext, path, size, mtime, seen_at)` 是逐文件明细（**唯一事实源**，`count` 由它重算，故聚合与下钻永不相左）。
+白名单外、或有扩展名但抽取器自己拒收（如 Word 6/95 旧版 doc、没有提取器的格式）→ `ExtractError::Unsupported`。加密自 #129 起迁出这一类，见「加密（Encrypted）」。它**不是**失败：没有原因、没有解析器消息、不重试、源文件没坏、也无从「修好」。v1 之前这类文件被静默跳过，用户无从得知哪些格式从未进过索引（#98 决策）。现记两本互不相干的账：`unsupported_ext(ext, count, last_seen)` 是按扩展名的滚动聚合，`unsupported_file(ext, path, size, mtime, seen_at)` 是逐文件明细（**唯一事实源**，`count` 由它重算，故聚合与下钻永不相左）。
 
 **解析失败 vs 不支持格式（互斥账本）**
-`files.status='failed'` 与 `unsupported_file` 永不同时持有同一路径：白名单外扩展名不写 `files`；白名单内但抽取失败的文件会从覆盖账本里删掉（`record_failure` / 索引成功路径各调一次 `remove_unsupported`）；删除走 `remove_file` 时两本账一起清。判据是「**能否解读**」先于「字节好坏」：能解读但字节坏了 = 解析失败；压根没有解读路径 = 不支持格式（加密 doc/ppt 属后者，故 #97 把它当静默跳过，#98 才让它在面板上可见）。UI 两分区呈现，`files_failed` 与 `files_unsupported` 两个计数器永不相加。
+`files.status='failed'` 与 `unsupported_file` 永不同时持有同一路径：白名单外扩展名不写 `files`；白名单内但抽取失败的文件会从覆盖账本里删掉（`record_failure` / 索引成功路径各调一次 `remove_unsupported`）；删除走 `remove_file` 时两本账一起清。判据是「**能否解读**」先于「字节好坏」：能解读但字节坏了 = 解析失败；压根没有解读路径 = 不支持格式（#97 期把加密 doc/ppt 当成「没有解读路径」而静默跳过；#129 起加密迁出这一类，仍落 `files` 行并单列成组，两本账的互斥不变量不变）。UI 两分区呈现，`files_failed` 与 `files_unsupported` 两个计数器永不相加。
 
 **内部扫描错误（Internal scan error）**
 `update_if_changed` 自身返回 `Err`（registry / SQL / Tantivy），不是文件抽取失败：文件可能完全正常，只是扫描器写不进注册表或索引。它独立计入 `ScanProgress.files_errors` 并单独打一条 stderr warn，绝不进 `files_failed`（#101 决策）。**互斥**：`files_failed` 只由 `UpdateOutcome::Failed`（抽取器拒收）抬升，`files_errors` 只由 `Err(ScanError)` 抬升，两者永不相加；内部错误只落在 service 内，本期不上报 UI。
@@ -115,7 +115,7 @@ PDF 预览里的"行"= 抽取器按文本块切出的行（通常由字形 y 坐
 护栏按各格式自己的失败模式设，不共用一个数字：
 - text/code：**字节**上限 10 MiB → 截断（尾部残缺字符由解码器容错），`truncated=true`。
 - PDF：**只失败，不截断**（#47/#51 定案）。原先的「**字符**上限 2,000,000 → 截断」已删除：截断发生在 `unpdf` **完整解析之后**，峰值内存早已是全文，它不降低任何内存峰值，只丢掉尾部，而被截断的 PDF 在注册表里与正常文件一模一样——尾部不可搜且无任何提示。现行三条闸一律**拒收**、绝不部分入库：**文件**上限 64 MiB → `TooLarge`；**抽出字符**上限 20,000,000 → `TooLarge`（唯一真正约束峰值内存的一条，量级远高于现实：实测 64 MiB 级 PDF 约 16M 字符，只留给病态文件；PDF 的字节数与文本量不成比例，这也是它按字符而不按字节设闸的原因）；**墙钟**上限 5s → `Timeout`（PDF 解析没有我们够得着的取消点，只能把解析丢到独立线程后走人——被放弃的线程仍会跑完再死，期间占着那份 PDF 的内存）。失败经扫描器写入 `<数据目录>/logs/scan-failures.log` 并计入 `files_failed`；逐文件状态列随 #26 E1 落地。
-- doc/ppt（#97）：同样**只失败，不截断**。**文件**上限 128 MiB → `TooLarge`（piece table/atom 扫描的内存由文件字节数约束，不需要 PDF 那样的字符闸）；**墙钟**上限 120s → `Timeout`（体量比 PDF 大一个量级，预算相应放宽）。加密/旧版不在此列——那是 `Unsupported`，根本不计失败。
+- doc/ppt（#97）：同样**只失败，不截断**。**文件**上限 128 MiB → `TooLarge`（piece table/atom 扫描的内存由文件字节数约束，不需要 PDF 那样的字符闸）；**墙钟**上限 120s → `Timeout`（体量比 PDF 大一个量级，预算相应放宽）。旧版 Word 6/95 不在此列——那是 `Unsupported`，根本不计失败；加密自 #129 起是 `Encrypted`（仍落 `files` 行，但单列成「加密」组，不与解析失败合计数）。
 
 **验证语料（fixtures/corpus/）**
 Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的真 GBK 字节）/ `utf16_bom.txt`（UTF-16BE + BOM）/ `sample.rs`。每个文件带可断言的唯一关键词；单元测试用内嵌字节字面量，真文件只给端到端冒烟用。**PDF 语料是例外**：`scripts/generate-pdf-fixtures.py` 确定性生成（无时间戳、固定对象号，产物可 byte 级复现并入库），判定基准是 **poppler `pdftotext`**——与应用实现完全独立的对照物。PDF 体积大、CJK PDF 还需内嵌字体，单元测试改用"读入库产物"而非内嵌字节字面量；断言用 `contains` 而非全等（unpdf 拥有自己的块/空白排布，但**字符**才是契约）。其中 `cjk_predefined.pdf`（Type0 + `/UniGB-UCS2-H`、**无** `/ToUnicode`）是整个 PDF 增量的试金石。
@@ -225,6 +225,22 @@ Windows 首版明确不做、但代码路径保留的系统集成：`rstxt://` U
 
 **Windows 路径键归一（Windows path-key normalization）**
 Windows 上把配置拼写保留为显示/主键，但前缀比较按大小写不敏感处理，以吸收盘符大小写与 junction 解析差异。v1 不引入文件 ID；`skip_hidden` 仍按点前缀，不读 Windows hidden 属性。
+
+## 扫描问题归类（2026-11-01 决策，#127–#130）
+
+真实语料手测（`D:\work\材料`，215 个文件）暴露的口径问题：**「文件没进索引」的几种原因被压成了两个桶**。本轮把原因拆成互不重叠的语义，账本结构不变。
+
+**加密（Encrypted）**
+有解读路径、缺的只是口令：`.xls` 的 BIFF `FILEPASS`、OOXML 的 `EncryptionInfo`/`EncryptedPackage` 流、以及 doc/ppt 的 `fEncrypted`。它不是 `Parse`（字节没坏），也不是 `Unsupported`（格式我们支持），而是**用户自己能解决**的第三种状态：去掉密码再扫一次就好了。落库为 `files` 行 + `fail_reason='encrypted'`（仍属失败账，故与覆盖账的互斥不变量照旧）。#129 之前 doc/ppt 的加密被塞进 `Unsupported`、xls 的加密被 calamine 冒泡成 `Parse`——同一语义落在两本账上，这是纠正。
+
+**未索引原因（Unindexed reason）**
+面板上并列的五组，取值：解析失败 / 加密 / 压缩包 / 图片 / 其它不支持。前两组来自 `files` 失败账，后三组来自覆盖账，**分组在读取时派生**（压缩包 = `Category::Archive`，图片 = `Category::Image`），不新增表、不合并两本账。判据只有一条：用户能不能自己处理——加密能（去密码）、压缩包以后可能能（展开索引）、图片要看 OCR 开关、其它不支持是软件的事。
+
+**容器嗅探回退（Container sniff fallback）**
+扩展名声明的是一个容器、文件里装的是同族另一个容器时的补救：`.doc` 里装 OOXML、`.xlsx` 里装 BIFF、`.wps`/`.et` 里装 doc/xls。**只发生在 extractor 内部、只在同族之间**——`category_for_path` 与 `is_extractable` 仍是纯路径判断，dispatch 不读文件系统这条契约不变。它纠正的是"打不开"，不是"分类"：入库的 `category` 仍按扩展名（那是文件名的事实），失败与否按真实容器（那是内容的事实）。
+
+**WPS 系（WPS aliases）**
+`.wps` / `.et` 是 Office 二进制容器的别名，不是新格式：`.wps` 与 `.doc` 同为 CFB + `WordDocument` 流，`.et` 与 `.xls` 同为 CFB + `Workbook` 流（2026-11-01 真实语料 11 + 3 个样本逐个验证）。因此接入方式是**扩白名单**，不是新提取器。#128 起归 `Word`/`Sheet`；老金山私有格式既非 CFB 也非 ZIP，交给容器嗅探回退，仍打不开就保持解析失败（可见、不静默）。
 
 ## 复刻方案（AnyTXT → rsTxtSearcher）
 
