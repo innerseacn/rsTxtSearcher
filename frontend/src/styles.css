@@ -458,7 +458,10 @@ input:focus-visible,
   padding: var(--sp-3) 0 var(--sp-5);
 }
 #preview-body, .pl .lt { font-family: var(--mono); font-size: var(--fs-sm); }
-.pl { display: flex; line-height: 20px; }
+/* 行盒随内容撑开（#135）：块级 flex 行默认只有容器宽，长行横滚时 sticky 的
+   .ln 没有活动空间会跟着滚走；max-content 让行盒等于内容宽，min-width:100%
+   保证短行仍铺满、行号不透明底色继续遮住从下穿过的正文。 */
+.pl { display: flex; line-height: 20px; width: max-content; min-width: 100%; }
 .pl .ln {
   position: sticky; left: 0; flex: none;
   width: 52px; text-align: right; padding-right: 10px;
