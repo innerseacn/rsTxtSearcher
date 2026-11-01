@@ -214,49 +214,105 @@ input:focus-visible,
    同时作为查询中遮罩的定位上下文（遮罩只盖表头 + 行区，#result-meta 留在外面）。 */
 #results-area { position: relative; flex: 1; display: flex; flex-direction: column; min-height: 0; }
 
-/* ---- 结果筛选器（票 #73）----
-   工具栏（名称/路径/筛选/清空）+ 展开面板（4 组）+ 生效条件 chips。
-   全部在结果区上方，与表头/虚拟表格同列，不影响 .row 的 32px 契约。 */
+/* ---- 结果筛选器（票 #73；#137 重排为三胶囊工具条）----
+   #filter-bar 一行：名称/路径输入 + 三胶囊（名称/类型/时间）+ 清除筛选。
+   胶囊各自的浮层容器 .fp-pop 跟在按钮后面（.fcap-wrap 相对定位锚定），
+   一次只开一个（main.ts::setCapsuleOpen）；≤768px 同一容器切成底部抽屉。
+   生效条件明细仍由 #filter-chips 承担，全部在结果区上方，不影响 .row 的
+   32px 契约。 */
 
+/* 直接子选择器：浮层容器现在挂在 #filter-bar 内部，浅层规则只管
+   名称/路径输入与「清除筛选」按钮，不串进浮层里的控件 */
 #filter-bar {
   flex: none;
-  display: flex; gap: var(--sp-2); align-items: center;
+  display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center;
   padding: var(--sp-2) var(--sp-3);
   background: var(--panel); border-bottom: 1px solid var(--border);
 }
-#filter-bar input {
+#filter-bar > input {
   height: 28px; padding: 0 var(--sp-2);
   border: 1px solid var(--border); border-radius: var(--r-sm);
   background: var(--input); color: inherit;
   font-size: var(--fs-md); font-family: inherit; outline: none;
 }
-#filter-bar input:focus { border-color: var(--accent); }
+#filter-bar > input:focus { border-color: var(--accent); }
 #f-name { flex: 1 1 140px; min-width: 100px; }
 #f-path { flex: 1.4 1 180px; min-width: 110px; }
 
-#filter-bar button {
+#filter-bar > button {
   flex: none; height: 28px; padding: 0 var(--sp-3);
   display: inline-flex; align-items: center; gap: 4px;
   border: 1px solid var(--border); border-radius: var(--r-sm);
   background: var(--input); color: inherit;
   font-size: var(--fs-md); font-family: inherit; cursor: pointer;
 }
-#filter-bar button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
-#filter-bar button:disabled { opacity: 0.5; cursor: default; }
-#f-toggle[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
-#f-badge {
+#filter-bar > button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+#filter-bar > button:disabled { opacity: 0.5; cursor: default; }
+
+/* ---- 三胶囊 + 浮层（票 #137，原型 filter-panel-c）---- */
+.fcap-wrap { position: relative; flex: none; display: inline-flex; }
+#filter-bar .fcap {
+  height: 28px; padding: 0 10px;
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid var(--border); border-radius: 14px;
+  background: var(--input); color: inherit;
+  font-size: var(--fs-md); font-family: inherit; cursor: pointer;
+  white-space: nowrap;
+}
+#filter-bar .fcap:hover { border-color: var(--accent); color: var(--accent); }
+/* 有筛选（.on）描边强调；展开时再加软底色 */
+#filter-bar .fcap.on { border-color: var(--accent); color: var(--accent); }
+#filter-bar .fcap[aria-expanded="true"] {
+  border-color: var(--accent); color: var(--accent); background: var(--accent-soft);
+}
+.fcap-sum { color: var(--muted); font-size: var(--fs-sm); }
+.fcap.on .fcap-sum, .fcap[aria-expanded="true"] .fcap-sum { color: var(--accent); }
+.fcap-caret { font-size: 10px; color: var(--muted); }
+.fcap[aria-expanded="true"] .fcap-caret { color: var(--accent); }
+.fcap-badge {
   min-width: 16px; padding: 0 4px;
   border-radius: 8px;
   background: var(--accent); color: #fff;
   font-size: var(--fs-xs); line-height: 16px; text-align: center;
 }
 
-#filter-panel {
-  flex: none;
-  display: grid; gap: var(--sp-4);
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+.fp-pop {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 40;
+  min-width: 300px; max-width: calc(100vw - 24px);
+  max-height: min(70vh, 460px); overflow: auto;
   padding: var(--sp-3);
-  background: var(--panel); border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 18%);
+}
+
+/* 窄屏遮罩：只在 ≤768px 且 JS 置位（浮层开着）时显示 */
+#fp-mask { display: none; }
+@media (max-width: 768px) {
+  #fp-mask:not([hidden]) {
+    display: block; position: fixed; inset: 0; z-index: 35;
+    background: rgb(0 0 0 / 38%);
+  }
+  /* 同一浮层容器切成底部抽屉：整宽、限高、顶部圆角 + 抓手；无「完成」按钮，
+     点遮罩 / 再点胶囊 / Esc 收起（main.ts）。 */
+  .fp-pop {
+    position: fixed; left: 0; right: 0; bottom: 0; top: auto;
+    min-width: 0; max-width: none; max-height: 72vh;
+    padding: var(--sp-3) var(--sp-4) var(--sp-5);
+    border-radius: 14px 14px 0 0;
+    box-shadow: 0 -10px 30px rgb(0 0 0 / 25%);
+    animation: fp-sheet-up 0.16s ease-out;
+  }
+  .fp-pop::before {
+    content: ""; display: block;
+    width: 36px; height: 4px; border-radius: 2px;
+    background: var(--border); margin: 0 auto var(--sp-3);
+  }
+}
+@keyframes fp-sheet-up {
+  from { transform: translateY(28px); opacity: 0.7; }
+  to { transform: none; opacity: 1; }
 }
 .fgroup { min-width: 0; }
 .fgroup h3 {
@@ -269,14 +325,12 @@ input:focus-visible,
   font-size: var(--fs-md); color: var(--fg); flex-wrap: wrap;
 }
 .frow > span { color: var(--muted); font-size: var(--fs-sm); }
-.fgroup-body input[type="date"],
-.fgroup-body input[type="number"] {
+.fgroup-body input[type="date"] {
   height: 26px; padding: 0 6px;
   border: 1px solid var(--border); border-radius: var(--r-sm);
   background: var(--input); color: inherit;
   font-size: var(--fs-sm); font-family: inherit;
 }
-.fgroup-body input[type="number"] { width: 84px; }
 .f-select {
   height: 26px; padding: 0 22px 0 var(--sp-2);
   border: 1px solid var(--border); border-radius: var(--r-sm);
@@ -991,46 +1045,47 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .unlock-btns .unlock-confirm:hover:not(:disabled) { color: #fff; filter: brightness(1.08); }
 
 /* ---- 统一滚动条 (#138, 依 #132 决议) -------------------------------
-   全站 7 个滚动容器 (.fext-list / #table-scroll / #preview-body /
-   #preview-tool-panel / #failures-view / .set-main / #syntax-help) 一套
+   全站 8 个滚动容器 (.fext-list / #table-scroll / #preview-body /
+   #preview-tool-panel / #failures-view / .set-main / #syntax-help /
+   .fp-pop——末位为 #137 胶囊浮层/底部抽屉的最小延伸) 一套
    观感：细滚动条，只复用既有 token，不新增调色板。hover/active 挂在
    thumb 伪元素自身上——仅当光标位于滚动条上才变色，与容器 hover 无关。
    降级条款：macOS 本阶段不在 CI，未来 Mac 适配时若发现常驻滚动条挤压
    sticky 行号（.pl .ln / 表格行号列），该容器降级为仅
    `scrollbar-width: thin`（去掉 webkit 8px 定宽）。 */
 .fext-list, #table-scroll, #preview-body, #preview-tool-panel,
-#failures-view, .set-main, #syntax-help {
+#failures-view, .set-main, #syntax-help, .fp-pop {
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
 }
 .fext-list::-webkit-scrollbar, #table-scroll::-webkit-scrollbar,
 #preview-body::-webkit-scrollbar, #preview-tool-panel::-webkit-scrollbar,
 #failures-view::-webkit-scrollbar, .set-main::-webkit-scrollbar,
-#syntax-help::-webkit-scrollbar {
+#syntax-help::-webkit-scrollbar, .fp-pop::-webkit-scrollbar {
   width: 8px; height: 8px;
 }
 .fext-list::-webkit-scrollbar-track, #table-scroll::-webkit-scrollbar-track,
 #preview-body::-webkit-scrollbar-track, #preview-tool-panel::-webkit-scrollbar-track,
 #failures-view::-webkit-scrollbar-track, .set-main::-webkit-scrollbar-track,
-#syntax-help::-webkit-scrollbar-track {
+#syntax-help::-webkit-scrollbar-track, .fp-pop::-webkit-scrollbar-track {
   background: transparent;
 }
 .fext-list::-webkit-scrollbar-thumb, #table-scroll::-webkit-scrollbar-thumb,
 #preview-body::-webkit-scrollbar-thumb, #preview-tool-panel::-webkit-scrollbar-thumb,
 #failures-view::-webkit-scrollbar-thumb, .set-main::-webkit-scrollbar-thumb,
-#syntax-help::-webkit-scrollbar-thumb {
+#syntax-help::-webkit-scrollbar-thumb, .fp-pop::-webkit-scrollbar-thumb {
   background: var(--border);
   border-radius: 4px;
 }
 .fext-list::-webkit-scrollbar-thumb:hover, #table-scroll::-webkit-scrollbar-thumb:hover,
 #preview-body::-webkit-scrollbar-thumb:hover, #preview-tool-panel::-webkit-scrollbar-thumb:hover,
 #failures-view::-webkit-scrollbar-thumb:hover, .set-main::-webkit-scrollbar-thumb:hover,
-#syntax-help::-webkit-scrollbar-thumb:hover {
+#syntax-help::-webkit-scrollbar-thumb:hover, .fp-pop::-webkit-scrollbar-thumb:hover {
   background: var(--muted);
 }
 .fext-list::-webkit-scrollbar-thumb:active, #table-scroll::-webkit-scrollbar-thumb:active,
 #preview-body::-webkit-scrollbar-thumb:active, #preview-tool-panel::-webkit-scrollbar-thumb:active,
 #failures-view::-webkit-scrollbar-thumb:active, .set-main::-webkit-scrollbar-thumb:active,
-#syntax-help::-webkit-scrollbar-thumb:active {
+#syntax-help::-webkit-scrollbar-thumb:active, .fp-pop::-webkit-scrollbar-thumb:active {
   background: var(--accent);
 }

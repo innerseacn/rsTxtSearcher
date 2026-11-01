@@ -36,11 +36,9 @@ import {
   countActive,
   extCounts,
   groupLabel,
-  sizeLabel,
   timeLabel,
   type ChipKey,
   type FilterState,
-  type SizePreset,
   type TimePreset,
 } from "./filters";
 import { VirtualTable } from "./table";
@@ -413,7 +411,7 @@ function renderAll(): void {
   renderSearchOverlay();
   renderFilterBar();
   renderFilterChips();
-  if (filterPanelOpen) renderFilterPanel();
+  if (openCap !== null) renderFilterPanel();
 }
 
 function wireSearchBar(): void {
@@ -595,8 +593,24 @@ function wireHelp(): void {
 // ——筛选只作用在已经取回的全量结果集上（#68 §5）。
 
 let extSearchTerm = "";
-/** 面板是否展开——展开时每次渲染都要刷新扩展名多选（取值来自当前结果集）。 */
-let filterPanelOpen = false;
+// ---- 三胶囊开合（票 #137）----
+// 名称/类型/时间三个胶囊，浮层容器一次只开一个；≤768px 时同一容器由 CSS
+// 切成底部抽屉（断点与 styles.css 的媒体查询保持一字不差）。
+type FilterCapsule = "name" | "kind" | "time";
+const CAPS: readonly FilterCapsule[] = ["name", "kind", "time"];
+const CAP_BUTTON: Record<FilterCapsule, string> = {
+  name: "f-toggle",
+  kind: "f-cap-kind",
+  time: "f-cap-time",
+};
+const CAP_POPOVER: Record<FilterCapsule, string> = {
+  name: "filter-panel",
+  kind: "filter-panel-kind",
+  time: "filter-panel-time",
+};
+/** 当前展开的胶囊；null = 全关。展开时每次渲染都要刷新浮层内容（取值来自当前结果集）。 */
+let openCap: FilterCapsule | null = null;
+const drawerMq = window.matchMedia("(max-width: 768px)");
 let nameTimer: number | undefined;
 let pathTimer: number | undefined;
 
@@ -604,16 +618,52 @@ function el2<T extends HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null;
 }
 
-/** 「筛选」按钮的生效条件数角标 + 清空按钮的可用态。 */
+/** 名称胶囊摘要的计数口径（原型 filter-panel-c）：4 个开关各自计 1，镜像
+ *  浮层里的勾选数（开关自身构成「已设置」，即使当前维度尚无条件）。 */
+function nameCapCount(f: FilterState): number {
+  return (f.nameCase ? 1 : 0) + (f.nameGlob ? 1 : 0) + (f.nameExclude ? 1 : 0) + (f.pathExclude ? 1 : 0);
+}
+
+/** 类型胶囊摘要的计数口径：极性开关 + 已选类别/扩展名个数。 */
+function kindCapCount(f: FilterState): number {
+  return (f.groupsExclude ? 1 : 0) + f.groups.length + (f.extsExclude ? 1 : 0) + f.exts.length;
+}
+
+/** 三胶囊的摘要 + 数字徽章 + 清空按钮的可用态（#137）。
+ *  名称/类型：无筛选「全部」，有筛选「N 项」+ 徽章；时间：预设名 / 自定义 /
+ *  「全部」，单条件维度不挂数字徽章。明细仍由 #filter-chips 承担。 */
 function renderFilterBar(): void {
-  const n = countActive(state.filters);
-  const badge = el2("f-badge");
-  if (badge) {
-    badge.hidden = n === 0;
-    badge.textContent = String(n);
-  }
+  const f = state.filters;
   const clear = el2<HTMLButtonElement>("f-clear");
-  if (clear) clear.disabled = n === 0;
+  if (clear) clear.disabled = countActive(state.filters) === 0;
+
+  const counts: Record<"name" | "kind", number> = { name: nameCapCount(f), kind: kindCapCount(f) };
+  const sumIds = { name: "f-toggle-sum", kind: "f-cap-kind-sum" };
+  const badgeIds = { name: "f-badge", kind: "f-cap-kind-badge" };
+  for (const cap of ["name", "kind"] as const) {
+    const sum = el2(sumIds[cap]);
+    if (sum) sum.textContent = counts[cap] > 0 ? t("fcapN", { n: counts[cap] }) : t("fcapAll");
+    const badge = el2(badgeIds[cap]);
+    if (badge) {
+      badge.hidden = counts[cap] === 0;
+      badge.textContent = String(counts[cap]);
+    }
+    el2(CAP_BUTTON[cap])?.classList.toggle("on", counts[cap] > 0);
+  }
+  const timeSum = el2("f-cap-time-sum");
+  if (timeSum) {
+    // 与原型一致：自定义起止日期在场时优先显示「自定义」，否则显示预设名。
+    timeSum.textContent =
+      f.timeFrom.trim() || f.timeTo.trim()
+        ? t("filterCustom")
+        : f.timePreset
+          ? timeLabel(f.timePreset)
+          : t("fcapAll");
+  }
+  el2(CAP_BUTTON.time)?.classList.toggle(
+    "on",
+    f.timePreset !== "" || f.timeFrom.trim() !== "" || f.timeTo.trim() !== "",
+  );
 }
 
 /** 生效条件 chips：每枚可单独删除，行尾一个「清空全部条件」。 */
@@ -720,15 +770,62 @@ function renderFilterPanel(): void {
   syncChecked("f-groups-exclude", f.groupsExclude);
   syncChecked("f-exts-exclude", f.extsExclude);
   syncChecked("f-time-exclude", f.timeExclude);
-  syncChecked("f-size-exclude", f.sizeExclude);
   renderExtList();
   fillSelect("f-time", ["", "today", "yesterday", "60d"], (v) => timeLabel(v as TimePreset), f.timePreset);
-  fillSelect(
-    "f-size",
-    ["", "lt10k", "lt100k", "lt1m", "lt10m", "gt100m"],
-    (v) => sizeLabel(v as SizePreset),
-    f.sizePreset,
-  );
+}
+
+/** 开关三胶囊（#137）：一次只开一个；aria-expanded 跟随各自胶囊（#f-toggle
+ *  的开合语义原样保留在「名称」胶囊上）；≤768px 时给遮罩置位。 */
+function setCapsuleOpen(cap: FilterCapsule | null): void {
+  openCap = cap;
+  for (const c of CAPS) {
+    const btn = el2<HTMLElement>(CAP_BUTTON[c]);
+    const pop = el2<HTMLElement>(CAP_POPOVER[c]);
+    if (btn) btn.setAttribute("aria-expanded", String(c === cap));
+    if (pop) pop.hidden = c !== cap;
+  }
+  const mask = el2("fp-mask");
+  if (mask) mask.hidden = cap === null || !drawerMq.matches;
+  if (cap !== null) renderFilterPanel();
+}
+
+/** 桌面浮层右缘出视口时左移夹回（原型 filter-panel-c 的 place()）；
+ *  窄屏抽屉整宽，不需要。 */
+function clampPopover(cap: FilterCapsule): void {
+  if (drawerMq.matches) return;
+  const pop = el2<HTMLElement>(CAP_POPOVER[cap]);
+  if (!pop) return;
+  pop.style.left = "0px";
+  const overflow = pop.getBoundingClientRect().right - window.innerWidth + 8;
+  if (overflow > 0) pop.style.left = `${-overflow}px`;
+}
+
+/** 三胶囊的开合事件（#137）：点胶囊开/关（一次只开一个）；点胶囊与浮层之外
+ *  关闭；Esc 关闭；≤768px 点遮罩收起；跨断点变化时直接收起。勾选走
+ *  setFilters → renderAll，不开合——「勾选立即生效且浮层不关」。 */
+function wireCapsules(): void {
+  for (const cap of CAPS) {
+    el2<HTMLButtonElement>(CAP_BUTTON[cap])?.addEventListener("click", () => {
+      const next = openCap === cap ? null : cap;
+      setCapsuleOpen(next);
+      if (next !== null) clampPopover(next);
+    });
+  }
+  document.addEventListener("click", (e) => {
+    if (openCap === null) return;
+    const target = e.target as Node | null;
+    if (!target) return;
+    for (const cap of CAPS) {
+      if (el2(CAP_BUTTON[cap])?.contains(target)) return;
+      if (el2(CAP_POPOVER[cap])?.contains(target)) return;
+    }
+    setCapsuleOpen(null);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && openCap !== null) setCapsuleOpen(null);
+  });
+  el2("fp-mask")?.addEventListener("click", () => setCapsuleOpen(null));
+  drawerMq.addEventListener("change", () => setCapsuleOpen(null));
 }
 
 function wireFilters(): void {
@@ -749,17 +846,6 @@ function wireFilters(): void {
     });
   }
 
-  const toggle = el2<HTMLButtonElement>("f-toggle");
-  const panel = el2("filter-panel");
-  toggle?.addEventListener("click", () => {
-    if (!panel) return;
-    const open = panel.hidden === true;
-    panel.hidden = !open;
-    filterPanelOpen = open;
-    toggle.setAttribute("aria-expanded", String(open));
-    if (open) renderFilterPanel();
-  });
-
   el2("f-clear")?.addEventListener("click", () => {
     clearAllFilters();
     syncFilterInputs();
@@ -768,6 +854,8 @@ function wireFilters(): void {
     clearAllFilters();
     syncFilterInputs();
   });
+
+  wireCapsules();
 
   const bindCheck = (
     id: string,
@@ -778,8 +866,7 @@ function wireFilters(): void {
       | "pathExclude"
       | "groupsExclude"
       | "extsExclude"
-      | "timeExclude"
-      | "sizeExclude",
+      | "timeExclude",
   ): void => {
     const box = el2<HTMLInputElement>(id);
     box?.addEventListener("change", () => setFilters({ ...state.filters, [key]: box.checked }));
@@ -791,7 +878,6 @@ function wireFilters(): void {
   bindCheck("f-groups-exclude", "groupsExclude");
   bindCheck("f-exts-exclude", "extsExclude");
   bindCheck("f-time-exclude", "timeExclude");
-  bindCheck("f-size-exclude", "sizeExclude");
 
   el2<HTMLSelectElement>("f-time")?.addEventListener("change", (e) => {
     const sel = e.target as HTMLSelectElement;
@@ -805,18 +891,8 @@ function wireFilters(): void {
     const input = e.target as HTMLInputElement;
     setFilters({ ...state.filters, timeTo: input.value });
   });
-  el2<HTMLSelectElement>("f-size")?.addEventListener("change", (e) => {
-    const sel = e.target as HTMLSelectElement;
-    setFilters({ ...state.filters, sizePreset: sel.value as SizePreset });
-  });
-  const numChange = (id: string, key: "sizeMin" | "sizeMax"): void => {
-    const input = el2<HTMLInputElement>(id);
-    input?.addEventListener("change", () => {
-      setFilters({ ...state.filters, [key]: input.value });
-    });
-  };
-  numChange("f-size-min", "sizeMin");
-  numChange("f-size-max", "sizeMax");
+  // 大小筛选 UI 已随 #137 移除（FilterState 的 size 字段与后端口径保留，
+  // 将来补 UI 只需还原控件与这几条绑定）。
 
   el2("f-ext-search")?.addEventListener("input", (e) => {
     extSearchTerm = (e.target as HTMLInputElement).value;
@@ -850,8 +926,6 @@ function syncFilterInputs(): void {
   setChecked("f-name-glob", f.nameGlob);
   setVal("f-time-from", f.timeFrom);
   setVal("f-time-to", f.timeTo);
-  setVal("f-size-min", f.sizeMin);
-  setVal("f-size-max", f.sizeMax);
   renderFilterBar();
   renderFilterChips();
 }

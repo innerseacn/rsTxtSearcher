@@ -28,7 +28,13 @@ const zh = {
   timeYesterday: "昨天",
   time60d: "近 60 天",
   filterToggle: "筛选",
-  filterClear: "清空",
+  filterClear: "清除筛选",
+  // ---- 筛选三胶囊（票 #137）----
+  fcapName: "名称",
+  fcapKind: "类型",
+  fcapTime: "时间",
+  fcapAll: "全部",
+  fcapN: "{n} 项",
   filterNamePlaceholder: "文件名包含…",
   filterPathPlaceholder: "路径包含…",
   filterCaseSensitive: "区分大小写",
@@ -325,7 +331,13 @@ const en: Record<TKey, string> = {
   timeYesterday: "Yesterday",
   time60d: "Last 60 days",
   filterToggle: "Filters",
-  filterClear: "Clear",
+  filterClear: "Clear filters",
+  // ---- Filter capsules (#137) ----
+  fcapName: "Name",
+  fcapKind: "Type",
+  fcapTime: "Time",
+  fcapAll: "All",
+  fcapN: "{n} set",
   filterNamePlaceholder: "Filename contains…",
   filterPathPlaceholder: "Path contains…",
   filterCaseSensitive: "Match case",
@@ -714,13 +726,16 @@ export function applyStaticText(): void {
     const el = document.getElementById(id) as HTMLInputElement | null;
     if (el) el.placeholder = t(key);
   };
-  fText("f-toggle", "filterToggle");
+  // 三胶囊（票 #137）：标签挂在各自的 label span 上，摘要/徽章由
+  // main.ts::renderFilterBar 按当前筛选状态实时刷新。
+  fText("f-toggle-label", "fcapName");
+  fText("f-cap-kind-label", "fcapKind");
+  fText("f-cap-time-label", "fcapTime");
   fText("f-clear", "filterClear");
   fText("f-clear-chips", "filterClearAll");
   fPlaceholder("f-name", "filterNamePlaceholder");
   fPlaceholder("f-path", "filterPathPlaceholder");
   fPlaceholder("f-ext-search", "filterExtSearch");
-  fText("f-size-unit", "sizeUnitKb");
   fText("f-label-case", "filterCaseSensitive");
   fText("f-label-glob", "filterGlob");
   fText("f-label-name-exclude", "filterExcludeName");
@@ -728,17 +743,13 @@ export function applyStaticText(): void {
   fText("f-label-groups-exclude", "filterExcludeGroups");
   fText("f-label-exts-exclude", "filterExcludeExts");
   fText("f-label-time-exclude", "filterExcludeTime");
-  fText("f-label-size-exclude", "filterExcludeSize");
   fText("f-panel-groups", "filterPanelGroups");
   fText("f-panel-kind", "filterPanelKind");
   fText("f-panel-time", "filterPanelTime");
-  fText("f-panel-size", "filterPanelSize");
   fText("f-ext-all", "filterExtAll");
   fText("f-ext-none", "filterExtNone");
   fText("f-time-from-label", "timeFrom");
   fText("f-time-to-label", "timeTo");
-  fText("f-size-min-label", "sizeMin");
-  fText("f-size-max-label", "sizeMax");
   const head = (sel: string, key: TKey): void => {
     const el = document.querySelector(sel);
     if (el) el.textContent = t(key);

@@ -32,68 +32,75 @@
 
       <div id="content">
         <section id="main-view">
+          <!-- 筛选三胶囊工具条（票 #137，原型 filter-panel-c）：名称/路径输入留在
+               本行；4 个开关进「名称」胶囊、类别与扩展名进「类型」、时间进「时间」
+               胶囊。浮层容器是各胶囊后面的 .fp-pop——桌面 (>768px) 弹浮层、一次只
+               开一个；≤768px 同一容器由 CSS 切成底部抽屉并配 #fp-mask 遮罩。
+               大小筛选 UI 已移除（后端 FilterState 字段保留）。 -->
           <div id="filter-bar">
             <input id="f-name" type="text" autocomplete="off" spellcheck="false" />
             <input id="f-path" type="text" autocomplete="off" spellcheck="false" />
-            <button id="f-toggle" type="button" aria-expanded="false" aria-controls="filter-panel">
-              <span id="f-toggle-label"></span><span id="f-badge" hidden></span>
-            </button>
+            <div class="fcap-wrap">
+              <button id="f-toggle" type="button" class="fcap" data-cap="name" aria-expanded="false" aria-controls="filter-panel">
+                <span id="f-toggle-label"></span><span class="fcap-sum" id="f-toggle-sum"></span><span class="fcap-badge" id="f-badge" hidden></span><span class="fcap-caret" aria-hidden="true">▾</span>
+              </button>
+              <div id="filter-panel" class="fp-pop" hidden>
+                <div class="fgroup">
+                  <h3 id="f-panel-groups"></h3>
+                  <div class="fgroup-body">
+                    <label class="frow"><input id="f-name-case" type="checkbox" /><span id="f-label-case"></span></label>
+                    <label class="frow"><input id="f-name-glob" type="checkbox" /><span id="f-label-glob"></span></label>
+                    <label class="frow"><input id="f-name-exclude" type="checkbox" /><span id="f-label-name-exclude"></span></label>
+                    <label class="frow"><input id="f-path-exclude" type="checkbox" /><span id="f-label-path-exclude"></span></label>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="fcap-wrap">
+              <button id="f-cap-kind" type="button" class="fcap" data-cap="kind" aria-expanded="false" aria-controls="filter-panel-kind">
+                <span class="fcap-label" id="f-cap-kind-label"></span><span class="fcap-sum" id="f-cap-kind-sum"></span><span class="fcap-badge" id="f-cap-kind-badge" hidden></span><span class="fcap-caret" aria-hidden="true">▾</span>
+              </button>
+              <div id="filter-panel-kind" class="fp-pop" hidden>
+                <div class="fgroup">
+                  <h3 id="f-panel-kind"></h3>
+                  <div class="fgroup-body">
+                    <label class="frow"><input id="f-groups-exclude" type="checkbox" /><span id="f-label-groups-exclude"></span></label>
+                    <div class="fchecks" id="f-groups"></div>
+                    <div class="fext">
+                      <label class="frow"><input id="f-exts-exclude" type="checkbox" /><span id="f-label-exts-exclude"></span></label>
+                      <div class="fext-head">
+                        <input id="f-ext-search" type="text" autocomplete="off" spellcheck="false" />
+                        <button id="f-ext-all" type="button"></button>
+                        <button id="f-ext-none" type="button"></button>
+                      </div>
+                      <div class="fext-list" id="f-ext-list"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="fcap-wrap">
+              <button id="f-cap-time" type="button" class="fcap" data-cap="time" aria-expanded="false" aria-controls="filter-panel-time">
+                <span class="fcap-label" id="f-cap-time-label"></span><span class="fcap-sum" id="f-cap-time-sum"></span><span class="fcap-caret" aria-hidden="true">▾</span>
+              </button>
+              <div id="filter-panel-time" class="fp-pop" hidden>
+                <div class="fgroup">
+                  <h3 id="f-panel-time"></h3>
+                  <div class="fgroup-body">
+                    <select id="f-time" class="f-select"></select>
+                    <div class="frow">
+                      <span id="f-time-from-label"></span><input id="f-time-from" type="date" />
+                      <span id="f-time-to-label"></span><input id="f-time-to" type="date" />
+                    </div>
+                    <label class="frow"><input id="f-time-exclude" type="checkbox" /><span id="f-label-time-exclude"></span></label>
+                  </div>
+                </div>
+              </div>
+            </div>
             <button id="f-clear" type="button"></button>
           </div>
 
-          <div id="filter-panel" hidden>
-            <div class="fgroup">
-              <h3 id="f-panel-groups"></h3>
-              <div class="fgroup-body">
-                <label class="frow"><input id="f-name-case" type="checkbox" /><span id="f-label-case"></span></label>
-                <label class="frow"><input id="f-name-glob" type="checkbox" /><span id="f-label-glob"></span></label>
-                <label class="frow"><input id="f-name-exclude" type="checkbox" /><span id="f-label-name-exclude"></span></label>
-                <label class="frow"><input id="f-path-exclude" type="checkbox" /><span id="f-label-path-exclude"></span></label>
-              </div>
-            </div>
-
-            <div class="fgroup">
-              <h3 id="f-panel-kind"></h3>
-              <div class="fgroup-body">
-                <label class="frow"><input id="f-groups-exclude" type="checkbox" /><span id="f-label-groups-exclude"></span></label>
-                <div class="fchecks" id="f-groups"></div>
-                <div class="fext">
-                  <label class="frow"><input id="f-exts-exclude" type="checkbox" /><span id="f-label-exts-exclude"></span></label>
-                  <div class="fext-head">
-                    <input id="f-ext-search" type="text" autocomplete="off" spellcheck="false" />
-                    <button id="f-ext-all" type="button"></button>
-                    <button id="f-ext-none" type="button"></button>
-                  </div>
-                  <div class="fext-list" id="f-ext-list"></div>
-                </div>
-              </div>
-            </div>
-
-            <div class="fgroup">
-              <h3 id="f-panel-time"></h3>
-              <div class="fgroup-body">
-                <select id="f-time" class="f-select"></select>
-                <div class="frow">
-                  <span id="f-time-from-label"></span><input id="f-time-from" type="date" />
-                  <span id="f-time-to-label"></span><input id="f-time-to" type="date" />
-                </div>
-                <label class="frow"><input id="f-time-exclude" type="checkbox" /><span id="f-label-time-exclude"></span></label>
-              </div>
-            </div>
-
-            <div class="fgroup">
-              <h3 id="f-panel-size"></h3>
-              <div class="fgroup-body">
-                <select id="f-size" class="f-select"></select>
-                <div class="frow">
-                  <span id="f-size-min-label"></span><input id="f-size-min" type="number" min="0" step="1" />
-                  <span id="f-size-max-label"></span><input id="f-size-max" type="number" min="0" step="1" />
-                  <span id="f-size-unit"></span>
-                </div>
-                <label class="frow"><input id="f-size-exclude" type="checkbox" /><span id="f-label-size-exclude"></span></label>
-              </div>
-            </div>
-          </div>
+          <div id="fp-mask" hidden></div>
 
           <div id="filter-chips" hidden>
             <span id="filter-chips-list"></span>
