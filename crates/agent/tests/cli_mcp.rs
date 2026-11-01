@@ -25,16 +25,36 @@ struct Fixture {
 }
 
 fn unique_dir(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "rstxt-agent-e2e-{tag}-{}-{nanos}",
-        std::process::id()
+        "rstxt-agent-e2e-{tag}-{}-{nanos}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
     ));
+    let _ = fs::remove_dir_all(&dir); // stale leftover from a crashed run
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// `remove_dir_all` with short retries (#140): under parallel test load the OS
+/// can transiently refuse the removal (observed `DirectoryNotEmpty`); a real
+/// failure still panics.
+fn remove_dir_all_retry(dir: &Path) {
+    use std::time::Duration;
+    for attempt in 0..5u32 {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return,
+            Err(_) if attempt < 4 => {
+                std::thread::sleep(Duration::from_millis(50 * u64::from(attempt + 1)));
+            }
+            Err(e) => panic!("remove_dir_all({}) failed after retries: {e}", dir.display()),
+        }
+    }
 }
 
 fn indexed(path: &Path, category: &str, size: i64) -> FileRecord {
@@ -301,7 +321,7 @@ fn cli_search_preview_stats_failures_are_json_and_read_only() {
     // @title the read-only contract
     assert_eq!(snapshot(&fixture.dir), before, "data dir changed");
 
-    fs::remove_dir_all(&fixture.dir).unwrap();
+    remove_dir_all_retry(&fixture.dir);
 }
 
 #[test]
@@ -372,7 +392,7 @@ fn mcp_stdio_answers_initialize_list_call_and_errors() {
     assert_eq!(replies[4]["error"]["code"], -32601);
 
     assert_eq!(snapshot(&fixture.dir), before, "data dir changed");
-    fs::remove_dir_all(&fixture.dir).unwrap();
+    remove_dir_all_retry(&fixture.dir);
 }
 
 #[test]
@@ -400,7 +420,7 @@ fn missing_data_dir_is_refused_without_creating_anything() {
         .contains("index not found"));
 
     assert_eq!(snapshot(&home), before, "read-only ops created files");
-    fs::remove_dir_all(&home).unwrap();
+    remove_dir_all_retry(&home);
 }
 
 #[test]
@@ -438,5 +458,5 @@ fn reveal_refuses_a_path_that_does_not_exist() {
     assert!(stdout.is_empty());
     assert_eq!(json_of(&stderr)["error"]["code"], "path_not_found");
     assert_eq!(snapshot(&home).len(), 0);
-    fs::remove_dir_all(&home).unwrap();
+    remove_dir_all_retry(&home);
 }

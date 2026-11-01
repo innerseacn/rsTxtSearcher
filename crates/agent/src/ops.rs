@@ -570,6 +570,43 @@ fn overlaps(a: (i64, i64), b: (i64, i64)) -> bool {
 mod tests {
     use super::*;
 
+    /// Process-unique scratch dir for tests (#140): `pid` + a monotonic
+    /// counter (nanos alone can still be read as "may collide" under parallel
+    /// load). Pre-cleans a stale leftover so a crashed earlier run cannot
+    /// poison the next one.
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rstxt-agent-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `remove_dir_all` with short retries (#140): under parallel test load
+    /// (WSL and CI) the OS can transiently refuse the removal — the observed
+    /// panic was `DirectoryNotEmpty` while the directory's entries were still
+    /// being drained. Retrying absorbs it; a real failure still panics.
+    fn remove_dir_all_retry(dir: &std::path::Path) {
+        use std::time::Duration;
+        for attempt in 0..5u32 {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => return,
+                Err(_) if attempt < 4 => {
+                    std::thread::sleep(Duration::from_millis(50 * u64::from(attempt + 1)));
+                }
+                Err(e) => panic!(
+                    "remove_dir_all({}) failed after retries: {e}",
+                    dir.display()
+                ),
+            }
+        }
+    }
+
     fn hit(name: &str, path: &str, category: &str, group: &str, mtime: i64, size: i64) -> HitOut {
         HitOut {
             path: path.into(),
@@ -699,15 +736,7 @@ mod tests {
 
     #[test]
     fn preview_serves_disk_chunks_and_container_extracts() {
-        let dir = std::env::temp_dir().join(format!(
-            "rstxt-agent-preview-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = unique_test_dir("preview");
         let text = dir.join("a.txt");
         std::fs::write(&text, "hello").unwrap();
         let index_dir = dir.join("index");
@@ -739,20 +768,12 @@ mod tests {
         let out = preview_of(&reader, container.to_str().unwrap(), None);
         assert_eq!(out.source, PreviewSource::Extract);
         assert!(out.text.is_none());
-        std::fs::remove_dir_all(dir).unwrap();
+        remove_dir_all_retry(&dir);
     }
 
     #[test]
     fn disk_chunks_resume_at_the_utf8_cut() {
-        let dir = std::env::temp_dir().join(format!(
-            "rstxt-agent-chunk-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = unique_test_dir("chunk");
         let path = dir.join("cn.txt");
         let text = "中".repeat((PREVIEW_CHUNK / 3) + 10);
         std::fs::write(&path, &text).unwrap();
@@ -766,7 +787,7 @@ mod tests {
             first.text.chars().count() + second.text.chars().count(),
             text.chars().count()
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        remove_dir_all_retry(&dir);
     }
 
     #[test]
