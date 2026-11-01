@@ -54,3 +54,40 @@ jobs:
 
       - name: Test count baseline (warn-only, retro #5)
         run: bash scripts/check-test-count.sh
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Frontend build (tsc + vite)
+        run: |
+          npm ci
+          npm run build
+
+      - name: Cargo build (vendored, offline)
+        run: cargo build --offline
+
+      - name: Cargo test
+        run: cargo test --offline
+
+      - name: Cargo clippy
+        run: cargo clippy --offline --all-targets -- -D warnings
+
+      - name: Test count baseline (warn-only, per-OS baseline)
+        run: bash scripts/check-test-count.sh

@@ -39,7 +39,7 @@ npm run tauri dev       # dev window with live frontend
 npm run tauri build     # → target/release/bundle/{macos/rsTxtSearcher.app, *.dmg}
 ```
 
-CI: `.github/workflows/ci.yml` currently runs `ubuntu-latest` only (apt Tauri deps → `npm ci` + `npm run build` → `cargo build/test/clippy --offline`). The cross-platform phase adds a `windows-latest` job; macOS is deferred with the Mac release phase (ADR-0006). Watch with `gh run watch`.
+CI: `.github/workflows/ci.yml` runs `ubuntu-latest` + `windows-latest` (apt Tauri deps on Linux; `npm ci` + `npm run build` → `cargo build/test/clippy --offline` on both; per-OS test-count baseline). macOS is deferred with the Mac release phase (ADR-0006). Watch with `gh run watch`.
 
 ## Key decisions (locked in PLAN.md — don't relitigate)
 
