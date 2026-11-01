@@ -473,6 +473,19 @@ input:focus-visible,
 /* current hit in the ⌃ n/m ⌄ walk (#89 C): a ring keeps it apart from plain marks */
 .pl mark.pv-current { outline: 2px solid var(--accent); outline-offset: -1px; }
 
+/* 自动换行（票 #139）：#preview-body 挂 .pv-wrap 时文本行折行。光给 .lt 加
+   pre-wrap 不够——max-content 按「不取软换行点」测量，行盒仍会撑到整行宽、
+   横滚照旧，折行永远不会触发；所以换行模式把 .pl 收回容器宽（min-width:100%
+   保留），.lt 从 flex:none 改成可伸可缩并放开 min-width，overflow-wrap:
+   anywhere 兜底无空格长串。行号 .ln 随行盒折行顶对齐；折行模式下没有横向
+   runway，sticky 的 .ln 停在 left:0 即可，两者不打架。表格模式（.pv-table）
+   不挂这个 class，单元格的 pre 不受影响。 */
+.pv-wrap .pl { width: auto; align-items: flex-start; }
+.pv-wrap .pl .lt {
+  flex: 1 1 auto; min-width: 0;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
 /* table view (#90): a real grid — every cell keeps its border, so missing
    values show as empty cells instead of collapsing the columns. The row
    number column mirrors `.pl .ln` (sticky left). */

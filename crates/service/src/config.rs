@@ -99,6 +99,10 @@ pub struct Config {
     pub theme: Theme,
     #[serde(default)]
     pub language: Language,
+    /// 预览「自动换行」（票 #139）：`true`（默认）文本预览折行显示；`false`
+    /// 维持横向滚动（`white-space: pre`）。纯前端偏好，不属于
+    /// `scan_relevant` —— 改动只落盘，绝不触发服务重启。
+    pub preview_wrap: bool,
     /// Global-hotkey accelerator (票 #115, ADR-0005 决策 6). A missing field
     /// defaults to [`DEFAULT_HOTKEY`] (via the container-level `default`); an
     /// **explicitly empty** string means the user disabled the hotkey — those
@@ -151,6 +155,7 @@ impl Default for Config {
             skip_hidden: true,
             scan_interval: ScanInterval::ThirtyMinutes,
             watch_enabled: true,
+            preview_wrap: true,
             theme: Theme::default(),
             language: Language::default(),
             hotkey: DEFAULT_HOTKEY.to_string(),
@@ -235,6 +240,7 @@ mod tests {
         assert!(cfg.skip_hidden);
         assert_eq!(cfg.scan_interval, ScanInterval::ThirtyMinutes);
         assert!(cfg.watch_enabled, "watcher on by default (#99 keeps v1 behavior)");
+        assert!(cfg.preview_wrap, "preview wraps by default (#139)");
         for d in [
             "node_modules",
             "target",
@@ -283,6 +289,7 @@ exclude_patterns = [".zz"]
 skip_hidden = false
 scan_interval = "4h"
 watch_enabled = false
+preview_wrap = false
 "#,
         )
         .unwrap();
@@ -293,6 +300,7 @@ watch_enabled = false
         assert!(!cfg.skip_hidden);
         assert_eq!(cfg.scan_interval, ScanInterval::FourHours);
         assert!(!cfg.watch_enabled);
+        assert!(!cfg.preview_wrap);
     }
 
     #[test]
@@ -380,6 +388,29 @@ watch_enabled = false
     fn default_hotkey_is_the_adr_accelerator() {
         assert_eq!(DEFAULT_HOTKEY, "CommandOrControl+Shift+Space");
         assert_eq!(Config::default().hotkey, DEFAULT_HOTKEY);
+    }
+
+    #[test]
+    fn preview_wrap_round_trips() {
+        // 票 #139: the wrap preference survives save/load, and a config written
+        // before the field existed loads as wrap-on (container-level serde
+        // default → Config::default(), not bool::default()).
+        let path = tmp_path("preview-wrap");
+        std::fs::write(&path, "preview_wrap = false\n").unwrap();
+        let off = load(&path).unwrap();
+        assert!(!off.preview_wrap);
+        save(&off, &path).unwrap();
+        assert_eq!(load(&path).unwrap(), off, "explicit false round-trips");
+
+        let path_on = tmp_path("preview-wrap-on");
+        save(&Config::default(), &path_on).unwrap();
+        let back = load(&path_on).unwrap();
+        assert!(back.preview_wrap, "default is wrap-on");
+        let toml_text = std::fs::read_to_string(&path_on).unwrap();
+        assert!(
+            toml_text.contains("preview_wrap = true"),
+            "field is written out, got: {toml_text}"
+        );
     }
 
     #[test]

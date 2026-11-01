@@ -1,5 +1,6 @@
 import {
   configGet,
+  configSet,
   onLaunchRequest,
   onProgress,
   openFile,
@@ -968,6 +969,13 @@ let previewToolSig = "";
 let previewHitButtons: HTMLButtonElement[] = [];
 /** Cap the rendered hit / co-occurrence entries; every count stays whole. */
 const PREVIEW_LIST_MAX = 200;
+/** 自动换行 preference (票 #139): read once at boot from the config, flipped
+ *  live by the preview toolbar toggle and written straight back through
+ *  `config_set` (UI-only field — the backend saves without a restart). */
+let previewWrapPref = true;
+/** Serializes the configGet→configSet chain behind the toggle so two quick
+ *  clicks can never interleave and leave a stale `preview_wrap` on disk. */
+let previewWrapPersist: Promise<void> = Promise.resolve();
 
 function pvBody(): HTMLElement | null {
   return document.getElementById("preview-body");
@@ -1534,6 +1542,58 @@ function buildPreviewTools(): HTMLElement {
   return tools;
 }
 
+/** Button label of the wrap toggle (票 #139): the text names the action the
+ *  click performs, so a plain two-state button needs no extra state marker. */
+function previewWrapLabel(): string {
+  return previewWrapPref ? t("previewWrapOff") : t("previewWrapOn");
+}
+
+/** Syncs the toolbar toggle's label/aria state with `previewWrapPref`. */
+function syncPreviewWrapButton(): void {
+  const btn = document.getElementById("preview-wrap");
+  if (!btn) return;
+  btn.textContent = previewWrapLabel();
+  btn.setAttribute("aria-pressed", String(previewWrapPref));
+}
+
+/** Writes the wrap preference back through the settings config path (票 #139):
+ *  `config_set` persists and — because `preview_wrap` is not scan-relevant —
+ *  never restarts the service. The chain is serialized so rapid clicks can't
+ *  interleave two read-modify-write rounds on a stale config. */
+function persistPreviewWrap(): void {
+  previewWrapPersist = previewWrapPersist
+    .then(async () => {
+      const cfg = await configGet();
+      cfg.preview_wrap = previewWrapPref;
+      await configSet(cfg);
+    })
+    .catch((e) => console.error("preview wrap persist failed", e));
+}
+
+/** 自动换行 toggle (票 #139): flips the `pv-wrap` class on the live preview
+ *  body — no DOM rebuild, no animation. Wrapping changes every row's height
+ *  while row identity is unchanged, so the vertical position is restored on
+ *  the first visible row as an anchor; the horizontal offset is dropped
+ *  (wrap mode has no horizontal runway) instead of restored. */
+function togglePreviewWrap(): void {
+  const body = pvBody();
+  if (!body || !pv || pv.mode !== "text") return;
+  const bodyTop = body.getBoundingClientRect().top;
+  let anchor: HTMLElement | null = null;
+  for (const pl of Array.from(body.querySelectorAll<HTMLElement>(".pl"))) {
+    if (pl.getBoundingClientRect().bottom > bodyTop) {
+      anchor = pl;
+      break;
+    }
+  }
+  previewWrapPref = !previewWrapPref;
+  body.classList.toggle("pv-wrap", previewWrapPref);
+  syncPreviewWrapButton();
+  body.scrollLeft = 0;
+  if (anchor) body.scrollTop += anchor.getBoundingClientRect().top - bodyTop;
+  persistPreviewWrap();
+}
+
 /** Re-applies the preview chrome's zh/en strings on the live pane, rebuilding
  *  the tool panel only when the language actually changed (票 #104 i18n). */
 function applyPreviewI18n(): void {
@@ -1562,6 +1622,7 @@ function applyPreviewI18n(): void {
   if (modeTable) modeTable.textContent = t("previewModeTable");
   const modeText = document.getElementById("preview-mode-text");
   if (modeText) modeText.textContent = t("previewModeText");
+  syncPreviewWrapButton();
   if (pv) updatePreviewSourceNote(pv);
   const lang = getLang();
   if (lang !== previewLang) {
@@ -1794,6 +1855,17 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
   });
   const btns = document.createElement("div");
   btns.className = "preview-btns";
+  // 自动换行 toggle (票 #139): text mode only — the table grid keeps its own
+  // `white-space: pre` cells, so the button is simply absent there.
+  if (view === "text") {
+    const wrapBtn = document.createElement("button");
+    wrapBtn.id = "preview-wrap";
+    wrapBtn.type = "button";
+    wrapBtn.textContent = previewWrapLabel();
+    wrapBtn.setAttribute("aria-pressed", String(previewWrapPref));
+    wrapBtn.addEventListener("click", togglePreviewWrap);
+    btns.append(wrapBtn);
+  }
   btns.append(openBtn, dirBtn);
 
   // 表格/原文 toggle (票 #90): sheet formats open as a grid by default; the
@@ -1827,6 +1899,7 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
 
   const body = document.createElement("div");
   body.id = "preview-body";
+  if (view === "text" && previewWrapPref) body.classList.add("pv-wrap");
   body.textContent = t("loading");
   pane.appendChild(body);
 
@@ -1993,6 +2066,7 @@ window.addEventListener("DOMContentLoaded", () => {
     try {
       const cfg: Config = await configGet();
       setLang(cfg.language);
+      previewWrapPref = cfg.preview_wrap;
       if (cfg.theme !== "system") {
         document.documentElement.dataset.theme = cfg.theme;
       }

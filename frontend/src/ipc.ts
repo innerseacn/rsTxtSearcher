@@ -139,6 +139,8 @@ export interface Config {
   language: "zh" | "en";
   /** Global-hotkey accelerator (票 #115). Empty string = hotkey disabled. */
   hotkey: string;
+  /** Preview soft-wrap preference (票 #139). Text-only; table mode ignores it. */
+  preview_wrap: boolean;
 }
 
 export const search = (req: SearchReq): Promise<SearchOut> =>

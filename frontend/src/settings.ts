@@ -564,6 +564,10 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
     theme: themeSel.value as Config["theme"],
     language: langSel.value as Config["language"],
     hotkey: hkIn.value.trim(),
+    // 票 #139: the wrap toggle lives in the preview toolbar, not this form —
+    // carry the value loaded at open through untouched so saving here never
+    // resets it.
+    preview_wrap: cfg.preview_wrap,
   });
 
   const initialJson = JSON.stringify(buildNext());
