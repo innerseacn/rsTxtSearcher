@@ -976,3 +976,48 @@ input[type="checkbox"] { accent-color: var(--accent); }
   color: #fff;
 }
 .unlock-btns .unlock-confirm:hover:not(:disabled) { color: #fff; filter: brightness(1.08); }
+
+/* ---- 统一滚动条 (#138, 依 #132 决议) -------------------------------
+   全站 7 个滚动容器 (.fext-list / #table-scroll / #preview-body /
+   #preview-tool-panel / #failures-view / .set-main / #syntax-help) 一套
+   观感：细滚动条，只复用既有 token，不新增调色板。hover/active 挂在
+   thumb 伪元素自身上——仅当光标位于滚动条上才变色，与容器 hover 无关。
+   降级条款：macOS 本阶段不在 CI，未来 Mac 适配时若发现常驻滚动条挤压
+   sticky 行号（.pl .ln / 表格行号列），该容器降级为仅
+   `scrollbar-width: thin`（去掉 webkit 8px 定宽）。 */
+.fext-list, #table-scroll, #preview-body, #preview-tool-panel,
+#failures-view, .set-main, #syntax-help {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.fext-list::-webkit-scrollbar, #table-scroll::-webkit-scrollbar,
+#preview-body::-webkit-scrollbar, #preview-tool-panel::-webkit-scrollbar,
+#failures-view::-webkit-scrollbar, .set-main::-webkit-scrollbar,
+#syntax-help::-webkit-scrollbar {
+  width: 8px; height: 8px;
+}
+.fext-list::-webkit-scrollbar-track, #table-scroll::-webkit-scrollbar-track,
+#preview-body::-webkit-scrollbar-track, #preview-tool-panel::-webkit-scrollbar-track,
+#failures-view::-webkit-scrollbar-track, .set-main::-webkit-scrollbar-track,
+#syntax-help::-webkit-scrollbar-track {
+  background: transparent;
+}
+.fext-list::-webkit-scrollbar-thumb, #table-scroll::-webkit-scrollbar-thumb,
+#preview-body::-webkit-scrollbar-thumb, #preview-tool-panel::-webkit-scrollbar-thumb,
+#failures-view::-webkit-scrollbar-thumb, .set-main::-webkit-scrollbar-thumb,
+#syntax-help::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+.fext-list::-webkit-scrollbar-thumb:hover, #table-scroll::-webkit-scrollbar-thumb:hover,
+#preview-body::-webkit-scrollbar-thumb:hover, #preview-tool-panel::-webkit-scrollbar-thumb:hover,
+#failures-view::-webkit-scrollbar-thumb:hover, .set-main::-webkit-scrollbar-thumb:hover,
+#syntax-help::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+.fext-list::-webkit-scrollbar-thumb:active, #table-scroll::-webkit-scrollbar-thumb:active,
+#preview-body::-webkit-scrollbar-thumb:active, #preview-tool-panel::-webkit-scrollbar-thumb:active,
+#failures-view::-webkit-scrollbar-thumb:active, .set-main::-webkit-scrollbar-thumb:active,
+#syntax-help::-webkit-scrollbar-thumb:active {
+  background: var(--accent);
+}
