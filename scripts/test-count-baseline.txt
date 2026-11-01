@@ -1,4 +1,4 @@
-443
+474
 # Baseline = sum of "test result: ... N passed" across `cargo test --offline`.
 # First set when landing the 2026-10 retro item #5 (2026-10-04).
 # Drift is WARN-ONLY (scripts/check-test-count.sh): real increments are fine,
