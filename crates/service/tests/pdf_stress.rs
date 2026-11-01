@@ -216,6 +216,14 @@ const SLOW_MACHINE_RETRIES: usize = 2;
 fn stress_pdf_tails_are_searchable_and_a_broken_pdf_is_visible_as_a_failure() {
     let src = generate_stress();
 
+    // CI runners (#141): a debug build needs far more than the production 5s to
+    // extract a ~2.27M-char sample, and shrinking the sample would pull the
+    // tail back under the old 2M cut — the very regression this test guards.
+    // So CI widens the clock instead; local runs keep the strict 5s budget.
+    if std::env::var_os("CI").is_some() {
+        std::env::set_var("RSTXT_PDF_TIMEOUT_SECS", "25");
+    }
+
     // The scan runs on a *fresh* world per attempt: a declined file keeps its
     // signature, and the scanner deliberately never retries such a row (the
     // Recoll precedent), so a plain second pass would skip it instead of

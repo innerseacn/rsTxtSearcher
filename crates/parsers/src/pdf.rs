@@ -20,6 +20,20 @@ use crate::{ExtractError, Extracted};
 /// Wall-clock ceiling for extracting one PDF.
 pub const PDF_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The budget production extraction actually runs under: [`PDF_TIMEOUT`], or
+/// `RSTXT_PDF_TIMEOUT_SECS` when that env is set. The override exists for the
+/// scanner-level stress test (#141): a debug build on a slow CI runner cannot
+/// prove the no-truncation contract inside the production 5s, so CI widens the
+/// clock instead of shrinking the sample (the tail must stay past the old 2M
+/// cut for the regression to mean anything). Unset everywhere else — prod
+/// behavior is unchanged.
+pub fn effective_pdf_timeout() -> Duration {
+    match std::env::var("RSTXT_PDF_TIMEOUT_SECS").ok().and_then(|s| s.parse::<u64>().ok()) {
+        Some(secs) if secs > 0 => Duration::from_secs(secs),
+        _ => PDF_TIMEOUT,
+    }
+}
+
 /// Character ceiling on the *extracted* text of one PDF. Unlike
 /// [`crate::MAX_BYTES`] this measures the extracted text, because a PDF's byte
 /// length says nothing about how much text it holds.
@@ -41,7 +55,7 @@ pub const PDF_MAX_EXTRACTED_CHARS: usize = 20_000_000;
 pub const PDF_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn extract_pdf_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError> {
-    extract_pdf_within(bytes, PDF_MAX_EXTRACTED_CHARS, PDF_TIMEOUT)
+    extract_pdf_within(bytes, PDF_MAX_EXTRACTED_CHARS, effective_pdf_timeout())
 }
 
 pub(crate) fn extract_pdf_file(path: &Path) -> Result<Extracted, ExtractError> {
@@ -49,7 +63,7 @@ pub(crate) fn extract_pdf_file(path: &Path) -> Result<Extracted, ExtractError> {
         path,
         PDF_MAX_FILE_BYTES,
         PDF_MAX_EXTRACTED_CHARS,
-        PDF_TIMEOUT,
+        effective_pdf_timeout(),
     )
 }
 
