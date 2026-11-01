@@ -44,6 +44,7 @@ use std::time::Duration;
 
 use calamine::{Reader, ReaderRef, Xls, Xlsx};
 
+use crate::crypto;
 use crate::sniff::{self, Container};
 use crate::table::{RowSink, RowsWindow};
 use crate::{ExtractError, Extracted};
@@ -77,33 +78,6 @@ const WORKBOOK_STREAM: &str = "Workbook";
 /// category and have no extractor.
 pub(crate) fn is_workbook(path: &Path) -> bool {
     matches!(ext_lower(path).as_deref(), Some("xlsx" | "xls" | "et"))
-}
-
-/// Is this workbook password-protected (#129)?
-///
-/// Runs on the container before routing, because the two encrypted shapes need
-/// different evidence and only one of them is a workbook at all:
-///
-/// - an encrypted OOXML workbook is a CFB carrying `EncryptionInfo` +
-///   `EncryptedPackage` and **no** `Workbook` stream — the #127 fallback would
-///   call it BIFF and calamine would report "not a workbook", which is both
-///   wrong and unhelpful;
-/// - an encrypted BIFF8 workbook is a normal CFB whose `Workbook` stream holds
-///   a `FILEPASS` record with a payload.
-///
-/// Anything that is not a readable CFB is left alone: the routed parser owns
-/// that diagnosis (Parse with the structural detail).
-fn ensure_not_encrypted(bytes: &[u8]) -> Result<(), ExtractError> {
-    if sniff::container(bytes) != Container::Cfb {
-        return Ok(());
-    }
-    if sniff::is_encrypted_package(bytes) {
-        return Err(ExtractError::Encrypted);
-    }
-    if biff_has_filepass(bytes) {
-        return Err(ExtractError::Encrypted);
-    }
-    Ok(())
 }
 
 /// Walk the `Workbook` stream's globals substream looking for `FILEPASS`.
@@ -152,20 +126,34 @@ fn scan_for_filepass(stream: &[u8]) -> bool {
 }
 
 pub(crate) fn extract_sheet_file(path: &Path) -> Result<Extracted, ExtractError> {
+    extract_sheet_file_with_password(path, None)
+}
+
+/// #130: file entry point with an unlock password.
+pub(crate) fn extract_sheet_file_with_password(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Extracted, ExtractError> {
     if std::fs::metadata(path)?.len() > SHEET_MAX_FILE_BYTES {
         return Err(ExtractError::TooLarge);
     }
-    match declared_kind(path)? {
-        SheetKind::Xlsx => extract_xlsx_file(path),
-        SheetKind::Xls => extract_xls_file(path),
-    }
+    let bytes = std::fs::read(path)?;
+    let kind = declared_kind(path)?;
+    extract_workbook(&bytes, kind, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT, password)
 }
 
 pub(crate) fn extract_sheet_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
-    match declared_kind(path)? {
-        SheetKind::Xlsx => extract_xlsx_within(bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT),
-        SheetKind::Xls => extract_xls_within(bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT),
-    }
+    extract_sheet_bytes_with_password(bytes, path, None)
+}
+
+/// #130: in-memory entry point with an unlock password.
+pub(crate) fn extract_sheet_bytes_with_password(
+    bytes: &[u8],
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Extracted, ExtractError> {
+    let kind = declared_kind(path)?;
+    extract_workbook(bytes, kind, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT, password)
 }
 
 /// Which parser the extension claims. The whitelist is still the extension
@@ -222,17 +210,50 @@ fn route(bytes: &[u8], declared: SheetKind) -> Result<SheetKind, ExtractError> {
 /// The routing decision needs the bytes but no thread; the parse itself owns
 /// the single worker so a fallback never nests a second one (the same reason
 /// the `.doc` fallback calls the pure OOXML parser, ole.rs).
+///
+/// #130: an encrypted container with a password unlocks first and the *plain*
+/// bytes go to the parser; without one the #129 `Encrypted` verdict stands.
+/// The decrypted BIFF stream is parsed as `xls`, the decrypted OOXML package
+/// as `xlsx` (its zip is a workbook by construction — the same swap `route`
+/// makes for a `Xls`-declared zip).
 fn extract_workbook(
     bytes: &[u8],
     declared: SheetKind,
     max_chars: usize,
     timeout: Duration,
+    password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
-    // #129: before routing, so an encrypted OOXML workbook is never mistaken
-    // for a BIFF workbook by the #127 sniff.
-    ensure_not_encrypted(bytes)?;
+    if sniff::container(bytes) == Container::Cfb {
+        // #129: before routing, so an encrypted OOXML workbook is never
+        // mistaken for a BIFF workbook by the #127 sniff.
+        if sniff::is_encrypted_package(bytes) {
+            let Some(pw) = password else {
+                return Err(ExtractError::Encrypted);
+            };
+            let zip = crypto::decrypt_ooxml_package(bytes, pw).map_err(crypto::to_extract_error)?;
+            return spawn_parse(SheetKind::Xlsx, zip, max_chars, timeout);
+        }
+        if biff_has_filepass(bytes) {
+            let Some(pw) = password else {
+                return Err(ExtractError::Encrypted);
+            };
+            let cfb = crypto::decrypt_biff_workbook(bytes, pw).map_err(crypto::to_extract_error)?;
+            return spawn_parse(SheetKind::Xls, cfb, max_chars, timeout);
+        }
+    }
     let kind = route(bytes, declared)?;
     let input = bytes.to_vec();
+    spawn_parse(kind, input, max_chars, timeout)
+}
+
+/// One parse on the worker thread (the thread spawn + wall-clock wait that
+/// `extract_workbook` used to inline).
+fn spawn_parse(
+    kind: SheetKind,
+    input: Vec<u8>,
+    max_chars: usize,
+    timeout: Duration,
+) -> Result<Extracted, ExtractError> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let result = match kind {
@@ -250,6 +271,7 @@ fn extract_workbook(
 
 // ---- xlsx (OOXML, lazy sheet access) ----
 
+#[cfg(test)]
 fn extract_xlsx_file(path: &Path) -> Result<Extracted, ExtractError> {
     let bytes = std::fs::read(path)?;
     extract_xlsx_within(&bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT)
@@ -260,7 +282,7 @@ fn extract_xlsx_within(
     max_chars: usize,
     timeout: Duration,
 ) -> Result<Extracted, ExtractError> {
-    extract_workbook(bytes, SheetKind::Xlsx, max_chars, timeout)
+    extract_workbook(bytes, SheetKind::Xlsx, max_chars, timeout, None)
 }
 
 /// Parse one OOXML workbook. No thread, no gates: the caller owns both.
@@ -290,6 +312,7 @@ fn xlsx_bytes_to_text(input: Vec<u8>, max_chars: usize) -> Result<Extracted, Ext
 
 // ---- xls (BIFF8 / CFB, full-load — already in memory) ----
 
+#[cfg(test)]
 fn extract_xls_file(path: &Path) -> Result<Extracted, ExtractError> {
     let bytes = std::fs::read(path)?;
     extract_xls_within(&bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT)
@@ -300,7 +323,7 @@ fn extract_xls_within(
     max_chars: usize,
     timeout: Duration,
 ) -> Result<Extracted, ExtractError> {
-    extract_workbook(bytes, SheetKind::Xls, max_chars, timeout)
+    extract_workbook(bytes, SheetKind::Xls, max_chars, timeout, None)
 }
 
 /// Parse one BIFF8 workbook. No thread, no gates: the caller owns both.
@@ -649,6 +672,71 @@ mod tests {
         assert_eq!(extract_sheet_file(&path).unwrap_err(), ExtractError::Encrypted);
     }
 
+    // -- encrypted workbooks unlocked with a password (#130) --
+
+    /// Encrypt the `Workbook` stream of the plain fixture in-test, wrap it in
+    /// a CFB, and run the whole sheet path on it — the same journey a real
+    /// Office-encrypted .xls takes through the scanner's extract call.
+    #[test]
+    fn encrypted_biff_xls_unlocks_with_the_right_password() {
+        use crate::crypto::sample_builders;
+
+        let plain = std::fs::read(fixture("xls/cjk_small.xls")).unwrap();
+        let expected = extract_sheet_file(&fixture("xls/cjk_small.xls")).unwrap();
+
+        for cryptoapi in [None, Some(40u32), Some(128)] {
+            let salt: [u8; 16] =
+                core::array::from_fn(|i| (i as u8).wrapping_mul(31).wrapping_add(9));
+            let plain_stream = {
+                let mut comp =
+                    cfb::CompoundFile::open(std::io::Cursor::new(&plain[..])).unwrap();
+                let mut stream = Vec::new();
+                comp.open_stream("Workbook").unwrap().read_to_end(&mut stream).unwrap();
+                stream
+            };
+            let (encrypted, _fp, _adjusted) =
+                sample_builders::build_encrypted_xls(&plain_stream, "pw123", &salt, cryptoapi);
+            // without a password: the #129 Encrypted verdict
+            let path = std::path::Path::new("/t/locked.xls");
+            assert_eq!(
+                extract_sheet_bytes(&encrypted, path),
+                Err(ExtractError::Encrypted),
+                "no password must stay encrypted"
+            );
+            // wrong password: the #130 dedicated variant
+            assert_eq!(
+                extract_sheet_bytes_with_password(&encrypted, path, Some("bad pw")),
+                Err(ExtractError::WrongPassword),
+            );
+            // right password: identical text to the plain fixture
+            let out = extract_sheet_bytes_with_password(&encrypted, path, Some("pw123"))
+                .unwrap_or_else(|e| panic!("unlock failed for {cryptoapi:?}: {e}"));
+            assert_eq!(out.text, expected.text, "{cryptoapi:?}: same text as plain");
+            assert!(!out.truncated);
+        }
+    }
+
+    /// An OOXML-encrypted .xlsx (Agile) unlocks through the same entry point;
+    /// the decrypted zip carries the fixture's rows.
+    #[test]
+    fn encrypted_ooxml_xlsx_unlocks_with_the_right_password() {
+        use crate::crypto::sample_builders;
+
+        let zip = std::fs::read(fixture("xlsx/cjk_rows10.xlsx")).unwrap();
+        let expected = extract_sheet_file(&fixture("xlsx/cjk_rows10.xlsx")).unwrap();
+        let encrypted = sample_builders::build_encrypted_ooxml_agile(&zip, "pw123", 20);
+
+        let path = std::path::Path::new("/t/locked.xlsx");
+        assert_eq!(extract_sheet_bytes(&encrypted, path), Err(ExtractError::Encrypted));
+        assert_eq!(
+            extract_sheet_bytes_with_password(&encrypted, path, Some("nope")),
+            Err(ExtractError::WrongPassword)
+        );
+        let out = extract_sheet_bytes_with_password(&encrypted, path, Some("pw123"))
+            .expect("agile unlock");
+        assert_eq!(out.text, expected.text, "same text as the plain workbook");
+    }
+
     #[test]
     fn a_length_zero_filepass_record_does_not_count_as_encryption() {
         // MS-XLS says FILEPASS length 0 means "no password"; a workbook that
@@ -969,3 +1057,4 @@ mod tests {
         assert!(!out.truncated);
     }
 }
+

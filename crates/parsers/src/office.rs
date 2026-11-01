@@ -24,29 +24,73 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use zip::ZipArchive;
 
-use crate::{run_with_timeout, ExtractError, Extracted};
+use crate::sniff::{self, Container};
+use crate::{crypto, run_with_timeout, ExtractError, Extracted};
 
 const OFFICE_TIMEOUT: Duration = Duration::from_secs(15);
 const OFFICE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// #130: an encrypted OOXML package (a CFB with `EncryptionInfo`/
+/// `EncryptedPackage` — what Word/Excel produce on "encrypt with password")
+/// unlocks here before the zip parser sees CFB bytes it can only report as a
+/// parse failure. Without a password the #129 `Encrypted` verdict stands, so
+/// encrypted `.docx`/`.pptx` land in the 加密 group instead of 解析失败.
+fn unlock_if_ooxml_encrypted(
+    bytes: &[u8],
+    password: Option<&str>,
+) -> Result<Option<Vec<u8>>, ExtractError> {
+    if sniff::container(bytes) != Container::Cfb || !sniff::is_encrypted_package(bytes) {
+        return Ok(None);
+    }
+    let Some(pw) = password else {
+        return Err(ExtractError::Encrypted);
+    };
+    crypto::decrypt_ooxml_package(bytes, pw)
+        .map(Some)
+        .map_err(crypto::to_extract_error)
+}
 
 // ---- docx ----------------------------------------------------------------
 
 /// Public entry point used by `crate::extract`.
 pub(crate) fn extract_word_file(path: &Path) -> Result<Extracted, ExtractError> {
+    extract_word_file_with_password(path, None)
+}
+
+/// #130: file entry point with an unlock password.
+pub(crate) fn extract_word_file_with_password(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Extracted, ExtractError> {
     if std::fs::metadata(path)?.len() > OFFICE_MAX_FILE_BYTES {
         return Err(ExtractError::TooLarge);
     }
     let bytes = std::fs::read(path)?;
-    extract_word_bytes(&bytes)
+    extract_word_bytes_with_password(&bytes, password)
 }
 
 /// Public entry point used by `crate::extract_bytes`.
 pub(crate) fn extract_word_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError> {
+    extract_word_bytes_with_password(bytes, None)
+}
+
+/// #130: in-memory entry point with an unlock password.
+pub(crate) fn extract_word_bytes_with_password(
+    bytes: &[u8],
+    password: Option<&str>,
+) -> Result<Extracted, ExtractError> {
     if bytes.len() as u64 > OFFICE_MAX_FILE_BYTES {
         return Err(ExtractError::TooLarge);
     }
-    let bytes = bytes.to_vec();
-    run_with_timeout(move || docx_bytes_to_text(&bytes), OFFICE_TIMEOUT)
+    let owned = bytes.to_vec();
+    let password = password.map(str::to_string);
+    run_with_timeout(
+        move || match unlock_if_ooxml_encrypted(&owned, password.as_deref())? {
+            Some(plain) => docx_bytes_to_text(&plain),
+            None => docx_bytes_to_text(&owned),
+        },
+        OFFICE_TIMEOUT,
+    )
 }
 
 /// The docx parse itself, with no timeout and no size gate.
@@ -113,20 +157,43 @@ fn walk_docx_xml(xml: &[u8]) -> Result<Extracted, ExtractError> {
 
 /// Public entry point used by `crate::extract`.
 pub(crate) fn extract_slides_file(path: &Path) -> Result<Extracted, ExtractError> {
+    extract_slides_file_with_password(path, None)
+}
+
+/// #130: file entry point with an unlock password.
+pub(crate) fn extract_slides_file_with_password(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Extracted, ExtractError> {
     if std::fs::metadata(path)?.len() > OFFICE_MAX_FILE_BYTES {
         return Err(ExtractError::TooLarge);
     }
     let bytes = std::fs::read(path)?;
-    extract_slides_bytes(&bytes)
+    extract_slides_bytes_with_password(&bytes, password)
 }
 
 /// Public entry point used by `crate::extract_bytes`.
 pub(crate) fn extract_slides_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError> {
+    extract_slides_bytes_with_password(bytes, None)
+}
+
+/// #130: in-memory entry point with an unlock password.
+pub(crate) fn extract_slides_bytes_with_password(
+    bytes: &[u8],
+    password: Option<&str>,
+) -> Result<Extracted, ExtractError> {
     if bytes.len() as u64 > OFFICE_MAX_FILE_BYTES {
         return Err(ExtractError::TooLarge);
     }
-    let bytes = bytes.to_vec();
-    run_with_timeout(move || pptx_bytes_to_text(&bytes), OFFICE_TIMEOUT)
+    let owned = bytes.to_vec();
+    let password = password.map(str::to_string);
+    run_with_timeout(
+        move || match unlock_if_ooxml_encrypted(&owned, password.as_deref())? {
+            Some(plain) => pptx_bytes_to_text(&plain),
+            None => pptx_bytes_to_text(&owned),
+        },
+        OFFICE_TIMEOUT,
+    )
 }
 
 fn pptx_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
@@ -316,6 +383,34 @@ mod tests {
         let root = fixtures();
         let err = extract_word_file(&root.join("docx/truncated.docx")).unwrap_err();
         assert!(matches!(err, ExtractError::Parse(_)), "got {err:?}");
+    }
+
+    // -- encrypted OOXML packages unlock with a password (#130) --
+
+    /// "Encrypt with password" on a .docx produces a CFB with
+    /// EncryptionInfo/EncryptedPackage — previously a Parse failure (#129 left
+    /// the detection to the .doc extractor); now it is Encrypted, and with the
+    /// password the decrypted zip rides the normal docx parser.
+    #[test]
+    fn encrypted_ooxml_docx_unlocks_with_the_right_password() {
+        use crate::crypto::sample_builders;
+
+        let zip = std::fs::read(fixtures().join("docx/cjk_doc.docx")).unwrap();
+        let expected = extract_word_file(&fixtures().join("docx/cjk_doc.docx")).unwrap();
+        let encrypted = sample_builders::build_encrypted_ooxml_agile(&zip, "pw123", 20);
+
+        assert_eq!(
+            extract_word_bytes(&encrypted),
+            Err(ExtractError::Encrypted),
+            "no password must stay encrypted, never a parse failure"
+        );
+        assert_eq!(
+            extract_word_bytes_with_password(&encrypted, Some("nope")),
+            Err(ExtractError::WrongPassword)
+        );
+        let out = extract_word_bytes_with_password(&encrypted, Some("pw123"))
+            .expect("agile unlock");
+        assert_eq!(out.text, expected.text, "same text as the plain docx");
     }
 
     #[test]

@@ -21,6 +21,7 @@ use rstxt_core::registry::FailReason;
 /// Longest failure detail kept for the registry + failure panel (chars).
 const DETAIL_CAP: usize = 200;
 
+mod crypto;
 mod dispatch;
 pub mod ocr;
 mod office;
@@ -39,6 +40,13 @@ pub const OCR_FEATURE_ENABLED: bool = cfg!(feature = "ocr");
 /// ticket constructs one with an engine installed, so expose it with the gate.
 #[cfg(feature = "ocr")]
 pub use dispatch::ExtractorRegistry;
+
+/// #130: real encrypted-sample builders for other crates' tests (the #129
+/// fixtures only prove detection — their payloads are random and cannot
+/// decrypt). Hidden test support: nothing in the extraction paths reads it.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use crypto::sample_builders;
 
 /// Hard cap on bytes read from a file (10 MiB); longer files are truncated.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -73,6 +81,10 @@ pub enum ExtractError {
     /// the user holds. Recorded as a failure (加密 group), never as
     /// `Unsupported` — a supported format must not vanish from both reports.
     Encrypted,
+    /// #130: an unlock attempt supplied a password that does not verify. Only
+    /// the explicit-password path ever returns it; the scanner must not
+    /// downgrade the file's recorded 加密 state because of it.
+    WrongPassword,
     /// Declined before reading: past the size ceiling for its format.
     TooLarge,
     /// Extraction exceeded its wall-clock budget and was abandoned.
@@ -89,6 +101,7 @@ impl PartialEq for ExtractError {
                 | (ExtractError::Binary, ExtractError::Binary)
                 | (ExtractError::Parse(_), ExtractError::Parse(_))
                 | (ExtractError::Encrypted, ExtractError::Encrypted)
+                | (ExtractError::WrongPassword, ExtractError::WrongPassword)
                 | (ExtractError::TooLarge, ExtractError::TooLarge)
                 | (ExtractError::Timeout, ExtractError::Timeout)
                 | (ExtractError::Io(_), ExtractError::Io(_))
@@ -103,6 +116,7 @@ impl fmt::Display for ExtractError {
             ExtractError::Binary => write!(f, "binary file"),
             ExtractError::Parse(m) => write!(f, "parse: {m}"),
             ExtractError::Encrypted => write!(f, "encrypted: password required"),
+            ExtractError::WrongPassword => write!(f, "wrong password"),
             ExtractError::TooLarge => write!(f, "too large"),
             ExtractError::Timeout => write!(f, "extraction timed out"),
             ExtractError::Io(e) => write!(f, "io: {e}"),
@@ -131,8 +145,10 @@ impl ExtractError {
             ExtractError::Parse(_) | ExtractError::Binary => Some(FailReason::Parse),
             // #129: a supported format we cannot open without a key. It is a
             // `files` row (visible, countable) but its own reason, so the panel
-            // can put it beside 解析失败 instead of inside it.
-            ExtractError::Encrypted => Some(FailReason::Encrypted),
+            // can put it beside 解析失败 instead of inside it. #130: a wrong
+            // unlock password is the same class — the file stays 加密 until a
+            // correct one lands, never a parse failure.
+            ExtractError::Encrypted | ExtractError::WrongPassword => Some(FailReason::Encrypted),
             ExtractError::Unsupported | ExtractError::Io(_) => None,
         }
     }
@@ -205,6 +221,26 @@ pub fn extract(path: &Path) -> Result<Extracted, ExtractError> {
 /// Extract text from in-memory bytes; `path` only steers dispatch.
 pub fn extract_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
     registry().extract_bytes(bytes, path)
+}
+
+/// [`extract`] with an unlock password (#130). `None` behaves exactly like
+/// [`extract`]; `Some(pw)` lets the container extractors decrypt password-
+/// protected workbooks/documents before parsing. A wrong password comes back
+/// as [`ExtractError::WrongPassword`].
+pub fn extract_with_password(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Extracted, ExtractError> {
+    registry().extract_with_password(path, password)
+}
+
+/// [`extract_bytes`] with an unlock password; see [`extract_with_password`].
+pub fn extract_bytes_with_password(
+    bytes: &[u8],
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Extracted, ExtractError> {
+    registry().extract_bytes_with_password(bytes, path, password)
 }
 
 /// Does this file have an extraction path? The single source of truth for

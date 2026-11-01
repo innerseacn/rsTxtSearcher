@@ -35,6 +35,29 @@ pub trait Extractor: Send + Sync {
 
     /// Extract from in-memory bytes; `path` only steers dispatch.
     fn extract_bytes(&self, bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError>;
+
+    /// [`Self::extract_file`] with an unlock password (#130). The default
+    /// ignores the password — only the container extractors (workbook, word,
+    /// slides) override it.
+    fn extract_file_with_password(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<Extracted, ExtractError> {
+        let _ = password;
+        self.extract_file(path)
+    }
+
+    /// [`Self::extract_bytes`] with an unlock password; see above.
+    fn extract_bytes_with_password(
+        &self,
+        bytes: &[u8],
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<Extracted, ExtractError> {
+        let _ = password;
+        self.extract_bytes(bytes, path)
+    }
 }
 
 /// Format table: category → the extractors registered for it, in priority order.
@@ -75,6 +98,31 @@ impl ExtractorRegistry {
     pub fn extract_bytes(&self, bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
         match self.find(path) {
             Some(ext) => ext.extract_bytes(bytes, path),
+            None => Err(ExtractError::Unsupported),
+        }
+    }
+
+    /// [`Self::extract`] with an unlock password (#130).
+    pub fn extract_with_password(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<Extracted, ExtractError> {
+        match self.find(path) {
+            Some(ext) => ext.extract_file_with_password(path, password),
+            None => Err(ExtractError::Unsupported),
+        }
+    }
+
+    /// [`Self::extract_bytes`] with an unlock password (#130).
+    pub fn extract_bytes_with_password(
+        &self,
+        bytes: &[u8],
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<Extracted, ExtractError> {
+        match self.find(path) {
+            Some(ext) => ext.extract_bytes_with_password(bytes, path, password),
             None => Err(ExtractError::Unsupported),
         }
     }
@@ -162,6 +210,23 @@ impl Extractor for WorkbookExtractor {
     fn extract_bytes(&self, bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
         sheet::extract_sheet_bytes(bytes, path)
     }
+
+    fn extract_file_with_password(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<Extracted, ExtractError> {
+        sheet::extract_sheet_file_with_password(path, password)
+    }
+
+    fn extract_bytes_with_password(
+        &self,
+        bytes: &[u8],
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<Extracted, ExtractError> {
+        sheet::extract_sheet_bytes_with_password(bytes, path, password)
+    }
 }
 
 /// PDF text layer via `unpdf`. Bytes arrive size-checked from `extract_file`;
@@ -196,6 +261,23 @@ impl Extractor for WordExtractor {
     fn extract_bytes(&self, bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
         office::extract_word_bytes(bytes)
     }
+
+    fn extract_file_with_password(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<Extracted, ExtractError> {
+        office::extract_word_file_with_password(path, password)
+    }
+
+    fn extract_bytes_with_password(
+        &self,
+        bytes: &[u8],
+        _path: &Path,
+        password: Option<&str>,
+    ) -> Result<Extracted, ExtractError> {
+        office::extract_word_bytes_with_password(bytes, password)
+    }
 }
 
 /// OOXML presentations.
@@ -212,6 +294,23 @@ impl Extractor for SlidesExtractor {
 
     fn extract_bytes(&self, bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
         office::extract_slides_bytes(bytes)
+    }
+
+    fn extract_file_with_password(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<Extracted, ExtractError> {
+        office::extract_slides_file_with_password(path, password)
+    }
+
+    fn extract_bytes_with_password(
+        &self,
+        bytes: &[u8],
+        _path: &Path,
+        password: Option<&str>,
+    ) -> Result<Extracted, ExtractError> {
+        office::extract_slides_bytes_with_password(bytes, password)
     }
 }
 

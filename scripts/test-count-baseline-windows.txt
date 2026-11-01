@@ -1,4 +1,4 @@
-470
-# Windows baseline: 474 Linux/macOS tests minus the 4 Unix-only symlink_roots
+484
+# Windows baseline: 488 Linux/macOS tests minus the 4 Unix-only symlink_roots
 # tests (service/tests/symlink_roots.rs is `#![cfg(unix)]`). Keep this in sync
 # with test-count-baseline.txt when adding cross-platform tests.

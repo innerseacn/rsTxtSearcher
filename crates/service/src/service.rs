@@ -14,7 +14,7 @@ use tantivy::Index;
 
 use crate::config::{self, Config};
 use crate::scheduler::Scheduler;
-use crate::scanner::{ScanProgress, Scanner};
+use crate::scanner::{ReextractError, ScanError, ScanProgress, Scanner, UpdateOutcome};
 use crate::watcher::Watcher;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +50,44 @@ impl std::fmt::Display for ServiceError {
 }
 
 impl std::error::Error for ServiceError {}
+
+/// #130: why a single-file unlock attempt did not complete.
+#[derive(Debug)]
+pub enum UnlockError {
+    /// A scan owns the scanner; unlocking while it runs could interleave with
+    /// the walk. The UI asks the user to retry after the scan.
+    Busy,
+    /// The password did not verify — nothing recorded, state untouched.
+    WrongPassword,
+    /// Internal failure (registry/index).
+    Service(ServiceError),
+}
+
+impl std::fmt::Display for UnlockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UnlockError::Busy => write!(f, "a scan is running"),
+            UnlockError::WrongPassword => write!(f, "wrong password"),
+            UnlockError::Service(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for UnlockError {}
+
+impl From<ReextractError> for UnlockError {
+    fn from(e: ReextractError) -> Self {
+        match e {
+            ReextractError::WrongPassword => UnlockError::WrongPassword,
+            ReextractError::Scan(ScanError::Registry(re)) => {
+                UnlockError::Service(ServiceError::Registry(re))
+            }
+            ReextractError::Scan(ScanError::Index(te)) => {
+                UnlockError::Service(ServiceError::Index(te))
+            }
+        }
+    }
+}
 
 impl From<std::io::Error> for ServiceError {
     fn from(e: std::io::Error) -> Self {
@@ -430,6 +468,24 @@ impl Service {
             offset,
             limit,
         )?)
+    }
+
+    /// #130: unlock one encrypted file with a password and re-index it, a
+    /// forced single-file re-extract (the scanner's mtime+size skip would
+    /// otherwise never retry it). The password lives in process memory for
+    /// this call only — never written to config, meta.db or the index.
+    ///
+    /// Returns the scanner's update outcome; `UpdateOutcome::Indexed` means
+    /// the file is searchable and needs no password until its mtime changes.
+    /// Non-blocking: while a scan owns the scanner this answers
+    /// [`UnlockError::Busy`] instead of freezing the UI thread (票 #55).
+    pub fn unlock_file(&self, path: &Path, password: &str) -> Result<UpdateOutcome, UnlockError> {
+        let Some(mut scanner) = self.scanner_try() else {
+            return Err(UnlockError::Busy);
+        };
+        scanner
+            .reextract_with_password(path, Some(password))
+            .map_err(UnlockError::from)
     }
 
     /// Non-blocking handle to the scanner: `None` while a scan owns it.
