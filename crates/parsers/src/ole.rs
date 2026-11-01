@@ -27,6 +27,10 @@
 //! - damaged structures — wrong magic inside the container, a PPT record
 //!   overrunning its container, a piece pointing outside its stream — are
 //!   [`ExtractError::Parse`].
+//! - a `.doc` whose bytes are an OOXML package is read by the OOXML Word
+//!   parser instead (#127): the extension lied, the family did not. The
+//!   fallback happens inside the same timeout/budget and never touches the
+//!   filesystem again.
 //! - Word 6/95 FIB layouts (`nFib < 0xC1`) are [`ExtractError::Unsupported`]:
 //!   the FcLcb array that names the piece table does not exist there.
 //!
@@ -42,7 +46,8 @@ use std::time::Duration;
 use cfb::CompoundFile;
 use encoding_rs::WINDOWS_1252;
 
-use crate::{run_with_timeout, ExtractError, Extracted};
+use crate::sniff::{self, Container};
+use crate::{office, run_with_timeout, ExtractError, Extracted};
 
 const OLE_TIMEOUT: Duration = Duration::from_secs(120);
 const OLE_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -84,7 +89,34 @@ pub(crate) fn extract_doc_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError>
     run_with_timeout(move || doc_bytes_to_text(&owned), OLE_TIMEOUT)
 }
 
+/// The `.doc` parse, inside the caller's timeout budget.
+///
+/// A `.doc` extension is a claim about the container, not a guarantee: this real
+/// corpus contains a `.doc` that is actually an OOXML package (#127). The magic
+/// decides, and both routes stay in the same Word family:
+///
+/// - CFB → the Word 97–2003 piece-table reader below (the declared format);
+/// - ZIP → the OOXML Word reader, called as the pure byte parser so the parse
+///   never starts a second worker thread or a second wall-clock budget;
+/// - anything else → Parse naming the declared container against the real
+///   magic. Never `Unsupported`: the format is supported, the bytes are broken.
 fn doc_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
+    match sniff::container(bytes) {
+        Container::Cfb => doc_cfb_bytes_to_text(bytes),
+        Container::Zip => office::docx_bytes_to_text(bytes).map_err(|e| match e {
+            ExtractError::Parse(msg) => {
+                ExtractError::Parse(format!("declared a CFB .doc, actual ZIP package: {msg}"))
+            }
+            other => other,
+        }),
+        Container::Other => Err(ExtractError::Parse(format!(
+            "declared a CFB .doc, actual magic {}",
+            sniff::magic_label(bytes)
+        ))),
+    }
+}
+
+fn doc_cfb_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let mut comp = CompoundFile::open(std::io::Cursor::new(bytes))
         .map_err(|e| ExtractError::Parse(format!("not a CFB container: {e}")))?;
 
@@ -649,6 +681,49 @@ mod tests {
         cut.truncate(cut.len() / 2);
         let err = extract_doc_bytes(&cut).unwrap_err();
         assert!(matches!(err, ExtractError::Parse(_)), "got {err:?}");
+    }
+
+    // ---- container sniff fallback (#127) ---------------------------------
+
+    #[test]
+    fn liar_doc_extension_is_read_by_the_ooxml_word_parser() {
+        // `doc/liar_docx.doc` is byte-for-byte `docx/cjk_doc.docx` under a
+        // `.doc` name: dispatch picks the CFB Word extractor, the ZIP magic
+        // then hands the bytes to the OOXML reader in the same family.
+        let out = extract_doc_bytes(&fixture("doc/liar_docx.doc")).unwrap();
+        assert!(!out.truncated);
+        assert!(!out.text.contains('\u{FFFD}'), "no replacement chars");
+        assert!(
+            out.text.contains("办公室文档对拍样本") && out.text.contains("中文分词由 jieba-rs 承担"),
+            "CJK body from the OOXML fallback: {:?}",
+            out.text
+        );
+        // Same document, same text as when the extension tells the truth.
+        let honest = crate::office::docx_bytes_to_text(&fixture("docx/cjk_doc.docx")).unwrap();
+        assert_eq!(out.text, honest.text);
+    }
+
+    #[test]
+    fn doc_fallback_never_borrows_another_family_parser() {
+        // A ZIP behind `.doc` is routed to the *Word* OOXML reader, not to the
+        // spreadsheet one: a package without word/document.xml stays Parse,
+        // and the message keeps both the declared and the actual container.
+        let err = extract_doc_bytes(&fixture("xlsx/cjk_rows10.xlsx")).unwrap_err();
+        let ExtractError::Parse(msg) = err else {
+            panic!("expected Parse, got {err:?}")
+        };
+        assert!(msg.contains("declared a CFB .doc"), "{msg}");
+        assert!(msg.contains("actual ZIP package"), "{msg}");
+    }
+
+    #[test]
+    fn doc_magic_mismatch_names_declared_container_and_actual_magic() {
+        let err = extract_doc_bytes(&fixture("doc/garbage.doc")).unwrap_err();
+        let ExtractError::Parse(msg) = err else {
+            panic!("expected Parse, got {err:?}")
+        };
+        assert!(msg.contains("declared a CFB .doc"), "{msg}");
+        assert!(msg.contains("actual magic 54 68 69 73"), "{msg}");
     }
 
     #[test]

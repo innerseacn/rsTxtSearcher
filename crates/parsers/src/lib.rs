@@ -27,6 +27,7 @@ mod office;
 mod ole;
 mod pdf;
 mod sheet;
+mod sniff;
 pub mod table;
 
 /// Whether this build has the OCR extractor glue (the `ocr` cargo feature).

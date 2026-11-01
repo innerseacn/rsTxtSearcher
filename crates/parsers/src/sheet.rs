@@ -17,6 +17,10 @@
 //! Rows are tab-joined with every cell keeping its column (#87): an empty
 //! cell contributes an empty placeholder, so a line's tab-separated column
 //! count always equals the row width calamine reports — never collapsed left.
+//!
+//! An `.xlsx` holding a CFB/BIFF8 workbook (or the reverse) is a lying
+//! extension, not a broken file: the container magic picks the parser (#127),
+//! still only xlsx ↔ xls and still inside one timeout budget.
 
 use std::io::Cursor;
 use std::path::Path;
@@ -25,6 +29,7 @@ use std::time::Duration;
 
 use calamine::{Reader, ReaderRef, Xls, Xlsx};
 
+use crate::sniff::{self, Container};
 use crate::table::{RowSink, RowsWindow};
 use crate::{ExtractError, Extracted};
 
@@ -52,18 +57,91 @@ pub(crate) fn extract_sheet_file(path: &Path) -> Result<Extracted, ExtractError>
     if std::fs::metadata(path)?.len() > SHEET_MAX_FILE_BYTES {
         return Err(ExtractError::TooLarge);
     }
-    match ext_lower(path).as_deref() {
-        Some("xlsx") => extract_xlsx_file(path),
-        Some("xls") => extract_xls_file(path),
-        _ => Err(ExtractError::Unsupported),
+    match declared_kind(path)? {
+        SheetKind::Xlsx => extract_xlsx_file(path),
+        SheetKind::Xls => extract_xls_file(path),
     }
 }
 
 pub(crate) fn extract_sheet_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
+    match declared_kind(path)? {
+        SheetKind::Xlsx => extract_xlsx_within(bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT),
+        SheetKind::Xls => extract_xls_within(bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT),
+    }
+}
+
+/// Which parser the extension claims. The whitelist is still the extension
+/// (#127 keeps dispatch and `category_for_path` unchanged); only the parser
+/// actually run can be swapped by the container magic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SheetKind {
+    Xlsx,
+    Xls,
+}
+
+impl SheetKind {
+    fn name(self) -> &'static str {
+        match self {
+            SheetKind::Xlsx => "xlsx",
+            SheetKind::Xls => "xls",
+        }
+    }
+}
+
+fn declared_kind(path: &Path) -> Result<SheetKind, ExtractError> {
     match ext_lower(path).as_deref() {
-        Some("xlsx") => extract_xlsx_within(bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT),
-        Some("xls") => extract_xls_within(bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT),
+        Some("xlsx") => Ok(SheetKind::Xlsx),
+        Some("xls") => Ok(SheetKind::Xls),
         _ => Err(ExtractError::Unsupported),
+    }
+}
+
+/// The parser to actually run: the declared one unless the container magic
+/// contradicts it (#127).
+///
+/// Only the sibling workbook format is ever substituted — xlsx ↔ xls — and only
+/// on a positive magic match. Any other magic is left to the declared parser's
+/// own diagnostic (its message names the structural problem), except an
+/// unrecognisable one, which is reported here as declared-vs-actual so a lying
+/// extension never surfaces as an unexplained calamine error.
+fn route(bytes: &[u8], declared: SheetKind) -> Result<SheetKind, ExtractError> {
+    match (declared, sniff::container(bytes)) {
+        (SheetKind::Xlsx, Container::Cfb) => Ok(SheetKind::Xls),
+        (SheetKind::Xls, Container::Zip) => Ok(SheetKind::Xlsx),
+        (_, Container::Other) => Err(ExtractError::Parse(format!(
+            "declared an {} workbook, actual magic {}",
+            declared.name(),
+            sniff::magic_label(bytes)
+        ))),
+        _ => Ok(declared),
+    }
+}
+
+/// Run the routed parse on a worker thread under one wall-clock budget.
+///
+/// The routing decision needs the bytes but no thread; the parse itself owns
+/// the single worker so a fallback never nests a second one (the same reason
+/// the `.doc` fallback calls the pure OOXML parser, ole.rs).
+fn extract_workbook(
+    bytes: &[u8],
+    declared: SheetKind,
+    max_chars: usize,
+    timeout: Duration,
+) -> Result<Extracted, ExtractError> {
+    let kind = route(bytes, declared)?;
+    let input = bytes.to_vec();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = match kind {
+            SheetKind::Xlsx => xlsx_bytes_to_text(input, max_chars),
+            SheetKind::Xls => xls_bytes_to_text(input, max_chars),
+        };
+        let _ = tx.send(result);
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => Err(ExtractError::Timeout),
     }
 }
 
@@ -79,39 +157,32 @@ fn extract_xlsx_within(
     max_chars: usize,
     timeout: Duration,
 ) -> Result<Extracted, ExtractError> {
-    // calamine has no cancellation point, so the parse runs on its own thread
-    // and we walk away from it if it exceeds the wall-clock budget.
-    let input = bytes.to_vec();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let result = (|| -> Result<Extracted, ExtractError> {
-            let mut workbook = Xlsx::new(Cursor::new(input))
-                .map_err(|e: calamine::XlsxError| ExtractError::Parse(e.to_string()))?;
-            let mut text = String::new();
-            for sheet_name in workbook.sheet_names() {
-                let range = workbook
-                    .worksheet_range_ref(&sheet_name)
-                    .map_err(|e| ExtractError::Parse(e.to_string()))?;
-                for row in range.rows() {
-                    text.push_str(&xlsx_row_line(row));
-                    text.push('\n');
-                }
-            }
-            if text.chars().count() > max_chars {
-                return Err(ExtractError::TooLarge);
-            }
-            Ok(Extracted {
-                text,
-                truncated: false,
-            })
-        })();
-        let _ = tx.send(result);
-    });
+    extract_workbook(bytes, SheetKind::Xlsx, max_chars, timeout)
+}
 
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(_) => Err(ExtractError::Timeout),
+/// Parse one OOXML workbook. No thread, no gates: the caller owns both.
+fn xlsx_bytes_to_text(input: Vec<u8>, max_chars: usize) -> Result<Extracted, ExtractError> {
+    // calamine has no cancellation point, so this parse always runs on the
+    // worker thread `extract_workbook` starts.
+    let mut workbook = Xlsx::new(Cursor::new(input))
+        .map_err(|e: calamine::XlsxError| ExtractError::Parse(e.to_string()))?;
+    let mut text = String::new();
+    for sheet_name in workbook.sheet_names() {
+        let range = workbook
+            .worksheet_range_ref(&sheet_name)
+            .map_err(|e| ExtractError::Parse(e.to_string()))?;
+        for row in range.rows() {
+            text.push_str(&xlsx_row_line(row));
+            text.push('\n');
+        }
     }
+    if text.chars().count() > max_chars {
+        return Err(ExtractError::TooLarge);
+    }
+    Ok(Extracted {
+        text,
+        truncated: false,
+    })
 }
 
 // ---- xls (BIFF8 / CFB, full-load — already in memory) ----
@@ -126,37 +197,30 @@ fn extract_xls_within(
     max_chars: usize,
     timeout: Duration,
 ) -> Result<Extracted, ExtractError> {
-    let input = bytes.to_vec();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let result = (|| -> Result<Extracted, ExtractError> {
-            let mut workbook = Xls::new(Cursor::new(input))
-                .map_err(|e: calamine::XlsError| ExtractError::Parse(e.to_string()))?;
-            let mut text = String::new();
-            for sheet_name in workbook.sheet_names() {
-                let range = workbook
-                    .worksheet_range(&sheet_name)
-                    .map_err(|e| ExtractError::Parse(e.to_string()))?;
-                for row in range.rows() {
-                    text.push_str(&xls_row_line(row));
-                    text.push('\n');
-                }
-            }
-            if text.chars().count() > max_chars {
-                return Err(ExtractError::TooLarge);
-            }
-            Ok(Extracted {
-                text,
-                truncated: false,
-            })
-        })();
-        let _ = tx.send(result);
-    });
+    extract_workbook(bytes, SheetKind::Xls, max_chars, timeout)
+}
 
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(_) => Err(ExtractError::Timeout),
+/// Parse one BIFF8 workbook. No thread, no gates: the caller owns both.
+fn xls_bytes_to_text(input: Vec<u8>, max_chars: usize) -> Result<Extracted, ExtractError> {
+    let mut workbook = Xls::new(Cursor::new(input))
+        .map_err(|e: calamine::XlsError| ExtractError::Parse(e.to_string()))?;
+    let mut text = String::new();
+    for sheet_name in workbook.sheet_names() {
+        let range = workbook
+            .worksheet_range(&sheet_name)
+            .map_err(|e| ExtractError::Parse(e.to_string()))?;
+        for row in range.rows() {
+            text.push_str(&xls_row_line(row));
+            text.push('\n');
+        }
     }
+    if text.chars().count() > max_chars {
+        return Err(ExtractError::TooLarge);
+    }
+    Ok(Extracted {
+        text,
+        truncated: false,
+    })
 }
 
 // ---- row windows for the table preview (#90) ----
@@ -494,6 +558,48 @@ mod tests {
             matches!(err, ExtractError::Parse(_)),
             "expected Parse, got {err:?}"
         );
+    }
+
+    // ---- container sniff fallback (#127) ---------------------------------
+
+    #[test]
+    fn liar_xlsx_extension_is_read_as_biff8() {
+        // A CFB/BIFF8 workbook saved as `.xlsx`: dispatch routes by extension,
+        // the container magic then swaps in the xls parser.
+        let out = extract_sheet_file(&fixture("xls/liar_xls.xlsx")).expect("fallback must extract");
+        for expected in ["行首锚点", "次行锚点"] {
+            assert!(
+                out.text.contains(expected),
+                "missing {expected:?} in {:?}",
+                out.text
+            );
+        }
+        assert!(!out.truncated);
+    }
+
+    #[test]
+    fn xls_channel_reads_a_zip_workbook() {
+        // The mirror direction, no fixture needed: xlsx bytes handed to the
+        // declared-xls entry point take the OOXML parser.
+        let bytes = std::fs::read(fixture("xlsx/cjk_rows10.xlsx")).unwrap();
+        let out = extract_xls_within(&bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT)
+            .expect("zip → xlsx fallback must extract");
+        assert!(out.text.contains("张伟"), "{:?}", out.text);
+    }
+
+    #[test]
+    fn sheet_magic_mismatch_names_declared_and_actual_container() {
+        let err = extract_xlsx_within(
+            b"not an xlsx at all",
+            SHEET_MAX_EXTRACTED_CHARS,
+            SHEET_TIMEOUT,
+        )
+        .unwrap_err();
+        let ExtractError::Parse(msg) = err else {
+            panic!("expected Parse, got {err:?}")
+        };
+        assert!(msg.contains("declared an xlsx workbook"), "{msg}");
+        assert!(msg.contains("actual magic 6E 6F 74"), "{msg}");
     }
 
     // -- row windows for the table preview (#90) --

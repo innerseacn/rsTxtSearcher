@@ -26,6 +26,12 @@
       "sha256": "f649cfaabe67410afeb25d4db1f41a9b093dc9a04e2bf7ffe51eca116c7990fd"
     },
     {
+      "bytes": 1512,
+      "path": "doc/liar_docx.doc",
+      "role": "撒谎扩展名样本：.doc 实为 OOXML docx（期望嗅探回退）",
+      "sha256": "77cdf1464a1debfd6bc9753adf9b0c717fbc31c79cbea7775b2302e9e65212f4"
+    },
+    {
       "bytes": 9728,
       "path": "doc/encrypted.doc",
       "role": "失败样本：fEncrypted 标记（期望 Unsupported/跳过）",
@@ -78,6 +84,12 @@
       "path": "xls/rows_65536.xls",
       "role": "BIFF8 65536 行上限样本",
       "sha256": "986192dd453a4cbb467bf437cc8e3ff2fe56d06b7e4747d09bb8dd68a88afe40"
+    },
+    {
+      "bytes": 8704,
+      "path": "xls/liar_xls.xlsx",
+      "role": "撒谎扩展名样本：.xlsx 实为 CFB/BIFF8 xls（期望嗅探回退）",
+      "sha256": "9341d76e0249c4c28a260a19823c78870f58d19d3ce818c611d1754a1898527a"
     },
     {
       "bytes": 286,

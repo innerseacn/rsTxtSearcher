@@ -49,7 +49,14 @@ pub(crate) fn extract_word_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError
     run_with_timeout(move || docx_bytes_to_text(&bytes), OFFICE_TIMEOUT)
 }
 
-fn docx_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
+/// The docx parse itself, with no timeout and no size gate.
+///
+/// `pub(crate)` for the `.doc` container fallback (#127): the legacy Word
+/// extractor already runs inside its own 120 s worker budget and has already
+/// applied its 128 MiB gate, so it calls this directly instead of
+/// [`extract_word_bytes`] — nesting a second worker thread and a second budget
+/// would double both. Same output semantics as the file path.
+pub(crate) fn docx_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let cursor = std::io::Cursor::new(bytes);
     let mut zip = ZipArchive::new(cursor).map_err(|e| ExtractError::Parse(e.to_string()))?;
     let mut xml = Vec::new();

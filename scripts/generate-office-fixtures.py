@@ -31,6 +31,7 @@ Corpus layout (committed, small):
     fixtures/corpus/office/docx/truncated.docx       Parse-failure sample
     fixtures/corpus/office/docx/garbage.docx         wrong-magic sample
     fixtures/corpus/office/doc/cjk_doc.doc          + cjk_doc.txt (textutil ground truth)
+    fixtures/corpus/office/doc/liar_docx.doc         OOXML bytes behind a .doc name (#127)
     fixtures/corpus/office/doc/encrypted.doc         Unsupported sample (fEncrypted)
     fixtures/corpus/office/doc/legacy.doc            Unsupported sample (Word 6/95)
     fixtures/corpus/office/doc/garbage.doc           wrong-magic sample (Parse)
@@ -40,6 +41,7 @@ Corpus layout (committed, small):
     fixtures/corpus/office/ppt/garbage.ppt           wrong-magic sample (Parse)
     fixtures/corpus/office/xlsx/cjk_rows10.xlsx      + cjk_rows10.contains.txt
     fixtures/corpus/office/xls/rows_65536.xls        + rows_65536.anchors.txt
+    fixtures/corpus/office/xls/liar_xls.xlsx         CFB/BIFF8 bytes behind a .xlsx name (#127)
     fixtures/corpus/office/manifest.json             sizes + sha256 of all of the above
 
 Ground truth follows #26 Q6: docx and doc are compared character-by-character against
@@ -119,6 +121,11 @@ XLS_ANCHORS = {
     32_768: "中段锚点",
     XLS_ROWS: "行尾锚点",
 }
+
+# Lying-extension sample (#127): a small BIFF8 workbook saved as `.xlsx`. 200
+# rows clears `write_cfb`'s whole-sector assertion with margin, and it carries
+# both early anchors so the CJK ground truth is real rather than assumed.
+LIAR_XLS_ROWS = 200
 
 # ---------------------------------------------------------------- doc content
 
@@ -691,6 +698,24 @@ def build_xls(path, nrows=XLS_ROWS, sheet_name="Sheet1"):
     write_cfb(path, [("Workbook", globals_stream + sheet_stream(nrows))])
 
 
+# --------------------------------------------------- lying extensions (#127)
+
+# Two samples whose extension contradicts their container: the extractors must
+# route by magic inside the same family (doc ↔ docx, xlsx ↔ xls) instead of
+# reporting the file as unreadable.
+
+
+def build_liar_docx(path, source):
+    """A `.doc` whose bytes are an OOXML Word package — byte copy, no writer."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, path)
+
+
+def build_liar_xls(path):
+    """A `.xlsx` whose bytes are a CFB/BIFF8 workbook — the reverse lie."""
+    build_xls(path, nrows=LIAR_XLS_ROWS)
+
+
 # ------------------------------------------------------------------ doc writer
 
 # FIB base (32 B) + csw (2) + FibRgW97 (28) + cslw (2) + FibRgLw97 (88) +
@@ -922,6 +947,7 @@ FIXTURES = [
     ("docx/truncated.docx", "失败样本：截断 zip（期望 Parse）"),
     ("docx/garbage.docx", "失败样本：错误魔数（期望 Parse）"),
     ("doc/cjk_doc.doc", "doc 正文抽取对拍（基准 = macOS textutil）"),
+    ("doc/liar_docx.doc", "撒谎扩展名样本：.doc 实为 OOXML docx（期望嗅探回退）"),
     ("doc/encrypted.doc", "失败样本：fEncrypted 标记（期望 Unsupported/跳过）"),
     ("doc/legacy.doc", "失败样本：Word 6/95 nFib（期望 Unsupported/跳过）"),
     ("doc/garbage.doc", "失败样本：错误魔数（期望 Parse）"),
@@ -931,6 +957,7 @@ FIXTURES = [
     ("ppt/garbage.ppt", "失败样本：错误魔数（期望 Parse）"),
     ("xlsx/cjk_rows10.xlsx", "10 行 CJK 工作表（共享字符串表）"),
     ("xls/rows_65536.xls", "BIFF8 65536 行上限样本"),
+    ("xls/liar_xls.xlsx", "撒谎扩展名样本：.xlsx 实为 CFB/BIFF8 xls（期望嗅探回退）"),
 ]
 
 ANNOTATIONS = [
@@ -1012,6 +1039,9 @@ def generate(out):
     build_xls(out / "xls" / "rows_65536.xls")
     build_doc(out / "doc" / "cjk_doc.doc")
     build_ppt(out / "ppt" / "cjk_slides.ppt")
+    # Lying extensions (#127) derive from samples built above, so they come after.
+    build_liar_docx(out / "doc" / "liar_docx.doc", out / "docx" / "cjk_doc.docx")
+    build_liar_xls(out / "xls" / "liar_xls.xlsx")
     # Failure samples derive from cjk_doc.docx, so they must be cut last.
     build_truncated_zip(out / "docx" / "truncated.docx", out / "docx" / "cjk_doc.docx")
     build_garbage(out / "docx" / "garbage.docx")
@@ -1024,8 +1054,8 @@ def generate(out):
     # The textutil baselines belong to textutil, not to this script (#26 Q6):
     # regenerating them here keeps `generate` a single command and keeps the
     # determinism check honest.
-    refresh_textutil_baseline(out / "docx" / "cjk_doc.docx", out / "docx" / "cjk_doc.txt")
-    refresh_textutil_baseline(out / "doc" / "cjk_doc.doc", out / "doc" / "cjk_doc.txt")
+    ensure_textutil_baseline(out, "docx/cjk_doc.docx", "docx/cjk_doc.txt")
+    ensure_textutil_baseline(out, "doc/cjk_doc.doc", "doc/cjk_doc.txt")
     return write_manifest(out)
 
 
@@ -1285,6 +1315,29 @@ def squeeze(text):
     return "".join(text.split())
 
 
+def ensure_textutil_baseline(out, fixture_rel, baseline_rel):
+    """Produce the baseline for `baseline_rel`, or carry the committed one over.
+
+    `refresh_textutil_baseline` only exists on macOS. On any other host (WSL
+    dev shell, Linux CI) the committed baseline *is* the textutil output, so it
+    is copied into the regeneration directory instead of being re-derived —
+    otherwise `--verify`'s determinism pass could never run outside macOS. The
+    baseline is external ground truth either way; the explicit
+    `--refresh-textutil` path still refuses to run without textutil.
+    """
+    baseline = out / baseline_rel
+    if shutil.which("textutil"):
+        refresh_textutil_baseline(out / fixture_rel, baseline)
+        return
+    committed = CORPUS / baseline_rel
+    if baseline.resolve() != committed.resolve():
+        baseline.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(committed, baseline)
+        print(f"copied {baseline} from the committed baseline (no textutil on this host)")
+    else:
+        print(f"kept {baseline} (committed baseline; no textutil on this host)")
+
+
 def refresh_textutil_baseline(fixture, out_path):
     """Re-derive a docx/doc ground truth from macOS textutil (#26 Q6).
 
@@ -1458,6 +1511,40 @@ def verify_xls(chk, root):
         chk.eq(grid.get(int(row), {}).get(1), label, f"xls 行 {row} 锚点")
 
 
+def verify_liars(chk, root):
+    """#127: samples whose extension contradicts the container magic.
+
+    The extension is what dispatch reads, so these are exactly the files the
+    extractors must rescue by looking at the bytes: `.doc` holding an OOXML
+    package, `.xlsx` holding a CFB/BIFF8 workbook. The CJK ground truth is the
+    same baseline the honest-extension samples use.
+    """
+    liar_doc = root / "doc" / "liar_docx.doc"
+    chk.check(
+        liar_doc.read_bytes()[:4] == b"PK\x03\x04",
+        "liar_docx.doc 扩展名 .doc、魔数 ZIP（撒谎样本）",
+    )
+    chk.eq(
+        squeeze(read_docx_text(liar_doc)),
+        squeeze(read_docx_text(root / "docx" / "cjk_doc.docx")),
+        "liar_docx.doc 按 OOXML 读出正文，与 docx 基准一致",
+    )
+
+    liar_xls = root / "xls" / "liar_xls.xlsx"
+    chk.check(
+        liar_xls.read_bytes()[:8] == CFB_SIG,
+        "liar_xls.xlsx 扩展名 .xlsx、魔数 CFB（撒谎样本）",
+    )
+    grid = read_xls(liar_xls)
+    chk.eq(len(grid), LIAR_XLS_ROWS, "liar_xls.xlsx BIFF8 行数")
+    for row in (1, 2):
+        chk.eq(
+            grid.get(row, {}).get(1),
+            XLS_ANCHORS[row],
+            f"liar_xls.xlsx 行 {row} CJK 锚点",
+        )
+
+
 def verify_oversize(chk):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
@@ -1498,6 +1585,8 @@ def verify():
     verify_ppt(chk, CORPUS)
     print("== xls 65536 行上限样本 ==")
     verify_xls(chk, CORPUS)
+    print("== 撒谎扩展名样本（容器嗅探，#127） ==")
+    verify_liars(chk, CORPUS)
     print("== 超闸值样本 ==")
     verify_oversize(chk)
     print(f"\n{chk.checks - len(chk.failures)}/{chk.checks} checks passed")
