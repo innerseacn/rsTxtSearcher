@@ -3814,12 +3814,18 @@ dependencies = [
 name = "rstxt-parsers"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "base64 0.23.1",
  "calamine",
  "cfb",
  "chardetng",
  "encoding_rs",
+ "md-5",
  "quick-xml 0.41.0",
+ "rc4",
  "rstxt-core",
+ "sha1",
+ "sha2 0.11.0",
  "tantivy",
  "unpdf",
  "zip",
@@ -3829,6 +3835,7 @@ dependencies = [
 name = "rstxt-service"
 version = "0.1.0"
 dependencies = [
+ "cfb",
  "notify",
  "rstxt-core",
  "rstxt-parsers",

@@ -196,6 +196,21 @@ export const serviceStatus = (): Promise<Status> => invoke("service_status");
 
 export const scanNow = (): Promise<boolean> => invoke("scan_now");
 
+/** One unlock attempt's result (#130): `indexed` is what the UI keys on
+ *  (the file is searchable now); `outcome` is the scanner's raw verdict. */
+export interface UnlockOut {
+  indexed: boolean;
+  /** "indexed" | "failed" | "ignored" | "removed" | "unsupported" | … */
+  outcome: string;
+}
+
+/** Unlock one encrypted file with a password and re-index it (#130). The
+ *  password lives in process memory only — never persisted. Errors come back
+ *  as strings: the stable code `wrong_password` (keep the 加密 state),
+ *  `scan_in_progress`, or the raw service error text. */
+export const unlockFile = (path: string, password: string): Promise<UnlockOut> =>
+  invoke("unlock_file", { path, password });
+
 /** Files whose extraction failed, path-ordered (backend caps at 500 per call). */
 export const failedFiles = (limit?: number): Promise<FailedFile[]> =>
   invoke("failed_files", { limit: limit ?? null });

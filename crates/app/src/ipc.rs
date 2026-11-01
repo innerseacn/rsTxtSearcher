@@ -12,8 +12,8 @@ use rstxt_parsers::table::{
     delimited_rows_window, delimiter_for_ext, workbook_rows_window, RowsWindow,
 };
 use rstxt_service::config::{self, Config};
-use rstxt_service::scanner::ScanProgress;
-use rstxt_service::service::{Service, ServiceStatus};
+use rstxt_service::scanner::{ScanProgress, UpdateOutcome};
+use rstxt_service::service::{Service, ServiceStatus, UnlockError};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -1074,6 +1074,60 @@ pub fn clear_pointer_previous() -> Result<String, String> {
 pub fn scan_now(state: State<'_, AppState>) -> Result<bool, String> {
     let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
     Ok(slot.as_ref().map(|s| s.scan_now()).unwrap_or(false))
+}
+
+// ---- unlock (#130) ----
+
+/// One unlock attempt's result. `indexed` is what the UI keys on (refresh the
+/// panel, the file is searchable now); `outcome` carries the scanner's raw
+/// verdict for the other cases.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnlockOut {
+    pub indexed: bool,
+    /// `indexed` | `failed` | `ignored` | `removed` | `unsupported` |
+    /// `unchanged` | `unchanged_failed`.
+    pub outcome: String,
+}
+
+/// Unlock one encrypted file with a password and re-index it (#130). The
+/// password lives in process memory for the duration of this call — it is
+/// never written to config, meta.db or the index.
+///
+/// Error strings the frontend maps to zh/en: `wrong_password` (dedicated
+/// semantic — keep the file's 加密 state), `scan_in_progress`, plus the raw
+/// service error text for internal failures.
+#[tauri::command]
+pub fn unlock_file(
+    state: State<'_, AppState>,
+    path: String,
+    password: String,
+) -> Result<UnlockOut, String> {
+    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    let Some(s) = slot.as_ref() else {
+        return Err("service_unavailable".into());
+    };
+    match s.unlock_file(std::path::Path::new(&path), &password) {
+        Ok(outcome) => {
+            let name = match outcome {
+                UpdateOutcome::Indexed => "indexed",
+                UpdateOutcome::Unchanged => "unchanged",
+                UpdateOutcome::UnchangedFailed => "unchanged_failed",
+                UpdateOutcome::Removed => "removed",
+                UpdateOutcome::Ignored => "ignored",
+                UpdateOutcome::Unsupported => "unsupported",
+                UpdateOutcome::Failed => "failed",
+            };
+            Ok(UnlockOut {
+                indexed: matches!(outcome, UpdateOutcome::Indexed),
+                outcome: name.into(),
+            })
+        }
+        Err(e) => Err(match e {
+            UnlockError::Busy => "scan_in_progress".into(),
+            UnlockError::WrongPassword => "wrong_password".into(),
+            UnlockError::Service(se) => se.to_string(),
+        }),
+    }
 }
 
 /// ADR-0002 relocation: preflight → copy config → flip pointer. Returns

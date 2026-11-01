@@ -136,6 +136,61 @@ pub enum ScanError {
     Index(tantivy::TantivyError),
 }
 
+/// Why a forced single-file re-extract (#130) did not complete. `WrongPassword`
+/// is the ticket's dedicated semantic: nothing was recorded and the file's
+/// 加密 state in meta.db is untouched — never folded into a parse failure.
+#[derive(Debug)]
+pub enum ReextractError {
+    /// The supplied password did not verify against the container's verifier.
+    WrongPassword,
+    /// Internal scan failure (registry/SQL/Tantivy).
+    Scan(ScanError),
+}
+
+impl std::fmt::Display for ReextractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReextractError::WrongPassword => write!(f, "wrong password"),
+            ReextractError::Scan(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ReextractError {}
+
+impl From<ScanError> for ReextractError {
+    fn from(e: ScanError) -> Self {
+        ReextractError::Scan(e)
+    }
+}
+
+impl From<rstxt_core::registry::Error> for ReextractError {
+    fn from(e: rstxt_core::registry::Error) -> Self {
+        ReextractError::Scan(ScanError::Registry(e))
+    }
+}
+
+impl From<tantivy::TantivyError> for ReextractError {
+    fn from(e: tantivy::TantivyError) -> Self {
+        ReextractError::Scan(ScanError::Index(e))
+    }
+}
+
+/// What [`Scanner::extract_and_store`] can fail with, split so the unlock
+/// path can answer "wrong password" without inventing a scan error.
+enum StoreError {
+    WrongPassword,
+    Scan(ScanError),
+}
+
+impl StoreError {
+    /// One unambiguous constructor for every `map_err` site (the plain
+    /// `From` impls are ambiguous between ScanError/registry/Tantivy).
+    fn scan(e: impl Into<ScanError>) -> Self {
+        StoreError::Scan(e.into())
+    }
+}
+
 impl std::fmt::Display for ScanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -321,7 +376,100 @@ impl Scanner {
             }
         }
 
-        match rstxt_parsers::extract(path) {
+        // `password = None` → extraction can never answer WrongPassword (that
+        // variant only exists on the explicit-password path), so the arm below
+        // is unreachable from here.
+        self.extract_and_store(path, mtime, size, previous, None)
+            .map_err(|failure| match failure {
+                StoreError::Scan(e) => e,
+                StoreError::WrongPassword => {
+                    ScanError::Registry(rstxt_core::registry::Error::Io(std::io::Error::other(
+                        "WrongPassword outside the unlock path",
+                    )))
+                }
+            })
+    }
+
+    /// #130: force a re-extract of one file, bypassing the mtime+size skip,
+    /// optionally unlocking it with `password` first. This is the only path
+    /// that can index an encrypted file: the unlock password lives in process
+    /// memory for the duration of this call and is never persisted anywhere.
+    ///
+    /// On [`ReextractError::WrongPassword`] nothing is written — the file's
+    /// recorded 加密 state survives untouched, and the next scan still skips
+    /// it on the unchanged signature.
+    pub fn reextract_with_password(
+        &mut self,
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<UpdateOutcome, ReextractError> {
+        let path = &self.key_for(path);
+        let path_str = path.to_string_lossy().into_owned();
+
+        // same exclusion verdict as the walk (票 #81): a path the rules now
+        // exclude loses its row instead of being force-indexed behind them
+        if self.config.skip_hidden && hidden_below(path, &self.root_spellings()) {
+            if self.registry.get(&path_str)?.is_some() {
+                self.remove_file(path)?;
+                return Ok(UpdateOutcome::Removed);
+            }
+            return Ok(UpdateOutcome::Ignored);
+        }
+
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                if self.registry.get(&path_str)?.is_some() {
+                    self.remove_file(path)?;
+                    return Ok(UpdateOutcome::Removed);
+                }
+                return Ok(UpdateOutcome::Ignored);
+            }
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let size = meta.len() as i64;
+
+        if !rstxt_parsers::is_extractable(path) {
+            if self.registry.get(&path_str)?.is_some() {
+                self.remove_file(path)?;
+            }
+            self.record_unsupported(path, mtime, size)?;
+            return Ok(UpdateOutcome::Unsupported);
+        }
+
+        let previous = self.registry.get(&path_str)?;
+        // The whole point of this method: no signature check — extract runs
+        // even though the mtime+size pair is unchanged.
+        let outcome = self
+            .extract_and_store(path, mtime, size, previous, password)
+            .map_err(|failure| match failure {
+                StoreError::Scan(e) => ReextractError::Scan(e),
+                StoreError::WrongPassword => ReextractError::WrongPassword,
+            })?;
+        // Single-file interactive path: commit now so the UI's next search
+        // sees the unlocked content (a batch scan would commit at its end;
+        // the unlock has no "end" to lean on).
+        self.commit()?;
+        Ok(outcome)
+    }
+
+    /// Shared tail of [`Self::update_if_changed`] and
+    /// [`Self::reextract_with_password`]: run the extraction and write the
+    /// outcome to registry + index + failure log.
+    fn extract_and_store(
+        &mut self,
+        path: &Path,
+        mtime: i64,
+        size: i64,
+        previous: Option<FileRecord>,
+        password: Option<&str>,
+    ) -> Result<UpdateOutcome, StoreError> {
+        match rstxt_parsers::extract_with_password(path, password) {
             Ok(ext) => {
                 let rec = Self::record_for(path, mtime, size);
                 // E3/E4 office extractors will return `Vec<FileShard>`; today
@@ -329,16 +477,21 @@ impl Scanner {
                 // The multi-shard path is `Indexer::upsert_shards` — no other
                 // change needed in the scanner.
                 let shards = vec![FileShard::single(&ext.text)];
-                self.indexer.upsert_shards(&rec, &shards)?;
+                self.indexer.upsert_shards(&rec, &shards).map_err(StoreError::scan)?;
                 // 票 #98: an extractable file leaves the coverage ledger, so a
                 // path is never counted as both unsupported and indexed.
-                self.registry.remove_unsupported(&rec.path)?;
-                self.registry.upsert(&rec)?;
+                self.registry.remove_unsupported(&rec.path).map_err(StoreError::scan)?;
+                self.registry.upsert(&rec).map_err(StoreError::scan)?;
                 self.pending_ops += 1;
-                self.maybe_commit()?;
+                self.maybe_commit().map_err(StoreError::scan)?;
                 Ok(UpdateOutcome::Indexed)
             }
             Err(e) => {
+                // #130: a wrong unlock password records nothing — the caller
+                // reports it and the file keeps its 加密 state.
+                if matches!(e, rstxt_parsers::ExtractError::WrongPassword) {
+                    return Err(StoreError::WrongPassword);
+                }
                 let Some(reason) = e.fail_reason() else {
                     // Two kinds share a missing `fail_reason` and must not be
                     // treated alike (票 #98). `Unsupported` — the format has no
@@ -351,19 +504,20 @@ impl Scanner {
                     // stale row and retry next pass.
                     if e.is_unsupported() {
                         if previous.is_some() {
-                            self.remove_file(path)?;
+                            self.remove_file(path).map_err(StoreError::scan)?;
                         }
-                        self.record_unsupported(path, mtime, size)?;
+                        self.record_unsupported(path, mtime, size).map_err(StoreError::scan)?;
                         return Ok(UpdateOutcome::Unsupported);
                     }
                     if previous.is_some() {
-                        self.remove_file(path)?;
+                        self.remove_file(path).map_err(StoreError::scan)?;
                         return Ok(UpdateOutcome::Removed);
                     }
                     return Ok(UpdateOutcome::Ignored);
                 };
                 let rec = Self::record_for(path, mtime, size);
-                self.record_failure(rec, reason, e.fail_detail(), previous.as_ref())?;
+                self.record_failure(rec, reason, e.fail_detail(), previous.as_ref())
+                    .map_err(StoreError::scan)?;
                 // #51: never silent — the registry row is the queryable record, and the
                 // scanner failure log is the human-readable one (manual checklist ③).
                 self.log_failure(path, &e);
@@ -371,6 +525,7 @@ impl Scanner {
             }
         }
     }
+
 
     /// Append one line per declined file to the failure log. Best-effort: a
     /// logging failure must not turn an extraction failure into a scan error,
@@ -796,14 +951,13 @@ fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rstxt_core::registry;
 
     /// A scan error whose origin is the registry, not the parser (票 #101).
     /// Tests build it directly: a real SQLite/Tantivy fault cannot be injected
     /// without touching `rstxt-core`, so the invariant is pinned at the exact
     /// classification point the scan loop calls.
     fn internal_error() -> ScanError {
-        ScanError::Registry(registry::Error::Io(std::io::Error::other(
+        ScanError::Registry(rstxt_core::registry::Error::Io(std::io::Error::other(
             "simulated registry failure",
         )))
     }

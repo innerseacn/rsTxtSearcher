@@ -892,3 +892,87 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .cov-nav button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .cov-nav button:disabled { opacity: 0.45; cursor: not-allowed; }
 .cov-pageinfo { font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* ========================================================================
+   ticket #130: unlock modal for the 加密 group (appended block; existing
+   rules above are untouched — parallel ticket #135 owns them)
+   ======================================================================== */
+.unlock-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--overlay-bg);
+}
+.unlock-dialog {
+  width: 360px;
+  padding: var(--sp-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+.unlock-title {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+.unlock-file {
+  font-size: var(--fs-md);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.unlock-label {
+  font-size: var(--fs-md);
+  color: var(--muted);
+  margin-top: var(--sp-1);
+}
+.unlock-input {
+  height: var(--control-h);
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--input);
+  color: inherit;
+  font-size: var(--fs-base);
+}
+.unlock-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.unlock-error {
+  color: var(--danger);
+  font-size: var(--fs-md);
+  min-height: 20px;
+}
+.unlock-btns {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+  margin-top: var(--sp-1);
+}
+.unlock-btns button {
+  height: 28px;
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--input);
+  color: inherit;
+  font-size: var(--fs-md);
+  cursor: pointer;
+}
+.unlock-btns button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.unlock-btns button:disabled { opacity: 0.5; cursor: default; }
+.unlock-btns .unlock-confirm {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.unlock-btns .unlock-confirm:hover:not(:disabled) { color: #fff; filter: brightness(1.08); }

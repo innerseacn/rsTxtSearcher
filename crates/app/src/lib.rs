@@ -58,6 +58,7 @@ pub fn run() {
             ipc::unindexed_summary,
             ipc::unindexed_files,
             ipc::scan_now,
+            ipc::unlock_file,
             ipc::data_dir,
             ipc::pointer_status,
             ipc::clear_pointer_previous,

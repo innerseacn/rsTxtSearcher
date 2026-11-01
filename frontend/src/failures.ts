@@ -3,6 +3,7 @@ import {
   revealDir,
   unindexedFiles,
   unindexedSummary,
+  unlockFile,
   type UnindexedFileRow,
   type UnindexedGroupSummary,
 } from "./ipc";
@@ -94,8 +95,11 @@ function line(text: string, cls = "fail-hint"): HTMLElement {
 /** One row of a group's drilldown. The two ledgers share the layout but keep
  *  their own facts: a failure row badges its exact `reason` and carries the
  *  parser's detail; a coverage row badges its group and carries the sighting
- *  time. Counted apart on the backend, never merged here. */
-function unindexedRow(f: UnindexedFileRow): HTMLElement {
+ *  time. Counted apart on the backend, never merged here.
+ *
+ *  `refresh` re-renders the whole panel — the unlock flow calls it after a
+ *  successful password so the row leaves the 加密 group (票 #130). */
+function unindexedRow(f: UnindexedFileRow, refresh: () => void): HTMLElement {
   const el = document.createElement("div");
   el.className = "fail-row";
 
@@ -137,6 +141,13 @@ function unindexedRow(f: UnindexedFileRow): HTMLElement {
 
   const btns = document.createElement("div");
   btns.className = "fail-btns";
+  if (f.group === "encrypted") {
+    // #130: the 加密 group is actionable — a password unlocks and re-indexes
+    // the file, so the button leads the row's actions.
+    btns.append(
+      button(t("unlockButton"), () => openUnlockModal(f, refresh), "fail-unlock"),
+    );
+  }
   btns.append(
     button(t("openFile"), () => void openFile(f.path).catch(() => undefined)),
     button(t("openDir"), () => void revealDir(f.path).catch(() => undefined)),
@@ -144,6 +155,107 @@ function unindexedRow(f: UnindexedFileRow): HTMLElement {
 
   el.append(main, btns);
   return el;
+}
+
+// ---- unlock modal (#130) ----
+
+/** The password dialog behind 加密 rows. The password lives only in this
+ *  closure and the one IPC call — nothing stores it. Wrong passwords show the
+ *  dedicated 密码错误 line and keep the dialog open (the file's recorded
+ *  加密 state is untouched by the backend too). */
+function openUnlockModal(f: UnindexedFileRow, refresh: () => void): void {
+  const overlay = document.createElement("div");
+  overlay.className = "unlock-overlay";
+  const dialog = document.createElement("div");
+  dialog.className = "unlock-dialog";
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-label", t("unlockTitle"));
+
+  const title = document.createElement("h2");
+  title.className = "unlock-title";
+  title.textContent = t("unlockTitle");
+
+  const file = document.createElement("div");
+  file.className = "unlock-file";
+  file.textContent = f.name;
+  file.title = f.path;
+
+  const label = document.createElement("label");
+  label.className = "unlock-label";
+  label.textContent = t("unlockPasswordLabel");
+  label.htmlFor = "unlock-password-input";
+
+  const input = document.createElement("input");
+  input.id = "unlock-password-input";
+  input.className = "unlock-input";
+  input.type = "password";
+  input.placeholder = t("unlockPasswordPlaceholder");
+  input.autocomplete = "off";
+
+  const err = document.createElement("div");
+  err.className = "unlock-error";
+  err.hidden = true;
+
+  const btns = document.createElement("div");
+  btns.className = "unlock-btns";
+  const cancel = button(t("unlockCancel"), close);
+  const confirm = button(t("unlockConfirm"), () => void attempt(), "unlock-confirm");
+
+  btns.append(cancel, confirm);
+
+  function close(): void {
+    overlay.remove();
+  }
+
+  async function attempt(): Promise<void> {
+    const password = input.value;
+    if (password.length === 0) return;
+    err.hidden = true;
+    confirm.disabled = true;
+    cancel.disabled = true;
+    confirm.textContent = t("unlockWorking");
+    try {
+      const out = await unlockFile(f.path, password);
+      if (out.indexed) {
+        close();
+        refresh();
+        return;
+      }
+      // e.g. an unsupported encryption scheme or a file that failed again:
+      // the recorded state already reflects it, the user can retry
+      err.textContent = out.outcome === "ignored" ? t("unlockGone") : t("unlockFailed");
+    } catch (e) {
+      const code = String(e);
+      if (code === "wrong_password") {
+        err.textContent = t("unlockWrongPassword");
+        input.select();
+      } else if (code === "scan_in_progress") {
+        err.textContent = t("unlockBusy");
+      } else {
+        err.textContent = `${t("unlockError")}${code}`;
+      }
+    } finally {
+      confirm.disabled = false;
+      cancel.disabled = false;
+      confirm.textContent = t("unlockConfirm");
+      err.hidden = false;
+    }
+  }
+
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void attempt();
+    } else if (ev.key === "Escape") {
+      close();
+    }
+  });
+
+  dialog.append(title, file, label, input, err, btns);
+  overlay.append(dialog);
+  document.body.appendChild(overlay);
+  input.focus();
 }
 
 /** Per-group CSV: one unpaged fetch so the exported rows equal the count the
@@ -181,12 +293,14 @@ async function exportGroupCsv(group: string): Promise<void> {
   );
 }
 
-/** The paged drilldown under one selected group. */
+/** The paged drilldown under one selected group. `panelRefresh` re-renders
+ *  the whole panel (the unlock flow hands it to each row). */
 async function renderGroupDetail(
   host: HTMLElement,
   group: string,
   count: number,
   page: number,
+  panelRefresh: () => void,
 ): Promise<void> {
   host.textContent = "";
   const pages = Math.max(1, Math.ceil(count / DRILL_PAGE));
@@ -216,7 +330,7 @@ async function renderGroupDetail(
   }
   const list = document.createElement("div");
   list.className = "fail-list";
-  for (const f of rows) list.appendChild(unindexedRow(f));
+  for (const f of rows) list.appendChild(unindexedRow(f, panelRefresh));
   host.appendChild(list);
   host.appendChild(
     line(
@@ -230,19 +344,16 @@ async function renderGroupDetail(
 
   const nav = document.createElement("div");
   nav.className = "cov-nav";
-  const prev = button(t("pagePrev"), () => void refresh(page - 1));
+  const prev = button(t("pagePrev"), () => void renderGroupDetail(host, group, count, page - 1, panelRefresh));
   prev.disabled = page === 0;
   const info = document.createElement("span");
   info.className = "cov-pageinfo";
   info.textContent = t("pageInfo", { page: page + 1, pages, n: rows.length, total: count });
-  const next = button(t("pageNext"), () => void refresh(page + 1));
+  const next = button(t("pageNext"), () => void renderGroupDetail(host, group, count, page + 1, panelRefresh));
   next.disabled = page >= pages - 1;
   nav.append(prev, info, next);
   host.appendChild(nav);
 
-  async function refresh(nextPage: number): Promise<void> {
-    await renderGroupDetail(host, group, count, nextPage);
-  }
 }
 
 /**
@@ -312,7 +423,7 @@ export async function renderFailures(close: () => void): Promise<void> {
         selected = g.key;
         page = 0;
         drawChips();
-        void renderGroupDetail(detail, selected, g.count, page);
+        void renderGroupDetail(detail, selected, g.count, page, panelRefresh);
       }, "fail-group-chip");
       chip.classList.toggle("active", selected === g.key);
       chip.setAttribute("role", "tab");
@@ -321,8 +432,10 @@ export async function renderFailures(close: () => void): Promise<void> {
     }
   };
 
+  const panelRefresh = (): void => void renderFailures(close);
+
   body.append(head, summaryLine, chips, detail);
   drawChips();
   const first = ordered.find((g) => g.key === selected);
-  void renderGroupDetail(detail, selected, first?.count ?? 0, 0);
+  void renderGroupDetail(detail, selected, first?.count ?? 0, 0, panelRefresh);
 }
