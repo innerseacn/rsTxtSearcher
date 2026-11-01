@@ -59,15 +59,20 @@ pub struct Extracted {
 #[derive(Debug)]
 pub enum ExtractError {
     /// No extraction path for this file: the category has no extractor
-    /// (images, archives, …), the format predates the supported one (Word 6/95)
-    /// or the document is encrypted and a password never reaches this layer —
-    /// never a per-file content failure, so the scanner skips it silently.
+    /// (images, archives, …) or the format predates the supported one (Word
+    /// 6/95) — never a per-file content failure, so the scanner skips it
+    /// silently.
     Unsupported,
     /// Looks binary (NUL byte in the sniff window, no text BOM).
     Binary,
     /// The file's bytes are not a well-formed instance of its container
-    /// (broken PDF, wrong magic, encrypted without a password).
+    /// (broken PDF, wrong magic).
     Parse(String),
+    /// The container is intact but password-protected (#129): the format is
+    /// supported and the bytes are sound, so the only missing piece is a key
+    /// the user holds. Recorded as a failure (加密 group), never as
+    /// `Unsupported` — a supported format must not vanish from both reports.
+    Encrypted,
     /// Declined before reading: past the size ceiling for its format.
     TooLarge,
     /// Extraction exceeded its wall-clock budget and was abandoned.
@@ -83,6 +88,7 @@ impl PartialEq for ExtractError {
             (ExtractError::Unsupported, ExtractError::Unsupported)
                 | (ExtractError::Binary, ExtractError::Binary)
                 | (ExtractError::Parse(_), ExtractError::Parse(_))
+                | (ExtractError::Encrypted, ExtractError::Encrypted)
                 | (ExtractError::TooLarge, ExtractError::TooLarge)
                 | (ExtractError::Timeout, ExtractError::Timeout)
                 | (ExtractError::Io(_), ExtractError::Io(_))
@@ -96,6 +102,7 @@ impl fmt::Display for ExtractError {
             ExtractError::Unsupported => write!(f, "unsupported file type"),
             ExtractError::Binary => write!(f, "binary file"),
             ExtractError::Parse(m) => write!(f, "parse: {m}"),
+            ExtractError::Encrypted => write!(f, "encrypted: password required"),
             ExtractError::TooLarge => write!(f, "too large"),
             ExtractError::Timeout => write!(f, "extraction timed out"),
             ExtractError::Io(e) => write!(f, "io: {e}"),
@@ -122,6 +129,10 @@ impl ExtractError {
             ExtractError::Timeout => Some(FailReason::Timeout),
             // bytes that do not decode as text are a content mismatch, i.e. parse
             ExtractError::Parse(_) | ExtractError::Binary => Some(FailReason::Parse),
+            // #129: a supported format we cannot open without a key. It is a
+            // `files` row (visible, countable) but its own reason, so the panel
+            // can put it beside 解析失败 instead of inside it.
+            ExtractError::Encrypted => Some(FailReason::Encrypted),
             ExtractError::Unsupported | ExtractError::Io(_) => None,
         }
     }
@@ -489,6 +500,21 @@ mod tests {
             ExtractError::Binary.fail_reason(),
             Some(FailReason::Parse),
             "binary bytes inside the whitelist are a parse mismatch"
+        );
+        // #129: encryption is recorded, and under its own key — the scanner
+        // then puts it in the 加密 group rather than the 解析失败 one.
+        assert_eq!(
+            ExtractError::Encrypted.fail_reason(),
+            Some(FailReason::Encrypted)
+        );
+        assert_eq!(
+            ExtractError::Encrypted.fail_detail().as_deref(),
+            Some("encrypted: password required"),
+            "the panel has something human to show"
+        );
+        assert!(
+            !ExtractError::Encrypted.is_unsupported(),
+            "a supported, password-protected format must not land in the coverage ledger"
         );
         // not per-file content failures → nothing to record
         assert_eq!(ExtractError::Unsupported.fail_reason(), None);

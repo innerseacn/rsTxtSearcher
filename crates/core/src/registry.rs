@@ -71,6 +71,11 @@ pub enum FailReason {
     Timeout,
     /// The bytes are not a well-formed instance of the container.
     Parse,
+    /// The container is intact but password-protected (#129): the bytes are
+    /// fine and the format is supported, the only missing piece is a key the
+    /// user holds. Still a `files` row (the failure ledger), because the file
+    /// has a supported format and could be indexed once unlocked.
+    Encrypted,
 }
 
 impl FailReason {
@@ -80,6 +85,7 @@ impl FailReason {
             FailReason::TooLarge => "too_large",
             FailReason::Timeout => "timeout",
             FailReason::Parse => "parse",
+            FailReason::Encrypted => "encrypted",
         }
     }
 
@@ -89,6 +95,7 @@ impl FailReason {
         match key {
             "too_large" => FailReason::TooLarge,
             "timeout" => FailReason::Timeout,
+            "encrypted" => FailReason::Encrypted,
             _ => FailReason::Parse,
         }
     }
@@ -320,6 +327,63 @@ impl Registry {
         Ok(n as usize)
     }
 
+    /// Failed rows per `fail_reason` key, key-ordered (#129): the panel's
+    /// per-group headline numbers, exact even when the row list is capped.
+    /// A row written before the column existed reads as `parse`, matching
+    /// [`FailReason::from_db`]'s fallback.
+    pub fn count_failed_by_reason(&self) -> Result<Vec<(String, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(fail_reason, 'parse'), COUNT(*) FROM files
+             WHERE status = 'failed' GROUP BY 1 ORDER BY 1 ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// One path-ordered window of failed rows whose reason is any of `keys`
+    /// (#129) — the drilldown behind a failure-ledger group of the 未索引文件
+    /// panel. A NULL `fail_reason` (a pre-#41 row) reads as `'parse'`, exactly
+    /// like [`FailReason::from_db`], so legacy rows never fall out of the
+    /// parse group.
+    pub fn failed_files_in_reasons(
+        &self,
+        keys: &[&str],
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<FileRecord>> {
+        let placeholders = keys
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {COLUMNS} FROM files
+             WHERE status = 'failed'
+               AND COALESCE(fail_reason, 'parse') IN ({placeholders})
+             ORDER BY path ASC LIMIT ?1 OFFSET ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let limit_i = limit as i64;
+        let offset_i = offset as i64;
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&limit_i, &offset_i];
+        for key in keys.iter() {
+            params.push(key);
+        }
+        let rows = stmt.query_map(params.as_slice(), Self::row_to_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Delete one record; returns whether a row was removed.
     pub fn remove(&self, path: &str) -> Result<bool> {
         let n = self.conn.execute("DELETE FROM files WHERE path = ?1", [path])?;
@@ -454,7 +518,7 @@ impl Registry {
         Ok(out)
     }
 
-    /// One window of the files behind `ext`, path-ordered — the drilldown
+    /// One path-ordered window of the files behind `ext`, path-ordered — the drilldown
     /// under a clicked row of [`Registry::list_unsupported_exts`].
     pub fn unsupported_files(
         &self,
@@ -467,6 +531,52 @@ impl Registry {
              WHERE ext = ?1 ORDER BY path ASC LIMIT ?2 OFFSET ?3",
             rusqlite::params![ext, limit as i64, offset as i64],
         )
+    }
+
+    /// One path-ordered window of the files behind *any* of `exts` (#129) —
+    /// the drilldown behind a coverage-ledger group of the 未索引文件 panel,
+    /// whose extensions are decided by `UnindexedGroup::for_ext`, not by one
+    /// rollup row. An empty extension list yields an empty window.
+    pub fn unsupported_files_in_exts(
+        &self,
+        exts: &[&str],
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<UnsupportedFile>> {
+        if exts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = exts
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT ext, path, size, mtime, seen_at FROM unsupported_file
+             WHERE ext IN ({placeholders}) ORDER BY path ASC LIMIT ?1 OFFSET ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let limit_i = limit as i64;
+        let offset_i = offset as i64;
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&limit_i, &offset_i];
+        for ext in exts.iter() {
+            params.push(ext);
+        }
+        let rows = stmt.query_map(params.as_slice(), |r| {
+            Ok(UnsupportedFile {
+                ext: r.get(0)?,
+                path: r.get(1)?,
+                size: r.get(2)?,
+                mtime: r.get(3)?,
+                seen_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Every unsupported file, path-ordered. The CSV export uses this so its row
@@ -631,10 +741,127 @@ mod tests {
         assert_eq!(FailReason::from_db("too_large"), FailReason::TooLarge);
         assert_eq!(FailReason::from_db("timeout"), FailReason::Timeout);
         assert_eq!(FailReason::from_db("parse"), FailReason::Parse);
+        // #129: encryption is its own key, and it survives the round trip —
+        // a fallback to `Parse` here would silently re-merge the two groups.
+        assert_eq!(FailReason::Encrypted.as_str(), "encrypted");
+        assert_eq!(FailReason::from_db("encrypted"), FailReason::Encrypted);
         // unknown / missing keys must not invent a success
         assert_eq!(FailReason::from_db("nonsense"), FailReason::Parse);
         assert!(FileStatus::Failed(FailReason::Timeout).is_failed());
         assert!(!FileStatus::Indexed.is_failed());
+    }
+
+    #[test]
+    fn failed_files_in_reasons_pages_a_group_and_reads_legacy_nulls_as_parse() {
+        let p = temp_db("failed-by-group");
+        let reg = Registry::open(&p).unwrap();
+        let mut legacy = sample("/a/legacy.pdf");
+        legacy.status = FileStatus::Failed(FailReason::Parse);
+        for (path, status) in [
+            ("/a/locked.doc", FileStatus::Failed(FailReason::Encrypted)),
+            ("/a/broken.pdf", FileStatus::Failed(FailReason::Parse)),
+            ("/a/huge.pdf", FileStatus::Failed(FailReason::TooLarge)),
+        ] {
+            let mut rec = sample(path);
+            rec.status = status;
+            reg.upsert(&rec).unwrap();
+        }
+        // a row written before `fail_reason` existed: NULL in the column, the
+        // shape every pre-#41 failure row has
+        reg.conn
+            .execute(
+                "INSERT INTO files(path, ext, category, mtime_i64, size, indexed_at, status, fail_reason, fail_detail, failed_at)
+                 VALUES('/a/legacy.pdf','pdf','pdf',1700000000,4096,NULL,'failed',NULL,NULL,1700000001)",
+                [],
+            )
+            .unwrap();
+        drop(legacy);
+
+        let parse_group: Vec<String> = reg
+            .failed_files_in_reasons(&["parse", "too_large", "timeout"], 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(
+            parse_group,
+            vec!["/a/broken.pdf", "/a/huge.pdf", "/a/legacy.pdf"],
+            "path-ordered; a NULL reason rides with the parse group"
+        );
+        let encrypted: Vec<String> = reg
+            .failed_files_in_reasons(&["encrypted"], 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(encrypted, vec!["/a/locked.doc"]);
+        // paging partitions the same set
+        let paged: Vec<String> = (0..2)
+            .flat_map(|page| {
+                reg.failed_files_in_reasons(&["parse", "too_large", "timeout"], page * 2, 2)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.path)
+            })
+            .collect();
+        assert_eq!(paged.len(), 3, "two pages of two hold three rows");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn unsupported_files_in_exts_unions_rolls_up_and_pages() {
+        let p = temp_db("unsupported-in-exts");
+        let reg = Registry::open(&p).unwrap();
+        for (i, (path, ext)) in [
+            ("/a/one.rtf", "rtf"),
+            ("/a/two.rtf", "rtf"),
+            ("/b/pic.png", "png"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reg.record_unsupported(&unsupported(path, ext, 1_700_000_000 + i as i64))
+                .unwrap();
+        }
+        let both: Vec<String> = reg
+            .unsupported_files_in_exts(&["rtf", "png"], 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        assert_eq!(both, vec!["/a/one.rtf", "/a/two.rtf", "/b/pic.png"]);
+        assert_eq!(
+            reg.unsupported_files_in_exts(&[], 0, 100).unwrap(),
+            Vec::new(),
+            "an empty extension list is an empty window, not a full table"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn failed_rows_are_counted_per_reason_key() {
+        let p = temp_db("failed-by-reason");
+        let reg = Registry::open(&p).unwrap();
+        for (path, status) in [
+            ("/a/one.doc", FileStatus::Failed(FailReason::Encrypted)),
+            ("/a/two.xls", FileStatus::Failed(FailReason::Encrypted)),
+            ("/a/broken.pdf", FileStatus::Failed(FailReason::Parse)),
+            ("/a/fine.txt", FileStatus::Indexed),
+        ] {
+            let mut rec = sample(path);
+            rec.status = status;
+            reg.upsert(&rec).unwrap();
+        }
+        assert_eq!(
+            reg.count_failed_by_reason().unwrap(),
+            vec![
+                ("encrypted".to_string(), 2),
+                ("parse".to_string(), 1),
+            ],
+            "grouped by the stored key, key-ordered, indexed rows excluded"
+        );
+        assert_eq!(reg.count_failed().unwrap(), 3);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

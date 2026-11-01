@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{self, FileRecord, Registry, UnsupportedExt, UnsupportedFile};
+use rstxt_core::unindexed::{self, UnindexedFile, UnindexedGroup};
 use tantivy::Index;
 
 use crate::config::{self, Config};
@@ -398,6 +399,37 @@ impl Service {
             .unwrap_or_else(PoisonError::into_inner);
         cache.unsupported_rows = all;
         Ok((rows, total))
+    }
+
+    /// The 未索引文件 panel's five headline counts (#129), derived read-time
+    /// from the two ledgers — see `rstxt_core::unindexed::summary`. Non-blocking:
+    /// a scan in flight answers with empty groups rather than half-written
+    /// numbers; the panel refreshes when it is opened again.
+    pub fn unindexed_summary(&self) -> Result<Vec<(UnindexedGroup, usize)>, ServiceError> {
+        let Some(scanner) = self.scanner_try() else {
+            return Ok(Vec::new());
+        };
+        Ok(unindexed::summary(scanner.registry())?)
+    }
+
+    /// One window of the files behind a panel group (#129) — the drilldown
+    /// under a clicked group header. Non-blocking with the same empty answer
+    /// as [`Service::unindexed_summary`].
+    pub fn unindexed_files(
+        &self,
+        group: UnindexedGroup,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<UnindexedFile>, ServiceError> {
+        let Some(scanner) = self.scanner_try() else {
+            return Ok(Vec::new());
+        };
+        Ok(unindexed::files(
+            scanner.registry(),
+            group,
+            offset,
+            limit,
+        )?)
     }
 
     /// Non-blocking handle to the scanner: `None` while a scan owns it.

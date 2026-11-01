@@ -33,16 +33,18 @@ Corpus layout (committed, small):
     fixtures/corpus/office/doc/cjk_doc.doc          + cjk_doc.txt (textutil ground truth)
     fixtures/corpus/office/doc/liar_docx.doc         OOXML bytes behind a .doc name (#127)
     fixtures/corpus/office/doc/cjk.wps              byte twin of cjk_doc.doc (#128 alias)
-    fixtures/corpus/office/doc/encrypted.doc         Unsupported sample (fEncrypted)
+    fixtures/corpus/office/doc/encrypted.doc         Encrypted sample (fEncrypted, #129)
     fixtures/corpus/office/doc/legacy.doc            Unsupported sample (Word 6/95)
     fixtures/corpus/office/doc/garbage.doc           wrong-magic sample (Parse)
     fixtures/corpus/office/pptx/cjk_slides.pptx      + cjk_slides.contains.txt
     fixtures/corpus/office/ppt/cjk_slides.ppt        + cjk_slides.contains.txt
-    fixtures/corpus/office/ppt/encrypted.ppt         Unsupported sample (EncryptedSummary)
+    fixtures/corpus/office/ppt/encrypted.ppt         Encrypted sample (EncryptedSummary, #129)
     fixtures/corpus/office/ppt/garbage.ppt           wrong-magic sample (Parse)
     fixtures/corpus/office/xlsx/cjk_rows10.xlsx      + cjk_rows10.contains.txt
+    fixtures/corpus/office/xlsx/encrypted.xlsx       CFB MS-OFFCRYPTO pair, no Workbook (#129)
     fixtures/corpus/office/xls/rows_65536.xls        + rows_65536.anchors.txt
     fixtures/corpus/office/xls/liar_xls.xlsx         CFB/BIFF8 bytes behind a .xlsx name (#127)
+    fixtures/corpus/office/xls/encrypted.xls         BIFF8 globals opening with FILEPASS (#129)
     fixtures/corpus/office/xls/cjk_small.xls         small BIFF8 sample
     fixtures/corpus/office/xls/cjk.et                byte twin of cjk_small.xls (#128 alias)
     fixtures/corpus/office/manifest.json             sizes + sha256 of all of the above
@@ -463,6 +465,10 @@ REC_DIMENSIONS = 0x0200
 REC_ROW = 0x0208
 REC_RK = 0x027E
 REC_LABEL = 0x0204
+# FILEPASS (MS-XLS 2.4.126): first record of an encrypted workbook's globals
+# substream. Length 0 would mean "unencrypted", so the fixture always carries a
+# 16-byte payload (the FilePassBlock shape: type word + key material).
+REC_FILEPASS = 0x002F
 
 BOF_WORKBOOK = 0x0005
 BOF_WORKSHEET = 0x0010
@@ -700,6 +706,54 @@ def write_cfb(path, streams):
 def build_xls(path, nrows=XLS_ROWS, sheet_name="Sheet1"):
     globals_stream, _sheet_at = workbook_stream(sheet_name)
     write_cfb(path, [("Workbook", globals_stream + sheet_stream(nrows))])
+
+
+def inject_after_first_record(stream, record):
+    """Splice `record` right after the stream's leading record.
+
+    `workbook_stream` emits BOF first at a fixed width, and FILEPASS must be
+    the globals substream's *second* record (MS-XLS 2.1.7.5 record order), so
+    the injection walks the first header instead of hard-coding its length.
+    """
+    rec_id, rec_len = struct.unpack_from("<HH", stream, 0)
+    assert rec_id == REC_BOF, "expected a BOF first"
+    head = 4 + rec_len
+    return stream[:head] + record + stream[head:]
+
+
+def build_encrypted_xls(path, sheet_name="Sheet1"):
+    """A real BIFF8 workbook whose globals substream opens with FILEPASS (#129).
+
+    Everything else is an honest workbook — the extractor's verdict must be
+    「加密」, not Parse, and calamine's own FILEPASS check (XlsError::Password)
+    agrees with the record the fixture carries.
+    """
+    filepass = rec(REC_FILEPASS, struct.pack("<HH", 0x0001, 0x0001) + b"\x00" * 12)
+    globals_stream, _sheet_at = workbook_stream(sheet_name)
+    # The sheet substream still rides after the globals (the BOUNDSHEET pointer
+    # is now one record off, which is fine: nothing reads past FILEPASS — the
+    # extractor stops at the record, calamine refuses the workbook outright).
+    stream = inject_after_first_record(globals_stream, filepass) + sheet_stream(0)
+    # write_cfb only carries whole-sector streams; NUL padding past EOF is the
+    # same convention the doc/ppt fixtures use.
+    stream = stream.ljust(4096, b"\x00")
+    write_cfb(path, [("Workbook", stream)])
+
+
+def build_encrypted_xlsx(path):
+    """A CFB holding the MS-OFFCRYPTO pair and nothing else (#129).
+
+    This is what a password-protected .xlsx actually is: NOT a zip, no
+    `Workbook` stream, so the #127 sniff would call it BIFF and calamine could
+    only say "not a workbook" — which is why the container verdict runs before
+    routing. Both streams clear `write_cfb`'s whole-sector cutoff.
+    """
+    # EncryptionInfo: a minimal EncryptionHeader (version 4.4 shapes) padded to
+    # a full sector; EncryptedPackage: 8-byte block-size header + padding. The
+    # extractor only reads stream *names*, but the bytes stay plausible.
+    info = struct.pack("<HHI", 0x0004, 0x0004, 0) + b"\x00" * (4096 - 8)
+    package = struct.pack("<Q", 0x1000) + b"\x00" * (4096 - 8)
+    write_cfb(path, [("EncryptionInfo", info), ("EncryptedPackage", package)])
 
 
 # --------------------------------------------------- lying extensions (#127)
@@ -953,16 +1007,18 @@ FIXTURES = [
     ("doc/cjk_doc.doc", "doc 正文抽取对拍（基准 = macOS textutil）"),
     ("doc/liar_docx.doc", "撒谎扩展名样本：.doc 实为 OOXML docx（期望嗅探回退）"),
     ("doc/cjk.wps", "WPS 文字别名（与 doc/cjk_doc.doc 同字节，#128）"),
-    ("doc/encrypted.doc", "失败样本：fEncrypted 标记（期望 Unsupported/跳过）"),
+    ("doc/encrypted.doc", "失败样本：fEncrypted 标记（期望 Encrypted，#129）"),
     ("doc/legacy.doc", "失败样本：Word 6/95 nFib（期望 Unsupported/跳过）"),
     ("doc/garbage.doc", "失败样本：错误魔数（期望 Parse）"),
     ("pptx/cjk_slides.pptx", "pptx 按 slide 顺序 contains 断言"),
     ("ppt/cjk_slides.ppt", "ppt 三种文本 atom（contains 断言）"),
-    ("ppt/encrypted.ppt", "失败样本：EncryptedSummary（期望 Unsupported/跳过）"),
+    ("ppt/encrypted.ppt", "失败样本：EncryptedSummary（期望 Encrypted，#129）"),
     ("ppt/garbage.ppt", "失败样本：错误魔数（期望 Parse）"),
     ("xlsx/cjk_rows10.xlsx", "10 行 CJK 工作表（共享字符串表）"),
+    ("xlsx/encrypted.xlsx", "失败样本：CFB 加密包，无 Workbook 流（期望 Encrypted，#129）"),
     ("xls/rows_65536.xls", "BIFF8 65536 行上限样本"),
     ("xls/liar_xls.xlsx", "撒谎扩展名样本：.xlsx 实为 CFB/BIFF8 xls（期望嗅探回退）"),
+    ("xls/encrypted.xls", "失败样本：BIFF8 FILEPASS（期望 Encrypted，#129）"),
     ("xls/cjk_small.xls", "小 BIFF8 样本（xls/cjk.et 的字节孪生）"),
     ("xls/cjk.et", "WPS 表格别名（与 xls/cjk_small.xls 同字节，#128）"),
 ]
@@ -1045,6 +1101,10 @@ def generate(out):
     build_xlsx(out / "xlsx" / "cjk_rows10.xlsx", xlsx_corpus_rows())
     build_xls(out / "xls" / "rows_65536.xls")
     build_xls(out / "xls" / "cjk_small.xls", nrows=SMALL_XLS_ROWS)
+    # Encrypted workbooks (#129): the BIFF8 FILEPASS twin of cjk_small.xls and
+    # the MS-OFFCRYPTO pair an encrypted .xlsx really is.
+    build_encrypted_xls(out / "xls" / "encrypted.xls")
+    build_encrypted_xlsx(out / "xlsx" / "encrypted.xlsx")
     build_doc(out / "doc" / "cjk_doc.doc")
     # WPS aliases are byte twins, never a second writer (#128): `.wps` is the
     # same CFB + WordDocument container as `.doc`, `.et` the same CFB + Workbook
@@ -1558,6 +1618,34 @@ def verify_liars(chk, root):
         )
 
 
+def verify_encrypted(chk, root):
+    """#129: the encrypted workbook samples really are encrypted, in the two
+    shapes the extractor must tell apart before any format reader runs."""
+    # BIFF8: the Workbook stream's globals substream opens BOF, FILEPASS.
+    raw = read_cfb_stream(root / "xls" / "encrypted.xls", "Workbook")
+    rec_id, rec_len = struct.unpack_from("<HH", raw, 0)
+    chk.eq(rec_id, REC_BOF, "encrypted.xls Workbook 流以 BOF 开头")
+    fp_id, fp_len = struct.unpack_from("<HH", raw, 4 + rec_len)
+    chk.eq(fp_id, REC_FILEPASS, "encrypted.xls BOF 后紧接 FILEPASS")
+    chk.check(fp_len != 0, "encrypted.xls FILEPASS 负载非空（长度 0 = 未加密）")
+
+    # OOXML: a CFB — not a zip — carrying the MS-OFFCRYPTO pair and NO Workbook.
+    raw = (root / "xlsx" / "encrypted.xlsx").read_bytes()
+    chk.check(raw[:8] == CFB_SIG, "encrypted.xlsx 扩展名 .xlsx、魔数 CFB（不是 zip）")
+    for stream in ("EncryptionInfo", "EncryptedPackage"):
+        try:
+            body = read_cfb_stream(root / "xlsx" / "encrypted.xlsx", stream)
+        except KeyError:
+            chk.check(False, f"encrypted.xlsx 缺少 {stream} 流")
+            continue
+        chk.check(len(body) > 0, f"encrypted.xlsx 含 {stream} 流")
+    try:
+        read_cfb_stream(root / "xlsx" / "encrypted.xlsx", "Workbook")
+        chk.check(False, "encrypted.xlsx 没有 Workbook 流（否则 #127 会误路由到 BIFF）")
+    except KeyError:
+        chk.check(True, "encrypted.xlsx 没有 Workbook 流（否则 #127 会误路由到 BIFF）")
+
+
 def verify_wps_aliases(chk, root):
     """#128: `.wps`/`.et` must be byte twins of the doc/xls samples, and the
     corpus's own readers must still recover their CJK body."""
@@ -1622,6 +1710,8 @@ def verify():
     verify_liars(chk, CORPUS)
     print("== WPS 别名样本（.wps / .et，#128） ==")
     verify_wps_aliases(chk, CORPUS)
+    print("== 加密样本（FILEPASS / MS-OFFCRYPTO，#129） ==")
+    verify_encrypted(chk, CORPUS)
     print("== 超闸值样本 ==")
     verify_oversize(chk)
     print(f"\n{chk.checks - len(chk.failures)}/{chk.checks} checks passed")

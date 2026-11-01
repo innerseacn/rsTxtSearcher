@@ -103,6 +103,31 @@ export interface UnsupportedPage {
   offset: number;
 }
 
+/** One group of the 未索引文件 panel (#129). `key` doubles as the i18n key
+ *  suffix (groupParse/groupEncrypted/…) and the `unindexedFiles` argument. */
+export interface UnindexedGroupSummary {
+  /** "parse" | "encrypted" | "archive" | "image" | "other". */
+  key: string;
+  count: number;
+}
+
+/** One file behind a panel group, unified across the two ledgers (#129): a
+ *  failure row fills `reason`/`detail`/`failed_at`, a coverage row fills
+ *  `seen_at`. Never both — the two ledgers stay disjoint. */
+export interface UnindexedFileRow {
+  name: string;
+  path: string;
+  ext: string;
+  /** The group the row was asked for, echoed back. */
+  group: string;
+  size: number;
+  mtime: number;
+  reason: string | null;
+  detail: string | null;
+  failed_at: number | null;
+  seen_at: number | null;
+}
+
 export interface Config {
   include_roots: string[];
   exclude_dirs: string[];
@@ -189,6 +214,20 @@ export const unsupportedFiles = (
   limit?: number,
 ): Promise<UnsupportedPage> =>
   invoke("unsupported_files", { ext, offset, limit: limit ?? null });
+
+/** The 未索引文件 panel's five headline counts (#129), always all five groups
+ *  in display order — a zero count is a real fact, not an omission. */
+export const unindexedSummary = (): Promise<UnindexedGroupSummary[]> =>
+  invoke("unindexed_summary");
+
+/** One window of the files behind a clicked group. The group's exact total is
+ *  the `count` the summary already shipped. */
+export const unindexedFiles = (
+  group: string,
+  offset = 0,
+  limit?: number,
+): Promise<UnindexedFileRow[]> =>
+  invoke("unindexed_files", { group, offset, limit: limit ?? null });
 
 export const dataDir = (): Promise<string> => invoke("data_dir");
 

@@ -9,8 +9,10 @@ pub mod schema;
 pub mod search;
 pub mod shards;
 pub mod tokenizer;
+pub mod unindexed;
 
 pub use ext_group::{
     all_listed_exts, ext_group_for_ext, ext_group_for_path, ExtGroup, EXTENSIONLESS_NAMES,
     EXT_GROUPS,
 };
+pub use unindexed::{UnindexedFile, UnindexedGroup, UNINDEXED_GROUPS};

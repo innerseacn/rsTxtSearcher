@@ -9,8 +9,9 @@
 //!   compressed piece — before #97 its正文 never left the OLE container.
 //! - `cjk_slides.ppt` is searchable through all three text atom kinds
 //!   (TextChars / TextBytes / CString).
-//! - `encrypted.{doc,ppt}` (password-protected) and `legacy.doc` (Word 6/95)
-//!   are skipped silently: no index row, no failure row — the #97 contract.
+//! - `encrypted.{doc,ppt}` (password-protected) fail *loudly* since #129, each
+//!   under its own `fail_reason = 'encrypted'` (加密, not 解析失败); `legacy.doc`
+//!   (Word 6/95) stays a silent coverage skip — no reader exists at all.
 //! - `garbage.{doc,ppt}` (wrong magic) and an over-gate `.doc` fail *loudly*
 //!   (registry `status=failed` + reason + failure log), never silently.
 //!
@@ -191,8 +192,13 @@ fn doc_ppt_corpus_is_indexed_searchable_and_refusals_are_visible() {
         "the well-formed doc/ppt must be indexed: {progress:?}"
     );
     assert_eq!(
-        progress.files_failed, 3,
-        "two wrong-magic samples and the over-gate doc are failures: {progress:?}"
+        progress.files_failed, 5,
+        "two wrong-magic samples, the over-gate doc and the two encrypted \
+         office files are failures: {progress:?}"
+    );
+    assert_eq!(
+        progress.files_unsupported, 1,
+        "only Word 6/95 has no reader at all"
     );
 
     // ① the well-formed samples are searchable, each term disjoint from every
@@ -209,17 +215,24 @@ fn doc_ppt_corpus_is_indexed_searchable_and_refusals_are_visible() {
     assert!(snip.contains("办公室文档"), "snippet text: {snip:?}");
     assert!(!snip.contains('\u{FFFD}'), "no replacement char: {snip:?}");
 
-    // ③ password-protected and Word-6/95 documents are skipped *silently*:
-    // no index row and no failure row — while mismatched bytes never even
-    // reach a text decoder.
-    for p in [&encrypted_doc, &legacy_doc, &encrypted_ppt] {
-        assert_eq!(
-            w.registered(p),
-            None,
-            "{} is a skip, not a row",
-            p.display()
-        );
-    }
+    // ③ password-protected documents carry a `files` row under their own
+    // reason since #129 (#97 had them vanish into the coverage ledger);
+    // Word 6/95 stays a bare skip — no reader exists, password or not.
+    assert_eq!(
+        w.registered(&encrypted_doc),
+        Some(FileStatus::Failed(FailReason::Encrypted)),
+        "an encrypted doc is 加密, and visible"
+    );
+    assert_eq!(
+        w.registered(&encrypted_ppt),
+        Some(FileStatus::Failed(FailReason::Encrypted)),
+        "an encrypted ppt is 加密, and visible"
+    );
+    assert_eq!(
+        w.registered(&legacy_doc),
+        None,
+        "Word 6/95 is 不支持, not a failure"
+    );
 
     // ④ refusals are loud: a row with a reason and a human-readable log line.
     let record = w
@@ -245,11 +258,13 @@ fn doc_ppt_corpus_is_indexed_searchable_and_refusals_are_visible() {
     assert_eq!(
         w.failed(),
         vec![
+            encrypted_doc.to_string_lossy().to_string(),
+            encrypted_ppt.to_string_lossy().to_string(),
             garbage_doc.to_string_lossy().to_string(),
             garbage_ppt.to_string_lossy().to_string(),
             oversized.to_string_lossy().to_string(),
         ],
-        "exactly the three refused files list as failed, nothing else"
+        "exactly the five refused files list as failed, nothing else"
     );
 
     let log = fs::read_to_string(&w.failures_log).expect("the failure log must exist");
@@ -257,6 +272,11 @@ fn doc_ppt_corpus_is_indexed_searchable_and_refusals_are_visible() {
     assert!(log.contains("parse:"), "log carries the reason: {log}");
     assert!(log.contains("oversized.doc"), "log names the over-gate file: {log}");
     assert!(log.contains("too large"), "log carries the reason: {log}");
+    assert!(log.contains("encrypted.doc"), "log names the encrypted file: {log}");
+    assert!(
+        log.contains("encrypted: password required"),
+        "the encrypted files carry their own reason: {log}"
+    );
 
     // Refused bytes leave no content behind — not even the marker strings
     // both garbage samples share.
@@ -265,13 +285,13 @@ fn doc_ppt_corpus_is_indexed_searchable_and_refusals_are_visible() {
         "a refused file must leave no content in the index"
     );
 
-    // ⑤ a second pass re-extracts nothing: the two indexed files and the three
-    // failed rows all come back unchanged; the skips stay skips.
+    // ⑤ a second pass re-extracts nothing: the two indexed files and the five
+    // failed rows all come back unchanged; the skip stays a skip.
     let again = w.scan();
     assert_eq!(again.files_indexed, 0, "rescan re-indexes nothing: {again:?}");
     assert_eq!(again.files_failed, 0, "rescan re-fails nothing: {again:?}");
     assert_eq!(
-        again.files_skipped, 5,
-        "two indexed + three failed rows are unchanged: {again:?}"
+        again.files_skipped, 7,
+        "two indexed + five failed rows are unchanged: {again:?}"
     );
 }

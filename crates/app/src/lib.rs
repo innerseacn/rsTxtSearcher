@@ -55,6 +55,8 @@ pub fn run() {
             ipc::failed_files,
             ipc::unsupported_exts,
             ipc::unsupported_files,
+            ipc::unindexed_summary,
+            ipc::unindexed_files,
             ipc::scan_now,
             ipc::data_dir,
             ipc::pointer_status,

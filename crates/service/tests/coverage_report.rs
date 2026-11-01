@@ -313,10 +313,12 @@ fn an_unsupported_file_nested_deep_is_reported_under_its_extension() {
 }
 
 #[test]
-fn an_encrypted_office_file_shows_up_as_unsupported_not_as_a_failure() {
-    // Joint acceptance with #97: the encrypted doc/ppt used to be skipped in
-    // silence (the reason they stopped being failures), and #98 is what makes
-    // that skip visible. Same fixture the #97 checklist test uses.
+fn an_encrypted_office_file_is_a_failure_row_in_its_own_group_not_a_coverage_row() {
+    // #97 put encrypted doc/ppt in the coverage ledger ("no path without the
+    // password"); #129 corrected that — the path exists, the key does not, and
+    // a supported format must not vanish from both reports. The file now gets
+    // a `files` row with `fail_reason = 'encrypted'`, and the coverage ledger
+    // keeps none of it.
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -338,20 +340,28 @@ fn an_encrypted_office_file_shows_up_as_unsupported_not_as_a_failure() {
     );
 
     let progress = w.scan();
-    assert_eq!(progress.files_failed, 0, "not a failure: {progress:?}");
-    assert_eq!(progress.files_unsupported, 1);
-    assert_eq!(w.counts(), vec![("doc".into(), 1)]);
+    assert_eq!(progress.files_failed, 1, "a supported format we cannot open: {progress:?}");
     assert_eq!(
-        w.drill("doc"),
+        progress.files_unsupported, 0,
+        "the coverage ledger must not absorb it again"
+    );
+    assert!(w.counts().is_empty(), "no coverage rollup row");
+    let failed = w.failed();
+    assert_eq!(
+        failed,
         vec![doc.to_string_lossy().into_owned()],
-        "drilldown finds the file the #97 test asserted was invisible"
+        "the failure ledger holds the file"
+    );
+    let record = w.scanner.registry().get(&doc.to_string_lossy()).unwrap().unwrap();
+    assert_eq!(
+        record.status,
+        FileStatus::Failed(rstxt_core::registry::FailReason::Encrypted),
+        "its own reason, not merged into parse"
     );
     assert!(
-        w.failed().is_empty(),
-        "the two ledgers stay disjoint: no failure row"
-    );
-    assert!(
-        w.scanner.registry().get(&doc.to_string_lossy()).unwrap().is_none(),
-        "…and no row in `files` either"
+        rstxt_core::unindexed::UnindexedGroup::for_fail_reason(
+            rstxt_core::registry::FailReason::Encrypted
+        ) == rstxt_core::unindexed::UnindexedGroup::Encrypted,
+        "the panel derives a 加密 group, not 解析失败"
     );
 }

@@ -172,6 +172,36 @@ pub struct UnsupportedPageOut {
     pub offset: usize,
 }
 
+/// One group of the 未索引文件 panel (#129): the stable machine key (also the
+/// i18n key suffix and the `unindexed_files` argument) plus its exact count.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnindexedGroupOut {
+    /// `parse` | `encrypted` | `archive` | `image` | `other`.
+    pub key: String,
+    pub count: usize,
+}
+
+/// One file behind a panel group, unified across the two ledgers: a failure
+/// row fills `reason`/`detail`/`failed_at`, a coverage row fills `seen_at`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnindexedFileOut {
+    pub name: String,
+    pub path: String,
+    pub ext: String,
+    /// The group the row was asked for, echoed so the UI can badge rows.
+    pub group: String,
+    pub size: i64,
+    pub mtime: i64,
+    /// Failure ledger only: the stable `fail_reason` key.
+    pub reason: Option<String>,
+    /// Failure ledger only: the parser's human-readable excerpt.
+    pub detail: Option<String>,
+    /// Failure ledger only: when the failure was recorded.
+    pub failed_at: Option<i64>,
+    /// Coverage ledger only: when the scanner last saw the file.
+    pub seen_at: Option<i64>,
+}
+
 impl StatusOut {
     /// Snapshot needs the failure and coverage counts, which live in the
     /// registry, not in `ServiceStatus` — so they are injected here instead of
@@ -928,6 +958,68 @@ pub fn unsupported_files(
         total,
         offset,
     })
+}
+
+/// The 未索引文件 panel's five headline counts (#129), always all five groups
+/// in display order (解析失败 / 加密 / 压缩包 / 图片 / 其它不支持) — zero
+/// counts are real facts, not omissions. Derived read-time from the two
+/// ledgers; no count borrows from another.
+#[tauri::command]
+pub fn unindexed_summary(state: State<'_, AppState>) -> Result<Vec<UnindexedGroupOut>, String> {
+    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    let Some(s) = slot.as_ref() else {
+        return Ok(Vec::new());
+    };
+    Ok(s.unindexed_summary()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(group, count)| UnindexedGroupOut {
+            key: group.as_str().to_string(),
+            count,
+        })
+        .collect())
+}
+
+/// One window of the files behind a clicked panel group (#129). The group's
+/// exact total is the `count` the summary already shipped, so the caller can
+/// page without a second source of truth.
+#[tauri::command]
+pub fn unindexed_files(
+    state: State<'_, AppState>,
+    group: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Vec<UnindexedFileOut>, String> {
+    let parsed = rstxt_core::UnindexedGroup::from_key(&group)
+        .ok_or_else(|| format!("unknown unindexed group: {group}"))?;
+    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    let Some(s) = slot.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let rows = s
+        .unindexed_files(parsed, offset.unwrap_or(0), limit.unwrap_or(UNSUPPORTED_PAGE_LIMIT))
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|f| {
+            let name = std::path::Path::new(&f.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| f.path.clone());
+            UnindexedFileOut {
+                name,
+                path: f.path,
+                ext: f.ext,
+                group: f.group.as_str().to_string(),
+                size: f.size,
+                mtime: f.mtime,
+                reason: f.reason.map(str::to_string),
+                detail: f.detail,
+                failed_at: f.failed_at,
+                seen_at: f.seen_at,
+            }
+        })
+        .collect())
 }
 
 #[tauri::command]

@@ -100,6 +100,10 @@ pub struct StatsOut {
     pub unsupported_total: usize,
     pub unsupported_exts: usize,
     pub by_category: Vec<CountRow>,
+    /// Stable `fail_reason` keys (`parse` / `too_large` / `timeout` / — since
+    /// #129 — `encrypted`). The JSON shape is unchanged; new keys may appear
+    /// over time, so consumers must treat an unknown key as "broken, not
+    /// indexed", never drop it.
     pub failed_by_reason: Vec<CountRow>,
 }
 
@@ -110,6 +114,8 @@ pub struct FailedFileOut {
     pub path: String,
     pub ext: String,
     pub category: String,
+    /// Since #129 this can also read `"encrypted"` — same conservative rule
+    /// as `StatsOut::failed_by_reason` for keys a consumer does not know.
     pub reason: String,
     pub detail: Option<String>,
     pub mtime: i64,

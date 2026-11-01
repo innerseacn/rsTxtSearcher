@@ -70,7 +70,7 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 - 旧二进制 Office（Word 97–2003 `.doc` / PowerPoint 97–2003 `.ppt`，OLE/CFB 容器）自 #97 起**真抽取**，实现在 `rstxt_parsers::ole`（vendored `cfb` 只负责容器读写，格式解析全在自家代码）。
 - 两条文本路径合同不同：`.doc` 读 FIB → CLX/Pcdt **piece table** → 逐 piece 解码（`fCompressed` 位二选一：CP1252 单字节 / UTF-16LE 双字节），**字符级契约**；`.ppt` 只做**线性 atom 扫描**（从 Document 容器递归下降，取 `TextCharsAtom`/`TextBytesAtom`/`CString` 三类文本记录），其余记录一律不解析。
 - 文本清理只在 doc 侧：piece 拼接后 `\r`→`\n`、`\x07`/`\x0B` 丢弃、Word 域（`\x13…\x14` 指令段丢弃、结果段保留）；ppt 侧每个 atom 原样（尾部 NUL 截掉）。
-- 四类结局，判定顺序即语义：**加密**（`.doc` fEncrypted/fObfuscated、`.ppt` EncryptedSummary 流存在）与 **Word 6/95**（`nFib < 0xC1`）→ `Unsupported`（静默跳过，同"没有抽取路径"）；**魔数不符/结构损坏**（非 CFB、CLX 越界、atom 溢出容器）→ `Parse`；加密/版本标记**先于结构解析**判——加密文件的结构必然面目全非，先判才能给出"跳过"而不是误报"坏了"。
+- 四类结局，判定顺序即语义：**加密**（`.doc` fEncrypted/fCrypto、`.ppt` EncryptedSummary 流、CFB 内出现 `EncryptionInfo`/`EncryptedPackage` 流对——OOXML 加密包被改名成 `.doc`/`.ppt` 的情形）→ `Encrypted`（#129 起落 `files` 行、单列「加密」组，不再静默）；**Word 6/95**（`nFib < 0xC1`）→ `Unsupported`（静默跳过，同"没有抽取路径"——旧版 FIB 形状压根没有读者，口令也救不了）；**魔数不符/结构损坏**（非 CFB、CLX 越界、atom 溢出容器）→ `Parse`；加密/版本标记**先于结构解析**判——加密文件的结构必然面目全非，先判才能给出「缺口令」而不是误报「坏了」。
 - 预览无需特判：`ipc.rs::serves_disk_text` 按 category（Word/Slides）自动落入 `source: extract`（ADR-0004 的容器语义）。
 
 ## 抽取（Step 3，2026-10-01 范围缩编后 + 2026-10-02 增补 pdf / 2026-10-16 增补 doc/ppt）

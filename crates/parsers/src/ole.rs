@@ -19,11 +19,13 @@
 //!   `TextBytesAtom` (CP1252) and `CString` (counted UTF-16LE) — concatenated
 //!   in record order. No layout reconstruction.
 //!
-//! Boundary semantics (#97):
-//! - encrypted documents — `FibBase.fEncrypted` / `fCrypto`, or an
-//!   `EncryptedSummary` stream in a `.ppt` — are [`ExtractError::Unsupported`]:
-//!   there is no extraction path without the password, so the scanner skips
-//!   them instead of recording a per-file failure.
+//! Boundary semantics (#97, #129):
+//! - encrypted documents — `FibBase.fEncrypted` / `fCrypto`, an
+//!   `EncryptedSummary` stream in a `.ppt`, or an MS-OFFCRYPTO stream pair in
+//!   the container (an OOXML file encrypted and then renamed to `.doc`/`.ppt`)
+//!   — are [`ExtractError::Encrypted`]: the format is supported and the bytes
+//!   are sound, only the password is missing, so the file gets a `files` row
+//!   in the 加密 group instead of vanishing into the coverage ledger (#129).
 //! - damaged structures — wrong magic inside the container, a PPT record
 //!   overrunning its container, a piece pointing outside its stream — are
 //!   [`ExtractError::Parse`].
@@ -120,6 +122,17 @@ fn doc_cfb_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let mut comp = CompoundFile::open(std::io::Cursor::new(bytes))
         .map_err(|e| ExtractError::Parse(format!("not a CFB container: {e}")))?;
 
+    // An OOXML package encrypted and then saved/renamed as `.doc` (or a `.doc`
+    // whose body was produced by Word's "encrypt with password" and lost its
+    // WordDocument stream) is a CFB with the MS-OFFCRYPTO pair and nothing to
+    // read (#129). Checked before the stream lookup so it is 加密, not 解析失败.
+    if sniff::OOXML_ENCRYPTION_STREAMS
+        .iter()
+        .any(|name| comp.exists(name))
+    {
+        return Err(ExtractError::Encrypted);
+    }
+
     // In-memory stream reads cannot fail transiently: an error here is always
     // a damaged structure, so it maps to Parse, never Io (票 #41 semantics).
     let mut word = Vec::new();
@@ -137,7 +150,8 @@ fn doc_cfb_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let n_fib = le_u16(&word, 2)?;
     let flags = le_u16(&word, 10)?;
     if flags & (FLAG_F_ENCRYPTED | FLAG_F_CRYPTO) != 0 {
-        return Err(ExtractError::Unsupported);
+        // #129: the password is the only missing piece — 加密, not 不支持.
+        return Err(ExtractError::Encrypted);
     }
     if n_fib < FIB_N_FIB_WORD_97 {
         // Word 6/95: no FcLcb array, no piece table of this shape.
@@ -357,9 +371,15 @@ pub(crate) fn extract_ppt_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError>
 fn ppt_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let mut comp = CompoundFile::open(std::io::Cursor::new(bytes))
         .map_err(|e| ExtractError::Parse(format!("not a CFB container: {e}")))?;
-    if comp.exists("EncryptedSummary") {
-        // Password-protected presentation; nothing extractable without it.
-        return Err(ExtractError::Unsupported);
+    if comp.exists("EncryptedSummary")
+        || sniff::OOXML_ENCRYPTION_STREAMS
+            .iter()
+            .any(|name| comp.exists(name))
+    {
+        // Password-protected presentation — either the legacy
+        // `EncryptedSummary` marker or an encrypted OOXML package renamed to
+        // `.ppt`. Nothing extractable without the key (#129: 加密, not 不支持).
+        return Err(ExtractError::Encrypted);
     }
     let mut data = Vec::new();
     comp.open_stream("PowerPoint Document")
@@ -662,13 +682,41 @@ mod tests {
 
     #[test]
     fn doc_encrypted_and_legacy_versions_are_unsupported() {
+        // #129: `fEncrypted` is 加密 (a `files` row under its own reason), while
+        // Word 6/95 stays 不支持 — there is no reader for the old FIB shape at
+        // all, password or not, so the user cannot fix it the way they can a
+        // locked file.
         assert_eq!(
             extract_doc_bytes(&fixture("doc/encrypted.doc")).unwrap_err(),
-            ExtractError::Unsupported
+            ExtractError::Encrypted
         );
         assert_eq!(
             extract_doc_bytes(&fixture("doc/legacy.doc")).unwrap_err(),
             ExtractError::Unsupported
+        );
+    }
+
+    #[test]
+    fn doc_whose_container_is_an_encrypted_ooxml_package_is_encrypted() {
+        // #129 edge case: "encrypt with password" on a .docx produces a CFB with
+        // EncryptionInfo/EncryptedPackage and no WordDocument stream. Renamed to
+        // `.doc` it must read as 加密 — not Parse ("no WordDocument stream") and
+        // not Unsupported (the format is ours, only the key is missing).
+        let encrypted = build_cfb(&[
+            ("EncryptionInfo", vec![0x04, 0x00, 0x04, 0x00]),
+            ("EncryptedPackage", vec![0u8; 64]),
+        ]);
+        assert_eq!(
+            extract_doc_bytes(&encrypted).unwrap_err(),
+            ExtractError::Encrypted
+        );
+        let encrypted_ppt = build_cfb(&[
+            ("EncryptionInfo", vec![0x04, 0x00, 0x04, 0x00]),
+            ("EncryptedPackage", vec![0u8; 64]),
+        ]);
+        assert_eq!(
+            extract_ppt_bytes(&encrypted_ppt).unwrap_err(),
+            ExtractError::Encrypted
         );
     }
 
@@ -781,10 +829,12 @@ mod tests {
     }
 
     #[test]
-    fn ppt_encrypted_summary_is_unsupported() {
+    fn ppt_encrypted_summary_is_encrypted_not_unsupported() {
+        // #97 recorded this as 不支持 — "no path without the password" — which
+        // #129 corrected: the path exists, the key does not.
         assert_eq!(
             extract_ppt_bytes(&fixture("ppt/encrypted.ppt")).unwrap_err(),
-            ExtractError::Unsupported
+            ExtractError::Encrypted
         );
     }
 

@@ -40,7 +40,7 @@
     {
       "bytes": 9728,
       "path": "doc/encrypted.doc",
-      "role": "失败样本：fEncrypted 标记（期望 Unsupported/跳过）",
+      "role": "失败样本：fEncrypted 标记（期望 Encrypted，#129）",
       "sha256": "601ca366232a542930f382331a46cc730f1fd0882dc15dec7b680d8233908cc7"
     },
     {
@@ -70,7 +70,7 @@
     {
       "bytes": 9728,
       "path": "ppt/encrypted.ppt",
-      "role": "失败样本：EncryptedSummary（期望 Unsupported/跳过）",
+      "role": "失败样本：EncryptedSummary（期望 Encrypted，#129）",
       "sha256": "956310bb4f01c92319c3f0d9fadd4a58261d241d3f7b5e90b626f243e69fce20"
     },
     {
@@ -86,6 +86,12 @@
       "sha256": "75f6f5b46bd565409a988db3201526e7d9798443c51c501a3a6dc7cf73e315ce"
     },
     {
+      "bytes": 9728,
+      "path": "xlsx/encrypted.xlsx",
+      "role": "失败样本：CFB 加密包，无 Workbook 流（期望 Encrypted，#129）",
+      "sha256": "835cda63a0c929828e0bc547e067530a597692eb00bc6dad98fcc7230ba25912"
+    },
+    {
       "bytes": 2116096,
       "path": "xls/rows_65536.xls",
       "role": "BIFF8 65536 行上限样本",
@@ -96,6 +102,12 @@
       "path": "xls/liar_xls.xlsx",
       "role": "撒谎扩展名样本：.xlsx 实为 CFB/BIFF8 xls（期望嗅探回退）",
       "sha256": "9341d76e0249c4c28a260a19823c78870f58d19d3ce818c611d1754a1898527a"
+    },
+    {
+      "bytes": 5632,
+      "path": "xls/encrypted.xls",
+      "role": "失败样本：BIFF8 FILEPASS（期望 Encrypted，#129）",
+      "sha256": "992ef6014a5aa99f64696ad356691814cdc2b3b5cd22e1b581c081f1f1d592e1"
     },
     {
       "bytes": 8704,

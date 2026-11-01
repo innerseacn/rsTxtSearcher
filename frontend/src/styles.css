@@ -716,8 +716,29 @@ input[type="checkbox"] { accent-color: var(--accent); }
 }
 .fail-reason-timeout { background: #fdf3d8; color: #9a6b00; }
 .fail-reason-parse { background: #ece9fd; color: #5b4bc4; }
+.fail-reason-encrypted { background: #fde8ef; color: #b02a5b; }
 :root[data-theme="dark"] .fail-reason-timeout { background: #4d3d14; color: #e0b341; }
 :root[data-theme="dark"] .fail-reason-parse { background: #2f2a55; color: #a99df0; }
+:root[data-theme="dark"] .fail-reason-encrypted { background: #4d1b2d; color: #f08fb4; }
+
+/* ---- 未索引文件面板：五个原因分组并列（票 #129）---- */
+.fail-groups {
+  display: flex; flex-wrap: wrap; gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
+.fail-group-chip {
+  height: 26px; padding: 0 var(--sp-3);
+  border: 1px solid var(--border); border-radius: 13px;
+  background: var(--input); color: var(--muted);
+  font-size: var(--fs-sm); cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.fail-group-chip:hover { border-color: var(--accent); color: var(--accent); }
+.fail-group-chip.active {
+  background: var(--accent-soft); border-color: var(--accent);
+  color: var(--accent); font-weight: 600;
+}
+.group-detail { margin-top: var(--sp-2); }
 .fail-path {
   font-family: var(--mono); font-size: var(--fs-xs); color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

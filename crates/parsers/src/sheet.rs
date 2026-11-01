@@ -25,8 +25,19 @@
 //! An `.xlsx` holding a CFB/BIFF8 workbook (or the reverse) is a lying
 //! extension, not a broken file: the container magic picks the parser (#127),
 //! still only xlsx ↔ xls and still inside one timeout budget.
+//!
+//! Password-protected workbooks are [`ExtractError::Encrypted`] (#129), and
+//! that decision is made **before** routing: an encrypted `.xlsx` is a CFB with
+//! `EncryptionInfo` / `EncryptedPackage` and no `Workbook` stream, so the #127
+//! sniff would otherwise hand it to the BIFF reader, which can only say "this
+//! is not a workbook". Two independent judgements agree there:
+//!
+//! - container layer — CFB carrying an MS-OFFCRYPTO stream pair → OOXML
+//!   encryption; a BIFF `FILEPASS` (0x002F) record with a non-empty payload →
+//!   BIFF encryption;
+//! - parser layer — calamine's own `XlsError::Password` as the backstop.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -48,6 +59,17 @@ const SHEET_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// is declined, never shortened.
 const SHEET_MAX_EXTRACTED_CHARS: usize = 20_000_000;
 
+/// BIFF8 `BOF` — a workbook stream always opens with it, everything else is
+/// the parser's diagnostic to make.
+const REC_BOF: u16 = 0x0809;
+/// BIFF8 `EOF` — ends the globals substream.
+const REC_EOF: u16 = 0x000A;
+/// BIFF8 `FILEPASS` (MS-XLS 2.4.126): a workbook XOR/RC4-encrypted. A zero
+/// length means "no password", which is why only a non-empty payload counts.
+const REC_FILEPASS: u16 = 0x002F;
+/// CFB stream carrying the BIFF records of an `.xls`.
+const WORKBOOK_STREAM: &str = "Workbook";
+
 // ---- public entry points (called from dispatch.rs) ----
 
 /// Does this path name a binary workbook (xlsx/xls/et)? The registry asks this
@@ -55,6 +77,78 @@ const SHEET_MAX_EXTRACTED_CHARS: usize = 20_000_000;
 /// category and have no extractor.
 pub(crate) fn is_workbook(path: &Path) -> bool {
     matches!(ext_lower(path).as_deref(), Some("xlsx" | "xls" | "et"))
+}
+
+/// Is this workbook password-protected (#129)?
+///
+/// Runs on the container before routing, because the two encrypted shapes need
+/// different evidence and only one of them is a workbook at all:
+///
+/// - an encrypted OOXML workbook is a CFB carrying `EncryptionInfo` +
+///   `EncryptedPackage` and **no** `Workbook` stream — the #127 fallback would
+///   call it BIFF and calamine would report "not a workbook", which is both
+///   wrong and unhelpful;
+/// - an encrypted BIFF8 workbook is a normal CFB whose `Workbook` stream holds
+///   a `FILEPASS` record with a payload.
+///
+/// Anything that is not a readable CFB is left alone: the routed parser owns
+/// that diagnosis (Parse with the structural detail).
+fn ensure_not_encrypted(bytes: &[u8]) -> Result<(), ExtractError> {
+    if sniff::container(bytes) != Container::Cfb {
+        return Ok(());
+    }
+    if sniff::is_encrypted_package(bytes) {
+        return Err(ExtractError::Encrypted);
+    }
+    if biff_has_filepass(bytes) {
+        return Err(ExtractError::Encrypted);
+    }
+    Ok(())
+}
+
+/// Walk the `Workbook` stream's globals substream looking for `FILEPASS`.
+///
+/// Reads the CFB itself (rather than the whole file through calamine) so the
+/// verdict is available before the parser runs and stays independent of it.
+/// The scan stops at the first `EOF`/nested `BOF`: `FILEPASS` belongs to the
+/// globals substream, and walking past it would risk reading a cell payload as
+/// a record header on a damaged stream.
+fn biff_has_filepass(bytes: &[u8]) -> bool {
+    let Ok(mut comp) = cfb::CompoundFile::open(Cursor::new(bytes)) else {
+        return false;
+    };
+    if !comp.exists(WORKBOOK_STREAM) {
+        return false;
+    }
+    let mut stream = Vec::new();
+    let Ok(mut handle) = comp.open_stream(WORKBOOK_STREAM) else {
+        return false;
+    };
+    if handle.read_to_end(&mut stream).is_err() {
+        return false;
+    }
+    scan_for_filepass(&stream)
+}
+
+fn scan_for_filepass(stream: &[u8]) -> bool {
+    let rec_id = |at: usize| u16::from_le_bytes([stream[at], stream[at + 1]]);
+    if stream.len() < 4 || rec_id(0) != REC_BOF {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos + 4 <= stream.len() {
+        let id = rec_id(pos);
+        let len = u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]) as usize;
+        if id == REC_FILEPASS {
+            // length 0 = "unencrypted" per MS-XLS; only a real key set counts
+            return len != 0;
+        }
+        if id == REC_EOF || (id == REC_BOF && pos > 0) {
+            return false; // left the globals substream without meeting FILEPASS
+        }
+        pos += 4 + len;
+    }
+    false
 }
 
 pub(crate) fn extract_sheet_file(path: &Path) -> Result<Extracted, ExtractError> {
@@ -134,6 +228,9 @@ fn extract_workbook(
     max_chars: usize,
     timeout: Duration,
 ) -> Result<Extracted, ExtractError> {
+    // #129: before routing, so an encrypted OOXML workbook is never mistaken
+    // for a BIFF workbook by the #127 sniff.
+    ensure_not_encrypted(bytes)?;
     let kind = route(bytes, declared)?;
     let input = bytes.to_vec();
     let (tx, rx) = mpsc::channel();
@@ -208,13 +305,12 @@ fn extract_xls_within(
 
 /// Parse one BIFF8 workbook. No thread, no gates: the caller owns both.
 fn xls_bytes_to_text(input: Vec<u8>, max_chars: usize) -> Result<Extracted, ExtractError> {
-    let mut workbook = Xls::new(Cursor::new(input))
-        .map_err(|e: calamine::XlsError| ExtractError::Parse(e.to_string()))?;
+    let mut workbook = Xls::new(Cursor::new(input)).map_err(xls_error)?;
     let mut text = String::new();
     for sheet_name in workbook.sheet_names() {
         let range = workbook
             .worksheet_range(&sheet_name)
-            .map_err(|e| ExtractError::Parse(e.to_string()))?;
+            .map_err(xls_error)?;
         for row in range.rows() {
             text.push_str(&xls_row_line(row));
             text.push('\n');
@@ -269,13 +365,10 @@ pub(crate) fn xls_rows_window(
     timeout: Duration,
 ) -> Result<RowsWindow, ExtractError> {
     windowed(timeout, bytes, move |input| {
-        let mut workbook = Xls::new(Cursor::new(input))
-            .map_err(|e: calamine::XlsError| ExtractError::Parse(e.to_string()))?;
+        let mut workbook = Xls::new(Cursor::new(input)).map_err(xls_error)?;
         let mut sink = RowSink::new(start, max_rows);
         'sheets: for sheet_name in workbook.sheet_names() {
-            let range = workbook
-                .worksheet_range(&sheet_name)
-                .map_err(|e| ExtractError::Parse(e.to_string()))?;
+            let range = workbook.worksheet_range(&sheet_name).map_err(xls_error)?;
             for row in range.rows() {
                 if !sink.row(xls_row_cells(row)) {
                     break 'sheets;
@@ -284,6 +377,17 @@ pub(crate) fn xls_rows_window(
         }
         Ok(sink.finish())
     })
+}
+
+/// calamine's failure → our class. `Password` is the parser-level backstop for
+/// #129: the container gate above is what the panel relies on, but a workbook
+/// whose `FILEPASS` only becomes visible while calamine parses must still land
+/// in 加密 instead of 解析失败.
+fn xls_error(e: calamine::XlsError) -> ExtractError {
+    match e {
+        calamine::XlsError::Password => ExtractError::Encrypted,
+        other => ExtractError::Parse(other.to_string()),
+    }
 }
 
 /// Run a window build on its own thread under a wall-clock `timeout`,
@@ -514,6 +618,45 @@ mod tests {
         assert!(
             matches!(err, ExtractError::Parse(_)),
             "expected Parse, got {err:?}"
+        );
+    }
+
+    // -- encrypted workbooks (#129) --
+
+    #[test]
+    fn biff8_filepass_workbook_is_encrypted_not_a_parse_failure() {
+        // The container verdict must fire before calamine runs: a real
+        // FILEPASS is a sound workbook, so 解析失败 would be a lie.
+        let path = fixture("xls/encrypted.xls");
+        let bytes = std::fs::read(&path).unwrap();
+        let err = extract_sheet_bytes(&bytes, &path).unwrap_err();
+        assert_eq!(err, ExtractError::Encrypted);
+        // the file path agrees, and the parser-level backstop never gets to
+        // override it (XlsError::Password would surface as the same variant)
+        assert_eq!(extract_sheet_file(&path).unwrap_err(), ExtractError::Encrypted);
+    }
+
+    #[test]
+    fn encrypted_ooxml_workbook_is_encrypted_even_though_the_sniff_calls_it_biff() {
+        // An encrypted .xlsx is a CFB with EncryptionInfo/EncryptedPackage and
+        // no Workbook stream, so the #127 sniff routes it to the BIFF reader.
+        // The container gate must catch it before routing — otherwise this
+        // comes back as Parse("not a workbook").
+        let path = fixture("xlsx/encrypted.xlsx");
+        let bytes = std::fs::read(&path).unwrap();
+        let err = extract_sheet_bytes(&bytes, &path).unwrap_err();
+        assert_eq!(err, ExtractError::Encrypted);
+        assert_eq!(extract_sheet_file(&path).unwrap_err(), ExtractError::Encrypted);
+    }
+
+    #[test]
+    fn a_length_zero_filepass_record_does_not_count_as_encryption() {
+        // MS-XLS says FILEPASS length 0 means "no password"; a workbook that
+        // merely carries the record shape must still extract.
+        let path = fixture("xls/cjk_small.xls");
+        assert!(
+            extract_sheet_file(&path).is_ok(),
+            "an honest workbook stays extractable"
         );
     }
 

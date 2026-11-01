@@ -176,6 +176,14 @@ pub fn open_index_reader(index_dir: &Path) -> Result<tantivy::IndexReader, Agent
 
 /// Totals the `stats` op reports. `by_category` / `failed_by_reason` are
 /// `(key, count)` pairs sorted by key so repeated runs are byte-identical.
+///
+/// #129 compatibility note: the JSON shapes are unchanged, but
+/// `failed_by_reason` can now carry an `"encrypted"` key and the failure
+/// list's `reason` field can now read `"encrypted"` (alongside
+/// `parse` / `too_large` / `timeout`). Consumers should treat any key they do
+/// not know as "this file is broken and not in the index" — the same
+/// conservative reading [`FailReason::from_db`] applies — rather than
+/// filtering the row out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryStats {
     pub schema_version: i64,
