@@ -10,9 +10,11 @@ use std::time::Instant;
 
 use chrono::{Local, NaiveDate, TimeZone};
 use rstxt_core::agent_api::{open_index_reader, DataPaths, ReadOnlyRegistry};
-use rstxt_core::category::{category_for_path, is_delimited_sheet, Category};
 use rstxt_core::ext_group::ext_group_for_path;
-use rstxt_core::indexer::get_stored_content;
+use rstxt_core::preview::{
+    self as core_preview, PreviewReason as CorePreviewReason, PreviewSource as CorePreviewSource,
+    SEARCH_GUARD,
+};
 use rstxt_core::registry::{FileRecord, FileStatus};
 use rstxt_core::search::{export_terms, search_with_total, Mode as CoreMode, SearchOptions};
 
@@ -26,13 +28,6 @@ use crate::params::{
     FailuresParams, Filters, Mode, PreviewParams, SearchParams, SortKey,
 };
 
-/// Same ceiling as the UI (`ipc.rs::SEARCH_GUARD`): the agent fetches one full
-/// window from offset 0 and pages client-side, exactly like the UI since #70.
-const FETCH_LIMIT: usize = 20_000;
-
-/// Disk preview chunk, same as the UI (`ipc.rs::PREVIEW_CHUNK`).
-const PREVIEW_CHUNK: usize = 256 * 1024;
-
 pub fn search(paths: &DataPaths, params: &SearchParams) -> Result<SearchOut, Error> {
     let mode = params.mode().map_err(Error::usage)?;
     let sort = params.sort_key().map_err(Error::usage)?;
@@ -44,7 +39,7 @@ pub fn search(paths: &DataPaths, params: &SearchParams) -> Result<SearchOut, Err
     let reader = open_index_reader(&paths.index_dir()).map_err(Error::from_core)?;
     let options = SearchOptions {
         mode: to_core_mode(mode),
-        limit: FETCH_LIMIT,
+        limit: SEARCH_GUARD,
         offset: 0,
     };
     let started = Instant::now();
@@ -53,7 +48,7 @@ pub fn search(paths: &DataPaths, params: &SearchParams) -> Result<SearchOut, Err
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let terms = export_terms(&params.query, to_core_mode(mode));
     let truncated =
-        hits.len() < total || (hits.len() >= FETCH_LIMIT && total_is_lower_bound);
+        hits.len() < total || (hits.len() >= SEARCH_GUARD && total_is_lower_bound);
 
     let mut rows: Vec<HitOut> = hits
         .into_iter()
@@ -460,104 +455,34 @@ fn preview_of(
     path: &str,
     offset: Option<u64>,
 ) -> PreviewOut {
-    if !serves_disk_text(path) {
-        return one_shot(reader, path, PreviewSource::Extract, None);
-    }
-    match read_disk_chunk(path, offset.unwrap_or(0)) {
-        Ok(chunk) => PreviewOut {
-            path: path.to_string(),
-            text: Some(chunk.text),
-            next_offset: chunk.next_offset,
-            eof: chunk.eof,
-            source: PreviewSource::Disk,
-            reason: None,
-        },
-        Err(ChunkError::NonUtf8) => one_shot(
-            reader,
-            path,
-            PreviewSource::Snapshot,
-            Some(PreviewReason::NonUtf8),
-        ),
-        Err(ChunkError::Io) => one_shot(
-            reader,
-            path,
-            PreviewSource::Snapshot,
-            Some(PreviewReason::Unreadable),
-        ),
-    }
-}
-
-fn serves_disk_text(path: &str) -> bool {
-    let path = Path::new(path);
-    match category_for_path(path) {
-        Category::Word | Category::Slides | Category::Pdf => false,
-        Category::Sheet => is_delimited_sheet(path),
-        _ => true,
-    }
-}
-
-fn one_shot(
-    reader: &tantivy::IndexReader,
-    path: &str,
-    source: PreviewSource,
-    reason: Option<PreviewReason>,
-) -> PreviewOut {
+    let core = core_preview::preview_of(reader, path, offset);
     PreviewOut {
         path: path.to_string(),
-        text: get_stored_content(reader, path),
-        next_offset: None,
-        eof: true,
-        source,
-        reason,
+        text: core.text,
+        next_offset: core.next_offset,
+        eof: core.eof,
+        source: core.source.into(),
+        reason: core.reason.map(Into::into),
     }
 }
 
-struct DiskChunk {
-    text: String,
-    next_offset: Option<u64>,
-    eof: bool,
-}
-
-enum ChunkError {
-    NonUtf8,
-    Io,
-}
-
-fn read_disk_chunk(path: &str, offset: u64) -> Result<DiskChunk, ChunkError> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut file = std::fs::File::open(path).map_err(|_| ChunkError::Io)?;
-    if offset > 0 {
-        file.seek(SeekFrom::Start(offset)).map_err(|_| ChunkError::Io)?;
-    }
-    let file_len = file.metadata().map_err(|_| ChunkError::Io)?.len();
-    let mut buf = vec![0u8; PREVIEW_CHUNK];
-    let mut filled = 0usize;
-    while filled < PREVIEW_CHUNK {
-        match file.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(ChunkError::Io),
+impl From<CorePreviewSource> for PreviewSource {
+    fn from(source: CorePreviewSource) -> Self {
+        match source {
+            CorePreviewSource::Disk => PreviewSource::Disk,
+            CorePreviewSource::Extract => PreviewSource::Extract,
+            CorePreviewSource::Snapshot => PreviewSource::Snapshot,
         }
     }
-    let buf = &buf[..filled];
-    let full = filled == PREVIEW_CHUNK;
-    let end = match std::str::from_utf8(buf) {
-        Ok(_) => filled,
-        Err(e) if full && e.valid_up_to() > 0 => e.valid_up_to(),
-        Err(_) => return Err(ChunkError::NonUtf8),
-    };
-    let eof = end == filled && offset + filled as u64 >= file_len;
-    Ok(DiskChunk {
-        text: String::from_utf8(buf[..end].to_vec()).expect("prefix validated above"),
-        next_offset: if eof {
-            None
-        } else {
-            Some(offset + end as u64)
-        },
-        eof,
-    })
+}
+
+impl From<CorePreviewReason> for PreviewReason {
+    fn from(reason: CorePreviewReason) -> Self {
+        match reason {
+            CorePreviewReason::Unreadable => PreviewReason::Unreadable,
+            CorePreviewReason::NonUtf8 => PreviewReason::NonUtf8,
+        }
+    }
 }
 
 /// Whether two `(lo, hi)` windows overlap at all — used by tests.
@@ -569,6 +494,7 @@ fn overlaps(a: (i64, i64), b: (i64, i64)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstxt_core::preview::PREVIEW_CHUNK;
 
     /// Process-unique scratch dir for tests (#140): `pid` + a monotonic
     /// counter (nanos alone can still be read as "may collide" under parallel
@@ -752,6 +678,14 @@ mod tests {
         assert!(out.eof);
         assert!(out.next_offset.is_none());
 
+        // 票 #151: the CLI/MCP adapter is the core pipeline plus the `path`
+        // field — one implementation, not a second copy.
+        let core = core_preview::preview_of(&reader, text.to_str().unwrap(), None);
+        assert_eq!(out.path, text.to_str().unwrap());
+        assert_eq!(out.text, core.text);
+        assert_eq!(out.source, PreviewSource::from(core.source));
+        assert_eq!(out.reason, core.reason.map(PreviewReason::from));
+
         let missing = dir.join("gone.txt");
         let out = preview_of(&reader, missing.to_str().unwrap(), None);
         assert_eq!(out.source, PreviewSource::Snapshot);
@@ -777,14 +711,23 @@ mod tests {
         let path = dir.join("cn.txt");
         let text = "中".repeat((PREVIEW_CHUNK / 3) + 10);
         std::fs::write(&path, &text).unwrap();
-        let first = read_disk_chunk(path.to_str().unwrap(), 0).ok().unwrap();
+        let index_dir = dir.join("index");
+        std::fs::create_dir_all(&index_dir).unwrap();
+        let index = tantivy::Index::create_in_dir(&index_dir, rstxt_core::schema::build_schema())
+            .unwrap();
+        rstxt_core::schema::register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+
+        let first = preview_of(&reader, path.to_str().unwrap(), None);
+        assert_eq!(first.source, PreviewSource::Disk);
         assert!(!first.eof);
-        assert_eq!(first.text.len(), PREVIEW_CHUNK - (PREVIEW_CHUNK % 3));
-        let next = first.next_offset.unwrap();
-        let second = read_disk_chunk(path.to_str().unwrap(), next).ok().unwrap();
+        let head = first.text.expect("disk text");
+        assert_eq!(head.len(), PREVIEW_CHUNK - (PREVIEW_CHUNK % 3));
+        let second = preview_of(&reader, path.to_str().unwrap(), first.next_offset);
         assert!(second.eof);
+        let tail = second.text.expect("disk text");
         assert_eq!(
-            first.text.chars().count() + second.text.chars().count(),
+            head.chars().count() + tail.chars().count(),
             text.chars().count()
         );
         remove_dir_all_retry(&dir);

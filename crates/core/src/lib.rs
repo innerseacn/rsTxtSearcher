@@ -3,6 +3,7 @@ pub mod category;
 pub mod ext_group;
 pub mod indexer;
 pub mod paths;
+pub mod preview;
 pub mod query;
 pub mod registry;
 pub mod schema;
