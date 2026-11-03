@@ -1,0 +1,392 @@
+//! Disk-first preview extraction shared by the UI IPC and the read-only agent
+//! (票 #151, decision #143 branch A; contract of #89, ADR-0004).
+//!
+//! Both adapters used to carry a line-for-line copy of this pipeline; the
+//! single copy lives here. Core stays serde-free — `Preview` and friends are
+//! plain enums/structs, and each adapter maps them onto its own wire DTO
+//! (`ipc.rs::PreviewOut`, `agent::model::PreviewOut`).
+
+use crate::category::{category_for_path, is_delimited_sheet, Category};
+use crate::indexer::get_stored_content;
+
+/// Disk preview reads come back in chunks of this many bytes; the caller asks
+/// for the next one with the previous `next_offset` (票 #89, ADR-0004). 256KB
+/// streams a long file to the bottom in seconds without one huge payload.
+pub const PREVIEW_CHUNK: usize = 256 * 1024;
+
+/// Absolute row cap for one search response (#70): the server always fetches
+/// one full window (no backend paging, no client `limit`), and this is the only
+/// ceiling. Over the cap → exactly `SEARCH_GUARD` rows + `truncated: true` +
+/// the honest `total`; never a silent cut. Shared by the UI and the agent —
+/// both fetch one full window and page client-side.
+pub const SEARCH_GUARD: usize = 20_000;
+
+/// Where a preview's text came from (票 #89, ADR-0004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewSource {
+    /// Byte-chunked read of the file on disk (UTF-8 text formats).
+    Disk,
+    /// Container format (pdf/docx/pptx/doc/ppt/xlsx/xls): the disk bytes are
+    /// not text, so the indexed extraction is the only readable preview —
+    /// served one shot, by design, with no staleness warning (ADR-0004).
+    Extract,
+    /// Disk read impossible: unreadable file or non-UTF-8 bytes. The text is
+    /// the body stored at index time — its decode pipeline turns GBK et al.
+    /// into readable text.
+    Snapshot,
+}
+
+/// Why a preview fell back to the snapshot (`source: snapshot` only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewReason {
+    /// Open/read failed: deleted, moved, no permission.
+    Unreadable,
+    /// The bytes on disk are not valid UTF-8 (e.g. a GBK file's raw bytes).
+    NonUtf8,
+}
+
+/// One preview response, adapter-agnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    /// Chunk text for `source: disk`; the complete body one-shot for
+    /// `extract`/`snapshot`. `None` when the index holds no body for the path
+    /// (the UI renders 「无法读取文件内容」, never 「无结果」 — 票 #39).
+    pub text: Option<String>,
+    /// Byte offset of the next disk chunk; `None` at eof and for one-shots.
+    pub next_offset: Option<u64>,
+    pub eof: bool,
+    pub source: PreviewSource,
+    /// Only when `source: snapshot`.
+    pub reason: Option<PreviewReason>,
+}
+
+/// Disk-first preview of `path`.
+///
+/// Plain-text formats are read in [`PREVIEW_CHUNK`] byte chunks from `offset`,
+/// each cut back to a UTF-8 char boundary (the partial char's bytes are
+/// re-read by the next request — `next_offset` points *at* the cut). Container
+/// formats are not byte-readable: they serve their indexed body as `extract`,
+/// one shot. Any disk failure serves the index-time body as a `snapshot` and
+/// says why — `unreadable` (open/read error) or `non_utf8` (the bytes are not
+/// valid UTF-8; the index holds the *decoded* text).
+pub fn preview_of(reader: &tantivy::IndexReader, path: &str, offset: Option<u64>) -> Preview {
+    if !serves_disk_text(path) {
+        return one_shot(reader, path, PreviewSource::Extract, None);
+    }
+    match read_disk_chunk(path, offset.unwrap_or(0)) {
+        Ok(chunk) => Preview {
+            text: Some(chunk.text),
+            next_offset: chunk.next_offset,
+            eof: chunk.eof,
+            source: PreviewSource::Disk,
+            reason: None,
+        },
+        Err(ChunkError::NonUtf8) => {
+            one_shot(reader, path, PreviewSource::Snapshot, Some(PreviewReason::NonUtf8))
+        }
+        Err(ChunkError::Io) => {
+            one_shot(reader, path, PreviewSource::Snapshot, Some(PreviewReason::Unreadable))
+        }
+    }
+}
+
+/// Formats whose disk bytes *are* the preview text. Container formats carry no
+/// readable byte stream (pdf/docx/pptx and binary workbooks); csv/tsv are
+/// delimited text despite the `sheet` category, so they stay on the disk path.
+fn serves_disk_text(path: &str) -> bool {
+    let path = std::path::Path::new(path);
+    match category_for_path(path) {
+        Category::Word | Category::Slides | Category::Pdf => false,
+        Category::Sheet => is_delimited_sheet(path),
+        _ => true,
+    }
+}
+
+fn one_shot(
+    reader: &tantivy::IndexReader,
+    path: &str,
+    source: PreviewSource,
+    reason: Option<PreviewReason>,
+) -> Preview {
+    Preview {
+        text: get_stored_content(reader, path),
+        next_offset: None,
+        eof: true,
+        source,
+        reason,
+    }
+}
+
+enum ChunkError {
+    Io,
+    NonUtf8,
+}
+
+struct DiskChunk {
+    text: String,
+    next_offset: Option<u64>,
+    eof: bool,
+}
+
+/// One chunk at `offset`: fill up to [`PREVIEW_CHUNK`] bytes, then cut the
+/// tail back to a UTF-8 char boundary. Invalid UTF-8 anywhere but a full-chunk
+/// tail is [`ChunkError::NonUtf8`] — the caller falls back to the snapshot
+/// rather than rendering replacement chars. `eof` is exact: a file that ends
+/// on the chunk boundary reports `eof` with no trailing empty request.
+fn read_disk_chunk(path: &str, offset: u64) -> Result<DiskChunk, ChunkError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).map_err(|_| ChunkError::Io)?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).map_err(|_| ChunkError::Io)?;
+    }
+    let file_len = file.metadata().map_err(|_| ChunkError::Io)?.len();
+    let mut buf = vec![0u8; PREVIEW_CHUNK];
+    let mut filled = 0usize;
+    while filled < PREVIEW_CHUNK {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(ChunkError::Io),
+        }
+    }
+    let buf = &buf[..filled];
+    let full = filled == PREVIEW_CHUNK;
+    let end = match std::str::from_utf8(buf) {
+        Ok(_) => filled,
+        // A full read cut mid-char is the normal chunk boundary: serve the
+        // valid prefix; the next request re-reads from the cut.
+        Err(e) if full && e.valid_up_to() > 0 => e.valid_up_to(),
+        Err(_) => return Err(ChunkError::NonUtf8),
+    };
+    let eof = end == filled && offset + filled as u64 >= file_len;
+    Ok(DiskChunk {
+        text: String::from_utf8(buf[..end].to_vec()).expect("prefix validated above"),
+        next_offset: if eof { None } else { Some(offset + end as u64) },
+        eof,
+    })
+}
+
+// ---- preview source & chunks (票 #89 = A/C/D backend half; ADR-0004) ----
+//
+// These assert the *backend* contract only: disk-first byte chunks with a
+// UTF-8 boundary cut and an honest `eof`, container formats served from the
+// extracted body (`extract`), and the index-time snapshot as the fallback for
+// unreadable / non-UTF-8 files (`snapshot` + reason). The chunk continuation,
+// source note and hit navigation stay frontend items — see
+// docs/manual-test-checklist.md.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indexer::Indexer;
+    use crate::registry::{FileRecord, FileStatus};
+    use crate::schema::{build_schema, register_tokenizers};
+    use tantivy::Index;
+
+    /// A unique scratch directory for real files on disk (never `~/.rstxt/`).
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rstxt-core-preview-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A real temp index holding `files` (path → body); together with
+    /// [`scratch`] the tests run the same disk + `get_stored_content` chain the
+    /// adapters run. Never touches the real `~/.rstxt/`.
+    fn preview_reader(tag: &str, files: &[(&str, &str)]) -> tantivy::IndexReader {
+        let root = std::env::temp_dir().join(format!("rstxt-core-preview-index-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let index_dir = root.join("index");
+        std::fs::create_dir_all(&index_dir).unwrap();
+
+        let index = Index::create_in_dir(index_dir, build_schema()).unwrap();
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        for (path, body) in files {
+            indexer
+                .upsert(
+                    &FileRecord {
+                        path: (*path).to_string(),
+                        ext: "txt".into(),
+                        category: "text".into(),
+                        mtime_i64: 1_700_000_000,
+                        size: body.len() as i64,
+                        indexed_at: Some(1_700_000_000),
+                        status: FileStatus::Indexed,
+                        fail_detail: None,
+                        failed_at: None,
+                    },
+                    body,
+                )
+                .unwrap();
+        }
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+        reader
+    }
+
+    #[test]
+    fn disk_preview_streams_chunks_cut_on_utf8_boundaries() {
+        let dir = scratch("chunks");
+        let path = dir.join("big.txt");
+        // The 3-byte 「中」 straddles the chunk seam: 262 143 ASCII bytes put
+        // its first byte exactly at index PREVIEW_CHUNK - 1.
+        let head = "a".repeat(PREVIEW_CHUNK - 1);
+        let body = format!("{head}中文x tail\n");
+        std::fs::write(&path, &body).unwrap();
+        let reader = preview_reader("chunks-index", &[]);
+        let p = path.to_string_lossy().to_string();
+
+        let first = preview_of(&reader, &p, None);
+        assert_eq!(first.source, PreviewSource::Disk);
+        assert!(!first.eof, "more than one chunk to come");
+        assert_eq!(first.reason, None);
+        let text = first.text.expect("disk text");
+        assert_eq!(
+            text.len(),
+            PREVIEW_CHUNK - 1,
+            "the cut walks back off the seam so no char is split"
+        );
+        let next = first.next_offset.expect("a non-eof chunk names the next offset");
+        assert_eq!(next, (PREVIEW_CHUNK - 1) as u64, "resume *at* the cut, not past it");
+
+        let second = preview_of(&reader, &p, Some(next));
+        assert_eq!(second.source, PreviewSource::Disk);
+        assert!(second.eof);
+        assert_eq!(second.next_offset, None);
+        let rest = second.text.expect("disk text");
+        assert!(rest.starts_with("中文x"), "{rest:?}");
+        assert_eq!(format!("{text}{rest}"), body, "no byte lost or doubled at the seam");
+    }
+
+    #[test]
+    fn disk_preview_reports_eof_when_the_file_ends_on_the_chunk_boundary() {
+        let dir = scratch("exact");
+        let path = dir.join("exact.txt");
+        std::fs::write(&path, "x".repeat(PREVIEW_CHUNK * 2)).unwrap();
+        let reader = preview_reader("exact-index", &[]);
+        let p = path.to_string_lossy().to_string();
+
+        let first = preview_of(&reader, &p, None);
+        assert_eq!(first.next_offset, Some(PREVIEW_CHUNK as u64));
+        assert!(!first.eof);
+
+        let second = preview_of(&reader, &p, first.next_offset);
+        assert!(second.eof, "the last byte of the file is in this chunk");
+        assert_eq!(second.next_offset, None, "no third, empty request needed");
+        let total = first.text.unwrap().len() + second.text.unwrap().len();
+        assert_eq!(total, PREVIEW_CHUNK * 2);
+    }
+
+    #[test]
+    fn unreadable_disk_file_falls_back_to_the_snapshot_one_shot() {
+        // Nothing on disk at this path: the index body is all we have.
+        let dir = scratch("ghost");
+        let p = dir.join("ghost.txt").to_string_lossy().to_string();
+
+        let empty = preview_reader("ghost-empty", &[]);
+        let out = preview_of(&empty, &p, None);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+        assert!(out.eof);
+        assert_eq!(out.next_offset, None);
+        assert_eq!(out.text, None, "no index row → the UI shows 「无法读取文件内容」");
+
+        let body = "indexed body 中文\n".to_string();
+        let reader = preview_reader("ghost-indexed", &[(&p, &body)]);
+        let out = preview_of(&reader, &p, Some(42));
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+        assert_eq!(out.next_offset, None);
+        assert_eq!(out.text.as_deref(), Some(body.as_str()), "whole body, one shot");
+    }
+
+    #[test]
+    fn non_utf8_bytes_fall_back_to_the_decoded_snapshot() {
+        let dir = scratch("gbk");
+        let path = dir.join("gbk.txt");
+        // GBK for 「中文」 — invalid UTF-8; the decode pipeline turns it into
+        // the indexed body, which is exactly what the preview must show.
+        std::fs::write(&path, [0xD6u8, 0xD0, 0xCE, 0xC4]).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let body = "中文".to_string();
+        let reader = preview_reader("gbk-index", &[(&p, &body)]);
+
+        let out = preview_of(&reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::NonUtf8));
+        assert!(out.eof);
+        assert_eq!(out.next_offset, None);
+        assert_eq!(out.text.as_deref(), Some("中文"), "the decoded text, not mojibake");
+    }
+
+    #[test]
+    fn invalid_utf8_on_a_later_chunk_replaces_everything_with_the_snapshot() {
+        let dir = scratch("late");
+        let path = dir.join("late.txt");
+        let mut bytes = vec![b'a'; PREVIEW_CHUNK + 1];
+        bytes.push(0xFF);
+        bytes.extend_from_slice(b"tail");
+        std::fs::write(&path, &bytes).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let body = "snapshot replacement 中文".to_string();
+        let reader = preview_reader("late-index", &[(&p, &body)]);
+
+        let first = preview_of(&reader, &p, None);
+        assert_eq!(first.source, PreviewSource::Disk);
+        let next = first.next_offset.unwrap();
+
+        let second = preview_of(&reader, &p, Some(next));
+        assert_eq!(second.source, PreviewSource::Snapshot);
+        assert_eq!(second.reason, Some(PreviewReason::NonUtf8));
+        assert!(second.eof);
+        assert_eq!(second.next_offset, None);
+        assert_eq!(second.text.as_deref(), Some(body.as_str()));
+    }
+
+    #[test]
+    fn container_formats_serve_the_indexed_extract_and_ignore_disk_bytes() {
+        let dir = scratch("extract");
+        for name in [
+            "report.pdf",
+            "report.docx",
+            "deck.pptx",
+            "report.doc",
+            "deck.ppt",
+            "book.xlsx",
+            "old.xls",
+        ] {
+            let path = dir.join(name);
+            // Real container bytes on disk are binary; the preview must not
+            // read them — for these formats the extract *is* the readable text.
+            std::fs::write(&path, b"%PDF-1.7 binary \xFF\xFE").unwrap();
+            let p = path.to_string_lossy().to_string();
+            let body = format!("{name} 的抽取正文\n");
+            let reader = preview_reader("extract-index", &[(&p, &body)]);
+
+            let out = preview_of(&reader, &p, None);
+            assert_eq!(out.source, PreviewSource::Extract, "{name}");
+            assert_eq!(out.reason, None, "{name}");
+            assert!(out.eof, "{name}");
+            assert_eq!(out.next_offset, None, "{name}");
+            assert_eq!(out.text.as_deref(), Some(body.as_str()), "{name}");
+        }
+    }
+
+    #[test]
+    fn delimited_sheets_stay_on_the_disk_path_even_when_the_index_is_stale() {
+        let dir = scratch("csv");
+        let path = dir.join("data.csv");
+        std::fs::write(&path, "fresh,磁盘,内容\n").unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("csv-index", &[(&p, "stale,索引,旧文\n")]);
+
+        let out = preview_of(&reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Disk, "csv is line-oriented text");
+        assert_eq!(out.text.as_deref(), Some("fresh,磁盘,内容\n"), "disk wins over the index");
+    }
+}
