@@ -189,6 +189,31 @@ impl StoreError {
     fn scan(e: impl Into<ScanError>) -> Self {
         StoreError::Scan(e.into())
     }
+
+    /// The scan-path reading of a store failure.
+    ///
+    /// update_if_changed calls extract_and_store with password = None, and
+    /// that variant only exists on the explicit-password path, so the
+    /// WrongPassword arm is unreachable from here. It is kept (rather than
+    /// unreachable!) so a stray variant still lands as an internal scan
+    /// error instead of a panic or a bogus parse failure.
+    fn into_scan_error(self) -> ScanError {
+        match self {
+            StoreError::Scan(e) => e,
+            StoreError::WrongPassword => ScanError::Registry(rstxt_core::registry::Error::Io(
+                std::io::Error::other("WrongPassword outside the unlock path"),
+            )),
+        }
+    }
+}
+
+impl From<StoreError> for ReextractError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::WrongPassword => ReextractError::WrongPassword,
+            StoreError::Scan(e) => ReextractError::Scan(e),
+        }
+    }
 }
 
 impl std::fmt::Display for ScanError {
@@ -233,6 +258,39 @@ pub struct Scanner {
     /// in production, a temp path in tests. Required rather than optional — a
     /// failure nobody can find afterwards is the same as a silent failure (#51).
     failures_log: PathBuf,
+}
+
+/// Which entry point is asking for admission, and therefore whether an
+/// unchanged signature may short-circuit the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmitMode {
+    /// update_if_changed: an unchanged mtime+size is a no-op.
+    Idempotent,
+    /// reextract_with_password (#130): extract even when the signature
+    /// still matches, because the password just changed what we can read.
+    Forced,
+}
+
+/// Verdict of the shared admission chain — everything both single-file
+/// entry points must decide before an extractor is allowed to run.
+#[derive(Debug)]
+enum Admit {
+    /// Extract this file: the stat result plus the current registry row.
+    Proceed {
+        mtime: i64,
+        size: i64,
+        previous: Option<FileRecord>,
+    },
+    /// Excluded by skip_hidden, or gone from disk with a row to clean up.
+    Removed,
+    /// Nothing to do: excluded from the start, or unreadable with no row.
+    Ignored,
+    /// Recorded in the coverage ledger instead of the failure report.
+    Unsupported,
+    /// Idempotent only: the signature matched the registry row. failed
+    /// says whether that row was a recorded failure (Recoll 先例: it stays
+    /// failed instead of being retried every pass).
+    Unchanged { failed: bool },
 }
 
 impl Scanner {
@@ -309,9 +367,15 @@ impl Scanner {
         self.roots.iter().any(|r| r.owns(path))
     }
 
-    /// Idempotent single entry point (batch scan, notify events, races all
-    /// funnel here): fresh mtime+size in the registry -> no-op.
-    pub fn update_if_changed(&mut self, path: &Path) -> Result<UpdateOutcome, ScanError> {
+    /// The one admission chain shared by both single-file entry points (#144).
+    ///
+    /// The order below is domain semantics, not style: the path is keyed to
+    /// its configured spelling first (#84), then the exclusion rules (#81),
+    /// then the stat, then the extractor gate (#98). Every stage that declares
+    /// a path dead drops any stale registry row before recording its new
+    /// verdict — otherwise the two ledgers (or the two spellings) disagree.
+    /// Only the final signature comparison depends on mode.
+    fn admit(&mut self, path: &Path, mode: AdmitMode) -> Result<Admit, ScanError> {
         // 票 #84: every path is keyed by its configured spelling before
         // anything else looks at it, so the walk and the watcher can never
         // write the same file under two spellings.
@@ -325,9 +389,9 @@ impl Scanner {
         if self.config.skip_hidden && hidden_below(path, &self.root_spellings()) {
             if self.registry.get(&path_str)?.is_some() {
                 self.remove_file(path)?;
-                return Ok(UpdateOutcome::Removed);
+                return Ok(Admit::Removed);
             }
-            return Ok(UpdateOutcome::Ignored);
+            return Ok(Admit::Ignored);
         }
 
         let meta = match std::fs::metadata(path) {
@@ -335,9 +399,9 @@ impl Scanner {
             Err(_) => {
                 if self.registry.get(&path_str)?.is_some() {
                     self.remove_file(path)?;
-                    return Ok(UpdateOutcome::Removed);
+                    return Ok(Admit::Removed);
                 }
-                return Ok(UpdateOutcome::Ignored);
+                return Ok(Admit::Ignored);
             }
         };
         let mtime = meta
@@ -360,34 +424,48 @@ impl Scanner {
                 self.remove_file(path)?;
             }
             self.record_unsupported(path, mtime, size)?;
-            return Ok(UpdateOutcome::Unsupported);
+            return Ok(Admit::Unsupported);
         }
 
         let previous = self.registry.get(&path_str)?;
-        if let Some(old) = &previous {
-            if old.mtime_i64 == mtime && old.size == size {
-                // signature unchanged → no work. A recorded failure stays
-                // failed instead of being retried every pass (Recoll 先例).
-                return Ok(if old.status.is_failed() {
-                    UpdateOutcome::UnchangedFailed
-                } else {
-                    UpdateOutcome::Unchanged
-                });
+        if mode == AdmitMode::Idempotent {
+            if let Some(old) = &previous {
+                if old.mtime_i64 == mtime && old.size == size {
+                    return Ok(Admit::Unchanged {
+                        failed: old.status.is_failed(),
+                    });
+                }
             }
         }
+        Ok(Admit::Proceed {
+            mtime,
+            size,
+            previous,
+        })
+    }
+
+    /// Idempotent single entry point (batch scan, notify events, races all
+    /// funnel here): fresh mtime+size in the registry -> no-op.
+    pub fn update_if_changed(&mut self, path: &Path) -> Result<UpdateOutcome, ScanError> {
+        let path = &self.key_for(path);
+        let (mtime, size, previous) = match self.admit(path, AdmitMode::Idempotent)? {
+            Admit::Proceed {
+                mtime,
+                size,
+                previous,
+            } => (mtime, size, previous),
+            Admit::Removed => return Ok(UpdateOutcome::Removed),
+            Admit::Ignored => return Ok(UpdateOutcome::Ignored),
+            Admit::Unsupported => return Ok(UpdateOutcome::Unsupported),
+            Admit::Unchanged { failed: true } => return Ok(UpdateOutcome::UnchangedFailed),
+            Admit::Unchanged { failed: false } => return Ok(UpdateOutcome::Unchanged),
+        };
 
         // `password = None` → extraction can never answer WrongPassword (that
-        // variant only exists on the explicit-password path), so the arm below
-        // is unreachable from here.
+        // variant only exists on the explicit-password path), so that arm in
+        // into_scan_error is unreachable from here.
         self.extract_and_store(path, mtime, size, previous, None)
-            .map_err(|failure| match failure {
-                StoreError::Scan(e) => e,
-                StoreError::WrongPassword => {
-                    ScanError::Registry(rstxt_core::registry::Error::Io(std::io::Error::other(
-                        "WrongPassword outside the unlock path",
-                    )))
-                }
-            })
+            .map_err(StoreError::into_scan_error)
     }
 
     /// #130: force a re-extract of one file, bypassing the mtime+size skip,
@@ -404,53 +482,23 @@ impl Scanner {
         password: Option<&str>,
     ) -> Result<UpdateOutcome, ReextractError> {
         let path = &self.key_for(path);
-        let path_str = path.to_string_lossy().into_owned();
-
-        // same exclusion verdict as the walk (票 #81): a path the rules now
-        // exclude loses its row instead of being force-indexed behind them
-        if self.config.skip_hidden && hidden_below(path, &self.root_spellings()) {
-            if self.registry.get(&path_str)?.is_some() {
-                self.remove_file(path)?;
-                return Ok(UpdateOutcome::Removed);
-            }
-            return Ok(UpdateOutcome::Ignored);
-        }
-
-        let meta = match std::fs::metadata(path) {
-            Ok(m) => m,
-            Err(_) => {
-                if self.registry.get(&path_str)?.is_some() {
-                    self.remove_file(path)?;
-                    return Ok(UpdateOutcome::Removed);
-                }
-                return Ok(UpdateOutcome::Ignored);
-            }
+        let (mtime, size, previous) = match self.admit(path, AdmitMode::Forced)? {
+            Admit::Proceed {
+                mtime,
+                size,
+                previous,
+            } => (mtime, size, previous),
+            Admit::Removed => return Ok(UpdateOutcome::Removed),
+            Admit::Ignored => return Ok(UpdateOutcome::Ignored),
+            Admit::Unsupported => return Ok(UpdateOutcome::Unsupported),
+            // The whole point of this method: no signature check — extraction
+            // runs even though the mtime+size pair is unchanged, so Forced
+            // admission never reports Unchanged.
+            Admit::Unchanged { .. } => unreachable!("Forced admission never reports Unchanged"),
         };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let size = meta.len() as i64;
-
-        if !rstxt_parsers::is_extractable(path) {
-            if self.registry.get(&path_str)?.is_some() {
-                self.remove_file(path)?;
-            }
-            self.record_unsupported(path, mtime, size)?;
-            return Ok(UpdateOutcome::Unsupported);
-        }
-
-        let previous = self.registry.get(&path_str)?;
-        // The whole point of this method: no signature check — extract runs
-        // even though the mtime+size pair is unchanged.
         let outcome = self
             .extract_and_store(path, mtime, size, previous, password)
-            .map_err(|failure| match failure {
-                StoreError::Scan(e) => ReextractError::Scan(e),
-                StoreError::WrongPassword => ReextractError::WrongPassword,
-            })?;
+            .map_err(ReextractError::from)?;
         // Single-file interactive path: commit now so the UI's next search
         // sees the unlocked content (a batch scan would commit at its end;
         // the unlock has no "end" to lean on).
