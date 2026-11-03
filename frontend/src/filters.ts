@@ -9,7 +9,7 @@
 // 扩展名分组），**不是**索引里的 `category` 字段：前者是筛选分组（文档/表格/
 // 图片/其他），后者是抽取派发键（text/code/word/…）。两个词不得混用。
 import type { Hit } from "./ipc";
-import { t } from "./i18n";
+import { t } from "./i18n.ts";
 
 export type ExtGroupKey = "document" | "sheet" | "image" | "other";
 
@@ -261,7 +261,7 @@ export function compile(f: FilterState, now: Date = new Date()): CompiledFilters
   };
 }
 
-function keep(h: Hit, c: CompiledFilters): boolean {
+export function keep(h: Hit, c: CompiledFilters): boolean {
   // 每维一个极性（票 #76）：`match === exclude` 即谓词为假 → 淘汰（include 态淘汰
   // 未命中、exclude 态淘汰命中）。维度不生效时（name 为空 / path 为空 / 集合空 /
   // 区间为 null）极性不参与——排除开关挂在维度上，本身不构成「过滤掉一切」的条件。

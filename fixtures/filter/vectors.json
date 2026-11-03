@@ -1,0 +1,1537 @@
+{
+  "version": 1,
+  "description": "结果筛选语义黄金向量表（票 #156 / 决策 #145 分支 A）。frontend/test/filter-vectors.test.ts 与 crates/agent/src/ops.rs 的向量测试读同一份。分组按 tz：TS 侧以 TZ=<tz> 子进程重放，Rust 侧用 utcOffsetSeconds 造固定偏移（即生产入口 Local::now().fixed_offset()）。expect.time/size 里的 null 表示该端开区间（TS Infinity / MAX_SAFE_INTEGER，Rust i64::MAX）。unsupported_by: [\"agent\"] = 该维度在前端存在但 agent 参数面刻意不暴露；Rust 测试断言这些键被拒绝，分叉从「静默」改为「显式登记」。filter.minSize/maxSize 单位是字节（agent 口径）；TS 适配层按 /1024 转 KB。",
+  "groups": [
+    {
+      "tz": "Asia/Shanghai",
+      "utcOffsetSeconds": 28800,
+      "now": 1772649000,
+      "cases": [
+        {
+          "id": "today-local-midnight",
+          "note": "filters.ts:97 的存证：今天锚在本地 00:00，不是 UTC 00:00（上海 UTC+8 差 8 小时）",
+          "filter": {
+            "time": "today"
+          },
+          "expect": {
+            "time": [
+              1772640000,
+              null
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772640000,
+              "size": 100,
+              "name": "midnight.md",
+              "path": "/v/today-local-midnight/0-midnight.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772639999,
+              "size": 100,
+              "name": "before-midnight.md",
+              "path": "/v/today-local-midnight/1-before-midnight.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772654400,
+              "size": 100,
+              "name": "local-0400.md",
+              "path": "/v/today-local-midnight/2-local-0400.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772625600,
+              "size": 100,
+              "name": "yesterday-evening.md",
+              "path": "/v/today-local-midnight/3-yesterday-evening.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1804185000,
+              "size": 100,
+              "name": "future.md",
+              "path": "/v/today-local-midnight/4-future.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "yesterday-preset",
+          "note": "昨天 = 本地昨日 00:00 .. 今日 00:00 - 1（闭区间）",
+          "filter": {
+            "time": "yesterday"
+          },
+          "expect": {
+            "time": [
+              1772553600,
+              1772639999
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772553600,
+              "size": 100,
+              "name": "yest-start.md",
+              "path": "/v/yesterday-preset/0-yest-start.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772639999,
+              "size": 100,
+              "name": "yest-end.md",
+              "path": "/v/yesterday-preset/1-yest-end.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772640000,
+              "size": 100,
+              "name": "today-start.md",
+              "path": "/v/yesterday-preset/2-today-start.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772553599,
+              "size": 100,
+              "name": "before-yest.md",
+              "path": "/v/yesterday-preset/3-before-yest.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "rolling-60d",
+          "note": "滚动档与时区无关：now - 60*86400 起",
+          "filter": {
+            "time": "60d"
+          },
+          "expect": {
+            "time": [
+              1767465000,
+              null
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1767465000,
+              "size": 100,
+              "name": "window-start.md",
+              "path": "/v/rolling-60d/0-window-start.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1767464999,
+              "size": 100,
+              "name": "just-outside.md",
+              "path": "/v/rolling-60d/1-just-outside.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "now.md",
+              "path": "/v/rolling-60d/2-now.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "custom-day-inclusive",
+          "note": "自定义单日 = 本地整天，闭区间 86399 秒宽",
+          "filter": {
+            "after": "2026-02-01",
+            "before": "2026-02-01"
+          },
+          "expect": {
+            "time": [
+              1769875200,
+              1769961599
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1769875200,
+              "size": 100,
+              "name": "day-start.md",
+              "path": "/v/custom-day-inclusive/0-day-start.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1769961599,
+              "size": 100,
+              "name": "day-end.md",
+              "path": "/v/custom-day-inclusive/1-day-end.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1769875199,
+              "size": 100,
+              "name": "before-day.md",
+              "path": "/v/custom-day-inclusive/2-before-day.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1769961600,
+              "size": 100,
+              "name": "after-day.md",
+              "path": "/v/custom-day-inclusive/3-after-day.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "preset-intersects-custom",
+          "note": "档位与自定义取交集（自定义上界收紧今天）",
+          "filter": {
+            "time": "today",
+            "before": "2026-03-05"
+          },
+          "expect": {
+            "time": [
+              1772640000,
+              1772726399
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772640000,
+              "size": 100,
+              "name": "start.md",
+              "path": "/v/preset-intersects-custom/0-start.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772726399,
+              "size": 100,
+              "name": "end.md",
+              "path": "/v/preset-intersects-custom/1-end.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772726400,
+              "size": 100,
+              "name": "next-day.md",
+              "path": "/v/preset-intersects-custom/2-next-day.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "empty-intersection-disables-time",
+          "note": "交集为空 → 时间维度不参与（行全部存活）",
+          "filter": {
+            "time": "yesterday",
+            "after": "2026-03-05"
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772467200,
+              "size": 100,
+              "name": "any-old.md",
+              "path": "/v/empty-intersection-disables-time/0-any-old.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772640000,
+              "size": 100,
+              "name": "any-new.md",
+              "path": "/v/empty-intersection-disables-time/1-any-new.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "name-substring-case-insensitive",
+          "note": "文件名默认子串 + 忽略大小写（两端同义）",
+          "filter": {
+            "name": "NOTE"
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "notes.md",
+              "path": "/v/name-substring-case-insensitive/0-notes.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "Release-Notes.txt",
+              "path": "/v/name-substring-case-insensitive/1-Release-Notes.txt",
+              "ext": "txt",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "other.md",
+              "path": "/v/name-substring-case-insensitive/2-other.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "name-substring-cjk",
+          "note": "CJK 子串",
+          "filter": {
+            "name": "报告"
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "季度报告.md",
+              "path": "/v/name-substring-cjk/0-季度报告.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "公告.md",
+              "path": "/v/name-substring-cjk/1-公告.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "size-custom-bytes-inclusive",
+          "note": "agent 的 minSize/maxSize 是字节；前端自定义框是 KB，向量里统一用字节",
+          "filter": {
+            "minSize": 10240,
+            "maxSize": 102400
+          },
+          "expect": {
+            "time": null,
+            "size": [
+              10240,
+              102400
+            ]
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 10240,
+              "name": "min.md",
+              "path": "/v/size-custom-bytes-inclusive/0-min.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 102400,
+              "name": "max.md",
+              "path": "/v/size-custom-bytes-inclusive/1-max.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 10239,
+              "name": "min-minus-1.md",
+              "path": "/v/size-custom-bytes-inclusive/2-min-minus-1.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 102401,
+              "name": "max-plus-1.md",
+              "path": "/v/size-custom-bytes-inclusive/3-max-plus-1.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "groups-or",
+          "note": "类别分组内 OR；用的是 ext_group，不是索引 category",
+          "filter": {
+            "groups": [
+              "document",
+              "sheet"
+            ]
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "a.md",
+              "path": "/v/groups-or/0-a.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "b.xlsx",
+              "path": "/v/groups-or/1-b.xlsx",
+              "ext": "xlsx",
+              "extGroup": "sheet",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "c.png",
+              "path": "/v/groups-or/2-c.png",
+              "ext": "png",
+              "extGroup": "image",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "d.bin",
+              "path": "/v/groups-or/3-d.bin",
+              "ext": "bin",
+              "extGroup": "other",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "exts-or",
+          "note": "扩展名多选 OR，无点小写",
+          "filter": {
+            "exts": [
+              "md",
+              "xlsx"
+            ]
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "a.md",
+              "path": "/v/exts-or/0-a.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "b.xlsx",
+              "path": "/v/exts-or/1-b.xlsx",
+              "ext": "xlsx",
+              "extGroup": "sheet",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "c.png",
+              "path": "/v/exts-or/2-c.png",
+              "ext": "png",
+              "extGroup": "image",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "path-case-insensitive",
+          "note": "路径始终忽略大小写的子串",
+          "filter": {
+            "path": "/Docs/"
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "a.md",
+              "path": "/home/u/docs/a.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "b.md",
+              "path": "/home/u/other/b.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "all-dimensions-and",
+          "note": "六维合取：维度间 AND、维度内 OR",
+          "filter": {
+            "name": "q",
+            "path": "/docs",
+            "groups": [
+              "document"
+            ],
+            "exts": [
+              "md"
+            ],
+            "time": "today",
+            "minSize": 2048,
+            "maxSize": 4096
+          },
+          "expect": {
+            "time": [
+              1772640000,
+              null
+            ],
+            "size": [
+              2048,
+              4096
+            ]
+          },
+          "rows": [
+            {
+              "mtime": 1772640060,
+              "size": 2048,
+              "name": "Q-report.md",
+              "path": "/home/u/docs/Q-report.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772640060,
+              "size": 2048,
+              "name": "q.png",
+              "path": "/home/u/docs/q.png",
+              "ext": "png",
+              "extGroup": "image",
+              "keep": false
+            },
+            {
+              "mtime": 1772640060,
+              "size": 2048,
+              "name": "q.txt",
+              "path": "/home/u/docs/q.txt",
+              "ext": "txt",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772640060,
+              "size": 2048,
+              "name": "q.md",
+              "path": "/home/u/other/q.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772640060,
+              "size": 2048,
+              "name": "other.md",
+              "path": "/home/u/docs/other.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772640060,
+              "size": 2047,
+              "name": "q-small.md",
+              "path": "/home/u/docs/q-small.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772640060,
+              "size": 4097,
+              "name": "q-big.md",
+              "path": "/home/u/docs/q-big.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772553660,
+              "size": 2048,
+              "name": "q-old.md",
+              "path": "/home/u/docs/q-old.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "name-glob-star",
+          "note": "glob：星号任意长度、整名锚定；agent 无此开关",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "name": "*.md",
+            "nameGlob": true
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "a.md",
+              "path": "/v/name-glob-star/0-a.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "dir-b.md.md",
+              "path": "/v/name-glob-star/1-dir-b.md.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "a.txt",
+              "path": "/v/name-glob-star/2-a.txt",
+              "ext": "txt",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "a.md.bak",
+              "path": "/v/name-glob-star/3-a.md.bak",
+              "ext": "bak",
+              "extGroup": "other",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "name-glob-question-mark",
+          "note": "glob：问号单字符、点是字面量（不是正则通配）",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "name": "rep?rt.*",
+            "nameGlob": true
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "report.md",
+              "path": "/v/name-glob-question-mark/0-report.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "repXrt.md",
+              "path": "/v/name-glob-question-mark/1-repXrt.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "reprot.md",
+              "path": "/v/name-glob-question-mark/2-reprot.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "report",
+              "path": "/v/name-glob-question-mark/3-report",
+              "ext": "report",
+              "extGroup": "other",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "name-case-sensitive",
+          "note": "区分大小写只作用于文件名维度",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "name": "Note",
+            "nameCase": true
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "Note.txt",
+              "path": "/v/name-case-sensitive/0-Note.txt",
+              "ext": "txt",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "Notes.txt",
+              "path": "/v/name-case-sensitive/1-Notes.txt",
+              "ext": "txt",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "note.txt",
+              "path": "/v/name-case-sensitive/2-note.txt",
+              "ext": "txt",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "exclude-name",
+          "note": "排除极性：维度生效时整体取反",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "name": "tmp",
+            "exclude": [
+              "name"
+            ]
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "tmp.txt",
+              "path": "/v/exclude-name/0-tmp.txt",
+              "ext": "txt",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "notes.txt",
+              "path": "/v/exclude-name/1-notes.txt",
+              "ext": "txt",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "exclude-path",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "path": "/private/",
+            "exclude": [
+              "path"
+            ]
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "a.md",
+              "path": "/a/private/a.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "b.md",
+              "path": "/a/public/b.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "exclude-groups",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "groups": [
+              "image"
+            ],
+            "exclude": [
+              "groups"
+            ]
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "a.png",
+              "path": "/v/exclude-groups/0-a.png",
+              "ext": "png",
+              "extGroup": "image",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "b.md",
+              "path": "/v/exclude-groups/1-b.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "exclude-exts",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "exts": [
+              "tmp"
+            ],
+            "exclude": [
+              "exts"
+            ]
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "a.tmp",
+              "path": "/v/exclude-exts/0-a.tmp",
+              "ext": "tmp",
+              "extGroup": "other",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 100,
+              "name": "b.md",
+              "path": "/v/exclude-exts/1-b.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "exclude-time",
+          "note": "时间排除：窗口外的行存活",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "time": "today",
+            "exclude": [
+              "time"
+            ]
+          },
+          "expect": {
+            "time": [
+              1772640000,
+              null
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772640000,
+              "size": 100,
+              "name": "today.md",
+              "path": "/v/exclude-time/0-today.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772553600,
+              "size": 100,
+              "name": "yesterday.md",
+              "path": "/v/exclude-time/1-yesterday.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "exclude-size",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "minSize": 1024,
+            "maxSize": 2048,
+            "exclude": [
+              "size"
+            ]
+          },
+          "expect": {
+            "time": null,
+            "size": [
+              1024,
+              2048
+            ]
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 1024,
+              "name": "min.md",
+              "path": "/v/exclude-size/0-min.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 2048,
+              "name": "max.md",
+              "path": "/v/exclude-size/1-max.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 1023,
+              "name": "under.md",
+              "path": "/v/exclude-size/2-under.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 2049,
+              "name": "over.md",
+              "path": "/v/exclude-size/3-over.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "exclude-inert-without-condition",
+          "note": "排除开关挂在维度上：维度无条件时极性完全不参与",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "name": "   ",
+            "exclude": [
+              "name",
+              "size"
+            ]
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 1,
+              "name": "whatever.md",
+              "path": "/v/exclude-inert-without-condition/0-whatever.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 99,
+              "name": "tmp.txt",
+              "path": "/v/exclude-inert-without-condition/1-tmp.txt",
+              "ext": "txt",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "size-preset-lt1m",
+          "note": "大小档位只在前端存在（agent 只有字节上下界）",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "sizePreset": "lt1m"
+          },
+          "expect": {
+            "time": null,
+            "size": [
+              0,
+              1048575
+            ]
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 0,
+              "name": "empty.md",
+              "path": "/v/size-preset-lt1m/0-empty.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 1048575,
+              "name": "max.md",
+              "path": "/v/size-preset-lt1m/1-max.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 1048576,
+              "name": "max-plus-1.md",
+              "path": "/v/size-preset-lt1m/2-max-plus-1.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "size-preset-gt100m",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "sizePreset": "gt100m"
+          },
+          "expect": {
+            "time": null,
+            "size": [
+              104857600,
+              null
+            ]
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 104857600,
+              "name": "min.md",
+              "path": "/v/size-preset-gt100m/0-min.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 104857599,
+              "name": "min-minus-1.md",
+              "path": "/v/size-preset-gt100m/1-min-minus-1.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "size-preset-intersects-custom",
+          "note": "档位 × 自定义大小取交集",
+          "unsupported_by": [
+            "agent"
+          ],
+          "filter": {
+            "sizePreset": "lt100k",
+            "minSize": 10240
+          },
+          "expect": {
+            "time": null,
+            "size": [
+              10240,
+              102399
+            ]
+          },
+          "rows": [
+            {
+              "mtime": 1772649000,
+              "size": 10240,
+              "name": "min.md",
+              "path": "/v/size-preset-intersects-custom/0-min.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 102399,
+              "name": "max.md",
+              "path": "/v/size-preset-intersects-custom/1-max.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1772649000,
+              "size": 102400,
+              "name": "max-plus-1.md",
+              "path": "/v/size-preset-intersects-custom/2-max-plus-1.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1772649000,
+              "size": 10239,
+              "name": "min-minus-1.md",
+              "path": "/v/size-preset-intersects-custom/3-min-minus-1.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tz": "America/New_York",
+      "utcOffsetSeconds": -14400,
+      "now": 1784172600,
+      "cases": [
+        {
+          "id": "today-local-midnight-dst",
+          "note": "DST 时区（EDT，UTC-4）：本地午夜 = 04:00Z，UTC 午夜口径会把 4 小时前的行误判为今天",
+          "filter": {
+            "time": "today"
+          },
+          "expect": {
+            "time": [
+              1784088000,
+              null
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1784088000,
+              "size": 100,
+              "name": "midnight.md",
+              "path": "/v/today-local-midnight-dst/0-midnight.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1784087999,
+              "size": 100,
+              "name": "before-midnight.md",
+              "path": "/v/today-local-midnight-dst/1-before-midnight.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1784073600,
+              "size": 100,
+              "name": "utc-midnight-bug.md",
+              "path": "/v/today-local-midnight-dst/2-utc-midnight-bug.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1784095200,
+              "size": 100,
+              "name": "local-0200.md",
+              "path": "/v/today-local-midnight-dst/3-local-0200.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1784259000,
+              "size": 100,
+              "name": "future.md",
+              "path": "/v/today-local-midnight-dst/4-future.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "yesterday-preset",
+          "filter": {
+            "time": "yesterday"
+          },
+          "expect": {
+            "time": [
+              1784001600,
+              1784087999
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1784001600,
+              "size": 100,
+              "name": "yest-start.md",
+              "path": "/v/yesterday-preset/0-yest-start.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1784087999,
+              "size": 100,
+              "name": "yest-end.md",
+              "path": "/v/yesterday-preset/1-yest-end.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1784088000,
+              "size": 100,
+              "name": "today-start.md",
+              "path": "/v/yesterday-preset/2-today-start.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "rolling-60d",
+          "note": "滚动窗口与时区/DST 无关",
+          "filter": {
+            "time": "60d"
+          },
+          "expect": {
+            "time": [
+              1778988600,
+              null
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1778988600,
+              "size": 100,
+              "name": "window-start.md",
+              "path": "/v/rolling-60d/0-window-start.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1778988599,
+              "size": 100,
+              "name": "just-outside.md",
+              "path": "/v/rolling-60d/1-just-outside.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "custom-day-inclusive-dst",
+          "filter": {
+            "after": "2026-07-01",
+            "before": "2026-07-01"
+          },
+          "expect": {
+            "time": [
+              1782878400,
+              1782964799
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1782878400,
+              "size": 100,
+              "name": "day-start.md",
+              "path": "/v/custom-day-inclusive-dst/0-day-start.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1782964799,
+              "size": 100,
+              "name": "day-end.md",
+              "path": "/v/custom-day-inclusive-dst/1-day-end.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1782878399,
+              "size": 100,
+              "name": "day-before.md",
+              "path": "/v/custom-day-inclusive-dst/2-day-before.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1782964800,
+              "size": 100,
+              "name": "day-after.md",
+              "path": "/v/custom-day-inclusive-dst/3-day-after.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            }
+          ]
+        },
+        {
+          "id": "preset-intersects-custom",
+          "note": "今天 ∩ after 2026-07-10 = 今天窗口",
+          "filter": {
+            "time": "today",
+            "after": "2026-07-10"
+          },
+          "expect": {
+            "time": [
+              1784088000,
+              null
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1784088000,
+              "size": 100,
+              "name": "start.md",
+              "path": "/v/preset-intersects-custom/0-start.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1786764600,
+              "size": 100,
+              "name": "much-later.md",
+              "path": "/v/preset-intersects-custom/1-much-later.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "empty-intersection-disables-time",
+          "filter": {
+            "time": "today",
+            "before": "2026-07-01"
+          },
+          "expect": {
+            "time": null,
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1782878400,
+              "size": 100,
+              "name": "any-old.md",
+              "path": "/v/empty-intersection-disables-time/0-any-old.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            },
+            {
+              "mtime": 1784088000,
+              "size": 100,
+              "name": "any-new.md",
+              "path": "/v/empty-intersection-disables-time/1-any-new.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": true
+            }
+          ]
+        },
+        {
+          "id": "name-and-time-and",
+          "note": "跨维度 AND 在 DST 时区同样成立",
+          "filter": {
+            "name": "log",
+            "time": "today"
+          },
+          "expect": {
+            "time": [
+              1784088000,
+              null
+            ],
+            "size": null
+          },
+          "rows": [
+            {
+              "mtime": 1784088060,
+              "size": 100,
+              "name": "app.log",
+              "path": "/v/name-and-time-and/0-app.log",
+              "ext": "log",
+              "extGroup": "other",
+              "keep": true
+            },
+            {
+              "mtime": 1784088060,
+              "size": 100,
+              "name": "app.log.old",
+              "path": "/v/name-and-time-and/1-app.log.old",
+              "ext": "old",
+              "extGroup": "other",
+              "keep": true
+            },
+            {
+              "mtime": 1784088060,
+              "size": 100,
+              "name": "notes.md",
+              "path": "/v/name-and-time-and/2-notes.md",
+              "ext": "md",
+              "extGroup": "document",
+              "keep": false
+            },
+            {
+              "mtime": 1784001660,
+              "size": 100,
+              "name": "app.log",
+              "path": "/v/name-and-time-and/3-app.log",
+              "ext": "log",
+              "extGroup": "other",
+              "keep": false
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
