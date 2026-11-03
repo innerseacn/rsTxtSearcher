@@ -67,6 +67,75 @@ pub fn parse(input: &str) -> Result<Node, ParseError> {
     Ok(node)
 }
 
+/// One row of the flattened query explanation (票 #146 分支 A).
+///
+/// `explain` reuses [`parse`], so an explainable query is exactly a searchable
+/// one: the frontend renders these rows and never parses the query itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clause {
+    /// Nesting level: 0 at the root, +1 per group / negation step.
+    pub depth: u8,
+    pub kind: ClauseKind,
+    /// Atom text for `Term`/`Phrase`; `None` for operators.
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClauseKind {
+    Term,
+    Phrase,
+    And,
+    Or,
+    Not,
+}
+
+/// Flatten `input` into pre-order clauses for the plain-language explanation
+/// (#75 人话解释): a group row precedes its children, which sit one `depth`
+/// deeper. Parse failures come back as [`ParseError`]; the UI already renders
+/// their `parse:*` codes, so a failed query is simply not explained.
+pub fn explain(input: &str) -> Result<Vec<Clause>, ParseError> {
+    let node = parse(input)?;
+    let mut out = Vec::new();
+    flatten(&node, 0, &mut out);
+    Ok(out)
+}
+
+fn flatten(node: &Node, depth: u8, out: &mut Vec<Clause>) {
+    match node {
+        Node::Term(text) => out.push(Clause {
+            depth,
+            kind: ClauseKind::Term,
+            text: Some(text.clone()),
+        }),
+        Node::Phrase(text) => out.push(Clause {
+            depth,
+            kind: ClauseKind::Phrase,
+            text: Some(text.clone()),
+        }),
+        Node::Not(inner) => {
+            out.push(Clause {
+                depth,
+                kind: ClauseKind::Not,
+                text: None,
+            });
+            flatten(inner, depth.saturating_add(1), out);
+        }
+        Node::And(children) => flatten_group(ClauseKind::And, children, depth, out),
+        Node::Or(children) => flatten_group(ClauseKind::Or, children, depth, out),
+    }
+}
+
+fn flatten_group(kind: ClauseKind, children: &[Node], depth: u8, out: &mut Vec<Clause>) {
+    out.push(Clause {
+        depth,
+        kind,
+        text: None,
+    });
+    for child in children {
+        flatten(child, depth.saturating_add(1), out);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     And,
@@ -462,5 +531,100 @@ mod tests {
     fn dangling_full_width_operator_reports_its_symbol() {
         let err = parse("北京 ＆").unwrap_err();
         assert_eq!(err.code(), "parse:unexpected_token:&");
+    }
+
+    // ---- explain: pre-order clauses for the plain-language view (#146) ----
+
+    fn clause(depth: u8, kind: ClauseKind, text: Option<&str>) -> Clause {
+        Clause {
+            depth,
+            kind,
+            text: text.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn explain_flattens_pre_order_with_depth() {
+        // `| < & < !`: the Not sits under the And, one level deeper than it.
+        assert_eq!(
+            explain("a | b & !c").unwrap(),
+            vec![
+                clause(0, ClauseKind::Or, None),
+                clause(1, ClauseKind::Term, Some("a")),
+                clause(1, ClauseKind::And, None),
+                clause(2, ClauseKind::Term, Some("b")),
+                clause(2, ClauseKind::Not, None),
+                clause(3, ClauseKind::Term, Some("c")),
+            ]
+        );
+    }
+
+    #[test]
+    fn explain_grouping_adds_depth_not_extra_rows() {
+        assert_eq!(
+            explain("(a | b) & c").unwrap(),
+            vec![
+                clause(0, ClauseKind::And, None),
+                clause(1, ClauseKind::Or, None),
+                clause(2, ClauseKind::Term, Some("a")),
+                clause(2, ClauseKind::Term, Some("b")),
+                clause(1, ClauseKind::Term, Some("c")),
+            ]
+        );
+    }
+
+    #[test]
+    fn explain_atoms_carry_their_text() {
+        assert_eq!(
+            explain("北京").unwrap(),
+            vec![clause(0, ClauseKind::Term, Some("北京"))]
+        );
+        assert_eq!(
+            explain("“北京 天安门”").unwrap(),
+            vec![clause(0, ClauseKind::Phrase, Some("北京 天安门"))]
+        );
+        // operators never carry text
+        assert!(explain("a !b")
+            .unwrap()
+            .iter()
+            .filter(|c| c.kind == ClauseKind::Not)
+            .all(|c| c.text.is_none()));
+    }
+
+    #[test]
+    fn explain_full_width_operators_match_ascii_ones() {
+        assert_eq!(
+            explain("苹果｜香蕉＆！旧版").unwrap(),
+            explain("苹果 | 香蕉 & !旧版").unwrap()
+        );
+        assert_eq!(
+            explain("（a ｜ b）＆ c").unwrap(),
+            explain("(a | b) & c").unwrap()
+        );
+    }
+
+    #[test]
+    fn explain_curly_and_straight_quotes_pair_as_phrases() {
+        assert_eq!(
+            explain("“报告” \"备忘\"").unwrap(),
+            vec![
+                clause(0, ClauseKind::And, None),
+                clause(1, ClauseKind::Phrase, Some("报告")),
+                clause(1, ClauseKind::Phrase, Some("备忘")),
+            ]
+        );
+    }
+
+    #[test]
+    fn explain_shares_the_search_parser_errors() {
+        // One parser: whatever search rejects, explain rejects with the same code.
+        assert_eq!(explain(""), Err(ParseError::EmptyInput));
+        assert_eq!(explain("“未闭合"), Err(ParseError::UnterminatedQuote));
+        assert_eq!(explain("(a | b"), Err(ParseError::UnbalancedParen));
+        assert_eq!(
+            explain("a |").unwrap_err().code(),
+            "parse:unexpected_token:expected expression"
+        );
+        assert_eq!(explain("& a").unwrap_err().code(), "parse:unexpected_token:&");
     }
 }

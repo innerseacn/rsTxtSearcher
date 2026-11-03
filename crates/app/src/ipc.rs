@@ -6,6 +6,7 @@ use rstxt_core::indexer::get_stored_content;
 use rstxt_core::preview::{
     self, PreviewReason as CorePreviewReason, PreviewSource as CorePreviewSource,
 };
+use rstxt_core::query::{explain as explain_query, Clause, ClauseKind};
 use rstxt_core::search::{
     export_terms, search_with_total as core_search_with_total, Hit, Mode, SearchError,
     SearchOptions,
@@ -417,6 +418,91 @@ fn search_payload(reader: &tantivy::IndexReader, req: &SearchReq) -> Result<Sear
         elapsed_ms: started.elapsed().as_millis() as u64,
         terms,
     })
+}
+
+// ---- 查询解释（票 #75 / #146 分支 A）----
+//
+// 解析只活在 `rstxt_core::query`：这里把解析好的先序 clause 列表原样交给前端，
+// 前端只负责渲染。失败走与搜索同一套 `parse:*` 机器码，前端复用既有文案。
+
+/// One row of the flattened query explanation. `depth` is 0 at the root and
+/// grows by one per group / negation step (pre-order: a group row comes before
+/// its children).
+#[derive(Debug, Clone, Serialize)]
+pub struct ClauseOut {
+    pub depth: u8,
+    /// `term` | `phrase` | `and` | `or` | `not`
+    pub kind: ClauseKindOut,
+    /// Atom text for `term`/`phrase`; absent for operators.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClauseKindOut {
+    Term,
+    Phrase,
+    And,
+    Or,
+    Not,
+}
+
+impl From<&Clause> for ClauseOut {
+    fn from(c: &Clause) -> Self {
+        ClauseOut {
+            depth: c.depth,
+            kind: match c.kind {
+                ClauseKind::Term => ClauseKindOut::Term,
+                ClauseKind::Phrase => ClauseKindOut::Phrase,
+                ClauseKind::And => ClauseKindOut::And,
+                ClauseKind::Or => ClauseKindOut::Or,
+                ClauseKind::Not => ClauseKindOut::Not,
+            },
+            text: c.text.clone(),
+        }
+    }
+}
+
+/// Plain-language explanation of `query` (人话解释): pre-order clauses the UI
+/// renders without parsing anything itself. A parse failure returns the same
+/// `parse:*` code search does, so the UI keeps one error map (#30 / #146).
+#[tauri::command]
+pub fn explain(query: String) -> Result<Vec<ClauseOut>, String> {
+    explain_query(&query)
+        .map(|clauses| clauses.iter().map(ClauseOut::from).collect())
+        .map_err(|e| e.code())
+}
+
+#[cfg(test)]
+mod explain_tests {
+    use super::*;
+
+    /// The seam this ticket exists for: the frontend switches on these strings
+    /// verbatim (frontend/src/explain.ts `ClauseKind`), and only terms carry
+    /// text. Renaming a variant here without the TS side is a silent break.
+    #[test]
+    fn clause_rows_serialize_as_the_ui_expects() {
+        let rows: Vec<serde_json::Value> = explain("a & !“b c”".to_string())
+            .unwrap()
+            .iter()
+            .map(|c| serde_json::to_value(c).unwrap())
+            .collect();
+        assert_eq!(rows[0]["kind"], "and");
+        assert_eq!(rows[0]["depth"], 0);
+        assert!(rows[0].get("text").is_none());
+        assert_eq!(rows[1]["kind"], "term");
+        assert_eq!(rows[1]["text"], "a");
+        assert_eq!(rows[2]["kind"], "not");
+        assert_eq!(rows[3]["kind"], "phrase");
+        assert_eq!(rows[3]["text"], "b c");
+        assert_eq!(rows[3]["depth"], 2);
+    }
+
+    #[test]
+    fn a_bad_query_returns_the_search_error_code() {
+        assert_eq!(explain("a &".to_string()).unwrap_err(), "parse:unexpected_token:&");
+    }
 }
 
 /// Where a preview's text came from (票 #89, ADR-0004).
