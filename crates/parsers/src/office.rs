@@ -14,6 +14,10 @@
 //!
 //! No truncation: an office file either yields its full text or contributes
 //! no shard at all. `Extracted::truncated` is always `false` on success.
+//!
+//! Before any of that, the bytes pass [`crate::container`]: an encrypted
+//! package unlocks there (#129/#130), and the parser below only ever sees a
+//! plain ZIP.
 
 use std::io::Read;
 use std::path::Path;
@@ -24,31 +28,13 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use zip::ZipArchive;
 
-use crate::sniff::{self, Container};
-use crate::{crypto, run_with_timeout, ExtractError, Extracted};
+use rstxt_core::category::{SlidesFormat, WordFormat};
+
+use crate::container;
+use crate::{run_with_timeout, ExtractError, Extracted};
 
 const OFFICE_TIMEOUT: Duration = Duration::from_secs(15);
 const OFFICE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-
-/// #130: an encrypted OOXML package (a CFB with `EncryptionInfo`/
-/// `EncryptedPackage` — what Word/Excel produce on "encrypt with password")
-/// unlocks here before the zip parser sees CFB bytes it can only report as a
-/// parse failure. Without a password the #129 `Encrypted` verdict stands, so
-/// encrypted `.docx`/`.pptx` land in the 加密 group instead of 解析失败.
-fn unlock_if_ooxml_encrypted(
-    bytes: &[u8],
-    password: Option<&str>,
-) -> Result<Option<Vec<u8>>, ExtractError> {
-    if sniff::container(bytes) != Container::Cfb || !sniff::is_encrypted_package(bytes) {
-        return Ok(None);
-    }
-    let Some(pw) = password else {
-        return Err(ExtractError::Encrypted);
-    };
-    crypto::decrypt_ooxml_package(bytes, pw)
-        .map(Some)
-        .map_err(crypto::to_extract_error)
-}
 
 // ---- docx ----------------------------------------------------------------
 
@@ -85,9 +71,12 @@ pub(crate) fn extract_word_bytes_with_password(
     let owned = bytes.to_vec();
     let password = password.map(str::to_string);
     run_with_timeout(
-        move || match unlock_if_ooxml_encrypted(&owned, password.as_deref())? {
-            Some(plain) => docx_bytes_to_text(&plain),
-            None => docx_bytes_to_text(&owned),
+        move || {
+            // `.docx` declares the OOXML parser: admission only unlocks the
+            // container. A CFB behind `.docx` is #150's reverse fallback, so the
+            // declared parser still gets the bytes either way.
+            let admitted = container::admit(&owned, WordFormat::Docx, password.as_deref())?;
+            docx_bytes_to_text(admitted.bytes())
         },
         OFFICE_TIMEOUT,
     )
@@ -188,9 +177,11 @@ pub(crate) fn extract_slides_bytes_with_password(
     let owned = bytes.to_vec();
     let password = password.map(str::to_string);
     run_with_timeout(
-        move || match unlock_if_ooxml_encrypted(&owned, password.as_deref())? {
-            Some(plain) => pptx_bytes_to_text(&plain),
-            None => pptx_bytes_to_text(&owned),
+        move || {
+            // `.pptx` declares the OOXML parser; admission owns the unlock and
+            // the encrypted-package verdict (#129/#130).
+            let admitted = container::admit(&owned, SlidesFormat::Pptx, password.as_deref())?;
+            pptx_bytes_to_text(admitted.bytes())
         },
         OFFICE_TIMEOUT,
     )

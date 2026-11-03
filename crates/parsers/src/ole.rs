@@ -20,12 +20,14 @@
 //!   in record order. No layout reconstruction.
 //!
 //! Boundary semantics (#97, #129):
-//! - encrypted documents — `FibBase.fEncrypted` / `fCrypto`, an
-//!   `EncryptedSummary` stream in a `.ppt`, or an MS-OFFCRYPTO stream pair in
-//!   the container (an OOXML file encrypted and then renamed to `.doc`/`.ppt`)
-//!   — are [`ExtractError::Encrypted`]: the format is supported and the bytes
-//!   are sound, only the password is missing, so the file gets a `files` row
-//!   in the 加密 group instead of vanishing into the coverage ledger (#129).
+//! - encrypted documents are [`ExtractError::Encrypted`]: the format is
+//!   supported and the bytes are sound, only the password is missing, so the
+//!   file gets a `files` row in the 加密 group instead of vanishing into the
+//!   coverage ledger (#129). The container-level markers (an `EncryptedSummary`
+//!   stream, or an MS-OFFCRYPTO pair from an OOXML file encrypted and renamed to
+//!   `.doc`/`.ppt`) are judged by [`crate::container`] before either reader
+//!   runs; `FibBase.fEncrypted` / `fCrypto` is this module's own marker because
+//!   it lives inside the `WordDocument` stream (terminal: no decryptor exists).
 //! - damaged structures — wrong magic inside the container, a PPT record
 //!   overrunning its container, a piece pointing outside its stream — are
 //!   [`ExtractError::Parse`].
@@ -47,9 +49,9 @@ use std::time::Duration;
 
 use cfb::CompoundFile;
 use encoding_rs::WINDOWS_1252;
+use rstxt_core::category::{SlidesFormat, WordFormat};
 
-use crate::sniff::{self, Container};
-use crate::{office, run_with_timeout, ExtractError, Extracted};
+use crate::{container, office, run_with_timeout, ExtractError, Extracted};
 
 const OLE_TIMEOUT: Duration = Duration::from_secs(120);
 const OLE_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -94,44 +96,30 @@ pub(crate) fn extract_doc_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError>
 /// The `.doc` parse, inside the caller's timeout budget.
 ///
 /// A `.doc` extension is a claim about the container, not a guarantee: this real
-/// corpus contains a `.doc` that is actually an OOXML package (#127). The magic
-/// decides, and both routes stay in the same Word family:
-///
-/// - CFB → the Word 97–2003 piece-table reader below (the declared format);
-/// - ZIP → the OOXML Word reader, called as the pure byte parser so the parse
-///   never starts a second worker thread or a second wall-clock budget;
-/// - anything else → Parse naming the declared container against the real
-///   magic. Never `Unsupported`: the format is supported, the bytes are broken.
+/// corpus contains a `.doc` that is actually an OOXML package (#127).
+/// [`container::admit`] decides which Word parser owns the bytes — the
+/// piece-table reader below for a CFB, the OOXML reader for a ZIP, the shared
+/// declared-vs-actual Parse for anything else — and applies the encrypted
+/// verdicts (#129) before either runs. The substituted parser is called as a
+/// pure byte parser, so it never starts a second worker thread or a second
+/// wall-clock budget.
 fn doc_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
-    match sniff::container(bytes) {
-        Container::Cfb => doc_cfb_bytes_to_text(bytes),
-        Container::Zip => office::docx_bytes_to_text(bytes).map_err(|e| match e {
-            ExtractError::Parse(msg) => {
-                ExtractError::Parse(format!("declared a CFB .doc, actual ZIP package: {msg}"))
-            }
-            other => other,
-        }),
-        Container::Other => Err(ExtractError::Parse(format!(
-            "declared a CFB .doc, actual magic {}",
-            sniff::magic_label(bytes)
-        ))),
+    let admitted = container::admit(bytes, WordFormat::Doc, None)?;
+    match admitted.kind {
+        WordFormat::Docx => {
+            office::docx_bytes_to_text(admitted.bytes()).map_err(|e| admitted.explain(e))
+        }
+        WordFormat::Doc => doc_cfb_bytes_to_text(admitted.bytes()),
     }
 }
 
+/// The Word 97–2003 piece-table reader. The container level already ran
+/// ([`container::admit`]): an encrypted OOXML package renamed to `.doc` was
+/// answered there, so this reader only has to judge the Word binary's own
+/// terminal marker (`FibBase.fEncrypted`/`fCrypto`).
 fn doc_cfb_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let mut comp = CompoundFile::open(std::io::Cursor::new(bytes))
         .map_err(|e| ExtractError::Parse(format!("not a CFB container: {e}")))?;
-
-    // An OOXML package encrypted and then saved/renamed as `.doc` (or a `.doc`
-    // whose body was produced by Word's "encrypt with password" and lost its
-    // WordDocument stream) is a CFB with the MS-OFFCRYPTO pair and nothing to
-    // read (#129). Checked before the stream lookup so it is 加密, not 解析失败.
-    if sniff::OOXML_ENCRYPTION_STREAMS
-        .iter()
-        .any(|name| comp.exists(name))
-    {
-        return Err(ExtractError::Encrypted);
-    }
 
     // In-memory stream reads cannot fail transiently: an error here is always
     // a damaged structure, so it maps to Parse, never Io (票 #41 semantics).
@@ -151,6 +139,9 @@ fn doc_cfb_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let flags = le_u16(&word, 10)?;
     if flags & (FLAG_F_ENCRYPTED | FLAG_F_CRYPTO) != 0 {
         // #129: the password is the only missing piece — 加密, not 不支持.
+        // Terminal in [`crate::container`]'s marker table: only this reader
+        // has the opened `WordDocument` stream the flag lives in, and `crypto`
+        // implements no Word-binary decryptor, so no key could be honoured.
         return Err(ExtractError::Encrypted);
     }
     if n_fib < FIB_N_FIB_WORD_97 {
@@ -368,19 +359,16 @@ pub(crate) fn extract_ppt_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError>
     run_with_timeout(move || ppt_bytes_to_text(&owned), OLE_TIMEOUT)
 }
 
+/// The PowerPoint record scan. The container level already ran
+/// ([`container::admit`]): both password markers a `.ppt` carries
+/// (`EncryptedSummary` and an encrypted OOXML package renamed to `.ppt`) are
+/// terminal there — no decryptor exists — so this reader only sees plain bytes
+/// (#129: 加密, not 不支持).
 fn ppt_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
+    let admitted = container::admit(bytes, SlidesFormat::Ppt, None)?;
+    let bytes = admitted.bytes();
     let mut comp = CompoundFile::open(std::io::Cursor::new(bytes))
         .map_err(|e| ExtractError::Parse(format!("not a CFB container: {e}")))?;
-    if comp.exists("EncryptedSummary")
-        || sniff::OOXML_ENCRYPTION_STREAMS
-            .iter()
-            .any(|name| comp.exists(name))
-    {
-        // Password-protected presentation — either the legacy
-        // `EncryptedSummary` marker or an encrypted OOXML package renamed to
-        // `.ppt`. Nothing extractable without the key (#129: 加密, not 不支持).
-        return Err(ExtractError::Encrypted);
-    }
     let mut data = Vec::new();
     comp.open_stream("PowerPoint Document")
         .map_err(|e| ExtractError::Parse(format!("PowerPoint Document stream: {e}")))?

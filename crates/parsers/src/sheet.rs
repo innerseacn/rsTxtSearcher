@@ -24,28 +24,20 @@
 //!
 //! An `.xlsx` holding a CFB/BIFF8 workbook (or the reverse) is a lying
 //! extension, not a broken file: the container magic picks the parser (#127),
-//! still only xlsx ↔ xls and still inside one timeout budget.
-//!
-//! Password-protected workbooks are [`ExtractError::Encrypted`] (#129), and
-//! that decision is made **before** routing: an encrypted `.xlsx` is a CFB with
-//! `EncryptionInfo` / `EncryptedPackage` and no `Workbook` stream, so the #127
-//! sniff would otherwise hand it to the BIFF reader, which can only say "this
-//! is not a workbook". Two independent judgements agree there:
-//!
-//! - container layer — CFB carrying an MS-OFFCRYPTO stream pair → OOXML
-//!   encryption; a BIFF `FILEPASS` (0x002F) record with a non-empty payload →
-//!   BIFF encryption;
-//! - parser layer — calamine's own `XlsError::Password` as the backstop.
+//! still only xlsx ↔ xls and still inside one timeout budget. That routing, and
+//! the encrypted-container verdicts (#129/#130), live in [`crate::container`]:
+//! this file only says which parser it declares and runs the parse it is handed.
+//! The parser-layer backstop is calamine's own `XlsError::Password`.
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use calamine::{Reader, ReaderRef, Xls, Xlsx};
+use rstxt_core::category::{declared_sheet, SheetFormat};
 
-use crate::crypto;
-use crate::sniff::{self, Container};
+use crate::container;
 use crate::table::{RowSink, RowsWindow};
 use crate::{ExtractError, Extracted};
 
@@ -60,69 +52,13 @@ const SHEET_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// is declined, never shortened.
 const SHEET_MAX_EXTRACTED_CHARS: usize = 20_000_000;
 
-/// BIFF8 `BOF` — a workbook stream always opens with it, everything else is
-/// the parser's diagnostic to make.
-const REC_BOF: u16 = 0x0809;
-/// BIFF8 `EOF` — ends the globals substream.
-const REC_EOF: u16 = 0x000A;
-/// BIFF8 `FILEPASS` (MS-XLS 2.4.126): a workbook XOR/RC4-encrypted. A zero
-/// length means "no password", which is why only a non-empty payload counts.
-const REC_FILEPASS: u16 = 0x002F;
-/// CFB stream carrying the BIFF records of an `.xls`.
-const WORKBOOK_STREAM: &str = "Workbook";
-
 // ---- public entry points (called from dispatch.rs) ----
 
 /// Does this path name a binary workbook (xlsx/xls/et)? The registry asks this
 /// before routing a `Category::Sheet` path here — `ods`/`numbers` are the same
 /// category and have no extractor.
 pub(crate) fn is_workbook(path: &Path) -> bool {
-    matches!(ext_lower(path).as_deref(), Some("xlsx" | "xls" | "et"))
-}
-
-/// Walk the `Workbook` stream's globals substream looking for `FILEPASS`.
-///
-/// Reads the CFB itself (rather than the whole file through calamine) so the
-/// verdict is available before the parser runs and stays independent of it.
-/// The scan stops at the first `EOF`/nested `BOF`: `FILEPASS` belongs to the
-/// globals substream, and walking past it would risk reading a cell payload as
-/// a record header on a damaged stream.
-fn biff_has_filepass(bytes: &[u8]) -> bool {
-    let Ok(mut comp) = cfb::CompoundFile::open(Cursor::new(bytes)) else {
-        return false;
-    };
-    if !comp.exists(WORKBOOK_STREAM) {
-        return false;
-    }
-    let mut stream = Vec::new();
-    let Ok(mut handle) = comp.open_stream(WORKBOOK_STREAM) else {
-        return false;
-    };
-    if handle.read_to_end(&mut stream).is_err() {
-        return false;
-    }
-    scan_for_filepass(&stream)
-}
-
-fn scan_for_filepass(stream: &[u8]) -> bool {
-    let rec_id = |at: usize| u16::from_le_bytes([stream[at], stream[at + 1]]);
-    if stream.len() < 4 || rec_id(0) != REC_BOF {
-        return false;
-    }
-    let mut pos = 0usize;
-    while pos + 4 <= stream.len() {
-        let id = rec_id(pos);
-        let len = u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]) as usize;
-        if id == REC_FILEPASS {
-            // length 0 = "unencrypted" per MS-XLS; only a real key set counts
-            return len != 0;
-        }
-        if id == REC_EOF || (id == REC_BOF && pos > 0) {
-            return false; // left the globals substream without meeting FILEPASS
-        }
-        pos += 4 + len;
-    }
-    false
+    declared_sheet(path).is_some()
 }
 
 pub(crate) fn extract_sheet_file(path: &Path) -> Result<Extracted, ExtractError> {
@@ -156,100 +92,40 @@ pub(crate) fn extract_sheet_bytes_with_password(
     extract_workbook(bytes, kind, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT, password)
 }
 
-/// Which parser the extension claims. The whitelist is still the extension
-/// (#127 keeps dispatch and `category_for_path` unchanged); only the parser
-/// actually run can be swapped by the container magic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SheetKind {
-    Xlsx,
-    Xls,
+/// The declared kind, or `Unsupported` when no workbook extractor owns the
+/// path (`ods`/`numbers` — same category, no parser).
+fn declared_kind(path: &Path) -> Result<SheetFormat, ExtractError> {
+    declared_sheet(path).ok_or(ExtractError::Unsupported)
 }
 
-impl SheetKind {
-    fn name(self) -> &'static str {
-        match self {
-            SheetKind::Xlsx => "xlsx",
-            SheetKind::Xls => "xls",
-        }
-    }
-}
-
-fn declared_kind(path: &Path) -> Result<SheetKind, ExtractError> {
-    match ext_lower(path).as_deref() {
-        Some("xlsx") => Ok(SheetKind::Xlsx),
-        // `.et` is WPS Spreadsheets' save-as name for the very same BIFF8
-        // container (#128), so it declares the xls parser.
-        Some("xls" | "et") => Ok(SheetKind::Xls),
-        _ => Err(ExtractError::Unsupported),
-    }
-}
-
-/// The parser to actually run: the declared one unless the container magic
-/// contradicts it (#127).
+/// Admit the container, then run the routed parse on a worker thread under one
+/// wall-clock budget.
 ///
-/// Only the sibling workbook format is ever substituted — xlsx ↔ xls — and only
-/// on a positive magic match. Any other magic is left to the declared parser's
-/// own diagnostic (its message names the structural problem), except an
-/// unrecognisable one, which is reported here as declared-vs-actual so a lying
-/// extension never surfaces as an unexplained calamine error.
-fn route(bytes: &[u8], declared: SheetKind) -> Result<SheetKind, ExtractError> {
-    match (declared, sniff::container(bytes)) {
-        (SheetKind::Xlsx, Container::Cfb) => Ok(SheetKind::Xls),
-        (SheetKind::Xls, Container::Zip) => Ok(SheetKind::Xlsx),
-        (_, Container::Other) => Err(ExtractError::Parse(format!(
-            "declared an {} workbook, actual magic {}",
-            declared.name(),
-            sniff::magic_label(bytes)
-        ))),
-        _ => Ok(declared),
-    }
-}
-
-/// Run the routed parse on a worker thread under one wall-clock budget.
-///
-/// The routing decision needs the bytes but no thread; the parse itself owns
-/// the single worker so a fallback never nests a second one (the same reason
-/// the `.doc` fallback calls the pure OOXML parser, ole.rs).
-///
-/// #130: an encrypted container with a password unlocks first and the *plain*
-/// bytes go to the parser; without one the #129 `Encrypted` verdict stands.
-/// The decrypted BIFF stream is parsed as `xls`, the decrypted OOXML package
-/// as `xlsx` (its zip is a workbook by construction — the same swap `route`
-/// makes for a `Xls`-declared zip).
+/// [`container::admit`] owns everything before the parse: the encrypted
+/// verdicts and the xlsx ↔ xls swap (#127/#129/#130), both decided without a
+/// thread. The parse then owns the single worker, so a substituted parser
+/// never nests a second one. A budget that cannot even admit — a decryption
+/// failure, an unrecognisable container — costs no worker at all.
 fn extract_workbook(
     bytes: &[u8],
-    declared: SheetKind,
+    declared: SheetFormat,
     max_chars: usize,
     timeout: Duration,
     password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
-    if sniff::container(bytes) == Container::Cfb {
-        // #129: before routing, so an encrypted OOXML workbook is never
-        // mistaken for a BIFF workbook by the #127 sniff.
-        if sniff::is_encrypted_package(bytes) {
-            let Some(pw) = password else {
-                return Err(ExtractError::Encrypted);
-            };
-            let zip = crypto::decrypt_ooxml_package(bytes, pw).map_err(crypto::to_extract_error)?;
-            return spawn_parse(SheetKind::Xlsx, zip, max_chars, timeout);
-        }
-        if biff_has_filepass(bytes) {
-            let Some(pw) = password else {
-                return Err(ExtractError::Encrypted);
-            };
-            let cfb = crypto::decrypt_biff_workbook(bytes, pw).map_err(crypto::to_extract_error)?;
-            return spawn_parse(SheetKind::Xls, cfb, max_chars, timeout);
-        }
-    }
-    let kind = route(bytes, declared)?;
-    let input = bytes.to_vec();
-    spawn_parse(kind, input, max_chars, timeout)
+    let admitted = container::admit(bytes, declared, password)?;
+    spawn_parse(
+        admitted.kind,
+        admitted.plain.into_owned(),
+        max_chars,
+        timeout,
+    )
 }
 
 /// One parse on the worker thread (the thread spawn + wall-clock wait that
 /// `extract_workbook` used to inline).
 fn spawn_parse(
-    kind: SheetKind,
+    kind: SheetFormat,
     input: Vec<u8>,
     max_chars: usize,
     timeout: Duration,
@@ -257,8 +133,8 @@ fn spawn_parse(
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let result = match kind {
-            SheetKind::Xlsx => xlsx_bytes_to_text(input, max_chars),
-            SheetKind::Xls => xls_bytes_to_text(input, max_chars),
+            SheetFormat::Xlsx => xlsx_bytes_to_text(input, max_chars),
+            SheetFormat::Xls => xls_bytes_to_text(input, max_chars),
         };
         let _ = tx.send(result);
     });
@@ -282,7 +158,7 @@ fn extract_xlsx_within(
     max_chars: usize,
     timeout: Duration,
 ) -> Result<Extracted, ExtractError> {
-    extract_workbook(bytes, SheetKind::Xlsx, max_chars, timeout, None)
+    extract_workbook(bytes, SheetFormat::Xlsx, max_chars, timeout, None)
 }
 
 /// Parse one OOXML workbook. No thread, no gates: the caller owns both.
@@ -323,7 +199,7 @@ fn extract_xls_within(
     max_chars: usize,
     timeout: Duration,
 ) -> Result<Extracted, ExtractError> {
-    extract_workbook(bytes, SheetKind::Xls, max_chars, timeout, None)
+    extract_workbook(bytes, SheetFormat::Xls, max_chars, timeout, None)
 }
 
 /// Parse one BIFF8 workbook. No thread, no gates: the caller owns both.
@@ -485,12 +361,6 @@ fn cell_ref_to_str(cell: &calamine::DataRef) -> String {
     }
 }
 
-fn ext_lower(path: &Path) -> Option<String> {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
-}
-
 // ---- file-size gate helpers (testable with explicit ceilings) ----
 
 /// Read `path` under explicit ceilings. Parameters exist so the gates can be
@@ -529,6 +399,7 @@ fn extract_xls_file_within(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::path::PathBuf;
     use std::time::Duration;
 

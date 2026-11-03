@@ -21,6 +21,7 @@ use rstxt_core::registry::FailReason;
 /// Longest failure detail kept for the registry + failure panel (chars).
 const DETAIL_CAP: usize = 200;
 
+mod container;
 mod crypto;
 mod dispatch;
 pub mod ocr;
