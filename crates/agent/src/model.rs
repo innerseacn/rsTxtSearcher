@@ -1,6 +1,6 @@
 //! Shared JSON output model (票 #106). Field names mirror the UI IPC DTOs where
-//! they exist (`HitOut`, `PreviewOut`, `FailedFileOut`, `UnsupportedExtOut`,
-//! `UnsupportedFileOut`) so the agent surface is a second view of one contract,
+//! they exist (`HitOut`, `PreviewOut`, `UnindexedGroupOut`,
+//! `UnindexedFileOut`) so the agent surface is a second view of one contract,
 //! not a second contract.
 
 use serde::Serialize;
@@ -107,60 +107,59 @@ pub struct StatsOut {
     pub failed_by_reason: Vec<CountRow>,
 }
 
-/// One recorded extraction failure, field-for-field the UI's `FailedFileOut`.
+/// One group of the 「未索引文件」 panel (#129): the stable machine key
+/// (`parse` | `encrypted` | `archive` | `image` | `other`) plus its exact
+/// count — the same five groups and display order the UI renders.
 #[derive(Debug, Clone, Serialize)]
-pub struct FailedFileOut {
-    pub name: String,
-    pub path: String,
-    pub ext: String,
-    pub category: String,
-    /// Since #129 this can also read `"encrypted"` — same conservative rule
-    /// as `StatsOut::failed_by_reason` for keys a consumer does not know.
-    pub reason: String,
-    pub detail: Option<String>,
-    pub mtime: i64,
-    pub size: i64,
-    pub failed_at: Option<i64>,
-}
-
-/// One row of the coverage rollup, same as the UI's `UnsupportedExtOut`.
-#[derive(Debug, Clone, Serialize)]
-pub struct UnsupportedExtOut {
-    pub ext: String,
+pub struct UnindexedGroupOut {
+    pub key: String,
     pub count: usize,
-    pub last_seen: i64,
 }
 
-/// One unsupported file, same as the UI's `UnsupportedFileOut`.
+/// One file behind a group, unified across the two ledgers: a failure row
+/// fills `reason`/`detail`/`failed_at`, a coverage row fills `seen_at`.
+/// Field-for-field the UI's `UnindexedFileOut`.
 #[derive(Debug, Clone, Serialize)]
-pub struct UnsupportedFileOut {
+pub struct UnindexedFileOut {
     pub name: String,
     pub path: String,
     pub ext: String,
+    /// The group the row was asked for, echoed so consumers can badge rows.
+    pub group: String,
     pub size: i64,
     pub mtime: i64,
-    pub seen_at: i64,
+    /// Failure ledger only: the stable `fail_reason` key.
+    pub reason: Option<String>,
+    /// Failure ledger only: the parser's human-readable excerpt.
+    pub detail: Option<String>,
+    /// Failure ledger only: when the failure was recorded.
+    pub failed_at: Option<i64>,
+    /// Coverage ledger only: when the scanner last saw the file.
+    pub seen_at: Option<i64>,
 }
 
-/// Path drilldown under one extension (only present when `ext` was given).
+/// Path drilldown under one group (present only when `group` was given).
 #[derive(Debug, Clone, Serialize)]
-pub struct UnsupportedDrilldownOut {
-    pub ext: String,
-    pub rows: Vec<UnsupportedFileOut>,
+pub struct UnindexedDrilldownOut {
+    pub group: String,
+    pub rows: Vec<UnindexedFileOut>,
+    /// Files behind the group in total, not the window size.
     pub total: usize,
     pub offset: usize,
 }
 
-/// `failures` output — the two mutually exclusive ledgers of 票 #98, in one
-/// report so an agent gets the whole picture in one call.
+/// `failures` output — the five groups of 票 #129, the same reading of the two
+/// ledgers (extraction failures vs. formats with no extractor) the UI panel
+/// shows, so an agent asks the question the user asks: *why is this file not
+/// searchable?* 票 #147 replaced the raw two-ledger dump with this shape and
+/// keeps no legacy form.
 #[derive(Debug, Clone, Serialize)]
 pub struct FailuresOut {
-    pub failed: Vec<FailedFileOut>,
-    pub failed_total: usize,
-    pub unsupported_exts: Vec<UnsupportedExtOut>,
-    pub unsupported_total: usize,
+    pub groups: Vec<UnindexedGroupOut>,
+    /// Files behind all five groups (both ledgers, no double counting).
+    pub total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unsupported_files: Option<UnsupportedDrilldownOut>,
+    pub files: Option<UnindexedDrilldownOut>,
 }
 
 /// `open` / `reveal` output.

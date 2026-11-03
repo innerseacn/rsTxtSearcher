@@ -32,7 +32,7 @@ use std::path::Path;
 
 use crate::category::{category_for_path, Category};
 use crate::ext_group::{ext_group_for_ext, ExtGroup};
-use crate::registry::{FailReason, FileStatus, Registry};
+use crate::registry::{FailReason, FileStatus, ReadView};
 
 /// One file behind a panel group, unified across the two ledgers: a failure
 /// row carries `reason`/`detail`/`failed_at`, a coverage row carries
@@ -162,7 +162,10 @@ impl UnindexedGroup {
 /// per-extension rollup — so a count always equals the size of the drilldown
 /// behind it, and no two groups ever hold the same path (the ledgers are
 /// disjoint by construction, see the module header).
-pub fn summary(registry: &Registry) -> crate::registry::Result<Vec<(UnindexedGroup, usize)>> {
+pub fn summary<R: ReadView + ?Sized>(
+    registry: &R,
+) -> crate::registry::Result<Vec<(UnindexedGroup, usize)>> {
+    let registry = registry.reader();
     let mut counts: [(UnindexedGroup, usize); 5] =
         UNINDEXED_GROUPS.map(|g| (g, 0));
     // failure ledger: exact per-reason keys, folded into their group
@@ -181,12 +184,13 @@ pub fn summary(registry: &Registry) -> crate::registry::Result<Vec<(UnindexedGro
 /// One path-ordered window of the files behind `group` — the drilldown under a
 /// clicked group header. The window size is the caller's paging choice; the
 /// group's `summary` count is the exact total behind it.
-pub fn files(
-    registry: &Registry,
+pub fn files<R: ReadView + ?Sized>(
+    registry: &R,
     group: UnindexedGroup,
     offset: usize,
     limit: usize,
 ) -> crate::registry::Result<Vec<UnindexedFile>> {
+    let registry = registry.reader();
     if let Some(keys) = group.reason_keys() {
         return Ok(registry
             .failed_files_in_reasons(keys, offset, limit)?
@@ -239,7 +243,7 @@ pub fn files(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{FileRecord, UnsupportedFile};
+    use crate::registry::{FileRecord, Registry, UnsupportedFile};
 
     fn temp_db(tag: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!(

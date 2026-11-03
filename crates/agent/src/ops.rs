@@ -15,14 +15,13 @@ use rstxt_core::preview::{
     self as core_preview, PreviewReason as CorePreviewReason, PreviewSource as CorePreviewSource,
     SEARCH_GUARD,
 };
-use rstxt_core::registry::{FileRecord, FileStatus};
 use rstxt_core::search::{export_terms, search_with_total, Mode as CoreMode, SearchOptions};
+use rstxt_core::unindexed::{self, UnindexedFile, UnindexedGroup};
 
 use crate::error::Error;
 use crate::model::{
-    CountRow, FailedFileOut, FailuresOut, HitOut, OpenOut, PreviewOut, PreviewReason,
-    PreviewSource, SearchOut, StatsOut, UnsupportedDrilldownOut, UnsupportedExtOut,
-    UnsupportedFileOut,
+    CountRow, FailuresOut, HitOut, OpenOut, PreviewOut, PreviewReason, PreviewSource, SearchOut,
+    StatsOut, UnindexedDrilldownOut, UnindexedFileOut, UnindexedGroupOut,
 };
 use crate::params::{
     FailuresParams, Filters, Mode, PreviewParams, SearchParams, SortKey,
@@ -125,43 +124,55 @@ pub fn stats(paths: &DataPaths) -> Result<StatsOut, Error> {
     })
 }
 
+/// The five 未索引 groups of 票 #129, the same reading of the two ledgers the UI
+/// panel shows (票 #147). The old two-ledger dump is gone: an agent asks the
+/// user's question (*why is this file not searchable?*) and gets the user's
+/// five answers, with an optional path-ordered drilldown into one of them.
 pub fn failures(paths: &DataPaths, params: &FailuresParams) -> Result<FailuresOut, Error> {
     let registry =
         ReadOnlyRegistry::open(&paths.registry_path()).map_err(Error::from_core)?;
-    let failed = registry
-        .failed_files(params.limit(), params.offset())
-        .map_err(Error::from_core)?;
-    let failed_total = registry.count_failed().map_err(Error::from_core)?;
-    let unsupported_exts = registry.unsupported_exts().map_err(Error::from_core)?;
-    let unsupported_total = registry
-        .count_unsupported_files()
-        .map_err(Error::from_core)?;
+    let reader = registry.reader();
+    let summary = unindexed::summary(&reader).map_err(Error::from_core)?;
+    let total = summary.iter().map(|(_, count)| count).sum();
+    let groups: Vec<UnindexedGroupOut> = summary
+        .iter()
+        .map(|(group, count)| UnindexedGroupOut {
+            key: group.as_str().to_string(),
+            count: *count,
+        })
+        .collect();
 
-    let unsupported_files = match &params.ext {
+    let files = match params.group.as_deref() {
         None => None,
         Some(raw) => {
-            let ext = normalize_ext(raw);
-            let rows = registry
-                .unsupported_files(&ext, params.drill_limit(), params.drill_offset())
+            let key = raw.trim().to_ascii_lowercase();
+            let group = UnindexedGroup::from_key(&key).ok_or_else(|| {
+                Error::usage(format!(
+                    "unknown group '{raw}' (expected parse|encrypted|archive|image|other)"
+                ))
+            })?;
+            let rows = unindexed::files(&reader, group, params.offset(), params.limit())
                 .map_err(Error::from_core)?;
-            let total = registry
-                .count_unsupported_files_for_ext(&ext)
-                .map_err(Error::from_core)?;
-            Some(UnsupportedDrilldownOut {
-                ext,
-                rows: rows.iter().map(unsupported_file_out).collect(),
-                total,
-                offset: params.drill_offset(),
+            // The summary count is the exact total behind the group; the rows
+            // are one window of it.
+            let count = summary
+                .iter()
+                .find(|(g, _)| *g == group)
+                .map(|(_, n)| *n)
+                .unwrap_or(0);
+            Some(UnindexedDrilldownOut {
+                group: key,
+                rows: rows.iter().map(unindexed_file_out).collect(),
+                total: count,
+                offset: params.offset(),
             })
         }
     };
 
     Ok(FailuresOut {
-        failed: failed.iter().map(failed_file_out).collect(),
-        failed_total,
-        unsupported_exts: unsupported_exts.iter().map(unsupported_ext_out).collect(),
-        unsupported_total,
-        unsupported_files,
+        groups,
+        total,
+        files,
     })
 }
 
@@ -210,39 +221,17 @@ pub fn opener_command(path: &str, reveal: bool) -> (&'static str, Vec<String>) {
     }
 }
 
-fn failed_file_out(record: &FileRecord) -> FailedFileOut {
-    let reason = match &record.status {
-        FileStatus::Failed(reason) => reason.as_str().to_string(),
-        FileStatus::Indexed => "indexed".to_string(),
-    };
-    FailedFileOut {
-        name: file_name(&record.path),
-        path: record.path.clone(),
-        ext: record.ext.clone(),
-        category: record.category.clone(),
-        reason,
-        detail: record.fail_detail.clone(),
-        mtime: record.mtime_i64,
-        size: record.size,
-        failed_at: record.failed_at,
-    }
-}
-
-fn unsupported_ext_out(row: &rstxt_core::registry::UnsupportedExt) -> UnsupportedExtOut {
-    UnsupportedExtOut {
-        ext: row.ext.clone(),
-        count: row.count,
-        last_seen: row.last_seen,
-    }
-}
-
-fn unsupported_file_out(row: &rstxt_core::registry::UnsupportedFile) -> UnsupportedFileOut {
-    UnsupportedFileOut {
+fn unindexed_file_out(row: &UnindexedFile) -> UnindexedFileOut {
+    UnindexedFileOut {
         name: file_name(&row.path),
         path: row.path.clone(),
         ext: row.ext.clone(),
+        group: row.group.as_str().to_string(),
         size: row.size,
         mtime: row.mtime,
+        reason: row.reason.map(str::to_string),
+        detail: row.detail.clone(),
+        failed_at: row.failed_at,
         seen_at: row.seen_at,
     }
 }

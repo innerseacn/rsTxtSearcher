@@ -12,18 +12,20 @@
 //! - missing files are reported as errors, never created.
 //!
 //! Keeping the SQL and the schema gate in `rstxt-core` means the agent entry
-//! points cannot drift from the registry/index contract owned here.
+//! points cannot drift from the registry/index contract owned here. Since
+//! 票 #147 the registry queries live on [`crate::registry::ReadHalf`] and this
+//! module is a thin adapter over it: no SQL, no column list, no row decoding.
 
 use std::fmt;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
-
-use crate::registry::{FailReason, FileRecord, FileStatus, UnsupportedExt, UnsupportedFile};
+use crate::registry::ReadHalf;
 
 /// Schema version this read-only API understands (`unsupported_ext` /
-/// `unsupported_file` + `files.failed_at`, 票 #98).
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
+/// `unsupported_file` + `files.failed_at`, 票 #98) — the same constant the read
+/// half enforces on [`ReadHalf::open_read_only`].
+pub use crate::registry::SUPPORTED_SCHEMA_VERSION;
 
 /// Error from a read-only agent operation. Every variant is a *refusal* — none
 /// of these paths creates or repairs a file.
@@ -81,6 +83,18 @@ impl From<std::io::Error> for AgentError {
 impl From<rusqlite::Error> for AgentError {
     fn from(e: rusqlite::Error) -> Self {
         AgentError::Sql(e)
+    }
+}
+
+impl From<crate::registry::Error> for AgentError {
+    fn from(e: crate::registry::Error) -> Self {
+        match e {
+            crate::registry::Error::Sql(e) => AgentError::Sql(e),
+            crate::registry::Error::Io(e) => AgentError::Io(e),
+            crate::registry::Error::SchemaTooOld { found, expected } => {
+                AgentError::SchemaTooOld { found, expected }
+            }
+        }
     }
 }
 
@@ -196,12 +210,14 @@ pub struct RegistryStats {
     pub failed_by_reason: Vec<(String, usize)>,
 }
 
-/// Read-only handle to `meta.db`.
+/// Read-only handle to `meta.db` — a thin wrapper over [`ReadHalf`] (票 #147).
 ///
-/// Constructed with `SQLITE_OPEN_READ_ONLY`: SQLite itself rejects writes, and
-/// no migration ladder is reachable from this type.
+/// Opened with `SQLITE_OPEN_READ_ONLY` by [`ReadHalf::open_read_only`]:
+/// SQLite itself rejects writes, and no migration ladder is reachable from
+/// here. Every query lives on the read half, so this type carries no SQL of
+/// its own — only the `stats` report, which is an agent-surface composition.
 pub struct ReadOnlyRegistry {
-    conn: Connection,
+    half: ReadHalf<'static>,
 }
 
 impl ReadOnlyRegistry {
@@ -210,188 +226,48 @@ impl ReadOnlyRegistry {
         if !path.is_file() {
             return Err(AgentError::MissingRegistry(path.to_path_buf()));
         }
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let registry = ReadOnlyRegistry { conn };
-        let version = registry.schema_version()?;
-        if version < SUPPORTED_SCHEMA_VERSION {
-            return Err(AgentError::SchemaTooOld {
-                found: version,
-                expected: SUPPORTED_SCHEMA_VERSION,
-            });
-        }
-        Ok(registry)
+        Ok(ReadOnlyRegistry {
+            half: ReadHalf::open_read_only(path)?,
+        })
     }
 
-    /// Applied schema version (`PRAGMA user_version`), read without migrating.
-    pub fn schema_version(&self) -> Result<i64, AgentError> {
-        Ok(self
-            .conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))?)
+    /// The borrowed read half: every registry query the agent needs.
+    pub fn reader(&self) -> ReadHalf<'_> {
+        self.half.reborrow()
     }
 
     /// Aggregate counters and grouped breakdowns for the `stats` op.
     pub fn stats(&self) -> Result<RegistryStats, AgentError> {
-        let files_total = self.count("SELECT COUNT(*) FROM files", [])?;
-        let files_failed = self.count("SELECT COUNT(*) FROM files WHERE status = 'failed'", [])?;
-        let unsupported_files = self.count("SELECT COUNT(*) FROM unsupported_file", [])?;
-        let unsupported_exts = self.count("SELECT COUNT(*) FROM unsupported_ext", [])?;
+        let reader = self.reader();
+        let files_total = reader.count_files()?;
+        let files_failed = reader.count_failed()?;
         Ok(RegistryStats {
-            schema_version: self.schema_version()?,
+            schema_version: reader.schema_version()?,
             files_total,
             files_indexed: files_total.saturating_sub(files_failed),
             files_failed,
-            unsupported_files,
-            unsupported_exts,
-            by_category: self.grouped(
-                "SELECT category, COUNT(*) FROM files GROUP BY category ORDER BY category ASC",
-            )?,
-            failed_by_reason: self.grouped(
-                "SELECT COALESCE(fail_reason, 'parse'), COUNT(*) FROM files
-                 WHERE status = 'failed' GROUP BY 1 ORDER BY 1 ASC",
-            )?,
+            unsupported_files: reader.count_unsupported_files()?,
+            unsupported_exts: reader.list_unsupported_exts()?.len(),
+            by_category: reader.count_by_category()?,
+            failed_by_reason: reader.count_failed_by_reason()?,
         })
-    }
-
-    /// One window of failed rows, path-ordered — the same ledger the app's
-    /// failure panel shows (票 #41/#98).
-    pub fn failed_files(
-        &self,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<FileRecord>, AgentError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT path, ext, category, mtime_i64, size, indexed_at, status,
-                    fail_reason, fail_detail, failed_at
-             FROM files WHERE status = 'failed'
-             ORDER BY path ASC LIMIT ?1 OFFSET ?2",
-        )?;
-        let rows = stmt.query_map(
-            rusqlite::params![limit as i64, offset as i64],
-            row_to_record,
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
-    /// Exact number of failed rows, independent of the window.
-    pub fn count_failed(&self) -> Result<usize, AgentError> {
-        self.count("SELECT COUNT(*) FROM files WHERE status = 'failed'", [])
-    }
-
-    /// Per-extension coverage rollup (票 #98), biggest first then extension.
-    pub fn unsupported_exts(&self) -> Result<Vec<UnsupportedExt>, AgentError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT ext, count, last_seen FROM unsupported_ext
-             ORDER BY count DESC, ext ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(UnsupportedExt {
-                ext: r.get(0)?,
-                count: r.get::<_, i64>(1)? as usize,
-                last_seen: r.get(2)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
-    /// One path-ordered window of the files behind `ext`.
-    pub fn unsupported_files(
-        &self,
-        ext: &str,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<UnsupportedFile>, AgentError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT ext, path, size, mtime, seen_at FROM unsupported_file
-             WHERE ext = ?1 ORDER BY path ASC LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt.query_map(
-            rusqlite::params![ext, limit as i64, offset as i64],
-            |r| {
-                Ok(UnsupportedFile {
-                    ext: r.get(0)?,
-                    path: r.get(1)?,
-                    size: r.get(2)?,
-                    mtime: r.get(3)?,
-                    seen_at: r.get(4)?,
-                })
-            },
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
-    /// Exact number of unsupported files in total.
-    pub fn count_unsupported_files(&self) -> Result<usize, AgentError> {
-        self.count("SELECT COUNT(*) FROM unsupported_file", [])
-    }
-
-    /// Exact number of unsupported files carrying `ext`.
-    pub fn count_unsupported_files_for_ext(&self, ext: &str) -> Result<usize, AgentError> {
-        self.count(
-            "SELECT COUNT(*) FROM unsupported_file WHERE ext = ?1",
-            [ext],
-        )
-    }
-
-    fn count<P: rusqlite::Params>(&self, sql: &str, params: P) -> Result<usize, AgentError> {
-        Ok(self.conn.query_row(sql, params, |r| r.get::<_, i64>(0))? as usize)
-    }
-
-    fn grouped(&self, sql: &str) -> Result<Vec<(String, usize)>, AgentError> {
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
     }
 }
 
-/// Row mapping for the failure list — identical semantics to the writable
-/// registry's private mapper (a failed row always carries a reason; unknown
-/// keys read as `Parse`, the most conservative reading).
-fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
-    let status_key: String = row.get(6)?;
-    let fail_reason: Option<String> = row.get(7)?;
-    let fail_detail: Option<String> = row.get(8)?;
-    let status = match status_key.as_str() {
-        "failed" => FileStatus::Failed(FailReason::from_db(
-            fail_reason.as_deref().unwrap_or("parse"),
-        )),
-        _ => FileStatus::Indexed,
-    };
-    Ok(FileRecord {
-        path: row.get(0)?,
-        ext: row.get(1)?,
-        category: row.get(2)?,
-        mtime_i64: row.get(3)?,
-        size: row.get(4)?,
-        indexed_at: row.get(5)?,
-        status,
-        fail_detail,
-        failed_at: row.get(9)?,
-    })
+impl Deref for ReadOnlyRegistry {
+    type Target = ReadHalf<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.half
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{Registry, UnsupportedFile};
+    use crate::registry::{FailReason, FileRecord, FileStatus, Registry, UnsupportedFile};
     use crate::schema::build_schema;
+    use rusqlite::Connection;
     use std::fs;
     use tantivy::Index;
 
@@ -470,7 +346,7 @@ mod tests {
         assert_eq!(stats.by_category, vec![("text".to_string(), 2)]);
         assert_eq!(stats.failed_by_reason, vec![("parse".to_string(), 1)]);
 
-        let failed = registry.failed_files(10, 0).unwrap();
+        let failed = registry.failed_files(0, 10).unwrap();
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].path, "/tmp/b.txt");
         assert!(failed[0].status.is_failed());
@@ -478,17 +354,16 @@ mod tests {
         assert_eq!(failed[0].failed_at, Some(1_700_000_200));
         assert_eq!(registry.count_failed().unwrap(), 1);
 
-        let exts = registry.unsupported_exts().unwrap();
+        let exts = registry.list_unsupported_exts().unwrap();
         assert_eq!(exts.len(), 1);
         assert_eq!(exts[0].ext, "dwg");
         assert_eq!(exts[0].count, 1);
         assert_eq!(
-            registry.unsupported_files("dwg", 10, 0).unwrap()[0].path,
+            registry.unsupported_files("dwg", 0, 10).unwrap()[0].path,
             "/tmp/plan.dwg"
         );
         assert_eq!(registry.count_unsupported_files().unwrap(), 1);
-        assert_eq!(registry.count_unsupported_files_for_ext("dwg").unwrap(), 1);
-        assert_eq!(registry.count_unsupported_files_for_ext("zip").unwrap(), 0);
+        assert!(registry.unsupported_files("zip", 0, 10).unwrap().is_empty());
 
         drop(registry);
         assert_eq!(fs::read(&path).unwrap(), before, "meta.db bytes changed");
