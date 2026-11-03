@@ -22,7 +22,7 @@ USAGE:
   rstxt-agent search <query> [options]
   rstxt-agent preview <path> [--offset N]
   rstxt-agent stats
-  rstxt-agent failures [--limit N] [--offset N] [--ext EXT]
+  rstxt-agent failures [--limit N] [--offset N] [--group KEY]
   rstxt-agent open <path>
   rstxt-agent reveal <path>
   rstxt-agent mcp
@@ -46,6 +46,11 @@ SEARCH OPTIONS:
   --before YYYY-MM-DD      modified on/before this local day (inclusive)
   --min-size BYTES         size lower bound (inclusive)
   --max-size BYTES         size upper bound (inclusive)
+
+FAILURES OPTIONS (five groups of 未索引 files):
+  --limit N                drilldown page size (default 50, max 20000)
+  --offset N               rows to skip (default 0)
+  --group KEY              drill down into parse|encrypted|archive|image|other
 
 MCP:
   `rstxt-agent mcp` speaks line-delimited JSON-RPC 2.0 on stdin/stdout
@@ -311,7 +316,7 @@ fn parse_failures(args: &[String]) -> Result<Command, Error> {
             "--offset" => {
                 params.offset = Some(parse_usize(&take(args, &mut i, "--offset")?, "--offset")?)
             }
-            "--ext" => params.ext = Some(take(args, &mut i, "--ext")?),
+            "--group" => params.group = Some(take(args, &mut i, "--group")?),
             other => return Err(Error::usage(format!("unknown failures option '{other}'"))),
         }
         i += 1;

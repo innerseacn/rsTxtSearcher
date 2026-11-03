@@ -302,13 +302,13 @@ fn tool_list() -> Vec<Value> {
         }),
         json!({
             "name": "failures",
-            "description": "The two mutually exclusive ledgers: extraction failures (path/reason/detail/failed_at) and unsupported-format coverage aggregated by extension. Pass ext to drill down into that extension's files.",
+            "description": "Why files are not searchable: five groups (parse, encrypted, archive, image, other) derived from the extraction-failure and unsupported-format ledgers — the same groups the UI panel shows. Pass group to include the path drilldown for one group.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 20000, "default": 500 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20000, "default": 50 },
                     "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                    "ext": { "type": "string", "description": "Extension without dot (empty string = extensionless) to include a path drilldown." }
+                    "group": { "type": "string", "enum": ["parse", "encrypted", "archive", "image", "other"], "description": "Group to drill into (path-ordered rows, failure rows carry reason/detail/failed_at, coverage rows carry seen_at)." }
                 },
                 "additionalProperties": false
             }

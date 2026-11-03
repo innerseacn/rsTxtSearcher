@@ -188,27 +188,21 @@ pub struct FailuresParams {
     pub limit: Option<usize>,
     #[serde(default)]
     pub offset: Option<usize>,
-    /// When set, include the path drilldown for this extension (without a dot;
-    /// `""` means extensionless files). The aggregate is always included.
+    /// When set, include the path drilldown for this 未索引 group
+    /// (`parse` | `encrypted` | `archive` | `image` | `other`). The five-group
+    /// summary is always included.
     #[serde(default)]
-    pub ext: Option<String>,
+    pub group: Option<String>,
 }
 
 impl FailuresParams {
+    /// Drilldown window: the UI pages 50 rows at a time (票 #98), and this is
+    /// the only row list the command ships.
     pub fn limit(&self) -> usize {
-        self.limit.unwrap_or(500).clamp(1, 20_000)
+        self.limit.unwrap_or(50).clamp(1, 20_000)
     }
 
     pub fn offset(&self) -> usize {
-        self.offset.unwrap_or(0)
-    }
-
-    /// Drilldown window: the UI pages 50 rows at a time (票 #98).
-    pub fn drill_limit(&self) -> usize {
-        50
-    }
-
-    pub fn drill_offset(&self) -> usize {
         self.offset.unwrap_or(0)
     }
 }

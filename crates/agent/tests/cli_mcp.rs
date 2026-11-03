@@ -287,30 +287,57 @@ fn cli_search_preview_stats_failures_are_json_and_read_only() {
     assert_eq!(value["schema_version"], 3);
     assert_eq!(value["failed_by_reason"][0]["key"], "parse");
 
-    // failures — both ledgers, plus the per-extension drilldown.
-    let (code, stdout, _) = run_cli(&fixture.dir, &["failures"]);
-    assert_eq!(code, 0);
+    // failures — the five 未索引 groups (票 #129/#147), plus a group drilldown.
+    let (code, stdout, stderr) = run_cli(&fixture.dir, &["failures"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
     let value = json_of(&stdout);
-    assert_eq!(value["failed_total"], 1);
-    assert_eq!(value["failed"][0]["name"], "broken.txt");
+    let groups = value["groups"].as_array().unwrap();
     assert_eq!(
-        value["failed"][0]["path"],
-        fixture.broken.to_string_lossy().as_ref()
+        groups
+            .iter()
+            .map(|g| g["key"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["parse", "encrypted", "archive", "image", "other"],
+        "display order is the UI's"
     );
-    assert_eq!(value["failed"][0]["reason"], "parse");
-    assert_eq!(value["failed"][0]["failed_at"], 1_700_000_200u64);
-    assert_eq!(value["unsupported_exts"][0]["ext"], "dwg");
-    assert!(value["unsupported_files"].is_null());
+    let counts: Vec<u64> = groups
+        .iter()
+        .map(|g| g["count"].as_u64().unwrap())
+        .collect();
+    assert_eq!(counts, vec![1, 0, 0, 0, 1], "one failed file, one dwg file");
+    assert_eq!(value["total"], 2, "both ledgers, no double counting");
+    assert!(value["files"].is_null());
 
-    let (code, stdout, _) = run_cli(&fixture.dir, &["failures", "--ext", "dwg"]);
+    // drilldown: the failure ledger group carries reason/detail/failed_at
+    let (code, stdout, _) = run_cli(&fixture.dir, &["failures", "--group", "parse"]);
     assert_eq!(code, 0);
     let value = json_of(&stdout);
-    assert_eq!(value["unsupported_files"]["ext"], "dwg");
-    assert_eq!(value["unsupported_files"]["total"], 1);
-    assert_eq!(
-        value["unsupported_files"]["rows"][0]["name"],
-        "plan.dwg"
-    );
+    assert_eq!(value["files"]["group"], "parse");
+    assert_eq!(value["files"]["total"], 1);
+    let row = &value["files"]["rows"][0];
+    assert_eq!(row["name"], "broken.txt");
+    assert_eq!(row["path"], fixture.broken.to_string_lossy().as_ref());
+    assert_eq!(row["group"], "parse");
+    assert_eq!(row["reason"], "parse");
+    assert_eq!(row["failed_at"], 1_700_000_200u64);
+    assert!(row["seen_at"].is_null());
+
+    // drilldown: the coverage ledger group carries seen_at, no failure fields
+    let (code, stdout, _) = run_cli(&fixture.dir, &["failures", "--group", "other"]);
+    assert_eq!(code, 0);
+    let value = json_of(&stdout);
+    assert_eq!(value["files"]["group"], "other");
+    assert_eq!(value["files"]["total"], 1);
+    let row = &value["files"]["rows"][0];
+    assert_eq!(row["name"], "plan.dwg");
+    assert_eq!(row["seen_at"], 1_700_000_300u64);
+    assert!(row["reason"].is_null());
+
+    // an unknown group is a usage error, not an empty window
+    let (code, stdout, stderr) = run_cli(&fixture.dir, &["failures", "--group", "nope"]);
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("unknown group 'nope'"));
 
     // unknown subcommand → non-zero + usage on stderr, no stdout.
     let (code, stdout, stderr) = run_cli(&fixture.dir, &["scan"]);

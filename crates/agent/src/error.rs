@@ -39,8 +39,10 @@ impl Error {
         }
     }
 
-    pub fn from_core(error: rstxt_core::agent_api::AgentError) -> Self {
-        Error::runtime("data_unavailable", error.to_string())
+    /// Any core read error, including the registry's read-half errors (票
+    /// #147), which convert into [`rstxt_core::agent_api::AgentError`].
+    pub fn from_core(error: impl Into<rstxt_core::agent_api::AgentError>) -> Self {
+        Error::runtime("data_unavailable", error.into().to_string())
     }
 }
 
