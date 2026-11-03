@@ -60,31 +60,101 @@ pub fn is_delimited_sheet(path: &std::path::Path) -> bool {
     matches!(ext_lower(path).as_deref(), Some("csv" | "tsv"))
 }
 
+/// Which Word parser an extension declares: the OOXML package (`.docx`) or
+/// the Word 97–2003 CFB (`.doc`, `.wps`). `.odt`, `.rtf`, `.pages` stay out
+/// until their extractor lands.
+///
+/// Dispatch needs the claim ([`declared_word`]), and so do
+/// the extractors: a lying extension inside the Word family is a parser swap,
+/// and the diagnostic has to name what the extension *claimed* (#142).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordFormat {
+    /// `.docx` — an OOXML ZIP package.
+    Docx,
+    /// `.doc` / `.wps` — a Word 97–2003 CFB.
+    Doc,
+}
+
+/// The Word parser this extension claims, or `None` if no Word extractor reads
+/// it. The one table behind [`is_docx`] and [`is_doc`], so the dispatch
+/// predicates and the parsers' declared-kind cannot drift apart.
+///
+/// `.wps` is WPS Writer's save-as name for the very same container (CFB +
+/// `WordDocument` + `0Table`/`1Table`), so it rides the `.doc` extractor
+/// unchanged (#128).
+pub fn declared_word(path: &std::path::Path) -> Option<WordFormat> {
+    match ext_lower(path).as_deref() {
+        Some("docx") => Some(WordFormat::Docx),
+        Some("doc" | "wps") => Some(WordFormat::Doc),
+        _ => None,
+    }
+}
+
 /// Is this a `.docx` (OOXML Word)? The binary Word 97–2003 `.doc` is
-/// [`is_doc`]; `.odt`, `.rtf`, `.pages` stay out until their extractor lands.
+/// [`is_doc`].
 pub fn is_docx(path: &std::path::Path) -> bool {
-    matches!(ext_lower(path).as_deref(), Some("docx"))
+    declared_word(path) == Some(WordFormat::Docx)
 }
 
 /// Is this a legacy binary `.doc` (Word 97–2003, an OLE/CFB container)?
-///
-/// `.wps` is WPS Writer's save-as name for the very same container (CFB +
-/// `WordDocument` + `0Table`/`1Table`), so it rides this extractor unchanged
-/// (#128). `.odt`, `.rtf`, `.pages` stay out until their extractor lands.
 pub fn is_doc(path: &std::path::Path) -> bool {
-    matches!(ext_lower(path).as_deref(), Some("doc" | "wps"))
+    declared_word(path) == Some(WordFormat::Doc)
+}
+
+/// Which Slides parser an extension declares: the OOXML package (`.pptx`) or
+/// the PowerPoint 97–2003 CFB (`.ppt`). `.odp`, `.key` stay out until their
+/// extractor lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlidesFormat {
+    /// `.pptx` — an OOXML ZIP package.
+    Pptx,
+    /// `.ppt` — a PowerPoint 97–2003 CFB.
+    Ppt,
+}
+
+/// The Slides parser this extension claims, or `None` if no Slides extractor
+/// reads it. See [`declared_word`] for why the claim itself is exported.
+pub fn declared_slides(path: &std::path::Path) -> Option<SlidesFormat> {
+    match ext_lower(path).as_deref() {
+        Some("pptx") => Some(SlidesFormat::Pptx),
+        Some("ppt") => Some(SlidesFormat::Ppt),
+        _ => None,
+    }
 }
 
 /// Is this a `.pptx` (OOXML PowerPoint)? The binary PowerPoint 97–2003 `.ppt`
-/// is [`is_ppt`]; `.odp`, `.key` stay out until their extractor lands.
+/// is [`is_ppt`].
 pub fn is_pptx(path: &std::path::Path) -> bool {
-    matches!(ext_lower(path).as_deref(), Some("pptx"))
+    declared_slides(path) == Some(SlidesFormat::Pptx)
 }
 
 /// Is this a legacy binary `.ppt` (PowerPoint 97–2003, an OLE/CFB
-/// container)? `.odp`, `.key` stay out until their extractor lands.
+/// container)?
 pub fn is_ppt(path: &std::path::Path) -> bool {
-    matches!(ext_lower(path).as_deref(), Some("ppt"))
+    declared_slides(path) == Some(SlidesFormat::Ppt)
+}
+
+/// Which *binary* workbook parser an extension declares: `.xlsx` is an OOXML
+/// package, `.xls` and WPS Spreadsheets' `.et` are the same BIFF8 CFB
+/// (#128). Delimited sheets (`.csv`/`.tsv`) are [`is_delimited_sheet`] and
+/// ride the decode pipeline instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetFormat {
+    /// `.xlsx` — an OOXML ZIP package.
+    Xlsx,
+    /// `.xls` / `.et` — a BIFF8 CFB.
+    Xls,
+}
+
+/// The binary workbook parser this extension claims, or `None` for anything
+/// else (including `.csv`/`.tsv`). The one table behind the workbook
+/// extractor's `is_workbook` and its declared-kind (#142).
+pub fn declared_sheet(path: &std::path::Path) -> Option<SheetFormat> {
+    match ext_lower(path).as_deref() {
+        Some("xlsx") => Some(SheetFormat::Xlsx),
+        Some("xls" | "et") => Some(SheetFormat::Xls),
+        _ => None,
+    }
 }
 
 fn category_of_ext(ext_lower: &str) -> Category {
@@ -160,6 +230,33 @@ mod tests {
         assert!(is_ppt(Path::new("/t/a.PPT")));
         assert!(!is_ppt(Path::new("/t/a.pptx")));
         assert!(!is_ppt(Path::new("/t/a.odp")));
+    }
+
+    #[test]
+    fn declared_formats_name_the_parser_each_extension_claims() {
+        // #142/#157: the declared-kind table the Office extractors route with.
+        assert_eq!(declared_word(Path::new("/t/a.docx")), Some(WordFormat::Docx));
+        assert_eq!(declared_word(Path::new("/t/A.DOCX")), Some(WordFormat::Docx));
+        assert_eq!(declared_word(Path::new("/t/a.doc")), Some(WordFormat::Doc));
+        assert_eq!(declared_word(Path::new("/t/a.wps")), Some(WordFormat::Doc));
+        assert_eq!(declared_word(Path::new("/t/a.odt")), None);
+
+        assert_eq!(
+            declared_slides(Path::new("/t/a.pptx")),
+            Some(SlidesFormat::Pptx)
+        );
+        assert_eq!(declared_slides(Path::new("/t/a.ppt")), Some(SlidesFormat::Ppt));
+        assert_eq!(declared_slides(Path::new("/t/a.odp")), None);
+
+        assert_eq!(
+            declared_sheet(Path::new("/t/a.xlsx")),
+            Some(SheetFormat::Xlsx)
+        );
+        assert_eq!(declared_sheet(Path::new("/t/a.xls")), Some(SheetFormat::Xls));
+        assert_eq!(declared_sheet(Path::new("/t/a.et")), Some(SheetFormat::Xls));
+        for not_a_workbook in ["/t/a.csv", "/t/a.tsv", "/t/a.ods", "/t/a"] {
+            assert_eq!(declared_sheet(Path::new(not_a_workbook)), None);
+        }
     }
 
     #[test]
