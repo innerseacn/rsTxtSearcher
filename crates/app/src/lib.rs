@@ -44,6 +44,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ipc::ping,
             ipc::search,
+            ipc::explain,
             ipc::snippet,
             ipc::preview,
             ipc::preview_table,

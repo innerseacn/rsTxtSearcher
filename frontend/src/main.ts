@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import {
   configGet,
   configSet,
@@ -42,6 +43,7 @@ import {
   type TimePreset,
 } from "./filters";
 import { VirtualTable } from "./table";
+import { renderInline, renderLines, type Clause } from "./explain";
 import {
   DIST_BUCKETS,
   bucketCounts,
@@ -113,193 +115,40 @@ function renderSortHeads(): void {
   });
 }
 
-// ---- 人话解释（票 #75）----
+// ---- 人话解释（票 #75 / #146 分支 A）----
 //
-// 查询串在后端（crates/core/src/query.rs）已成功解析过一次；这里用一份同构的
-// 前端迷你解析器把结构翻译成人话（简短摘要 + 展开后逐 clause）。前端解析失败
-// （理论不该发生——后端已经成功）就静默不解释：#30 的 5 个 parse:* 机器码继续
-// 走 feedbackText 既有分支，一个都不碰。
-
-type ExplainNode =
-  | { kind: "term"; text: string }
-  | { kind: "phrase"; text: string }
-  | { kind: "and"; items: ExplainNode[] }
-  | { kind: "or"; items: ExplainNode[] }
-  | { kind: "not"; inner: ExplainNode };
-
-type ExplainTok =
-  | { t: "and" | "or" | "not" | "lparen" | "rparen" }
-  | { t: "word" | "phrase"; s: string };
-
-/** 算符字符 → 记号（与 query.rs 的 is_op/全角等价表一致）。 */
-const EXPLAIN_OPS: Record<string, "and" | "or" | "not" | "lparen" | "rparen"> = {
-  "&": "and", "＆": "and",
-  "|": "or", "｜": "or",
-  "!": "not", "！": "not",
-  "(": "lparen", "（": "lparen",
-  ")": "rparen", "）": "rparen",
-};
-
-/** 与 query.rs::tokenize 同构；失败（未闭合引号等）返回 null → 不解释。 */
-function explainTokenize(input: string): ExplainTok[] | null {
-  const chars = [...input];
-  const out: ExplainTok[] = [];
-  let i = 0;
-  while (i < chars.length) {
-    const c = chars[i];
-    if (/\s/.test(c)) {
-      i++;
-      continue;
-    }
-    const op = EXPLAIN_OPS[c];
-    if (op) {
-      out.push({ t: op });
-      i++;
-      continue;
-    }
-    if (c === '"' || c === "\u201C") {
-      const close = c === "\u201C" ? "\u201D" : '"'; // `“` 只配 `”`，混用算未闭合
-      const start = ++i;
-      while (i < chars.length && chars[i] !== close) i++;
-      if (i >= chars.length) return null; // unterminated：后端已报错，无需解释
-      out.push({ t: "phrase", s: chars.slice(start, i).join("") });
-      i++;
-      continue;
-    }
-    const start = i;
-    while (
-      i < chars.length &&
-      !/\s/.test(chars[i]) &&
-      !EXPLAIN_OPS[chars[i]] &&
-      chars[i] !== '"' &&
-      chars[i] !== "\u201C"
-    ) {
-      i++;
-    }
-    out.push({ t: "word", s: chars.slice(start, i).join("") });
-  }
-  return out;
-}
-
-/** 递归下降，与 query.rs 同优先级：`|` < `&`/并列 < `!` < 原子。失败返回 null。 */
-function explainParse(input: string): ExplainNode | null {
-  const parsed = explainTokenize(input);
-  if (!parsed || parsed.length === 0) return null;
-  const toks = parsed; // const：闭包里保留非空收窄
-  let pos = 0;
-  const peek = (): ExplainTok | undefined => toks[pos];
-  const startsUnary = (tk?: ExplainTok): boolean =>
-    tk !== undefined && (tk.t === "word" || tk.t === "phrase" || tk.t === "not" || tk.t === "lparen");
-
-  function parsePrimary(): ExplainNode | null {
-    const tk = peek();
-    if (!tk) return null;
-    if (tk.t === "lparen") {
-      pos++;
-      const inner = parseOr();
-      if (!inner || peek()?.t !== "rparen") return null;
-      pos++;
-      return inner;
-    }
-    if (tk.t === "word" || tk.t === "phrase") {
-      pos++;
-      return tk.t === "word"
-        ? { kind: "term", text: tk.s }
-        : { kind: "phrase", text: tk.s };
-    }
-    return null;
-  }
-  function parseUnary(): ExplainNode | null {
-    if (peek()?.t === "not") {
-      pos++;
-      const inner = parseUnary();
-      return inner ? { kind: "not", inner } : null;
-    }
-    return parsePrimary();
-  }
-  function parseAnd(): ExplainNode | null {
-    const items: ExplainNode[] = [];
-    for (;;) {
-      if (startsUnary(peek())) {
-        const n = parseUnary();
-        if (!n) return null;
-        items.push(n);
-      } else if (peek()?.t === "and") {
-        // 悬空 `&`（前后没东西可与）→ 后端会报 UnexpectedToken("&")，这里同样失败
-        if (items.length === 0 || !startsUnary(toks[pos + 1])) return null;
-        pos++;
-      } else {
-        break;
-      }
-    }
-    if (items.length === 0) return null;
-    return items.length === 1 ? items[0] : { kind: "and", items };
-  }
-  function parseOr(): ExplainNode | null {
-    const first = parseAnd();
-    if (!first) return null;
-    const items = [first];
-    while (peek()?.t === "or") {
-      pos++;
-      const n = parseAnd();
-      if (!n) return null;
-      items.push(n);
-    }
-    return items.length === 1 ? items[0] : { kind: "or", items };
-  }
-
-  const root = parseOr();
-  if (!root || pos !== toks.length) return null;
-  return root;
-}
-
-/** 一行人话摘要（嵌套 Or 用括号消歧义）。 */
-function explainInline(n: ExplainNode, nested: boolean): string {
-  switch (n.kind) {
-    case "term":
-      return t("explainTerm", { w: n.text });
-    case "phrase":
-      return t("explainPhrase", { w: n.text });
-    case "and":
-      return n.items.map((x) => explainInline(x, true)).join(` ${t("explainAnd")} `);
-    case "or": {
-      const body = n.items.map((x) => explainInline(x, true)).join(` ${t("explainOr")} `);
-      return nested ? `(${body})` : body;
-    }
-    case "not":
-      return t("explainNotInline", { x: explainInline(n.inner, true) });
-  }
-}
-
-/** 展开后的逐 clause 列表：组用标签行 + 缩进下钻（嵌套靠缩进/括号呈现）。 */
-function explainLines(
-  n: ExplainNode,
-  depth: number,
-  out: { depth: number; text: string }[],
-): void {
-  switch (n.kind) {
-    case "term":
-    case "phrase":
-      out.push({ depth, text: explainInline(n, false) });
-      return;
-    case "and":
-      out.push({ depth, text: t("explainAndLabel") });
-      for (const x of n.items) explainLines(x, depth + 1, out);
-      return;
-    case "or":
-      out.push({ depth, text: t("explainOrLabel") });
-      for (const x of n.items) explainLines(x, depth + 1, out);
-      return;
-    case "not":
-      out.push({ depth, text: t("explainNotLabel") });
-      explainLines(n.inner, depth + 1, out);
-      return;
-  }
-}
+// 查询串只在后端解析一次（rstxt_core::query::explain）：IPC 交回的是一份先序
+// clause 列表，前端只负责渲染（explain.ts 的两个纯函数）。解析失败时搜索本身
+// 就会报错，#30 的 5 个 parse:* 机器码继续走 feedbackText 既有分支，一个不碰。
 
 /** 展开态是局部 UI 状态：整树重渲染要保住，换查询时复位。 */
 let explainExpanded = false;
 let explainForQuery: string | null = null;
+/** 当前查询的解释行；null = 还没回来 / 后端不解释（空查询）。 */
+let explainClauses: Clause[] | null = null;
+/** 只让最新一次请求落地：连着改查询时旧响应不得盖掉新解释。 */
+let explainSeq = 0;
+
+function refreshExplain(): void {
+  if (explainForQuery === state.query) return;
+  explainForQuery = state.query;
+  explainExpanded = false;
+  explainClauses = null;
+  const q = state.query;
+  if (!q.trim()) return; // 空查询不发 IPC（后端也只会回 parse:empty）
+  const my = ++explainSeq;
+  void invoke<Clause[]>("explain", { query: q })
+    .then((clauses) => {
+      if (my !== explainSeq) return;
+      explainClauses = clauses;
+      renderFeedback();
+    })
+    .catch(() => {
+      // 理论到不了这里（搜索已经解析成功）；真到了就不解释，parse:* 错误行
+      // 仍由搜索侧照常承担。
+      if (my === explainSeq) explainClauses = null;
+    });
+}
 
 function renderFeedback(): void {
   const fb = el("query-feedback");
@@ -313,22 +162,19 @@ function renderFeedback(): void {
     fb.textContent = feedbackText(f);
     return;
   }
-  const root = explainParse(state.query);
-  if (root === null) {
-    // 空查询 / 前端解析跟不上：退回旧的「只显示 hint」行为。
+  refreshExplain();
+  const clauses = explainClauses;
+  if (clauses === null || clauses.length === 0) {
+    // 解释还没回来 / 空查询 / 后端不解释：退回旧的「只显示 hint」行为。
     fb.hidden = f === null;
     if (f !== null) fb.textContent = feedbackText(f);
     return;
-  }
-  if (explainForQuery !== state.query) {
-    explainForQuery = state.query;
-    explainExpanded = false;
   }
   fb.hidden = false;
 
   const summary = document.createElement("span");
   summary.className = "fb-summary";
-  summary.textContent = t("explainSummary") + explainInline(root, false);
+  summary.textContent = t("explainSummary") + renderInline(clauses, t);
   fb.appendChild(summary);
 
   if (f !== null) {
@@ -339,8 +185,7 @@ function renderFeedback(): void {
     fb.appendChild(hint);
   }
 
-  const lines: { depth: number; text: string }[] = [];
-  explainLines(root, 0, lines);
+  const lines = renderLines(clauses, t);
   if (lines.length <= 1) return; // 单原子没什么可展开的
   const btn = document.createElement("button");
   btn.type = "button";
@@ -364,6 +209,7 @@ function renderFeedback(): void {
   }
   fb.appendChild(detail);
 }
+
 
 // ---- 查询中遮罩（票 #94）----
 //
