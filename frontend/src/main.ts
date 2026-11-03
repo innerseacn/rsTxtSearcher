@@ -12,9 +12,24 @@ import {
   serviceStatus,
   type Config,
   type LaunchMessage,
-  type PreviewReason,
-  type PreviewSource,
 } from "./ipc";
+import {
+  applyChunk,
+  applyTableWindow,
+  beginLoad,
+  canLoad,
+  endLoad,
+  fail,
+  nextMatchTarget,
+  openPreview,
+  planLoad,
+  prevMatchTarget,
+  previewLines,
+  supersede,
+  wrapMatch,
+  type PreviewRender,
+  type PreviewSession,
+} from "./preview-session";
 import { renderFailures } from "./failures";
 import { applyStaticText, feedbackText, getLang, setLang, t, type TKey } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
@@ -840,33 +855,6 @@ function highlightLine(line: string, terms: string[]): string {
  *  opens straight in the text stream. */
 const TABLE_EXTS = new Set(["csv", "tsv", "xlsx", "xls"]);
 
-/** One open preview pane. In `text` mode rows mirror `text` 1:1 and grow
- *  chunk by chunk (#89); in `table` mode rows are the sheet grid and grow
- *  window by window (#90). */
-interface PreviewSession {
-  path: string;
-  mode: "text" | "table";
-  /** All text loaded so far (chunks concatenated, or a one-shot body). */
-  text: string;
-  /** Rows currently rendered; the last one may still grow with the next chunk. */
-  rowCount: number;
-  /** Byte offset for the next disk chunk; null at eof and for one-shots. */
-  nextOffset: number | null;
-  /** Every table row loaded so far (mode `table`, 票 #90). */
-  rows: string[][];
-  /** Row index for the next table window; null at eof. */
-  nextRow: number | null;
-  /** Widest row loaded so far; pad cells keep every column visible (#87/#90). */
-  cols: number;
-  eof: boolean;
-  source: PreviewSource;
-  reason: PreviewReason | null;
-  loading: boolean;
-  /** A failed continuation request ends the auto-load loop (no retry storm). */
-  stalled: boolean;
-  error: string | null;
-}
-
 let pv: PreviewSession | null = null;
 /** Index of the highlighted match among the pane's marks; -1 = none yet. */
 let pvMatch = -1;
@@ -1000,11 +988,6 @@ function previewToolLines(session: PreviewSession): string[] {
     : previewLines(session.text);
 }
 
-/** Lines of `text` for row rendering; CRLF and lone CR end a line (old render). */
-function previewLines(text: string): string[] {
-  return text.split(/\r?\n/).map((s) => (s.endsWith("\r") ? s.slice(0, -1) : s));
-}
-
 function previewRowHtml(no: number, line: string): string {
   return `<div class="pl"><span class="ln">${no}</span><span class="lt">${highlightLine(line, state.terms)}</span></div>`;
 }
@@ -1017,7 +1000,6 @@ function renderPreviewRows(session: PreviewSession): void {
   const scrollLeft = body.scrollLeft;
   const lines = previewLines(session.text);
   body.innerHTML = lines.map((line, i) => previewRowHtml(i + 1, line)).join("");
-  session.rowCount = lines.length;
   renderedTerms = state.terms;
   body.scrollTop = scrollTop;
   body.scrollLeft = scrollLeft;
@@ -1026,27 +1008,26 @@ function renderPreviewRows(session: PreviewSession): void {
 
 /** Appends `chunk` to the rendered rows: the previously-last row absorbs the
  *  chunk's head (it was an incomplete line) and every following line becomes a
- *  new numbered row — so line numbers stay continuous across chunks (#89 D). */
-function extendPreviewRows(session: PreviewSession, chunk: string): void {
+ *  new numbered row — so line numbers stay continuous across chunks (#89 D).
+ *  `oldCount` / `tail` come from the session transition (票 #148): the module
+ *  already grew `rowCount`, so the old height and the previous last line are
+ *  handed over instead of re-derived from the appended text. */
+function extendPreviewRows(chunk: string, oldCount: number, tail: string): void {
   const body = pvBody();
   if (!body) return;
   const lines = previewLines(chunk);
-  const oldCount = session.rowCount;
   let html = "";
   if (oldCount === 0) {
     body.textContent = ""; // drop the 「加载中…」 placeholder with the first chunk
     html += previewRowHtml(1, lines[0]);
-    session.rowCount = 1;
   } else {
-    const rawTail = session.text.slice(session.text.lastIndexOf("\n") + 1);
-    const tail = rawTail.endsWith("\r") ? rawTail.slice(0, -1) : rawTail;
     const lt = body.children[oldCount - 1]?.querySelector(".lt");
     if (lt) lt.innerHTML = highlightLine(tail + lines[0], state.terms);
   }
+  const base = oldCount === 0 ? 1 : oldCount;
   for (let i = 1; i < lines.length; i++) {
-    html += previewRowHtml(session.rowCount + i, lines[i]);
+    html += previewRowHtml(base + i, lines[i]);
   }
-  session.rowCount += lines.length - 1;
   if (html) body.insertAdjacentHTML("beforeend", html);
   renderedTerms = state.terms;
   markCurrentMatch();
@@ -1081,8 +1062,15 @@ function renderTableRows(session: PreviewSession): void {
   markCurrentMatch();
 }
 
-/** Appends a window of rows; widens earlier rows when this window is wider. */
-function extendTableRows(session: PreviewSession, fresh: string[][]): void {
+/** Appends a window of rows; widens earlier rows when this window is wider.
+ *  `from` (rows before this window) and `widened` come from the session
+ *  transition (票 #148) — the module already merged the rows and `cols`. */
+function extendTableRows(
+  session: PreviewSession,
+  fresh: string[][],
+  from: number,
+  widened: boolean,
+): void {
   const body = pvBody();
   if (!body) return;
   let tbody = body.querySelector<HTMLElement>(".pv-table tbody");
@@ -1091,16 +1079,12 @@ function extendTableRows(session: PreviewSession, fresh: string[][]): void {
     tbody = body.querySelector<HTMLElement>(".pv-table tbody");
   }
   if (!tbody) return;
-  const oldCols = session.cols;
-  const firstRow = session.rows.length;
-  for (const cells of fresh) session.rows.push(cells);
-  for (const cells of fresh) session.cols = Math.max(session.cols, cells.length);
   let html = "";
   fresh.forEach((cells, i) => {
-    html += tableRowHtml(firstRow + i + 1, cells, session.cols);
+    html += tableRowHtml(from + i + 1, cells, session.cols);
   });
   tbody.insertAdjacentHTML("beforeend", html);
-  if (session.cols > oldCols) {
+  if (widened) {
     // A later window revealed wider rows: every earlier row gains placeholder
     // cells so all rows keep the same column count.
     const need = 1 + session.cols;
@@ -1202,7 +1186,7 @@ async function pvInnerNext(): Promise<void> {
   if (!session) return;
   let marks = pvInnerMarks();
   const next = pvInnerMatch < 0 ? 0 : pvInnerMatch + 1;
-  while (next >= marks.length && pv === session && !session.eof && !session.stalled) {
+  while (next >= marks.length && canLoad(session)) {
     await pvLoadMore(session);
     marks = pvInnerMarks();
   }
@@ -1566,77 +1550,63 @@ function updatePreviewSourceNote(session: PreviewSession): void {
   note.hidden = false;
 }
 
-/** Loads the next disk chunk (or a whole one-shot response) into `session`.
- *  Returns false when nothing new arrived (eof, failure, superseded). */
-async function pvLoadMore(session: PreviewSession): Promise<boolean> {
-  if (session.loading || session.eof || session.stalled || pv !== session) return false;
-  session.loading = true;
-  try {
-    if (session.mode === "table") return await pvLoadTableWindow(session);
-    const res = await preview(session.path, session.nextOffset ?? 0);
-    if (pv !== session) return false;
-    if (res.text == null) {
-      session.eof = true;
-      session.nextOffset = null;
-      session.source = res.source;
-      session.reason = res.reason ?? null;
-      updatePreviewSourceNote(session);
-      return false;
-    }
-    if (res.source !== "disk") {
-      // extract / snapshot one-shot (first load, or a mid-stream fallback):
-      // the whole body replaces whatever was on screen.
-      session.text = res.text;
-      session.nextOffset = null;
-      session.eof = res.eof;
-      session.source = res.source;
-      session.reason = res.reason ?? null;
+/** Applies one transition's DOM work (票 #148: the module owns every state
+ *  decision, this only paints). Returns true when new rows arrived. */
+function applyPreviewTransition(session: PreviewSession, render: PreviewRender): boolean {
+  switch (render.kind) {
+    case "append-text":
+      extendPreviewRows(render.chunk, render.oldCount, render.tail);
+      return true;
+    case "replace-text":
       updatePreviewSourceNote(session);
       pvMatch = -1;
       renderPreviewRows(session);
       return true;
-    }
-    extendPreviewRows(session, res.text);
-    session.text += res.text;
-    session.nextOffset = res.next_offset ?? null;
-    session.eof = res.eof;
-    return true;
-  } catch (e) {
-    session.stalled = true;
-    session.error = String(e);
-    return false;
-  } finally {
-    session.loading = false;
+    case "eof-text":
+      updatePreviewSourceNote(session);
+      return false;
+    case "append-table":
+      updatePreviewSourceNote(session);
+      extendTableRows(session, render.rows, render.from, render.widened);
+      return true;
+    case "empty-table":
+      updatePreviewSourceNote(session);
+      if (session.rows.length === 0) {
+        const body = pvBody();
+        if (body) body.textContent = t("previewEmpty");
+      }
+      renderPreviewNav();
+      return false;
+    case "none":
+      return false;
   }
 }
 
-/** Next row window of a table preview (#90): the source/reason vocabulary is
- *  the text path's, but the payload is a grid and `next_offset` is a row
- *  index. Every source windows, so a `snapshot` fallback keeps advancing. */
-async function pvLoadTableWindow(session: PreviewSession): Promise<boolean> {
-  const res = await previewTable(session.path, session.nextRow ?? 0);
-  if (pv !== session) return false;
-  session.source = res.source;
-  session.reason = res.reason ?? null;
-  session.eof = res.eof;
-  session.nextRow = res.next_offset ?? null;
-  updatePreviewSourceNote(session);
-  if (res.rows.length === 0) {
-    if (session.rows.length === 0) {
-      const body = pvBody();
-      if (body) body.textContent = t("previewEmpty");
-    }
-    renderPreviewNav();
+/** Runs one read for `session`: the session module decides whether a read may
+ *  start and what to ask for, this only performs the IPC call and the render.
+ *  Returns false when nothing new arrived (idle, eof, failure, superseded). */
+async function pvLoadMore(session: PreviewSession): Promise<boolean> {
+  const req = planLoad(session);
+  if (req.kind === "idle") return false;
+  beginLoad(session);
+  try {
+    const transition =
+      req.kind === "table"
+        ? applyTableWindow(session, await previewTable(session.path, req.row))
+        : applyChunk(session, await preview(session.path, req.offset));
+    return applyPreviewTransition(session, transition.render);
+  } catch (e) {
+    fail(session, e);
     return false;
+  } finally {
+    endLoad(session);
   }
-  extendTableRows(session, res.rows);
-  return true;
 }
 
 function pvPrevMatch(): void {
   const marks = pvMarks();
   if (marks.length === 0) return;
-  pvShowMatch(pvMatch <= 0 ? marks.length - 1 : pvMatch - 1);
+  pvShowMatch(prevMatchTarget(pvMatch, marks.length));
 }
 
 /** Next match: when the current one is the last loaded, continues the file
@@ -1644,25 +1614,25 @@ function pvPrevMatch(): void {
 async function pvNextMatch(): Promise<void> {
   const session = pv;
   if (!session) return;
+  const next = nextMatchTarget(pvMatch);
   let marks = pvMarks();
-  const next = pvMatch < 0 ? 0 : pvMatch + 1;
-  while (next >= marks.length && pv === session && !session.eof && !session.stalled) {
+  while (next >= marks.length && canLoad(session)) {
     await pvLoadMore(session);
     marks = pvMarks();
   }
   if (marks.length === 0) return;
-  pvShowMatch(next >= marks.length ? 0 : next);
+  pvShowMatch(wrapMatch(next, marks.length));
 }
 
 /** Open-preview auto-locate (#89 C): keep reading until the first match shows
  *  up or the file ends; no match at all → stay at the top. */
 async function pvLocateFirstMatch(session: PreviewSession): Promise<void> {
   let marks = pvMarks();
-  while (marks.length === 0 && pv === session && !session.eof && !session.stalled) {
+  while (marks.length === 0 && canLoad(session)) {
     await pvLoadMore(session);
     marks = pvMarks();
   }
-  if (pv !== session) return;
+  if (session.superseded) return;
   if (marks.length > 0) pvShowMatch(0);
   else renderPreviewNav();
 }
@@ -1685,7 +1655,9 @@ function refreshPreviewHighlight(): void {
 }
 
 async function showPreview(path: string, ext: string, mode?: "text" | "table"): Promise<void> {
-  // a new preview takes over; the old session stops emitting via `pv !== session`
+  // a new preview takes over; marking the old session superseded drops any
+  // in-flight response from it (票 #148)
+  if (pv) supersede(pv);
   pv = null;
   pvMatch = -1;
   renderedTerms = null;
@@ -1823,31 +1795,16 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
   body.textContent = t("loading");
   pane.appendChild(body);
 
-  const session: PreviewSession = {
-    path,
-    mode: view,
-    text: "",
-    rowCount: 0,
-    nextOffset: 0,
-    rows: [],
-    nextRow: 0,
-    cols: 0,
-    eof: false,
-    source: "disk",
-    reason: null,
-    loading: false,
-    stalled: false,
-    error: null,
-  };
+  const session = openPreview(path, view);
   pv = session;
   // bottom of the pane = keep reading (#89 D); fires again as the text grows.
   body.addEventListener("scroll", () => {
-    if (pv !== session) return;
+    if (session.superseded) return;
     if (body.scrollTop + body.clientHeight >= body.scrollHeight - 48) void pvLoadMore(session);
   });
 
   await pvLoadMore(session);
-  if (pv !== session) return; // a newer preview superseded this one
+  if (session.superseded) return; // a newer preview superseded this one
   if (session.mode === "table" ? session.rows.length === 0 : session.text === "") {
     body.textContent = session.error ?? t("previewEmpty");
     renderPreviewNav();

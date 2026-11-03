@@ -1,0 +1,199 @@
+import type { PreviewOut, PreviewReason, PreviewSource, TablePreviewOut } from "./ipc";
+
+/** Text stream or sheet grid (票 #90). */
+export type PreviewMode = "text" | "table";
+
+/** One open preview pane (票 #148 A): every field the pane used to keep in
+ *  `main.ts`, plus the supersede flag that replaced its object-identity check.
+ *  In `text` mode rows mirror `text` 1:1 and grow chunk by chunk (#89); in
+ *  `table` mode rows are the sheet grid and grow window by window (#90). */
+export interface PreviewSession {
+  path: string;
+  mode: PreviewMode;
+  /** All text loaded so far (chunks concatenated, or a one-shot body). */
+  text: string;
+  /** Rows currently rendered; the last one may still grow with the next chunk. */
+  rowCount: number;
+  /** Byte offset for the next disk chunk; null at eof and for one-shots. */
+  nextOffset: number | null;
+  /** Every table row loaded so far (mode `table`). */
+  rows: string[][];
+  /** Row index for the next table window; null at eof. */
+  nextRow: number | null;
+  /** Widest row loaded so far; pad cells keep every column visible (#87/#90). */
+  cols: number;
+  eof: boolean;
+  source: PreviewSource;
+  reason: PreviewReason | null;
+  loading: boolean;
+  /** A failed continuation request ends the auto-load loop (no retry storm). */
+  stalled: boolean;
+  error: string | null;
+  /** A newer preview took the pane: every later event on this session is a
+   *  no-op, so a slow response can never paint into the next file's pane. */
+  superseded: boolean;
+}
+
+/** Lines of `text` for row rendering; CRLF and lone CR end a line. */
+export function previewLines(text: string): string[] {
+  return text.split(/\r?\n/).map((s) => (s.endsWith("\r") ? s.slice(0, -1) : s));
+}
+
+/** A fresh session for `path`; nothing is loaded until the first chunk lands. */
+export function openPreview(path: string, mode: PreviewMode): PreviewSession {
+  return {
+    path,
+    mode,
+    text: "",
+    rowCount: 0,
+    nextOffset: 0,
+    rows: [],
+    nextRow: 0,
+    cols: 0,
+    eof: false,
+    source: "disk",
+    reason: null,
+    loading: false,
+    stalled: false,
+    error: null,
+    superseded: false,
+  };
+}
+
+/** Marks `session` as replaced. Called by the pane owner before it drops the
+ *  session, so in-flight responses are dropped instead of rendered. */
+export function supersede(session: PreviewSession): void {
+  session.superseded = true;
+}
+
+/** Whether another read may start: no request in flight, not at eof, not after
+ *  a failure, not superseded. Single gate behind every continuation loop. */
+export function canLoad(session: PreviewSession): boolean {
+  return !session.loading && !session.eof && !session.stalled && !session.superseded;
+}
+
+/** What the next read should ask the backend for; `idle` = nothing to do. */
+export type PreviewRequest =
+  | { kind: "text"; offset: number }
+  | { kind: "table"; row: number }
+  | { kind: "idle" };
+
+export function planLoad(session: PreviewSession): PreviewRequest {
+  if (!canLoad(session)) return { kind: "idle" };
+  return session.mode === "table"
+    ? { kind: "table", row: session.nextRow ?? 0 }
+    : { kind: "text", offset: session.nextOffset ?? 0 };
+}
+
+/** Notes a request as in flight (the caller resets it in `finally`). */
+export function beginLoad(session: PreviewSession): void {
+  session.loading = true;
+}
+
+export function endLoad(session: PreviewSession): void {
+  session.loading = false;
+}
+
+/** DOM work the caller still has to do; the session itself carries the data. */
+export type PreviewRender =
+  | { kind: "none" }
+  /** Append `chunk`: `oldCount` rows were on screen, `tail` is the previously
+   *  last (possibly incomplete) line that absorbs the chunk's head. */
+  | { kind: "append-text"; chunk: string; oldCount: number; tail: string }
+  /** A one-shot body replaced everything on screen (match index resets). */
+  | { kind: "replace-text" }
+  /** No text arrived (eof or unreadable): only the source note may change. */
+  | { kind: "eof-text" }
+  | { kind: "append-table"; rows: string[][]; from: number; widened: boolean }
+  | { kind: "empty-table" };
+
+export interface PreviewTransition {
+  session: PreviewSession;
+  render: PreviewRender;
+}
+
+const NOTHING: PreviewRender = { kind: "none" };
+
+/** Rows a text chunk adds: the first chunk replaces the placeholder, later
+ *  chunks continue the previous (incomplete) last line. */
+function grownRows(oldCount: number, lines: number): number {
+  return oldCount === 0 ? lines : oldCount + lines - 1;
+}
+
+/** Applies one text-preview response. Only the very first load may return a
+ *  whole body (`extract`/`snapshot`), and then it replaces whatever is on
+ *  screen; `disk` chunks append and carry the next byte offset. */
+export function applyChunk(session: PreviewSession, res: PreviewOut): PreviewTransition {
+  if (session.superseded) return { session, render: NOTHING };
+  if (res.text == null) {
+    // Nothing readable left: stop reading, keep the note in sync.
+    session.eof = true;
+    session.nextOffset = null;
+    session.source = res.source;
+    session.reason = res.reason ?? null;
+    return { session, render: { kind: "eof-text" } };
+  }
+  if (res.source !== "disk") {
+    // extract / snapshot one-shot (first load, or a mid-stream fallback):
+    // the whole body replaces whatever was on screen.
+    session.text = res.text;
+    session.rowCount = previewLines(res.text).length;
+    session.nextOffset = null;
+    session.eof = res.eof;
+    session.source = res.source;
+    session.reason = res.reason ?? null;
+    return { session, render: { kind: "replace-text" } };
+  }
+  const oldCount = session.rowCount;
+  const rawTail = session.text.slice(session.text.lastIndexOf("\n") + 1);
+  const tail = rawTail.endsWith("\r") ? rawTail.slice(0, -1) : rawTail;
+  session.text += res.text;
+  session.rowCount = grownRows(oldCount, previewLines(res.text).length);
+  session.nextOffset = res.next_offset ?? null;
+  session.eof = res.eof;
+  return { session, render: { kind: "append-text", chunk: res.text, oldCount, tail } };
+}
+
+/** Applies one table window: the source/reason vocabulary is the text path's,
+ *  but the payload is a grid and `next_offset` is a row index. Every source
+ *  windows, so a `snapshot` fallback keeps advancing. */
+export function applyTableWindow(
+  session: PreviewSession,
+  res: TablePreviewOut,
+): PreviewTransition {
+  if (session.superseded) return { session, render: NOTHING };
+  session.source = res.source;
+  session.reason = res.reason ?? null;
+  session.eof = res.eof;
+  session.nextRow = res.next_offset ?? null;
+  if (res.rows.length === 0) return { session, render: { kind: "empty-table" } };
+  const from = session.rows.length;
+  const widened = res.rows.some((cells) => cells.length > session.cols);
+  for (const cells of res.rows) {
+    session.rows.push(cells);
+    session.cols = Math.max(session.cols, cells.length);
+  }
+  return { session, render: { kind: "append-table", rows: res.rows, from, widened } };
+}
+
+/** A failed read stalls the session: the auto-load loops stop, no retry storm. */
+export function fail(session: PreviewSession, err: unknown): PreviewTransition {
+  session.stalled = true;
+  session.error = String(err);
+  return { session, render: NOTHING };
+}
+
+/** Index of the next hit to show: none selected yet → the first. */
+export function nextMatchTarget(current: number): number {
+  return current < 0 ? 0 : current + 1;
+}
+
+/** Index of the previous hit; wraps back to the last one at the top. */
+export function prevMatchTarget(current: number, count: number): number {
+  return current <= 0 ? count - 1 : current - 1;
+}
+
+/** Clamps a next-hit index that ran past the loaded hits back to the first. */
+export function wrapMatch(next: number, count: number): number {
+  return next >= count ? 0 : next;
+}
