@@ -82,7 +82,11 @@ pub struct SortSpec {
 /// `groups` is the **extension group** vocabulary (`document` / `sheet` /
 /// `image` / `other`), not the index `category` field — the two must not be
 /// mixed (GLOSSARY.md「扩展名分组」).
+/// Unknown keys are rejected on purpose (票 #145 / #156): the UI-only knobs —
+/// glob, case-sensitivity, exclusion polarity, size presets — must not be
+/// silently accepted and dropped, or a caller believes a filter was applied.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Filters {
     #[serde(default)]
     pub name: Option<String>,
@@ -299,5 +303,25 @@ mod tests {
             ..Filters::default()
         };
         assert!(!f.is_empty());
+    }
+
+    #[test]
+    fn filters_reject_ui_only_knobs() {
+        for raw in [
+            r#"{"name":"x","nameGlob":true}"#,
+            r#"{"name":"x","nameCase":true}"#,
+            r#"{"name":"x","exclude":["name"]}"#,
+            r#"{"sizePreset":"lt1m"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Filters>(raw).is_err(),
+                "UI-only knob slipped through: {raw}"
+            );
+        }
+        let ok: Filters = serde_json::from_str(
+            r#"{"name":"x","time":"today","minSize":1,"after":"2026-01-01"}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.min_size, Some(1));
     }
 }
