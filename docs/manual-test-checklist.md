@@ -174,6 +174,9 @@
   期望：两种场景都是搜索框预填「报告」+ 扩展名 md 并出结果；已运行场景不新起进程、已有窗口被唤到前台。
 - [ ] **（#116，触发词：非法 URL / 未知动作）④ 非法 URL 有明确提示** — 应用运行时依次 `open "rstxt://open?q=x"`（未知动作）、`open "rstxt://"`（缺动作）；想验第三条就再触发一次非 `rstxt` scheme 的链接。
   期望：查询反馈行（`#query-feedback`，`aria-live`）出现**红色明确文案**（zh：「不支持的动作 “open”，只支持 search」/「链接缺少动作，正确格式：rstxt://search?q=关键词」），不静默无反应、不崩溃、搜索结果不清空；设置切 English 保存后同样有对应英文文案。
+- [ ] **预览会话状态机抽取（#155 / #148 分支 A，触发词：分块续读 / 行号连续 / snapshot 标注 / F3 导航）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`，扫描根 `fixtures/corpus/`。怎么测：① **分块续读**：搜一个命中大文本文件（>100KB，自备大 md/txt 亦可）的词，点开预览后滚动到底 → 正文持续追加、无「加载中…」卡住、不重复行；② **行号跨块连续**：追加几块后看左侧行号是否 1,2,3… 连续无跳号/重号（块边界那一行应被上一行吸收而不是新起一行）；③ **snapshot 标注**：打开一个非 UTF-8 或不可读文件（如 GBK 编码 txt，或索引后原文件被删/被占用）→ 预览顶部来源标注文案正确（`previewSourceNonUtf8` / `previewSourceUnavailable`），切到别的文件后标注跟着换；④ **F3 导航**：连按 F3 走到最后一个命中后继续按 → 自动续读下一块并在 eof 处回卷到第一个命中，Shift+F3 在第一个命中时回卷到最后一个，计数 `n/m` 与高亮环一致；表格预览（csv/xlsx）滚动到底继续窗口加载、列宽补齐不抖动。
+  期望：①–④ 与改动前完全一致（本次仅把会话状态机从 `main.ts` 抽到 `frontend/src/preview-session.ts`，预览行为与 DOM 结构零变化）；`npm run build` / `npm run test:csv`（含新增 `frontend/test/preview-session.test.ts`：分块累加与 `next_offset`、非 disk 整段替换、表格窗口续读、失败后不重试、F3 越界与回卷）绿。
+
 ## C. 待办（暂缓，等条件）
 
 - [ ] UI 截图审计轮（等本清单 A/B 全绿后再排）
