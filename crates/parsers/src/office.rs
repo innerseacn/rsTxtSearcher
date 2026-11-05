@@ -65,6 +65,16 @@ pub(crate) fn extract_word_bytes_with_password(
     bytes: &[u8],
     password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
+    extract_word_bytes_within(bytes, password, OFFICE_TIMEOUT)
+}
+
+/// Admission + docx parse under `timeout`: the one worker every `.docx` parse
+/// runs on, and the seam tests use to give it a short budget (#149).
+fn extract_word_bytes_within(
+    bytes: &[u8],
+    password: Option<&str>,
+    timeout: Duration,
+) -> Result<Extracted, ExtractError> {
     if bytes.len() as u64 > OFFICE_MAX_FILE_BYTES {
         return Err(ExtractError::TooLarge);
     }
@@ -78,7 +88,7 @@ pub(crate) fn extract_word_bytes_with_password(
             let admitted = container::admit(&owned, WordFormat::Docx, password.as_deref())?;
             docx_bytes_to_text(admitted.bytes())
         },
-        OFFICE_TIMEOUT,
+        timeout,
     )
 }
 
@@ -378,6 +388,26 @@ mod tests {
 
     // -- encrypted OOXML packages unlock with a password (#130) --
 
+    /// #149: the `.docx` budget covers admission as well — a slow KDF is
+    /// abandoned with the parse instead of running on the caller's thread.
+    /// 500 000 is under the cap but 5× Word's default, so the derivation
+    /// outlasts a 100 ms budget in a release build too.
+    #[test]
+    fn docx_decryption_runs_inside_the_budget() {
+        use crate::crypto::sample_builders;
+
+        let zip = std::fs::read(fixtures().join("docx/cjk_doc.docx")).unwrap();
+        let encrypted =
+            sample_builders::build_encrypted_ooxml_agile(&zip, "pw123", 500_000, 500_000);
+        let err = extract_word_bytes_within(&encrypted, Some("pw123"), Duration::from_millis(100))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ExtractError::Timeout,
+            "decryption must be abandoned together with the parse (#149)"
+        );
+    }
+
     /// "Encrypt with password" on a .docx produces a CFB with
     /// EncryptionInfo/EncryptedPackage — previously a Parse failure (#129 left
     /// the detection to the .doc extractor); now it is Encrypted, and with the
@@ -388,7 +418,7 @@ mod tests {
 
         let zip = std::fs::read(fixtures().join("docx/cjk_doc.docx")).unwrap();
         let expected = extract_word_file(&fixtures().join("docx/cjk_doc.docx")).unwrap();
-        let encrypted = sample_builders::build_encrypted_ooxml_agile(&zip, "pw123", 20);
+        let encrypted = sample_builders::build_encrypted_ooxml_agile(&zip, "pw123", 20, 20);
 
         assert_eq!(
             extract_word_bytes(&encrypted),

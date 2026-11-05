@@ -56,14 +56,18 @@
 //! are deliberately absent: recovering them is a behaviour change owned by
 //! #150, not part of this collapse (#142).
 //!
-//! # Budgets stay with the extractors
+//! # Budgets stay with the extractors — admission runs inside them
 //!
-//! Admission starts no thread and applies no budget: the caller places it where
-//! its gate already is — the workbook path admits *before* starting its worker
-//! (decryption is outside the parse budget, unchanged), the OOXML and legacy
-//! paths admit inside their existing `run_with_timeout` closure. A routed
-//! parse is called as a pure byte parser, so it never nests a second worker or
-//! a second budget (#142, third ruling).
+//! Admission starts no thread and applies no budget of its own, but it must
+//! run *inside* the caller's budget: it can decrypt, and the KDF cost is
+//! file-controlled, so a family that admits before starting its worker lets a
+//! hostile descriptor outlive every timeout (#149). Every family now admits
+//! inside its own worker: the workbook path on the worker that parses it, the
+//! OOXML and legacy paths inside their `run_with_timeout` closure. `.doc` and
+//! `.ppt` are the decrypt-free case — no password ever reaches them, so
+//! `unlock` can only answer `Encrypted` — but their admission is budgeted all
+//! the same. A routed parse is called as a pure byte parser, so it never nests
+//! a second worker or a second budget (#142, third ruling).
 
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
@@ -518,7 +522,7 @@ mod tests {
         // OOXML package: the decrypted bytes are the zip, routed like any
         // other plain container (a declared xls zip is the sibling xlsx).
         let plain_zip: &[u8] = b"PK\x03\x04payload";
-        let package = sample_builders::build_encrypted_ooxml_agile(plain_zip, "pw", 20);
+        let package = sample_builders::build_encrypted_ooxml_agile(plain_zip, "pw", 20, 20);
         for declared in [SheetFormat::Xlsx, SheetFormat::Xls] {
             let admitted = admit(&package, declared, Some("pw")).expect("unlock");
             assert_eq!(
@@ -536,7 +540,7 @@ mod tests {
         // A package that decrypts to something that is not a zip still routes
         // by the marker, so the declared family's parser names the damage
         // instead of admission calling it foreign magic.
-        let junk = sample_builders::build_encrypted_ooxml_agile(b"junk payload", "pw", 20);
+        let junk = sample_builders::build_encrypted_ooxml_agile(b"junk payload", "pw", 20, 20);
         assert_eq!(verdict(&junk, SheetFormat::Xlsx, Some("pw")), "ok:Xlsx");
 
         let docx = admit(&package, WordFormat::Docx, Some("pw")).expect("docx unlock");
@@ -686,7 +690,7 @@ mod tests {
         let admitted = admit(&bytes, SheetFormat::Xls, None).expect("plain cfb");
         assert!(matches!(admitted.plain, std::borrow::Cow::Borrowed(_)));
 
-        let package = sample_builders::build_encrypted_ooxml_agile(b"PK\x03\x04x", "pw", 20);
+        let package = sample_builders::build_encrypted_ooxml_agile(b"PK\x03\x04x", "pw", 20, 20);
         let admitted = admit(&package, SheetFormat::Xlsx, Some("pw")).expect("unlock");
         assert!(matches!(admitted.plain, std::borrow::Cow::Owned(_)));
     }

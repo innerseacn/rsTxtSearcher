@@ -557,6 +557,7 @@ const BK_VERIFIER_HASH_INPUT: [u8; 8] = [0xFE, 0xA7, 0xD2, 0x76, 0x3B, 0x4B, 0x9
 const BK_VERIFIER_HASH_VALUE: [u8; 8] = [0xD7, 0xAA, 0x0F, 0x6D, 0x30, 0x61, 0x34, 0x4E];
 const BK_KEY_VALUE: [u8; 8] = [0x14, 0x6E, 0x0B, 0xE7, 0xAB, 0xAC, 0xD0, 0xD6];
 
+#[derive(Debug)]
 struct AgileInfo {
     spin_count: u32,
     key_encryptor: AgileParams,
@@ -572,6 +573,25 @@ fn b64(s: &str) -> Result<Vec<u8>, CryptoError> {
         .decode(s)
         .map_err(|e| CryptoError::Format(format!("base64: {e}")))
 }
+
+/// Ceiling on the Agile KDF iteration count.
+///
+/// `spinCount` comes from the file, so a hostile descriptor can ask for
+/// `u32::MAX` iterations — measured at ~8 µs each in a debug build, that is
+/// ~9 hours of a core, and the thread cannot be killed (#149). Ten times
+/// Word's 100 000 default leaves room for real producers while keeping the
+/// derivation well inside the extractor budgets (1 M ≈ 8 s debug / <0.5 s
+/// release).
+const MAX_AGILE_SPIN_COUNT: u32 = 1_000_000;
+
+/// AES block sizes the IV normalisation can serve (bytes). Only the first 16
+/// are ever used; the ceiling stops a file-declared `blockSize` from asking
+/// `normalize_iv` for a multi-gigabyte buffer.
+const AGILE_BLOCK_SIZES: std::ops::RangeInclusive<usize> = 16..=32;
+
+/// AES key sizes the Agile layer implements (bits) — the three `aes_cbc_decrypt`
+/// accepts, and the three the derived hash is sliced down to.
+const AGILE_KEY_BITS: [usize; 3] = [128, 192, 256];
 
 /// Parse the Agile EncryptionInfo XML descriptor with quick-xml.
 fn parse_agile_info(xml: &[u8]) -> Result<AgileInfo, CryptoError> {
@@ -640,6 +660,14 @@ fn parse_agile_info(xml: &[u8]) -> Result<AgileInfo, CryptoError> {
         buf.clear();
     }
 
+    if let Some(spin_count) = spin_count {
+        if spin_count > MAX_AGILE_SPIN_COUNT {
+            return Err(CryptoError::Format(format!(
+                "agile spinCount {spin_count} exceeds cap {MAX_AGILE_SPIN_COUNT}"
+            )));
+        }
+    }
+
     match (key_data, encrypted_key, spin_count, hash_input, hash_value, key_value) {
         (
             Some(key_data),
@@ -689,12 +717,31 @@ fn agile_params(e: &quick_xml::events::BytesStart<'_>) -> Result<AgileParams, Cr
         return Err(CryptoError::Unsupported("agile cipherChaining != CBC".into()));
     }
     match (salt, block_size, key_bits, hash) {
-        (Some(salt), Some(block_size), Some(key_bits), Some(hash)) => Ok(AgileParams {
-            salt,
-            block_size,
-            key_bits,
-            hash,
-        }),
+        (Some(salt), Some(block_size), Some(key_bits), Some(hash)) => {
+            // Both numbers are declared by the file (#149): `block_size` sizes
+            // the IV buffer, `key_bits` indexes the derived hash. Bound them at
+            // the untrusted-input boundary so `decrypt_agile` can trust them —
+            // otherwise a hostile descriptor buys a multi-GiB `resize` or a
+            // slice panic.
+            if !AGILE_BLOCK_SIZES.contains(&block_size) {
+                return Err(CryptoError::Format(format!(
+                    "agile blockSize {block_size} outside {}..={}",
+                    AGILE_BLOCK_SIZES.start(),
+                    AGILE_BLOCK_SIZES.end()
+                )));
+            }
+            if !AGILE_KEY_BITS.contains(&key_bits) {
+                return Err(CryptoError::Format(format!(
+                    "agile keyBits {key_bits} not one of {AGILE_KEY_BITS:?}"
+                )));
+            }
+            Ok(AgileParams {
+                salt,
+                block_size,
+                key_bits,
+                hash,
+            })
+        }
         _ => Err(CryptoError::Format("agile params incomplete".into())),
     }
 }
@@ -1100,17 +1147,24 @@ pub mod sample_builders {
     }
 
     /// Encrypt `zip` as an Agile-encrypted OOXML package, wrapped in a CFB.
+    ///
+    /// `derive_spin` is what the fixture's key is actually derived with;
+    /// `declared_spin` is what the descriptor tells the reader to use. They
+    /// are separate so a hostile descriptor can be built without paying its
+    /// cost here (#149): the reader must reject it on the declared value
+    /// alone.
     pub fn build_encrypted_ooxml_agile(
         zip: &[u8],
         password: &str,
-        spin_count: u32,
+        derive_spin: u32,
+        declared_spin: u32,
     ) -> Vec<u8> {
         let hash = AgileHash::Sha512;
         let enc_salt: [u8; 16] = core::array::from_fn(|i| i as u8 + 1);
         let data_salt: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(3));
         let key_bits = 256usize;
 
-        let h = agile_iterated_hash(password, &enc_salt, hash, spin_count);
+        let h = agile_iterated_hash(password, &enc_salt, hash, derive_spin);
         let derive = |bk: &[u8]| hash.digest(&[&h, bk])[..key_bits / 8].to_vec();
 
         let verifier_input: Vec<u8> = (0..16u8).collect();
@@ -1150,7 +1204,7 @@ pub mod sample_builders {
              cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" hashAlgorithm=\"SHA512\" \
              saltValue=\"{ks}\"/>\
              <keyEncryptors><keyEncryptor uri=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\">\
-             <p:encryptedKey spinCount=\"{spin_count}\" saltSize=\"16\" blockSize=\"16\" \
+             <p:encryptedKey spinCount=\"{declared_spin}\" saltSize=\"16\" blockSize=\"16\" \
              keyBits=\"{key_bits}\" hashSize=\"64\" cipherAlgorithm=\"AES\" \
              cipherChaining=\"ChainingModeCBC\" hashAlgorithm=\"SHA512\" saltValue=\"{es}\" \
              encryptedVerifierHashInput=\"{ei}\" encryptedVerifierHashValue=\"{ev}\" \
@@ -1488,13 +1542,81 @@ mod tests {
     #[test]
     fn ooxml_agile_roundtrip() {
         let zip = b"PK\x03\x04 fake zip bytes for the crypto layer test, 16+ bytes long";
-        let encrypted = sample_builders::build_encrypted_ooxml_agile(zip, "pw123", 50);
+        let encrypted = sample_builders::build_encrypted_ooxml_agile(zip, "pw123", 50, 50);
         let out = decrypt_ooxml_package(&encrypted, "pw123").expect("agile unlock");
         assert_eq!(out, zip);
         assert!(matches!(
             decrypt_ooxml_package(&encrypted, "wrong"),
             Err(CryptoError::WrongPassword)
         ));
+    }
+
+    // ---- #149: the KDF numbers come from the file and are bounded ----
+
+    /// A minimal Agile descriptor with the three file-declared numbers set.
+    /// Nothing is encrypted for it: the bounds live in `parse_agile_info`, so
+    /// the descriptor alone answers the question.
+    fn agile_descriptor(block_size: u32, key_bits: u32, spin: u32) -> Vec<u8> {
+        let salt = "AAECAwQFBgcICQoLDA0ODw=="; // 16 bytes
+        format!(
+            "<encryption><keyData saltSize=\"16\" blockSize=\"16\" keyBits=\"256\" \
+             hashSize=\"64\" cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" \
+             hashAlgorithm=\"SHA512\" saltValue=\"{salt}\"/>\
+             <keyEncryptors><keyEncryptor><p:encryptedKey spinCount=\"{spin}\" \
+             saltSize=\"16\" blockSize=\"{block_size}\" keyBits=\"{key_bits}\" \
+             hashSize=\"64\" cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" \
+             hashAlgorithm=\"SHA512\" saltValue=\"{salt}\" \
+             encryptedVerifierHashInput=\"{salt}\" encryptedVerifierHashValue=\"{salt}\" \
+             encryptedKeyValue=\"{salt}\"/></keyEncryptor></keyEncryptors></encryption>"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn agile_spin_count_above_the_cap_is_a_format_error() {
+        let err = parse_agile_info(&agile_descriptor(16, 256, 1_000_001)).unwrap_err();
+        assert!(
+            matches!(&err, CryptoError::Format(m) if m.contains("spinCount")),
+            "over-cap spinCount must be Format, got {err:?}"
+        );
+        // The cap is the ceiling, not an exclusion.
+        assert!(parse_agile_info(&agile_descriptor(16, 256, 1_000_000)).is_ok());
+    }
+
+    #[test]
+    fn agile_block_size_and_key_bits_are_bounded() {
+        let err = parse_agile_info(&agile_descriptor(4096, 256, 50)).unwrap_err();
+        assert!(
+            matches!(&err, CryptoError::Format(m) if m.contains("blockSize")),
+            "an oversized blockSize must be Format (it would buy a multi-GiB IV), got {err:?}"
+        );
+        let err = parse_agile_info(&agile_descriptor(16, 4096, 50)).unwrap_err();
+        assert!(
+            matches!(&err, CryptoError::Format(m) if m.contains("keyBits")),
+            "an oversized keyBits must be Format (it would slice-panic), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn hostile_spin_count_is_rejected_without_deriving() {
+        // Derived with 20 iterations, but the descriptor claims `u32::MAX`: the
+        // reader must refuse on the declared number alone. Before the cap this
+        // call burned ~9 h of a debug build on a thread nobody can kill.
+        let zip = b"PK\x03\x04 hostile-spin fixture, longer than one AES block";
+        let encrypted = sample_builders::build_encrypted_ooxml_agile(zip, "pw123", 20, u32::MAX);
+
+        let started = std::time::Instant::now();
+        let err = decrypt_ooxml_package(&encrypted, "pw123").unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(&err, CryptoError::Format(m) if m.contains("spinCount")),
+            "declared u32::MAX must be Format, got {err:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the rejection must not derive, took {elapsed:?}"
+        );
     }
 
     #[test]

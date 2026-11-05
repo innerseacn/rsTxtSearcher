@@ -39,7 +39,7 @@ use rstxt_core::category::{declared_sheet, SheetFormat};
 
 use crate::container;
 use crate::table::{RowSink, RowsWindow};
-use crate::{ExtractError, Extracted};
+use crate::{run_with_timeout, ExtractError, Extracted};
 
 /// Wall-clock ceiling for extracting one workbook.
 const SHEET_TIMEOUT: Duration = Duration::from_secs(120);
@@ -98,14 +98,15 @@ fn declared_kind(path: &Path) -> Result<SheetFormat, ExtractError> {
     declared_sheet(path).ok_or(ExtractError::Unsupported)
 }
 
-/// Admit the container, then run the routed parse on a worker thread under one
-/// wall-clock budget.
+/// Admit the container and parse it on one worker thread under one wall-clock
+/// budget.
 ///
 /// [`container::admit`] owns everything before the parse: the encrypted
-/// verdicts and the xlsx ↔ xls swap (#127/#129/#130), both decided without a
-/// thread. The parse then owns the single worker, so a substituted parser
-/// never nests a second one. A budget that cannot even admit — a decryption
-/// failure, an unrecognisable container — costs no worker at all.
+/// verdicts and the xlsx ↔ xls swap (#127/#129/#130). It runs **on the
+/// worker**, not on the caller: admission can decrypt, and decryption is
+/// file-controlled work (the KDF iteration count comes from the file), so it
+/// belongs under the same budget as the parser it feeds (#149). One file costs
+/// one worker and one budget, and a routed parse never nests a second worker.
 fn extract_workbook(
     bytes: &[u8],
     declared: SheetFormat,
@@ -113,36 +114,38 @@ fn extract_workbook(
     timeout: Duration,
     password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
-    let admitted = container::admit(bytes, declared, password)?;
     spawn_parse(
-        admitted.kind,
-        admitted.plain.into_owned(),
+        bytes.to_vec(),
+        declared,
         max_chars,
         timeout,
+        password.map(str::to_string),
     )
 }
 
-/// One parse on the worker thread (the thread spawn + wall-clock wait that
-/// `extract_workbook` used to inline).
+/// Admit + parse on the worker thread, abandoned after `timeout`.
+///
+/// The closure owns everything the parse needs, so this is exactly one call to
+/// [`run_with_timeout`] — the shared gate already returns `Timeout` for an
+/// already-expired budget without starting the worker, which is what keeps a
+/// caller-abandoned decryption from running to completion (#117).
 fn spawn_parse(
-    kind: SheetFormat,
     input: Vec<u8>,
+    declared: SheetFormat,
     max_chars: usize,
     timeout: Duration,
+    password: Option<String>,
 ) -> Result<Extracted, ExtractError> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let result = match kind {
-            SheetFormat::Xlsx => xlsx_bytes_to_text(input, max_chars),
-            SheetFormat::Xls => xls_bytes_to_text(input, max_chars),
-        };
-        let _ = tx.send(result);
-    });
-
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(_) => Err(ExtractError::Timeout),
-    }
+    run_with_timeout(
+        move || {
+            let admitted = container::admit(&input, declared, password.as_deref())?;
+            match admitted.kind {
+                SheetFormat::Xlsx => xlsx_bytes_to_text(admitted.bytes(), max_chars),
+                SheetFormat::Xls => xls_bytes_to_text(admitted.bytes(), max_chars),
+            }
+        },
+        timeout,
+    )
 }
 
 // ---- xlsx (OOXML, lazy sheet access) ----
@@ -162,7 +165,7 @@ fn extract_xlsx_within(
 }
 
 /// Parse one OOXML workbook. No thread, no gates: the caller owns both.
-fn xlsx_bytes_to_text(input: Vec<u8>, max_chars: usize) -> Result<Extracted, ExtractError> {
+fn xlsx_bytes_to_text(input: &[u8], max_chars: usize) -> Result<Extracted, ExtractError> {
     // calamine has no cancellation point, so this parse always runs on the
     // worker thread `extract_workbook` starts.
     let mut workbook = Xlsx::new(Cursor::new(input))
@@ -203,7 +206,7 @@ fn extract_xls_within(
 }
 
 /// Parse one BIFF8 workbook. No thread, no gates: the caller owns both.
-fn xls_bytes_to_text(input: Vec<u8>, max_chars: usize) -> Result<Extracted, ExtractError> {
+fn xls_bytes_to_text(input: &[u8], max_chars: usize) -> Result<Extracted, ExtractError> {
     let mut workbook = Xls::new(Cursor::new(input)).map_err(xls_error)?;
     let mut text = String::new();
     for sheet_name in workbook.sheet_names() {
@@ -595,7 +598,7 @@ mod tests {
 
         let zip = std::fs::read(fixture("xlsx/cjk_rows10.xlsx")).unwrap();
         let expected = extract_sheet_file(&fixture("xlsx/cjk_rows10.xlsx")).unwrap();
-        let encrypted = sample_builders::build_encrypted_ooxml_agile(&zip, "pw123", 20);
+        let encrypted = sample_builders::build_encrypted_ooxml_agile(&zip, "pw123", 20, 20);
 
         let path = std::path::Path::new("/t/locked.xlsx");
         assert_eq!(extract_sheet_bytes(&encrypted, path), Err(ExtractError::Encrypted));
@@ -606,6 +609,49 @@ mod tests {
         let out = extract_sheet_bytes_with_password(&encrypted, path, Some("pw123"))
             .expect("agile unlock");
         assert_eq!(out.text, expected.text, "same text as the plain workbook");
+    }
+
+    /// #149: the KDF runs at a cost the file chooses, so admission must sit
+    /// inside the budget. 500 000 is under the cap but 5× Word's default, so
+    /// the derivation outlasts a 100 ms budget in a release build too.
+    /// Before the fix the caller paid that cost before the worker (and the
+    /// budget) ever started.
+    #[test]
+    fn encrypted_workbook_decryption_runs_inside_the_budget() {
+        use crate::crypto::sample_builders;
+
+        let zip = std::fs::read(fixture("xlsx/cjk_rows10.xlsx")).unwrap();
+        let encrypted =
+            sample_builders::build_encrypted_ooxml_agile(&zip, "pw123", 500_000, 500_000);
+        let err = extract_workbook(
+            &encrypted,
+            SheetFormat::Xlsx,
+            SHEET_MAX_EXTRACTED_CHARS,
+            Duration::from_millis(100),
+            Some("pw123"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ExtractError::Timeout,
+            "decryption must be abandoned together with the parse (#149)"
+        );
+    }
+
+    #[test]
+    fn zero_budget_returns_timeout() {
+        // #117's degenerate case, now that the worker also decrypts: an
+        // already-expired budget must not start a thread it can never report.
+        let bytes = std::fs::read(fixture("xlsx/cjk_rows10.xlsx")).unwrap();
+        let err = extract_workbook(
+            &bytes,
+            SheetFormat::Xlsx,
+            SHEET_MAX_EXTRACTED_CHARS,
+            Duration::ZERO,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, ExtractError::Timeout);
     }
 
     #[test]
