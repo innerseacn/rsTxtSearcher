@@ -6,6 +6,8 @@ mod ipc;
 #[allow(dead_code)]
 mod launch;
 mod relocate;
+#[cfg(windows)]
+mod shell_integration;
 mod tray;
 mod window;
 
@@ -38,6 +40,17 @@ pub fn run() {
             autostart::setup(&handle)
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             launch::setup(&handle);
+            // #121: Windows 原生 `rstxt://` 协议只在 release 构建注册，dev 版不写
+            // 注册表。不用 `tauri::is_dev()` —— 本 crate 没有 `custom-protocol`
+            // feature，它恒为 true。注册失败只记日志，不阻断启动。
+            #[cfg(windows)]
+            {
+                if !cfg!(debug_assertions) {
+                    if let Err(e) = shell_integration::register_protocol() {
+                        eprintln!("rstxt:// registration failed: {e}");
+                    }
+                }
+            }
             window::setup(&handle);
             Ok(())
         })

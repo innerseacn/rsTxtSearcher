@@ -206,6 +206,12 @@
   期望：两者都能命中；预览行尾不显示 `\r`；UTF-16 内容正常解码（BOM-less UTF-16 仍按 binary 跳过，属已知策略）。
 - [ ] **默认排除 + 存储迁移（触发词：Windows / RECYCLE.BIN / relocate）** — 根下放 `$RECYCLE.BIN` 与 `System Volume Information` 各一个文件；再在设置页把存储路径改到一个**已有 config.toml** 的目录，重启后确认配置被新目录覆盖且指针指向新目录。
   期望：两个系统目录不进入结果/覆盖度；迁移成功、旧目录保留；启动后索引在新目录重建。
+- [ ] **Windows `rstxt://` deep link · 冷启动（#121，触发词：deep link / 冷启动 / 注册表）** — 用 **release 构建**（`npm run tauri build` 出的安装包；`rstxt://` 协议只在 release 构建注册，dev 版不写注册表，故 `npm run tauri dev` 下 scheme 不生效）装好并完全退出应用；Win+R 运行对话框执行 `rstxt://search?q=%E6%8A%A5%E5%91%8A` → 应用冷启动、`#q` 预填「报告」并出结果。
+  期望：进程由 0 起 1、窗口前置、搜索框预填、计数行有数字、零控制台报错；`HKCU\Software\Classes\rstxt` 下 `(Default)=URL:rsTxtSearcher`、`URL Protocol`、`DefaultIcon`、`shell\open\command` 四项齐全且命令指向当前安装目录的 exe。
+- [ ] **Windows `rstxt://` deep link · 已运行（#121，触发词：deep link / 已运行 / 单实例 / 托盘）** — 应用已在运行（可先关窗让它缩到托盘），再执行同一条 `rstxt://search?q=…`（同上，只在 release 构建注册）。
+  期望：进程数不增加、不新开第二个窗口、已有窗口被唤到前台并按 URL 重新预填执行；走 single-instance 的 `args_os()` 全集转发（URL 词元完整）。
+- [ ] **Windows `rstxt://` deep link · 非法 URL（#121，触发词：非法 URL / 未知动作 / feedback）** — 应用运行时依次执行 `rstxt://open?q=x`（未知动作）、`rstxt://`（缺动作）。
+  期望：查询反馈行（`#query-feedback`，`aria-live`）出现既有 `launch:*` 机器码的红色明确文案（`launch:unknown_action` / `launch:missing_action`），不崩溃、不静默、既有搜索结果不清空。
 - 已知限制（不在本轮验收）：>260 字符长路径、被 Office 独占锁定的文件（显示 failed 行即可）、`\\wsl$\` / WSL 内文件索引、UNC 网络盘的实时监控。
 
 ## F. 扫描问题归类（2026-11-01 真实语料修复，#127–#130）
