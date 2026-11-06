@@ -194,6 +194,10 @@ export const autostartGet = (): Promise<boolean> => invoke("autostart_get");
 export const autostartSet = (enabled: boolean): Promise<void> =>
   invoke("autostart_set", { enabled });
 
+/** 后端编译目标平台（票 #122，`std::env::consts::OS`）："windows" / "macos" /
+ *  "linux" …。设置页据此决定「开机自启」开关显隐，替代 navigator.userAgent 嗅探。 */
+export const platform = (): Promise<string> => invoke("platform");
+
 export const serviceStatus = (): Promise<Status> => invoke("service_status");
 
 export const scanNow = (): Promise<boolean> => invoke("scan_now");

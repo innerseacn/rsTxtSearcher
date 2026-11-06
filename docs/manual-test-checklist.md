@@ -201,8 +201,8 @@
   期望：tooltip 显示「索引中 / 已完成 / 空闲 / 待处理 N」之一，不是固定 `rsTxtSearcher`；关窗只隐藏到托盘、进程不退；托盘「打开窗口」能恢复。
 - [ ] **全局热键 + 单实例（触发词：Windows / 热键 / 单实例）** — 默认 `Ctrl+Shift+Space` 唤起并聚焦搜索框；先输入 `abc` 不提交，切到别的窗口再按热键，确认输入还在；再启动第二个实例（同一条命令）。
   期望：热键唤回并聚焦 `#q`，输入不丢；第二实例不新开窗口、不增加进程，已有窗口被唤到前台。
-- [ ] **自启开关隐藏（触发词：Windows / autostart / 隐藏）** — 打开设置页「服务」分区。
-  期望：Windows 上不出现「开机自启」勾选框；macOS 上仍出现。后端 `autostart_get/set` 命令保留，不报错。
+- [ ] **自启可用（触发词：Windows / autostart / 开机自启 / 静默启动 / 任务管理器禁用）** — 用 **release 构建**的安装包装好后（注册表只在 release 构建写，dev 版不写），打开设置页「服务」分区。怎么测：① Windows 设置页应出现「开机自启」勾选框（显隐依据为后端 `platform()` 命令，非 `navigator.userAgent`）；勾选 → 即时生效 → 注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 出现值名 `rsTxtSearcher`、值形如 `"<exe 绝对路径>" --autostart`（exe 带引号、指向当前安装 exe、永不写 HKLM）；② 取消勾选 → Run 值消失，且 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` 的同名值一并被删；③ 在任务管理器「启动」页手动把 rsTxtSearcher 设为「禁用」→ 重开设置页 → 「开机自启」勾选框如实显示为关（读回系统真实状态，不是缓存）；④ 注销后重新登录（或重启开机）→ 应用随 `--autostart` 静默自启：不弹主窗口、托盘出现、按全局热键 / 点托盘「打开窗口」能唤出窗口，扫描照常；从开始菜单手动启动仍正常显示主窗口。
+  期望：① Windows 与 **macOS 仍出现**「开机自启」开关（macOS 走 `tauri-plugin-autostart`，行为不变；显隐依据后端 `platform()`，一次 IPC 失败也回落为显示、不把开关藏掉）；② Run 值带引号且指向当前 exe、关闭后消失、关闭顺带清 StartupApproved 同名值；③ 任务管理器手动禁用后读回为关；④ 自启不弹窗、托盘/热键/扫描照常、手动启动照常显示窗口。后端 `autostart_get/set` 命令保留、不报错。
 - [ ] **Windows 路径大小写 + 增删改（触发词：Windows / 路径 / 大小写 / junction）** — 根用 `c:\...` 小写盘符配置，实际磁盘路径为 `C:\...`；扫描后在同一文件上做改名、编辑、删除，各等一轮 watcher。
   期望：同一文件只出现一行（不因盘符/大小写产生重复行）；改名/编辑/删除后结果正确更新，删除后无幽灵行；不出现重复的 registry 行。
 - [ ] **CRLF + UTF-16LE BOM（触发词：Windows / CRLF / UTF-16）** — 放一个 CRLF 的 `crlf.txt`（含可搜中文）和一个 UTF-16LE 带 BOM 的 `utf16.txt`；扫描后搜中文并预览。

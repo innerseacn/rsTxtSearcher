@@ -14,6 +14,8 @@ mod window;
 /// App entry: wires plugins, service state, and the IPC surface.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use tauri::Manager;
+
     let app = tauri::Builder::default()
         // Single-instance must be the first plugin (ADR-0005 决策 4). A second
         // start hands its argv to the running instance and exits there; the
@@ -51,6 +53,16 @@ pub fn run() {
                     }
                 }
             }
+            // #122: 开机自启由 Run 值以 `--autostart` 拉起，登录后静默启动 ——
+            // 主窗口隐藏进托盘，托盘 / 热键 / 扫描照常（用户点托盘或按热键经
+            // window::focus 唤出）。手动启动（argv 无此 flag）窗口照常显示。
+            // 放在 window::setup 之前：窗口此时已创建，先隐藏再挂关窗钩子。
+            // `"main"` 与 window.rs 的 MAIN_WINDOW 一致（标签未在配置里改写）。
+            if std::env::args().any(|arg| arg == "--autostart") {
+                if let Some(window) = handle.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
             window::setup(&handle);
             Ok(())
         })
@@ -65,6 +77,7 @@ pub fn run() {
             ipc::config_set,
             ipc::autostart_get,
             ipc::autostart_set,
+            ipc::platform,
             ipc::service_status,
             ipc::failed_files,
             ipc::unsupported_exts,

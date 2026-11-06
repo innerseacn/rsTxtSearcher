@@ -2,6 +2,7 @@ import { ask, open as pickDirectory } from "@tauri-apps/plugin-dialog";
 import {
   autostartGet,
   autostartSet,
+  platform,
   configGet,
   configSet,
   dataDir,
@@ -449,8 +450,12 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   svcRow.appendChild(scanBtn);
   // 票 #115: 开机自启 —— 系统状态（不进 config.toml）：切换即时生效，随后读回
   // 系统真实状态（用户手改系统登录项也如实反映），失败时报错不静默。
-  // Windows v1 明确延后自启：整行隐藏，后端命令与 config 字段保留；macOS 照旧。
-  const hideAutostart = /Windows/i.test(navigator.userAgent);
+  // 票 #122: Windows 自启已启用，开关照常出现；显隐依据改为后端 platform()
+  // （std::env::consts::OS，异步取），替代不可靠的 navigator.userAgent 嗅探。
+  // Windows 与 macOS 都提供自启 → 显示；其余平台（Linux 无 release，ADR-0006）
+  // 隐藏。一次 IPC 取不到时 catch 回落为空串 = 显示，绝不因拿不到平台把开关藏掉。
+  const os = await platform().catch(() => "");
+  const hideAutostart = os !== "" && os !== "windows" && os !== "macos";
   const autoRow = document.createElement("div");
   autoRow.className = "set-row";
   const autoChk = document.createElement("input");

@@ -389,6 +389,14 @@ pub fn ping() -> String {
     "pong".to_string()
 }
 
+/// 后端编译目标平台（票 #122）。设置页据此决定「开机自启」开关显隐，替代不可靠的
+/// `navigator.userAgent` 嗅探。返回 `std::env::consts::OS`（"windows" / "macos" /
+/// "linux" …）—— 是编译期常量（二进制的编译目标），不是运行时探测。
+#[tauri::command]
+pub fn platform() -> &'static str {
+    std::env::consts::OS
+}
+
 #[tauri::command]
 pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, String> {
     let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
