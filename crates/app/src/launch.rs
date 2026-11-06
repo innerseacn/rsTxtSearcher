@@ -211,17 +211,56 @@ fn set(request: &mut LaunchRequest, flag: &str, value: &str) {
     }
 }
 
-/// 登记状态并处理冷启动参数（setup 路径）。
+/// argv 漏斗（票 #121）：把冷启动 / 第二实例转发 / Windows `rstxt://` deep link
+/// 的**整串 argv** 归一成一条 [`LaunchMessage`]。
+///
+/// 优先级：**URL > flag**。先扫描整串 argv 找第一条 `rstxt://` 词元 —— 注册表
+/// `shell\open\command` 把 URL 作为单个 `%1` 词元传入，single-instance 转发的
+/// 也是 `args_os()` 全集；找到就交给 [`from_url`]，此时即使还带着 `--search` 等
+/// flag 也一律忽略（URL 与 flag 同时出现 → URL 优先）。找不到 URL 才回落
+/// [`from_args`]。
+///
+/// 空请求（纯冷启动 / URL 合法但无参数）用 `LaunchMessage::Search` 包一个空
+/// [`LaunchRequest`]，交给 [`handle`] 既有的判空逻辑吞掉（不 focus、不发事件）。
+/// URL 解析失败包成 `LaunchMessage::Error`，走前端既有 `launch:*` 机器码的
+/// feedback 行，不静默。
+pub fn parse_argv<I, S>(args: I) -> LaunchMessage
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    // 要扫两遍（先找 URL，再回落 from_args），先把迭代器收成 Vec。
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_string())
+        .collect();
+
+    if let Some(raw) = args.iter().find(|a| a.starts_with("rstxt://")) {
+        return match from_url(raw) {
+            Ok(request) => LaunchMessage::Search(request),
+            Err(error) => LaunchMessage::from_error(&error),
+        };
+    }
+
+    LaunchMessage::Search(from_args(args.iter()))
+}
+
+/// 登记状态并处理冷启动 argv（setup 路径）。
+///
+/// `parse_argv` 同时覆盖两种冷启动来源：应用自身参数（`--search …`）与 Windows
+/// `rstxt://` deep link（注册表把整条 URL 作为单个 `%1` 词元塞进 argv）。
 pub fn setup(app: &AppHandle) {
     if app.try_state::<LaunchState>().is_none() {
         app.manage(LaunchState::default());
     }
-    handle(app, from_args(std::env::args()));
+    handle_message(app, parse_argv(std::env::args()));
 }
 
 /// 第二实例的 argv（`single-instance` 回调）：转发给已有实例，由它聚焦并执行。
+/// Windows 下系统用 `rstxt://` 唤起第二实例时，插件转发的 `args_os()` 全集里
+/// 也带着那条 URL，所以同样走 `parse_argv` 的 URL 漏斗。
 pub fn forward_args(app: &AppHandle, args: Vec<String>) {
-    handle(app, from_args(args));
+    handle_message(app, parse_argv(args));
 }
 
 /// 系统用 Apple Event 送来的 `rstxt://` URL（macOS 冷启动与已运行都走这里）。
@@ -250,6 +289,18 @@ pub fn handle(app: &AppHandle, request: LaunchRequest) {
     }
     window::focus(app);
     deliver(app, LaunchMessage::Search(request));
+}
+
+/// 一条 [`LaunchMessage`] 落到窗口：搜索请求走既有 [`handle`]（含空请求判定），
+/// 解析错误则聚焦 + 直接 emit（前端按 `launch:*` 机器码显示 feedback）。
+fn handle_message(app: &AppHandle, message: LaunchMessage) {
+    match message {
+        LaunchMessage::Search(request) => handle(app, request),
+        error @ LaunchMessage::Error { .. } => {
+            window::focus(app);
+            deliver(app, error);
+        }
+    }
 }
 
 /// 前端 boot 时取走冷启动请求；此后 [`deliver`] 直接 emit。
@@ -424,5 +475,77 @@ mod tests {
     fn empty_request_has_nothing_to_prefill() {
         assert!(LaunchRequest::default().is_empty());
         assert!(args(&[]).is_empty());
+    }
+
+    // ---- argv 漏斗（#121）----
+
+    fn argv(raw: &[&str]) -> LaunchMessage {
+        parse_argv(raw.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn argv_parses_a_url_token() {
+        assert_eq!(
+            argv(&["rsTxtSearcher", "rstxt://search?q=%E6%8A%A5%E5%91%8A&ext=md"]),
+            LaunchMessage::Search(LaunchRequest {
+                query: Some("报告".into()),
+                path: None,
+                ext: Some("md".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn argv_prefers_url_over_flags() {
+        // URL 与 flag 同时出现 → URL 优先，--search 的值被忽略。
+        assert_eq!(
+            argv(&[
+                "rsTxtSearcher",
+                "--search",
+                "被忽略",
+                "rstxt://search?q=%E6%8A%A5%E5%91%8A",
+            ]),
+            LaunchMessage::Search(LaunchRequest {
+                query: Some("报告".into()),
+                path: None,
+                ext: None,
+            })
+        );
+    }
+
+    #[test]
+    fn argv_reports_invalid_urls_as_launch_errors() {
+        assert_eq!(
+            argv(&["rsTxtSearcher", "rstxt://open?q=x"]),
+            LaunchMessage::Error {
+                code: "launch:unknown_action".into(),
+                detail: "open".into(),
+            }
+        );
+        assert_eq!(
+            argv(&["rstxt://"]),
+            LaunchMessage::Error {
+                code: "launch:missing_action".into(),
+                detail: "".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn argv_without_url_falls_back_to_from_args() {
+        // 无 URL → 行为与既有 from_args 完全一致。
+        assert_eq!(
+            argv(&["rsTxtSearcher", "--search", "发票", "--ext", "md"]),
+            LaunchMessage::Search(args(&["--search", "发票", "--ext", "md"]))
+        );
+    }
+
+    #[test]
+    fn argv_empty_and_paramless_url_are_empty_searches() {
+        assert_eq!(argv(&[]), LaunchMessage::Search(LaunchRequest::default()));
+        assert_eq!(
+            argv(&["rstxt://search"]),
+            LaunchMessage::Search(LaunchRequest::default())
+        );
     }
 }
