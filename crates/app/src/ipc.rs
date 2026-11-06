@@ -811,6 +811,11 @@ pub async fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config)
         crate::hotkey::apply(&app, &cfg.hotkey)?;
     }
     config::save(&cfg, &state.config_path).map_err(|e| e.to_string())?;
+    // 票 #159: language 是纯 UI 字段，不触发服务重启；落盘后就地重标托盘
+    // 标题与菜单（不重建托盘、不动刷新线程）。
+    if old.language != cfg.language {
+        crate::tray::apply_language(&app, cfg.language);
+    }
     if scan_relevant(&old) != scan_relevant(&cfg) {
         let data_dir = state
             .config_path
