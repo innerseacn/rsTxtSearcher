@@ -96,6 +96,16 @@ cargo test --offline -p rstxt-core -p rstxt-service -p rstxt-agent -p rstxt-pars
 - WSL 的 app crate 测试需要上述 GTK/WebKit 开发包；未安装时只跑非 app crate。
 - 前端验证：`npm run build`；Node 26 是 CI 基线。
 
-### 打包工具（后置）
+### 打包工具：NSIS 工具链离线预置（Windows 安装包，#126）
 
-`vendor/` 只覆盖 cargo 依赖，不包含 Windows NSIS/WiX 安装器工具；做 Windows 安装包时首次可能需要联网下载 Tauri bundler 工具，需单独缓存/验证。
+`vendor/` 只覆盖 cargo 依赖，`npm ci --offline` 的 cache 覆盖前端依赖；**Windows NSIS 工具链是唯一没被 vendored 的构建输入**。Tauri CLI 2.12.1 首次在 Windows 上 `npm run tauri build` 会下载 `nsis-3.11.zip` 与 `nsis_tauri_utils.dll` 解到 `%LOCALAPPDATA%\tauri\NSIS\`；只要该目录里 13 个必需文件齐全、且 `nsis_tauri_utils.dll` 的 SHA1 匹配，bundler 命中缓存即**零下载**，断网也能重复出包。预置一次的可执行步骤：
+
+1. 在有网机器取两个文件（下载时 bundler 用 SHA1 校验；预置命中缓存后只对 dll 复核 SHA1）：
+   - `https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip`（SHA1 `EF7FF767E5CBD9EDD22ADD3A32C9B8F4500BB10D`）
+   - `https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll`（SHA1 `75197FEE3C6A814FE035788D1C34EAD39349B860`）
+2. 在目标 Windows 机上把 `nsis-3.11.zip` 解开，将 `nsis-3.11/` 内全部内容铺成 `%LOCALAPPDATA%\tauri\NSIS\`（`makensis.exe` 在根，`Bin/`、`Stubs/`、`Include/`、`Plugins/` 同级）。
+3. 把 `nsis_tauri_utils.dll` 放到 `%LOCALAPPDATA%\tauri\NSIS\Plugins\x86-unicode\additional\nsis_tauri_utils.dll`。
+4. 核对 CLI 2.12.1 `NSIS_REQUIRED_FILES` 的 13 个文件齐全（命中缓存只看存在性，只有该 dll 额外校验 SHA1）：`makensis.exe`、`Bin/makensis.exe`、`Stubs/lzma-x86-unicode`、`Stubs/lzma_solid-x86-unicode`、`Plugins/x86-unicode/additional/nsis_tauri_utils.dll`、`Include/MUI2.nsh`、`Include/FileFunc.nsh`、`Include/x64.nsh`、`Include/nsDialogs.nsh`、`Include/WinMessages.nsh`、`Include/Win/COM.nsh`、`Include/Win/Propkey.nsh`、`Include/Win/RestartManager.nsh`。升级 Tauri 后若要跟新版 NSIS，删整目录重铺（目录里无版本标记文件）。
+5. 断网验收：Windows 检出上先 `npm ci --offline && npm run tauri build` 出一次包，再**断网**重跑 `npm run tauri build`，两次都应产出 `crates/app/target/release/bundle/nsis/*_x64-setup.exe`；断网那次不触发任何下载。
+
+补充：`NSIS_PATH` 在 Windows 宿主上被忽略（仅用于非 Windows 宿主签名时的插件拷贝）；`bundle.useLocalToolsDir: true` 可把工具改放 `target/.tauri/NSIS/`。Windows 上 `bundle.targets` 已由 `tauri.windows.conf.json` 收敛为 `["nsis"]`，故不会拉 MSI/WiX 3.14、也不依赖系统 VBSCRIPT 可选功能。本票 `webviewInstallMode: downloadBootstrapper` 构建期零下载（下载发生在用户安装时）；`offlineInstaller` 构建期强制 HEAD，断网机做不出来，需要时在联网 CI 上另出变体。

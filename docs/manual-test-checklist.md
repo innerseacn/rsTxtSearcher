@@ -284,3 +284,23 @@
   期望：没有「大小」分组/档位/最小最大输入/KB 单位/排除开关；筛选行为无回归（名称、路径、类别、扩展名、时间各维度照旧生效，chips 可逐个删除，清空全部条件可用）。
 - [ ] **双语与清空按钮（触发词：英文 / Clear filters / 清除筛选）** — 设置里切到 English 再切回中文。
   期望：胶囊标签（Name/Type/Time 或 名称/类型/时间）、摘要（All / N set 或 全部 / N 项）、抽屉与浮层内所有文案都跟随语言；「清除筛选 / Clear filters」一键清空后三个胶囊回到「全部」、徽章消失；重启应用后筛选状态为空、胶囊渲染正常。
+
+## L. Windows 安装包（#126）
+
+> 全部在 **Windows 原生检出 `D:\dev\rsTxtSearcher`** 上 hands-on 完成（WSL 侧只产出配置与文档，不产安装包）；产物路径 `crates/app/target/release/bundle/nsis/*_x64-setup.exe`。打包前先按 `scripts/offline-setup.md`「NSIS 工具链离线预置」铺好 `%LOCALAPPDATA%\tauri\NSIS`。安装器 per-user（`installMode: currentUser`），不弹 UAC。
+
+- [ ] **安装（触发词：安装包 / 安装 / per-user / UAC / 开始菜单 / 应用和功能）** — 在 Windows 检出上 `npm run tauri build` 打出 `*_x64-setup.exe`，双击安装（非提权）。怎么测：① 全程**不弹 UAC**；② 程序落点 `%LOCALAPPDATA%\rsTxtSearcher`（不是 Program Files）；③ 开始菜单出现 `rsTxtSearcher`；④ 系统「应用和功能 / 已安装的应用」出现 `rsTxtSearcher` 条目且带「卸载」；⑤ `npm run build` 由 `beforeBuildCommand` 触发一次，不重复跑。
+  期望：①–⑤ 全部符合；per-user 路径、开始菜单、卸载入口三处齐全。
+
+- [ ] **首启（触发词：首启 / 扫描 / 搜索 / 安装向导语言 / 简中 / 语言选择框）** — 装完从开始菜单启动，设置页加一个扫描根（放中英文 txt 各一个），点「立即扫描」，搜中英文词并点开预览。再分别在**中文系统**与**英文系统**（或改系统显示语言后重装）上重装一次看安装向导。
+  期望：能扫描并命中中英文、预览正常；中文系统上向导全简中、英文系统上全英文，**都不弹语言选择框**（`languages: ["English","SimpChinese"]` + `displayLanguageSelector: false`，跟随系统语言）；若 Tauri 自有文案缺翻译，记入手测 bug 票，不静默放过。
+
+- [ ] **升级（触发词：升级 / 覆盖安装 / 版本 / 数据保留 / 托盘退出）** — 先装旧版并建好索引、改过设置（扫描间隔 / 主题 / 语言 / 扫描根），改 `crates/app/tauri.conf.json` 的 `version` 另打一个新版本号的安装包，**覆盖安装**（不卸载）。怎么测：① 安装前先从托盘「退出应用」（运行中实例会被 NSIS `CheckIfAppIsRunning` 拦下，不退出则装不上）；② 覆盖安装后 `%USERPROFILE%\.rstxt` 里的 `config.toml` / `index/` / `meta.db` **原样保留**；③ 设置与索引照旧、无需重建、历史结果能搜到；④ 新版本号在「应用和功能」里生效。
+  期望：①–④ 全部符合；升级不动用户数据目录；`allowDowngrades` 保持默认 `true`，降级不单独验。
+
+- [ ] **卸载（触发词：卸载 / 数据保留 / 注册表 / 钩子 / 手工种键）** — 先在注册表手工种好 #120 定案那 5 个键/值：`HKCU\Software\Classes\rstxt`（整棵）、`HKCU\Software\Classes\Directory\shell\rsTxtSearcher`（整棵）、`HKCU\Software\Classes\Directory\Background\shell\rsTxtSearcher`（整棵）、`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 值 `rsTxtSearcher`、`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` 值 `rsTxtSearcher`；再从系统「应用和功能」卸载。
+  期望：① `%LOCALAPPDATA%\rsTxtSearcher` 程序目录与开始菜单项消失；② `%USERPROFILE%\.rstxt` **保留**（卸载不询问、不删用户数据）；③ 上述 5 个键/值**全部被删**（`NSIS_HOOK_PREUNINSTALL` 生效），不多删、不误删其它 HKCU 项。钩子只删不写，安装期不预写任何注册表键。
+
+- [ ] **离线重打包（触发词：离线 / 断网 / 预置 / 零下载 / 重打包）** — 按 `scripts/offline-setup.md` 预置 `%LOCALAPPDATA%\tauri\NSIS`（13 个必需文件齐全、含 `Plugins\x86-unicode\additional\nsis_tauri_utils.dll` 且 SHA1 匹配）后：① 联网 `npm run tauri build` 出一次包，记录产物路径、体积、耗时；② **拔网 / 禁网**后再跑一次 `npm run tauri build`。
+  期望：两次都产出**同一路径** `crates/app/target/release/bundle/nsis/*_x64-setup.exe`；断网那次不触发任何 NSIS 工具下载（bundler 命中缓存即零下载）、构建成功；记录两次体积与耗时供对照。未预置时断网首包应失败（NSIS 下载失败），可作反证。
+
