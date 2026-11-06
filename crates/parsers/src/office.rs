@@ -30,8 +30,7 @@ use zip::ZipArchive;
 
 use rstxt_core::category::{SlidesFormat, WordFormat};
 
-use crate::container;
-use crate::{run_with_timeout, ExtractError, Extracted};
+use crate::{container, ole, run_with_timeout, ExtractError, Extracted};
 
 const OFFICE_TIMEOUT: Duration = Duration::from_secs(15);
 const OFFICE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -82,11 +81,17 @@ fn extract_word_bytes_within(
     let password = password.map(str::to_string);
     run_with_timeout(
         move || {
-            // `.docx` declares the OOXML parser: admission only unlocks the
-            // container. A CFB behind `.docx` is #150's reverse fallback, so the
-            // declared parser still gets the bytes either way.
+            // `.docx` declares the OOXML parser, but admission may route a CFB
+            // to the legacy `.doc` sibling (#150's reverse fallback). Dispatch
+            // on the admitted kind and call the sibling as a pure byte parser —
+            // never an entry that admits again — so the marker and budget口径
+            // stay with the one declared container (#142, third ruling).
             let admitted = container::admit(&owned, WordFormat::Docx, password.as_deref())?;
-            docx_bytes_to_text(admitted.bytes())
+            let parsed = match admitted.kind {
+                WordFormat::Docx => docx_bytes_to_text(admitted.bytes()),
+                WordFormat::Doc => ole::doc_cfb_bytes_to_text(admitted.bytes()),
+            };
+            parsed.map_err(|e| admitted.explain(e))
         },
         timeout,
     )
@@ -189,15 +194,24 @@ pub(crate) fn extract_slides_bytes_with_password(
     run_with_timeout(
         move || {
             // `.pptx` declares the OOXML parser; admission owns the unlock and
-            // the encrypted-package verdict (#129/#130).
+            // the encrypted-package verdict (#129/#130), and may route a CFB to
+            // the legacy `.ppt` sibling (#150). Dispatch on the admitted kind
+            // and call a pure byte parser so admission never runs twice.
             let admitted = container::admit(&owned, SlidesFormat::Pptx, password.as_deref())?;
-            pptx_bytes_to_text(admitted.bytes())
+            let parsed = match admitted.kind {
+                SlidesFormat::Pptx => pptx_bytes_to_text(admitted.bytes()),
+                SlidesFormat::Ppt => ole::ppt_cfb_bytes_to_text(admitted.bytes()),
+            };
+            parsed.map_err(|e| admitted.explain(e))
         },
         OFFICE_TIMEOUT,
     )
 }
 
-fn pptx_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
+/// The pptx parse itself, with no timeout, size gate or admission. `pub(crate)`
+/// for the `.ppt` reverse fallback (#150): the legacy entry point already ran
+/// admission and its own budget, so it calls this pure parser directly.
+pub(crate) fn pptx_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let cursor = std::io::Cursor::new(bytes);
     let mut zip = ZipArchive::new(cursor).map_err(|e| ExtractError::Parse(e.to_string()))?;
     let names: Vec<String> = zip
@@ -439,6 +453,76 @@ mod tests {
         let root = fixtures();
         let err = extract_word_file(&root.join("docx/garbage.docx")).unwrap_err();
         assert!(matches!(err, ExtractError::Parse(_)), "got {err:?}");
+    }
+
+    /// Read a reverse-liar fixture through the public registry with a path that
+    /// lies about its container (#150): dispatch is by extension, recovery by
+    /// container magic.
+    fn reverse_liar(rel: &str, as_path: &str) -> Result<Extracted, ExtractError> {
+        let bytes = std::fs::read(fixtures().join(rel)).unwrap();
+        crate::extract_bytes(&bytes, Path::new(as_path))
+    }
+
+    fn honest(rel: &str, as_path: &str) -> Extracted {
+        let bytes = std::fs::read(fixtures().join(rel)).unwrap();
+        crate::extract_bytes(&bytes, Path::new(as_path)).unwrap()
+    }
+
+    #[test]
+    fn reverse_sibling_liars_extract_through_the_declared_entry() {
+        // #150: a CFB behind .docx, a CFB behind .pptx, and a ZIP behind .ppt
+        // used to be Parse failures (FailReason::Parse → UpdateOutcome::Failed,
+        // 解析失败 group). They now extract through the declared family's
+        // reverse substitution and reach UpdateOutcome::Indexed.
+        let docx = reverse_liar("docx/liar_doc.docx", "/t/liar.docx").expect("docx liar extracts");
+        assert!(!docx.truncated);
+        assert!(docx.text.contains("办公室文档"), "CJK body: {:?}", docx.text);
+        assert_eq!(
+            docx.text,
+            honest("doc/cjk_doc.doc", "/t/honest.doc").text,
+            "same Word-binary body as its honest .doc twin"
+        );
+
+        let pptx =
+            reverse_liar("pptx/liar_ppt.pptx", "/t/liar.pptx").expect("pptx liar extracts");
+        assert!(!pptx.truncated);
+        assert!(pptx.text.contains("会议纪要"), "CJK body: {:?}", pptx.text);
+        assert_eq!(
+            pptx.text,
+            honest("ppt/cjk_slides.ppt", "/t/honest.ppt").text,
+            "same legacy record-scan body as its honest .ppt twin"
+        );
+
+        let ppt = reverse_liar("ppt/liar_pptx.ppt", "/t/liar.ppt").expect("ppt liar extracts");
+        assert!(!ppt.truncated);
+        assert!(
+            ppt.text.contains("讨论办公室文档抽取方案"),
+            "CJK body: {:?}",
+            ppt.text
+        );
+        assert_eq!(
+            ppt.text,
+            honest("pptx/cjk_slides.pptx", "/t/honest.pptx").text,
+            "same OOXML slide body as its honest .pptx twin"
+        );
+    }
+
+    #[test]
+    fn encrypted_ppt_behind_a_pptx_name_is_encrypted_not_parse() {
+        use rstxt_core::registry::FailReason;
+
+        // #150: an encrypted legacy .ppt (an EncryptedSummary CFB) renamed to
+        // .pptx must keep the 加密 verdict — `.pptx` now consults that marker —
+        // rather than falling into the reverse ppt parser and reporting a Parse
+        // about a missing PowerPoint Document stream (the pre-#150 behaviour).
+        let bytes = std::fs::read(fixtures().join("ppt/encrypted.ppt")).unwrap();
+        let err = crate::extract_bytes(&bytes, Path::new("/t/x.pptx")).unwrap_err();
+        assert_eq!(err, ExtractError::Encrypted);
+        assert_eq!(err.fail_reason(), Some(FailReason::Encrypted));
+        assert_eq!(
+            err.fail_detail().as_deref(),
+            Some("encrypted: password required")
+        );
     }
 
     #[test]

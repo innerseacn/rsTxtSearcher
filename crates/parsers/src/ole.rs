@@ -105,19 +105,23 @@ pub(crate) fn extract_doc_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError>
 /// wall-clock budget.
 fn doc_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let admitted = container::admit(bytes, WordFormat::Doc, None)?;
-    match admitted.kind {
-        WordFormat::Docx => {
-            office::docx_bytes_to_text(admitted.bytes()).map_err(|e| admitted.explain(e))
-        }
+    let parsed = match admitted.kind {
+        WordFormat::Docx => office::docx_bytes_to_text(admitted.bytes()),
         WordFormat::Doc => doc_cfb_bytes_to_text(admitted.bytes()),
-    }
+    };
+    parsed.map_err(|e| admitted.explain(e))
 }
 
-/// The Word 97–2003 piece-table reader. The container level already ran
+/// The Word 97–2003 piece-table reader, as a pure byte parser (no admit, no
+/// timeout, no size gate). The container level already ran
 /// ([`container::admit`]): an encrypted OOXML package renamed to `.doc` was
 /// answered there, so this reader only has to judge the Word binary's own
 /// terminal marker (`FibBase.fEncrypted`/`fCrypto`).
-fn doc_cfb_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
+///
+/// `pub(crate)` for the `.docx` reverse fallback (#150): the OOXML entry point
+/// already ran admission and its own budget, so it calls this directly rather
+/// than an entry that admits a second time.
+pub(crate) fn doc_cfb_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let mut comp = CompoundFile::open(std::io::Cursor::new(bytes))
         .map_err(|e| ExtractError::Parse(format!("not a CFB container: {e}")))?;
 
@@ -359,14 +363,29 @@ pub(crate) fn extract_ppt_bytes(bytes: &[u8]) -> Result<Extracted, ExtractError>
     run_with_timeout(move || ppt_bytes_to_text(&owned), OLE_TIMEOUT)
 }
 
-/// The PowerPoint record scan. The container level already ran
+/// The `.ppt` entry: admission decides which slides parser owns the bytes,
+/// then dispatches to that pure parser. The container level already ran
 /// ([`container::admit`]): both password markers a `.ppt` carries
 /// (`EncryptedSummary` and an encrypted OOXML package renamed to `.ppt`) are
-/// terminal there — no decryptor exists — so this reader only sees plain bytes
-/// (#129: 加密, not 不支持).
+/// terminal there — no decryptor exists — so a declared `.ppt` only ever sees
+/// plain bytes (#129: 加密, not 不支持). #150: a ZIP behind `.ppt` routes to
+/// the OOXML `.pptx` sibling instead of this CFB reader.
 fn ppt_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let admitted = container::admit(bytes, SlidesFormat::Ppt, None)?;
-    let bytes = admitted.bytes();
+    let parsed = match admitted.kind {
+        SlidesFormat::Pptx => office::pptx_bytes_to_text(admitted.bytes()),
+        SlidesFormat::Ppt => ppt_cfb_bytes_to_text(admitted.bytes()),
+    };
+    parsed.map_err(|e| admitted.explain(e))
+}
+
+/// The PowerPoint 97–2003 CFB record scan, as a pure byte parser (no admit,
+/// no timeout, no size gate). `pub(crate)` for the `.pptx` reverse fallback
+/// (#150): the OOXML entry point already ran admission and its own budget, so
+/// it calls this directly — calling `ppt_bytes_to_text` there would admit a
+/// second time (outer `.pptx`, inner `.ppt`) and drift both the marker and the
+/// budget口径.
+pub(crate) fn ppt_cfb_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let mut comp = CompoundFile::open(std::io::Cursor::new(bytes))
         .map_err(|e| ExtractError::Parse(format!("not a CFB container: {e}")))?;
     let mut data = Vec::new();
@@ -882,5 +901,41 @@ mod tests {
         let ppt = build_cfb(&[("PowerPoint Document", stream)]);
         let err = extract_ppt_within(&ppt, Duration::ZERO).unwrap_err();
         assert_eq!(err, ExtractError::Timeout);
+    }
+
+    #[test]
+    fn ppt_cfb_pure_parser_reads_a_cfb_without_admit() {
+        // #150: `ppt_cfb_bytes_to_text` is the pure byte reader the `.pptx`
+        // reverse fallback calls from inside its own worker. It takes CFB bytes
+        // directly — no sniff, no admission, no second budget.
+        let bytes = fixture("ppt/cjk_slides.ppt");
+        let out = ppt_cfb_bytes_to_text(&bytes).unwrap();
+        assert!(!out.truncated);
+        assert!(
+            out.text.contains("会议纪要") && out.text.contains("budget: café"),
+            "CJK body from the pure CFB reader: {:?}",
+            out.text
+        );
+    }
+
+    #[test]
+    fn ppt_reverse_liar_routes_to_the_ooxml_slide_parser() {
+        // #150: a .ppt holding an OOXML package is dispatched by admitted.kind
+        // to the pure pptx parser, never the CFB reader — the same body the
+        // honest .pptx twin produces.
+        let bytes = fixture("ppt/liar_pptx.ppt");
+        let via_entry = extract_ppt_bytes(&bytes).unwrap();
+        assert!(
+            via_entry.text.contains("会议纪要")
+                && via_entry.text.contains("讨论办公室文档抽取方案"),
+            "CJK slide body: {:?}",
+            via_entry.text
+        );
+        let honest =
+            crate::extract_bytes(&bytes, std::path::Path::new("/t/honest.pptx")).unwrap();
+        assert_eq!(
+            via_entry.text, honest.text,
+            "same OOXML body as the honest .pptx twin"
+        );
     }
 }

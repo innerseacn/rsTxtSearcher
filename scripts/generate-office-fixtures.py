@@ -30,6 +30,7 @@ Corpus layout (committed, small):
     fixtures/corpus/office/docx/cjk_doc.docx        + cjk_doc.txt (textutil ground truth)
     fixtures/corpus/office/docx/truncated.docx       Parse-failure sample
     fixtures/corpus/office/docx/garbage.docx         wrong-magic sample
+    fixtures/corpus/office/docx/liar_doc.docx       CFB .doc bytes behind a .docx name (#150)
     fixtures/corpus/office/doc/cjk_doc.doc          + cjk_doc.txt (textutil ground truth)
     fixtures/corpus/office/doc/liar_docx.doc         OOXML bytes behind a .doc name (#127)
     fixtures/corpus/office/doc/cjk.wps              byte twin of cjk_doc.doc (#128 alias)
@@ -37,7 +38,9 @@ Corpus layout (committed, small):
     fixtures/corpus/office/doc/legacy.doc            Unsupported sample (Word 6/95)
     fixtures/corpus/office/doc/garbage.doc           wrong-magic sample (Parse)
     fixtures/corpus/office/pptx/cjk_slides.pptx      + cjk_slides.contains.txt
+    fixtures/corpus/office/pptx/liar_ppt.pptx        CFB .ppt bytes behind a .pptx name (#150)
     fixtures/corpus/office/ppt/cjk_slides.ppt        + cjk_slides.contains.txt
+    fixtures/corpus/office/ppt/liar_pptx.ppt         OOXML .pptx bytes behind a .ppt name (#150)
     fixtures/corpus/office/ppt/encrypted.ppt         Encrypted sample (EncryptedSummary, #129)
     fixtures/corpus/office/ppt/garbage.ppt           wrong-magic sample (Parse)
     fixtures/corpus/office/xlsx/cjk_rows10.xlsx      + cjk_rows10.contains.txt
@@ -774,6 +777,20 @@ def build_liar_xls(path):
     build_xls(path, nrows=SMALL_XLS_ROWS)
 
 
+# ---------------------------------------------- reverse sibling liars (#150)
+
+# #127 shipped the "forward" lies (OOXML bytes behind a legacy name). #150
+# completes the three families with the reverse arms: an OOXML extension holding
+# a legacy CFB, and a .ppt holding an OOXML package. All are plain byte copies
+# of a sample built above — no second writer, so their bytes stay byte-stable.
+
+
+def build_reverse_liar(path, source):
+    """Byte copy whose extension contradicts its container in the #150 direction."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, path)
+
+
 # ------------------------------------------------------------------ doc writer
 
 # FIB base (32 B) + csw (2) + FibRgW97 (28) + cslw (2) + FibRgLw97 (88) +
@@ -1021,6 +1038,9 @@ FIXTURES = [
     ("xls/encrypted.xls", "失败样本：BIFF8 FILEPASS（期望 Encrypted，#129）"),
     ("xls/cjk_small.xls", "小 BIFF8 样本（xls/cjk.et 的字节孪生）"),
     ("xls/cjk.et", "WPS 表格别名（与 xls/cjk_small.xls 同字节，#128）"),
+    ("docx/liar_doc.docx", "反击样本：.docx 实为 CFB .doc（反向同族回退，#150）"),
+    ("pptx/liar_ppt.pptx", "反击样本：.pptx 实为 CFB .ppt（反向同族回退，#150）"),
+    ("ppt/liar_pptx.ppt", "反击样本：.ppt 实为 ZIP .pptx（反向同族回退，#150）"),
 ]
 
 ANNOTATIONS = [
@@ -1115,6 +1135,11 @@ def generate(out):
     # Lying extensions (#127) derive from samples built above, so they come after.
     build_liar_docx(out / "doc" / "liar_docx.doc", out / "docx" / "cjk_doc.docx")
     build_liar_xls(out / "xls" / "liar_xls.xlsx")
+    # #150 reverse siblings: byte copies of the doc/ppt/pptx samples built above,
+    # placed under the extension that contradicts their container.
+    build_reverse_liar(out / "docx" / "liar_doc.docx", out / "doc" / "cjk_doc.doc")
+    build_reverse_liar(out / "pptx" / "liar_ppt.pptx", out / "ppt" / "cjk_slides.ppt")
+    build_reverse_liar(out / "ppt" / "liar_pptx.ppt", out / "pptx" / "cjk_slides.pptx")
     # Failure samples derive from cjk_doc.docx, so they must be cut last.
     build_truncated_zip(out / "docx" / "truncated.docx", out / "docx" / "cjk_doc.docx")
     build_garbage(out / "docx" / "garbage.docx")
@@ -1618,6 +1643,58 @@ def verify_liars(chk, root):
         )
 
 
+def verify_reverse_liars(chk, root):
+    """#150: reverse sibling samples are byte copies whose extension lies in
+    the direction #127 did not cover, and whose *true* format's reader still
+    recovers the committed CJK ground truth."""
+    cases = [
+        ("docx/liar_doc.docx", "doc/cjk_doc.doc", CFB_SIG, "CFB"),
+        ("pptx/liar_ppt.pptx", "ppt/cjk_slides.ppt", CFB_SIG, "CFB"),
+        ("ppt/liar_pptx.ppt", "pptx/cjk_slides.pptx", b"PK\x03\x04", "ZIP"),
+    ]
+    for rel, src_rel, magic, label in cases:
+        chk.eq(
+            (root / rel).read_bytes(),
+            (root / src_rel).read_bytes(),
+            f"{rel} 与 {src_rel} 同字节（#150 反击样本）",
+        )
+        chk.check(
+            (root / rel).read_bytes()[: len(magic)] == magic,
+            f"{rel} 实为 {label} 容器（扩展名说谎）",
+        )
+
+    # A CFB behind .docx reads through the Word piece table: same body as the
+    # committed textutil baseline.
+    chk.eq(
+        squeeze(read_doc_text(root / "docx" / "liar_doc.docx")),
+        squeeze((root / "doc" / "cjk_doc.txt").read_text(encoding="utf-8")),
+        "liar_doc.docx 按 doc 读出正文 == textutil 基准",
+    )
+    # A CFB behind .pptx reads through the legacy record scan: the committed
+    # ppt anchors, in record order.
+    ppt_text = read_ppt_text(root / "pptx" / "liar_ppt.pptx")
+    ppt_wants = (
+        (root / "ppt" / "cjk_slides.contains.txt").read_text(encoding="utf-8").splitlines()
+    )
+    chk.check(
+        all(w in ppt_text for w in ppt_wants),
+        "liar_ppt.pptx 按 ppt 读出正文，contains 锚点全命中",
+    )
+    chk.eq(
+        [ppt_text.find(w) for w in ppt_wants],
+        sorted(ppt_text.find(w) for w in ppt_wants),
+        "liar_ppt.pptx 文本按记录顺序出现",
+    )
+    # A ZIP behind .ppt reads through the OOXML slide order: the committed
+    # pptx slide texts.
+    slides = read_pptx_slides(root / "ppt" / "liar_pptx.ppt")
+    chk.eq(
+        ["".join(s) for s in slides],
+        ["".join(s) for s in PPT_SLIDES],
+        "liar_pptx.ppt 按 pptx 读出各 slide 文本，与正向样本一致",
+    )
+
+
 def verify_encrypted(chk, root):
     """#129: the encrypted workbook samples really are encrypted, in the two
     shapes the extractor must tell apart before any format reader runs."""
@@ -1708,6 +1785,8 @@ def verify():
     verify_xls(chk, CORPUS)
     print("== 撒谎扩展名样本（容器嗅探，#127） ==")
     verify_liars(chk, CORPUS)
+    print("== 反向同族回退样本（反击样本，#150） ==")
+    verify_reverse_liars(chk, CORPUS)
     print("== WPS 别名样本（.wps / .et，#128） ==")
     verify_wps_aliases(chk, CORPUS)
     print("== 加密样本（FILEPASS / MS-OFFCRYPTO，#129） ==")

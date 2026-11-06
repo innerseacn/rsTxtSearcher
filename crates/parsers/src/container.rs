@@ -12,9 +12,10 @@
 //!    `Parse`, because the format is supported and the bytes are sound; only
 //!    the password is missing (#129/#130).
 //! 3. **Which parser of the declared family actually owns the bytes?** A lying
-//!    extension *inside* a family is a parser swap, not an error (#127);
-//!    anything outside the family reads as the shared "declared X, actual Y"
-//!    [`ExtractError::Parse`] message instead of an unexplained parser error.
+//!    extension *inside* a family is a parser swap, not an error (#127/#150 —
+//!    both directions now); anything outside the family reads as the shared
+//!    "declared X, actual Y" [`ExtractError::Parse`] message instead of an
+//!    unexplained parser error.
 //!
 //! # Encryption table — four markers, two decryptable, two terminal
 //!
@@ -37,24 +38,33 @@
 //! `Encrypted` verdict like any other locked container.
 //!
 //! A marker is only consulted when the **declared kind's** family looks for it
-//! ([`Declared::markers`]). That is what keeps a CFB behind `.docx` from
-//! becoming `Encrypted` because of a BIFF record it happens to carry, and what
-//! keeps a `.xlsx` from being judged by PowerPoint's summary stream.
+//! ([`Declared::markers`]) and only on a CFB — a real OOXML package is a ZIP and
+//! never reaches the table. That keeps a CFB behind `.docx` from becoming
+//! `Encrypted` because of a BIFF record it happens to carry, and a `.xlsx` from
+//! being judged by PowerPoint's summary stream. #150 makes `.pptx` list
+//! `EncryptedSummary` too, so an encrypted legacy `.ppt` renamed to `.pptx`
+//! answers `Encrypted` instead of falling into the reverse ppt parser.
 //!
-//! # Routing table — same family only
+//! # Routing table — same family, both directions (#150)
 //!
-//! | declared | CFB | ZIP | anything else |
+//! | declared | CFB | ZIP | neither |
 //! |---|---|---|---|
-//! | `xlsx` | `xls` (sibling) | `xlsx` | `Parse` — declared vs. actual magic |
-//! | `xls` / `et` | `xls` | `xlsx` (sibling) | `Parse` — declared vs. actual magic |
-//! | `doc` / `wps` | `doc` | `docx` (sibling) | `Parse` — declared vs. actual magic |
-//! | `docx` | `docx` | `docx` | `docx` (its own zip error) |
-//! | `ppt` | `ppt` | `ppt` (its own CFB error) | `ppt` |
-//! | `pptx` | `pptx` (its own zip error) | `pptx` | `pptx` |
+//! | `xlsx` | `xls` (sibling) | `xlsx` | `Foreign` |
+//! | `xls` / `et` | `xls` | `xlsx` (sibling) | `Foreign` |
+//! | `doc` / `wps` | `doc` | `docx` (sibling) | `Foreign` |
+//! | `docx` | `doc` (sibling) | `docx` | `Foreign` |
+//! | `ppt` | `ppt` | `pptx` (sibling) | `Foreign` |
+//! | `pptx` | `ppt` (sibling) | `pptx` | `Foreign` |
 //!
-//! The reverse substitutions (`.docx` behind a CFB, `.ppt` behind a ZIP, …)
-//! are deliberately absent: recovering them is a behaviour change owned by
-//! #150, not part of this collapse (#142).
+//! #127 added the forward substitutions; #150 completes the three families by
+//! adding the reverse (`.docx` behind a CFB, `.ppt` behind a ZIP, …) and the
+//! `Foreign` arm for the three kinds that lacked one. Every family now has two
+//! sibling swaps and two `Foreign` arms; `Foreign` is the one shared exception —
+//! bytes that are neither CFB nor ZIP — and always surfaces as "declared …,
+//! actual magic …". A sibling `note` prefixes that parser's parse failure so a
+//! substitution is never silent. Budgets stay with the *declared* kind: a
+//! `.docx` holding a CFB is still capped at the OOXML 64 MiB / 15 s even though
+//! a real `.doc` would get 128 MiB / 120 s — an accepted consequence of #150.
 //!
 //! # Budgets stay with the extractors — admission runs inside them
 //!
@@ -273,6 +283,11 @@ impl Declared for WordFormat {
                 note: Some("declared a CFB .doc, actual ZIP package"),
             },
             (WordFormat::Doc, Container::Other) => Route::Foreign("a CFB .doc"),
+            (WordFormat::Docx, Container::Cfb) => Route::Sibling {
+                kind: WordFormat::Doc,
+                note: Some("declared an OOXML .docx, actual CFB .doc"),
+            },
+            (WordFormat::Docx, Container::Other) => Route::Foreign("an OOXML .docx"),
             (declared, _) => Route::Declared(declared),
         }
     }
@@ -281,20 +296,30 @@ impl Declared for WordFormat {
 impl Declared for SlidesFormat {
     fn markers(self) -> &'static [Marker] {
         match self {
-            // A `.pptx` is a ZIP; the pair only shows up when the extension
-            // lies (an encrypted package renamed to `.pptx`), and the legacy
-            // summary stream is not a `.pptx` marker.
-            SlidesFormat::Pptx => &[Marker::OoxmlPackage],
+            // A real `.pptx` is a ZIP and never reaches the table. #150: an
+            // encrypted package renamed to `.pptx` (the pair), or an encrypted
+            // legacy `.ppt` renamed to `.pptx` (the summary stream), must both
+            // answer `Encrypted` before the reverse ppt parser sees them.
+            SlidesFormat::Pptx => &[Marker::OoxmlPackage, Marker::EncryptedSummary],
             // Legacy `.ppt` marks its password with a stream, never a record.
             SlidesFormat::Ppt => &[Marker::EncryptedSummary, Marker::OoxmlPackage],
         }
     }
 
-    fn route(self, _container: Container) -> Route<Self> {
-        // No same-family substitution for slides: a CFB behind `.pptx` (or the
-        // reverse) reaches the declared parser's own diagnostic until #150
-        // adds the reverse fallback.
-        Route::Declared(self)
+    fn route(self, container: Container) -> Route<Self> {
+        match (self, container) {
+            (SlidesFormat::Ppt, Container::Zip) => Route::Sibling {
+                kind: SlidesFormat::Pptx,
+                note: Some("declared a CFB .ppt, actual ZIP package"),
+            },
+            (SlidesFormat::Ppt, Container::Other) => Route::Foreign("a CFB .ppt"),
+            (SlidesFormat::Pptx, Container::Cfb) => Route::Sibling {
+                kind: SlidesFormat::Ppt,
+                note: Some("declared an OOXML .pptx, actual CFB presentation"),
+            },
+            (SlidesFormat::Pptx, Container::Other) => Route::Foreign("an OOXML .pptx"),
+            (declared, _) => Route::Declared(declared),
+        }
     }
 }
 
@@ -486,21 +511,20 @@ mod tests {
         let filepass = filepass_cfb();
         assert_eq!(verdict(&filepass, SheetFormat::Xlsx, None), "encrypted");
         assert_eq!(verdict(&filepass, SheetFormat::Xls, None), "encrypted");
-        for declared in [WordFormat::Docx, WordFormat::Doc] {
-            assert_eq!(
-                verdict(&filepass, declared, None),
-                format!("ok:{declared:?}"),
-                "a Word extension never consults the BIFF marker"
-            );
-        }
-        for declared in [SlidesFormat::Pptx, SlidesFormat::Ppt] {
-            assert_eq!(
-                verdict(&filepass, declared, None),
-                format!("ok:{declared:?}")
-            );
-        }
+        // A Word extension never consults the BIFF marker: neither answers
+        // Encrypted. #150: a CFB behind `.docx` routes to the legacy `.doc`
+        // sibling, so both land on the Word-binary parser (`ok:Doc`).
+        assert_eq!(verdict(&filepass, WordFormat::Docx, None), "ok:Doc");
+        assert_eq!(verdict(&filepass, WordFormat::Doc, None), "ok:Doc");
+        // Slides never consult the BIFF marker either. #150: a CFB behind
+        // `.pptx` routes to the legacy `.ppt` sibling, so both stay readable
+        // (`ok`) rather than `Encrypted` — only the owning kind changes.
+        assert_eq!(verdict(&filepass, SlidesFormat::Pptx, None), "ok:Ppt");
+        assert_eq!(verdict(&filepass, SlidesFormat::Ppt, None), "ok:Ppt");
 
-        // EncryptedSummary is terminal and belongs to the legacy .ppt only.
+        // EncryptedSummary is terminal. #150 also makes `.pptx` consult it,
+        // so an encrypted legacy `.ppt` renamed to `.pptx` answers Encrypted
+        // rather than reaching the reverse ppt parser.
         let summary = summary_cfb();
         assert_eq!(verdict(&summary, SlidesFormat::Ppt, None), "encrypted");
         assert_eq!(
@@ -508,7 +532,7 @@ mod tests {
             "encrypted",
             "terminal: no password can unlock a marker without a decryptor"
         );
-        assert_eq!(verdict(&summary, SlidesFormat::Pptx, None), "ok:Pptx");
+        assert_eq!(verdict(&summary, SlidesFormat::Pptx, None), "encrypted");
         assert_eq!(verdict(&summary, SheetFormat::Xlsx, None), "ok:Xls");
         assert_eq!(verdict(&summary, WordFormat::Doc, None), "ok:Doc");
 
@@ -589,6 +613,7 @@ mod tests {
     #[test]
     fn routing_swaps_only_inside_the_family() {
         let cfb = plain_cfb();
+        // Sheet: both directions of the #127 swap.
         assert_eq!(
             verdict(&cfb, SheetFormat::Xlsx, None),
             "ok:Xls",
@@ -601,21 +626,28 @@ mod tests {
             "#127 swap"
         );
         assert_eq!(verdict(zip(), SheetFormat::Xlsx, None), "ok:Xlsx");
-        // Word: the one existing substitution (.doc → docx, #127).
+        // Word: #127 forward (.doc → docx) and #150 reverse (.docx → doc).
         assert_eq!(verdict(zip(), WordFormat::Doc, None), "ok:Docx");
         assert_eq!(verdict(&cfb, WordFormat::Doc, None), "ok:Doc");
         assert_eq!(
             verdict(&cfb, WordFormat::Docx, None),
-            "ok:Docx",
-            "the reverse fallback is #150, not this ticket"
+            "ok:Doc",
+            "#150 reverse"
         );
+        assert_eq!(verdict(zip(), WordFormat::Docx, None), "ok:Docx");
+        // Slides: #150 adds both directions — none existed before.
+        assert_eq!(
+            verdict(zip(), SlidesFormat::Ppt, None),
+            "ok:Pptx",
+            "#150 reverse"
+        );
+        assert_eq!(verdict(&cfb, SlidesFormat::Ppt, None), "ok:Ppt");
         assert_eq!(
             verdict(&cfb, SlidesFormat::Pptx, None),
-            "ok:Pptx",
-            "the reverse fallback is #150, not this ticket"
+            "ok:Ppt",
+            "#150 reverse"
         );
-        assert_eq!(verdict(zip(), SlidesFormat::Ppt, None), "ok:Ppt");
-        assert_eq!(verdict(&cfb, SlidesFormat::Ppt, None), "ok:Ppt");
+        assert_eq!(verdict(zip(), SlidesFormat::Pptx, None), "ok:Pptx");
     }
 
     #[test]
@@ -646,9 +678,24 @@ mod tests {
             "{msg}"
         );
 
-        // Slides never route away, so their parsers keep their own diagnostics.
-        assert_eq!(verdict(b"nope", SlidesFormat::Ppt, None), "ok:Ppt");
-        assert_eq!(verdict(b"nope", SlidesFormat::Pptx, None), "ok:Pptx");
+        // #150: the three kinds that lacked a `Foreign` arm now use the same
+        // declared-vs-actual message as the rest, instead of a parser-internal
+        // error leaking out for bytes that are neither CFB nor ZIP.
+        let err = admit(b"nope", WordFormat::Docx, None).unwrap_err();
+        let ExtractError::Parse(msg) = err else {
+            panic!("expected Parse, got {err:?}")
+        };
+        assert!(msg.starts_with("declared an OOXML .docx, actual magic"), "{msg}");
+        let err = admit(b"nope", SlidesFormat::Ppt, None).unwrap_err();
+        let ExtractError::Parse(msg) = err else {
+            panic!("expected Parse, got {err:?}")
+        };
+        assert!(msg.starts_with("declared a CFB .ppt, actual magic"), "{msg}");
+        let err = admit(b"nope", SlidesFormat::Pptx, None).unwrap_err();
+        let ExtractError::Parse(msg) = err else {
+            panic!("expected Parse, got {err:?}")
+        };
+        assert!(msg.starts_with("declared an OOXML .pptx, actual magic"), "{msg}");
     }
 
     #[test]
@@ -681,6 +728,37 @@ mod tests {
         assert_eq!(
             admitted.explain(ExtractError::Parse("calamine: bad".into())),
             ExtractError::Parse("calamine: bad".into())
+        );
+    }
+
+    #[test]
+    fn reverse_substitutions_carry_a_declared_vs_actual_note() {
+        // #150: each reverse arm substitutes a sibling with a note, so the
+        // sibling parser's own Parse failure is prefixed, never silent.
+        let cfb = plain_cfb();
+        let admitted = admit(&cfb, WordFormat::Docx, None).expect("cfb behind .docx");
+        assert_eq!(admitted.kind, WordFormat::Doc);
+        assert_eq!(
+            admitted.explain(ExtractError::Parse("WordDocument stream: bad".into())),
+            ExtractError::Parse(
+                "declared an OOXML .docx, actual CFB .doc: WordDocument stream: bad".into()
+            )
+        );
+        let admitted = admit(&cfb, SlidesFormat::Pptx, None).expect("cfb behind .pptx");
+        assert_eq!(admitted.kind, SlidesFormat::Ppt);
+        assert_eq!(
+            admitted.explain(ExtractError::Parse("PowerPoint Document stream: bad".into())),
+            ExtractError::Parse(
+                "declared an OOXML .pptx, actual CFB presentation: PowerPoint Document stream: bad".into()
+            )
+        );
+        let admitted = admit(zip(), SlidesFormat::Ppt, None).expect("zip behind .ppt");
+        assert_eq!(admitted.kind, SlidesFormat::Pptx);
+        assert_eq!(
+            admitted.explain(ExtractError::Parse("invalid Zip archive".into())),
+            ExtractError::Parse(
+                "declared a CFB .ppt, actual ZIP package: invalid Zip archive".into()
+            )
         );
     }
 

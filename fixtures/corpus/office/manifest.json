@@ -122,6 +122,24 @@
       "sha256": "9341d76e0249c4c28a260a19823c78870f58d19d3ce818c611d1754a1898527a"
     },
     {
+      "bytes": 9728,
+      "path": "docx/liar_doc.docx",
+      "role": "反击样本：.docx 实为 CFB .doc（反向同族回退，#150）",
+      "sha256": "f649cfaabe67410afeb25d4db1f41a9b093dc9a04e2bf7ffe51eca116c7990fd"
+    },
+    {
+      "bytes": 5632,
+      "path": "pptx/liar_ppt.pptx",
+      "role": "反击样本：.pptx 实为 CFB .ppt（反向同族回退，#150）",
+      "sha256": "923f0b06d36eb9ffe20ec0d12b102fcc6082e92451078e9e84c1b54751e39118"
+    },
+    {
+      "bytes": 3718,
+      "path": "ppt/liar_pptx.ppt",
+      "role": "反击样本：.ppt 实为 ZIP .pptx（反向同族回退，#150）",
+      "sha256": "1e74f1bf8eec785baadc703403be2d9d63944a4778df0811e7b670f5750484fe"
+    },
+    {
       "bytes": 286,
       "path": "docx/cjk_doc.txt",
       "role": "textutil 字符级基准（人/工具生成，改内容须同步）",
