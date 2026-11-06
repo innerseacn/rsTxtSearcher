@@ -178,7 +178,7 @@
   期望：①–④ 与改动前完全一致（本次仅把会话状态机从 `main.ts` 抽到 `frontend/src/preview-session.ts`，预览行为与 DOM 结构零变化）；`npm run build` / `npm run test:csv`（含新增 `frontend/test/preview-session.test.ts`：分块累加与 `next_offset`、非 disk 整段替换、表格窗口续读、失败后不重试、F3 越界与回卷）绿。
 
 - [ ] **托盘状态词与菜单跟随语言（#159，触发词：托盘 / 语言 / 状态词 / 菜单 / zh/en）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`。怎么测：① 设置页切 English 保存 → 托盘标题状态短词与四个菜单项（打开窗口 / 暂停·恢复扫描 / 立即扫描 / 退出应用）**立即**变英文（Idle / Indexing / Done / Pending N；Open Window / Pause·Resume Scanning / Scan Now / Quit），无需重启、无中文残留；切回中文同样立即生效、无英文残留；② 扫描进行中切语言 → 标题在下一个 1s 刷新周期内变英文，全程不闪回中文；③ 切到 English 后点「暂停扫描 / 恢复扫描」→ 菜单项文案跟随当前语言（不回退成中文）；④ 切到 English 保存后 ⌘Q 退出、用同一 `RSTXT_HOME` 重开 → 托盘标题与菜单仍为英文（重启后仍为所选语言）；⑤ 托盘 1s 状态刷新与暂停/恢复行为不变。
-  期望：①–⑤ 全部符合；托盘不重建、刷新线程不变；`cargo test --offline --workspace` / `cargo clippy --offline --workspace --all-targets -- -D warnings` / `npm run build` 三闸全绿。
+  期望：①–⑤ 全部符合；托盘不重建、1s 刷新机制不变（语言走内存 state，标题在下一个 1s 周期内跟随新语言、不闪回旧语言，刷新线程循环体不因语言切换而改动）；`cargo test --offline --workspace` / `cargo clippy --offline --workspace --all-targets -- -D warnings` / `npm run build` 三闸全绿。
 
 ## C. 待办（暂缓，等条件）
 

@@ -4,10 +4,11 @@
 //! 间隔读取并刷新标题；菜单项提供打开窗口 / 暂停扫描 / 立即扫描 / 退出应用。
 //! 「暂停扫描」复用 service 的 watcher 开关（票 #99 的 `set_watching`）——不
 //! 改动 `ipc.rs` 或 `crates/service` 的 API。
-//! 票 #159：标题状态词与菜单文案跟随 `config.language`（zh/en），设置页保存
-//! 后由 `ipc::config_set` 调 `apply_language` 就地重标，不重建托盘。
+//! 票 #159：标题状态词与菜单文案跟随 `config.language`（zh/en）。`setup` 启动
+//! 时读一次 config，之后语言只走 `TrayState.lang` 内存槽；设置页保存后由
+//! `ipc::config_set` 调 `apply_language` 就地重标，不重建托盘、不动刷新线程。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +20,8 @@ use tauri::{AppHandle, Manager, Wry};
 
 use crate::ipc::AppState;
 
-/// 状态刷新间隔：扫描开始/结束在 1s 内反映到菜单栏，代价只是读一次内存状态。
+/// 状态刷新间隔：扫描开始/结束在 1s 内反映到菜单栏，代价只是读一次内存状态
+/// （`AppState.service` 与 `TrayState.lang`），不读盘、不解析 TOML。
 const REFRESH: Duration = Duration::from_secs(1);
 
 /// 托盘菜单里表达的扫描状态短词（ADR-0005 决策 5：不用多套模板图）。
@@ -33,8 +35,10 @@ pub enum Status {
 }
 
 impl Status {
-    /// macOS 菜单栏标题长度受限，状态一律短词。zh 保留既有四词；en 词根对齐
-    /// 前端 `i18n.ts` 的 `stateIdle` / `stateScanning`（票 #159，不新造第三套说法）。
+    /// macOS 菜单栏标题长度受限，状态一律短词。zh 保留既有四词；en 采用票面
+    /// 指定的 Idle / Indexing / Done / Pending N —— 其中 Indexing 与前端
+    /// `i18n.ts` 的 `stateScanning` 一致，Idle 是票面指定词（前端空闲状态词是
+    /// Ready），Done / Pending N 在前端无对应键（票 #159）。
     pub fn label(self, lang: Language) -> String {
         match (lang, self) {
             (Language::Zh, Status::Idle) => "空闲".into(),
@@ -61,8 +65,24 @@ pub fn status_for(service: Option<&ServiceStatus>, failed_total: u64) -> Status 
     }
 }
 
-/// 当前界面语言：设置页把 `language` 落盘到 config.toml，这里按 `AppState`
-/// 记录的 config_path 读回（与 `initial_paused` 同源）。读取失败按默认中文。
+/// Language ↔ `TrayState.lang` 内存槽的 AtomicU8 编码。
+fn lang_bits(lang: Language) -> u8 {
+    match lang {
+        Language::Zh => 0,
+        Language::En => 1,
+    }
+}
+
+fn lang_from_bits(bits: u8) -> Language {
+    match bits {
+        1 => Language::En,
+        _ => Language::Zh,
+    }
+}
+
+/// 启动时读一次 config.language（票面要求 `tray::setup` 从 config 读语言）。
+/// 按 `AppState` 记录的 config_path 读回（与 `initial_paused` 同源），失败按
+/// 默认中文；之后运行期语言只走 `TrayState.lang` 内存槽，不再读盘。
 fn read_lang(app: &AppHandle) -> Language {
     app.try_state::<AppState>()
         .and_then(|state| config::load(&state.config_path).ok())
@@ -70,8 +90,17 @@ fn read_lang(app: &AppHandle) -> Language {
         .unwrap_or_default()
 }
 
-/// 从运行中的 service 取状态与失败数；槽为空（重启中 / 尚未启动）按空闲处理。
-fn current_title(app: &AppHandle, lang: Language) -> String {
+/// 从共享 `TrayState` 读当前语言（纯内存，不读盘、不解析 TOML）。`apply_language`
+/// 维护这个槽；`TrayState` 未注册（单测 / 托盘构建失败）时按默认中文。
+fn current_lang(app: &AppHandle) -> Language {
+    app.try_state::<TrayState>()
+        .map(|s| lang_from_bits(s.lang.load(Ordering::SeqCst)))
+        .unwrap_or_default()
+}
+
+/// 服务状态 → 指定语言的标题（纯计算）。setup 的初始标题用它：此时
+/// `TrayState` 尚未注册，语言由调用方显式传入。
+fn title_for(app: &AppHandle, lang: Language) -> String {
     let title = match app.try_state::<AppState>() {
         Some(state) => match state.service.lock() {
             Ok(slot) => {
@@ -88,6 +117,11 @@ fn current_title(app: &AppHandle, lang: Language) -> String {
     title.label(lang)
 }
 
+/// 刷新线程入口：语言从共享 state 读（内存），循环体无需读盘、无需传参。
+fn current_title(app: &AppHandle) -> String {
+    title_for(app, current_lang(app))
+}
+
 /// 「暂停/恢复扫描」菜单项文案（票 #159：按语言取值）。
 fn pause_label(lang: Language, paused: bool) -> &'static str {
     match (lang, paused) {
@@ -99,7 +133,8 @@ fn pause_label(lang: Language, paused: bool) -> &'static str {
 }
 
 /// 三个静态菜单项文案（「暂停」随 paused 动态，走 `pause_label`）。托盘是 Rust
-/// 侧硬编码文案，前端 `i18n.ts` 未覆盖这几项；en 词根对齐其 `scanNowBtn`。
+/// 侧硬编码文案，前端 `i18n.ts` 未覆盖这几项；`Scan Now` 沿用前端 `scanNowBtn`
+/// 的「立即扫描 / Scan now」词干（标题式大小写），并非逐字照搬。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MenuLabels {
     open: &'static str,
@@ -123,23 +158,28 @@ fn menu_labels(lang: Language) -> MenuLabels {
 }
 
 /// 就地重标需要的托盘句柄（票 #159）。`config_set` 保存语言后调用
-/// `apply_language`；菜单项与 tray 都是资源句柄，clone 只是复制 Arc。
+/// `apply_language`；菜单项与 tray 都是资源句柄，clone 只是复制 Arc。`lang` 是
+/// 运行期语言槽（AtomicU8），让 1s 刷新线程读内存而非每轮读盘。
 struct TrayState {
     open: MenuItem<Wry>,
     pause: MenuItem<Wry>,
     scan: MenuItem<Wry>,
     quit: MenuItem<Wry>,
     paused: Arc<AtomicBool>,
+    lang: AtomicU8,
     tray: TrayIcon<Wry>,
 }
 
 /// 设置页切语言后立即重标标题与四个菜单项（票 #159）：照 `set_paused` 的
-/// `set_text` 做法就地改文案，不重建托盘、不重启刷新线程。刷新线程每 1s 用
-/// `read_lang` 读回同一份 config，所以下一个周期内不会闪回旧语言。
+/// `set_text` 做法就地改文案，不重建托盘、不重启刷新线程。先把语言写进
+/// `TrayState.lang` 内存槽，`set_paused`、1s 刷新线程与这里的标题都从同一槽
+/// 读，所以下一个周期内不会闪回旧语言，且全程不读盘。
 pub fn apply_language(app: &AppHandle, lang: Language) {
     let Some(state) = app.try_state::<TrayState>() else {
         return;
     };
+    // 先更新内存语言槽，再 set_text / set_title：current_title 会读回新语言。
+    state.lang.store(lang_bits(lang), Ordering::SeqCst);
     let labels = menu_labels(lang);
     let _ = state.open.set_text(labels.open);
     let _ = state
@@ -147,7 +187,7 @@ pub fn apply_language(app: &AppHandle, lang: Language) {
         .set_text(pause_label(lang, state.paused.load(Ordering::SeqCst)));
     let _ = state.scan.set_text(labels.scan);
     let _ = state.quit.set_text(labels.quit);
-    let title = current_title(app, lang);
+    let title = current_title(app);
     let _ = state.tray.set_title(Some(&title));
     let _ = state.tray.set_tooltip(Some(title.as_str()));
 }
@@ -176,7 +216,7 @@ fn set_paused(app: &AppHandle, paused: &AtomicBool, pause_item: &MenuItem<Wry>) 
     };
     if service.set_watching(!next).is_ok() {
         paused.store(next, Ordering::SeqCst);
-        let _ = pause_item.set_text(pause_label(read_lang(app), next));
+        let _ = pause_item.set_text(pause_label(current_lang(app), next));
     }
 }
 
@@ -254,7 +294,7 @@ pub fn setup(app: &AppHandle) {
         .menu(&menu)
         .show_menu_on_left_click(true)
         .tooltip("rsTxtSearcher")
-        .title(current_title(app, lang))
+        .title(title_for(app, lang))
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "tray.open" => open_window(app),
             "tray.pause" => set_paused(app, &handler_paused, &handler_pause),
@@ -280,19 +320,20 @@ pub fn setup(app: &AppHandle) {
         scan: scan.clone(),
         quit: quit.clone(),
         paused: paused.clone(),
+        lang: AtomicU8::new(lang_bits(lang)),
         tray: tray.clone(),
     });
 
-    // 状态刷新：只读 AppState，不阻塞 UI 线程。每轮读回当前语言，切语言后
-    // 下一个周期内标题就跟着变（票 #159）。
+    // 状态刷新：只读内存 state（AppState.service + TrayState.lang），不阻塞 UI
+    // 线程、不读盘。语言由 apply_language 就地维护在 TrayState.lang，标题在下
+    // 一个 1s 周期内跟随新语言（票 #159）；循环体不因语言切换而改动。
     let handle = app.clone();
     let _ = std::thread::Builder::new()
         .name("rstxt-tray-status".into())
         .spawn(move || {
             let mut last = String::new();
             loop {
-                let lang = read_lang(&handle);
-                let title = current_title(&handle, lang);
+                let title = current_title(&handle);
                 if title != last {
                     // macOS shows the menu-bar title; Windows has no tray title,
                     // so the tooltip carries the same status there.
@@ -315,7 +356,7 @@ mod tests {
 
     #[test]
     fn status_labels_are_localized_and_stay_short() {
-        // zh 保持既有四词；en 词根对齐前端 i18n（票 #159）。
+        // zh 保持既有四词；en 用票面指定词表（票 #159）。
         assert_eq!(Status::Idle.label(Language::Zh), "空闲");
         assert_eq!(Status::Indexing.label(Language::Zh), "索引中");
         assert_eq!(Status::Done.label(Language::Zh), "已完成");
@@ -324,8 +365,9 @@ mod tests {
         assert_eq!(Status::Indexing.label(Language::En), "Indexing");
         assert_eq!(Status::Done.label(Language::En), "Done");
         assert_eq!(Status::Pending(3).label(Language::En), "Pending 3");
-        // macOS 菜单栏短词预算随语言参数化：中文沿用既有 ≤10；英文词根更长
-        // （"Pending 12345" = 13 字符），放宽到 ≤16。
+        // macOS 菜单栏短词预算随语言参数化：中文沿用既有 ≤10；英文按票面词表
+        // 实测最大为 "Pending 12345" = 13 字符（词根 Pending 比中文「待处理」长），
+        // 取 16 = 实测 13 + 3 字符余量，避免悄悄放宽断言（票 #159）。
         for (lang, budget) in [(Language::Zh, 10), (Language::En, 16)] {
             for status in [
                 Status::Idle,
