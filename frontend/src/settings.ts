@@ -435,6 +435,21 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   const watchHint = document.createElement("div");
   watchHint.className = "set-hint";
   watchHint.textContent = t("watchHint");
+  // 票 #123: 资源管理器右键「在此搜索」开关（服务分区，新 DOM id，既有 ~25 个
+  // id 一个不改）。值随 config_set 的 apply-then-save 写入注册表；切语言保存时
+  // 后端按新语言重写菜单文案。
+  const ctxRow = document.createElement("div");
+  ctxRow.className = "set-row";
+  const ctxChk = document.createElement("input");
+  ctxChk.type = "checkbox";
+  ctxChk.id = "context-menu-enabled";
+  ctxChk.checked = cfg.context_menu;
+  const ctxLbl = rowLabel("labelContextMenu");
+  ctxLbl.htmlFor = "context-menu-enabled";
+  ctxRow.append(ctxChk, ctxLbl);
+  const ctxHint = document.createElement("div");
+  ctxHint.className = "set-hint";
+  ctxHint.textContent = t("contextMenuHint");
   const svcRow = document.createElement("div");
   svcRow.className = "set-row";
   const statusSpan = document.createElement("span");
@@ -494,9 +509,9 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
       autoErr.hidden = false;
     });
   if (hideAutostart) {
-    innerSvc.append(watchRow, watchHint, svcRow);
+    innerSvc.append(watchRow, watchHint, ctxRow, ctxHint, svcRow);
   } else {
-    innerSvc.append(watchRow, watchHint, autoRow, autoHint, autoErr, svcRow);
+    innerSvc.append(watchRow, watchHint, ctxRow, ctxHint, autoRow, autoHint, autoErr, svcRow);
   }
   main.appendChild(secSvc);
   void loadStatus(statusSpan);
@@ -566,6 +581,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
     skip_hidden: skipChk.checked,
     scan_interval: ivSel.value,
     watch_enabled: watchChk.checked,
+    context_menu: ctxChk.checked,
     theme: themeSel.value as Config["theme"],
     language: langSel.value as Config["language"],
     hotkey: hkIn.value.trim(),

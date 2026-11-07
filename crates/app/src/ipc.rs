@@ -818,6 +818,13 @@ pub async fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config)
     if old.hotkey != cfg.hotkey {
         crate::hotkey::apply(&app, &cfg.hotkey)?;
     }
+    // 票 #123: 右键菜单按 hotkey 的 apply-then-save —— context_menu 或
+    // language 变了先应用（Windows 写 / 删 HKCU 两棵键），失败直接返回错误、
+    // 不落盘；切语言传的是新语言，MUIVerb 随之重写。与 #159 的 language
+    // 分支（落盘后就地重标托盘）共存，不回退它。
+    if old.context_menu != cfg.context_menu || old.language != cfg.language {
+        crate::context_menu::apply(cfg.context_menu, cfg.language)?;
+    }
     config::save(&cfg, &state.config_path).map_err(|e| e.to_string())?;
     // 票 #159: language 是纯 UI 字段，不触发服务重启；落盘后就地重标托盘
     // 标题与菜单（不重建托盘、不动刷新线程）。
@@ -1320,6 +1327,21 @@ mod tests {
         assert!(
             scan_relevant(&a) == scan_relevant(&b),
             "the watcher toggle flips in place, not through a restart"
+        );
+    }
+
+    /// 票 #123: 右键开关是纯 UI 偏好，切换不得触发服务重启（与 watch_enabled
+    /// 一样被 scan_relevant 显式排除）。
+    #[test]
+    fn context_menu_toggle_is_not_scan_relevant() {
+        let a = Config::default();
+        let b = Config {
+            context_menu: !a.context_menu,
+            ..Default::default()
+        };
+        assert!(
+            scan_relevant(&a) == scan_relevant(&b),
+            "context_menu must not restart the service"
         );
     }
 

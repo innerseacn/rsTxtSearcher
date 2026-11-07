@@ -246,3 +246,70 @@ pub fn autostart_is_enabled() -> Result<bool, String> {
     });
     Ok(task_manager_enabled)
 }
+
+// ---- 资源管理器右键「在此搜索」（票 #123，#120 定案第 5 条）----
+//
+// 两棵键都写在 HKCU 的 Software/Classes 下（当前用户、无需管理员）：
+//   Directory 的 shell 动词 rsTxtSearcher            右键目录本体，参数 "%1"
+//   Directory/Background 的 shell 动词 rsTxtSearcher  目录内空白处，参数 "%V"
+// 各含 MUIVerb / Icon / MultiSelectModel 与 command 子键的 (Default)。票面
+// 「shell 下 command 子键的 (Default)」即动词键下的 command 子键（与 #121 的
+// shell/open/command 同构）；#120 定案按整棵 rsTxtSearcher 删除，故 command
+// 直接挂在动词键之下。只删自己的两棵键，不碰 Directory 下其它动词。
+
+/// 目录本体右键动词键（相对 `HKEY_CURRENT_USER`）。raw string：注册表路径里的
+/// 反斜杠不需要转义，与 ROOT 的运行时值一致。
+const CTX_DIR: &str = r"Software\Classes\Directory\shell\rsTxtSearcher";
+/// 目录内空白处右键动词键。
+const CTX_BG: &str = r"Software\Classes\Directory\Background\shell\rsTxtSearcher";
+
+/// 给一段文本包上双引号（REG_SZ 里的 exe / 路径参数）。引号用 char 变量拼，
+/// 避免 Rust 字符串字面量的转义层；exe 与参数带引号后，含空格 / 中文 / UNC /
+/// C: 盘根路径都不会在命令行里被拆词。
+fn quoted(text: &str) -> String {
+    let c = '"';
+    format!("{c}{text}{c}")
+}
+
+/// 删整棵键；键不存在（ERROR_FILE_NOT_FOUND）视为成功（幂等）。与
+/// `remove_all` 的区别：后者把「键不存在」当错误（留给卸载器判定），这里
+/// 关开关可能重复调用，按成功处理才不会阻断 config_set 落盘。
+fn delete_tree(subkey: &str) -> Result<(), String> {
+    let path = wide(subkey);
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) };
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    Err(format!("RegDeleteTreeW({subkey}) failed with {status}"))
+}
+
+/// 写一棵右键动词键：动词键上的 MUIVerb / Icon / MultiSelectModel，以及
+/// `command` 子键的 (Default)。`RegCreateKeyW` 递归补齐中间键、覆盖写幂等。
+fn write_menu(root: &str, verb: &str, icon: &str, command: &str) -> Result<(), String> {
+    let key = create_key(root)?;
+    set_value(&key, Some("MUIVerb"), verb)?;
+    set_value(&key, Some("Icon"), icon)?;
+    set_value(&key, Some("MultiSelectModel"), "Single")?;
+    let cmd = create_key(&format!(r"{root}\command"))?;
+    set_value(&cmd, None, command)
+}
+
+/// 开 / 关资源管理器右键「在此搜索」（票 #123）。
+///
+/// `enabled=false` → 删两棵键（键不存在按成功，幂等）；`true` → 覆盖写
+/// （幂等）。`MUIVerb` 随 `lang`（"zh" / "en"）取「在此搜索」/ "Search here"：
+/// 切语言保存时 `config_set` 用新语言重新调用本函数覆盖。exe 与 `%1` /
+/// `%V` 都带引号；`--path` 只预填路径筛选、不自动搜索（`launch::from_args`
+/// → `main.ts` `applyLaunchSearch`）。全部写 HKCU，无需管理员。
+pub fn context_menu_apply(enabled: bool, lang: &str) -> Result<(), String> {
+    if !enabled {
+        delete_tree(CTX_DIR)?;
+        delete_tree(CTX_BG)?;
+        return Ok(());
+    }
+    let verb = if lang == "zh" { "在此搜索" } else { "Search here" };
+    let exe = exe_path()?.to_string_lossy().into_owned();
+    let icon = format!("{},0", quoted(&exe));
+    write_menu(CTX_DIR, verb, &icon, &format!("{} --path {}", quoted(&exe), quoted("%1")))?;
+    write_menu(CTX_BG, verb, &icon, &format!("{} --path {}", quoted(&exe), quoted("%V")))
+}

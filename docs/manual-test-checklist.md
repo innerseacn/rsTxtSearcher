@@ -215,6 +215,8 @@
   期望：进程数不增加、不新开第二个窗口、已有窗口被唤到前台并按 URL 重新预填执行；走 single-instance 的 `args_os()` 全集转发（URL 词元完整）。
 - [ ] **Windows `rstxt://` deep link · 非法 URL（#121，触发词：非法 URL / 未知动作 / feedback）** — 应用运行时依次执行 `rstxt://open?q=x`（未知动作）、`rstxt://`（缺动作）。
   期望：查询反馈行（`#query-feedback`，`aria-live`）出现既有 `launch:*` 机器码的红色明确文案（`launch:unknown_action` / `launch:missing_action`），不崩溃、不静默、既有搜索结果不清空。
+- [ ] **Windows 资源管理器右键「在此搜索」（#123，触发词：右键 / 在此搜索 / 上下文菜单 / 显示更多选项）** — 用装好的应用（两棵右键键由应用启动时按 config 应用、保存设置时重应用，dev/release 都写 HKCU；卸载由 NSIS 删），打开设置页「服务」分区应出现「在资源管理器右键菜单显示『在此搜索』」开关（默认开）。怎么测：① 在资源管理器里右键**目录本体**（如 `D:\工作 文档\含 空格` 或中文目录）→ 菜单出现「在此搜索」（Win11 在「显示更多选项」子菜单里，本轮不做 COM/MSIX）；进入某目录后在**空白处**右键 → 同样出现；② 点「在此搜索」→ 应用窗口前置、路径筛选项预填该目录、搜索框可直接输入（`--path` 只预填、不自动搜索）；③ 路径鲁棒性：对含空格 / 中文 / UNC（`\\server\share`）的路径、`C:\` 盘根路径各点一次 → 路径不断裂、不报错；④ 关掉开关保存 → 两处菜单都消失；再打开保存 → 恢复；把设置页切 English 保存 → 菜单文案变 `Search here`，切回中文保存 → 变回「在此搜索」。
+  期望：`HKCU\Software\Classes\Directory\shell\rsTxtSearcher` 与 `...\Background\shell\rsTxtSearcher` 两棵键各有 `MUIVerb`（zh「在此搜索」/ en `Search here`）、`Icon`、`MultiSelectModel=Single` 与 `command`（Default）=`"<exe>" --path "%1"` / `"<exe>" --path "%V"`（exe 带引号）；关闭后两棵键被删、再开恢复；切语言后 `MUIVerb` 跟着变；含空格 / 中文 / UNC / `C:\` 路径作为参数不断裂；Win11 条目位于「显示更多选项」子菜单（不做 COM/MSIX，属本轮已知取舍）。
 - 已知限制（不在本轮验收）：>260 字符长路径、被 Office 独占锁定的文件（显示 failed 行即可）、`\\wsl$\` / WSL 内文件索引、UNC 网络盘的实时监控。
 
 ## F. 扫描问题归类（2026-11-01 真实语料修复，#127–#130）

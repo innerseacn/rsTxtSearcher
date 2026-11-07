@@ -1,4 +1,5 @@
 mod autostart;
+mod context_menu;
 mod hotkey;
 mod ipc;
 // URL-scheme helpers stay compiled for macOS and unit tests; Windows deep-link
@@ -41,6 +42,9 @@ pub fn run() {
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             autostart::setup(&handle)
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            // #123: 启动时按当前 config 应用一次右键菜单（写 HKCU，失败只记日志、
+            // 不阻断启动）；设置页保存时由 config_set 再按 apply-then-save 重应用。
+            context_menu::setup(&handle);
             launch::setup(&handle);
             // #121: Windows 原生 `rstxt://` 协议只在 release 构建注册，dev 版不写
             // 注册表。不用 `tauri::is_dev()` —— 本 crate 没有 `custom-protocol`

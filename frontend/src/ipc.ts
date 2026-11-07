@@ -141,6 +141,8 @@ export interface Config {
   hotkey: string;
   /** Preview soft-wrap preference (票 #139). Text-only; table mode ignores it. */
   preview_wrap: boolean;
+  /** Explorer right-click "Search here" entry (票 #123, Windows-only). */
+  context_menu: boolean;
 }
 
 export const search = (req: SearchReq): Promise<SearchOut> =>

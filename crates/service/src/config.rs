@@ -103,6 +103,12 @@ pub struct Config {
     /// 维持横向滚动（`white-space: pre`）。纯前端偏好，不属于
     /// `scan_relevant` —— 改动只落盘，绝不触发服务重启。
     pub preview_wrap: bool,
+    /// 资源管理器右键「在此搜索」（票 #123，#120 定案第 5 条）。`true`（默认）
+    /// 在 Windows 注册两棵 HKCU 右键键，`false` 删除。纯 UI 偏好，不进
+    /// `scan_relevant` —— 切换只落盘、绝不触发服务重启。容器级
+    /// `#[serde(default)]` 让本字段加入前的旧 config.toml 加载为默认「开」；
+    /// 不要加字段级 default，那会回退成 `bool::default()` 的 false。
+    pub context_menu: bool,
     /// Global-hotkey accelerator (票 #115, ADR-0005 决策 6). A missing field
     /// defaults to [`DEFAULT_HOTKEY`] (via the container-level `default`); an
     /// **explicitly empty** string means the user disabled the hotkey — those
@@ -156,6 +162,7 @@ impl Default for Config {
             scan_interval: ScanInterval::ThirtyMinutes,
             watch_enabled: true,
             preview_wrap: true,
+            context_menu: true,
             theme: Theme::default(),
             language: Language::default(),
             hotkey: DEFAULT_HOTKEY.to_string(),
@@ -411,6 +418,26 @@ preview_wrap = false
             toml_text.contains("preview_wrap = true"),
             "field is written out, got: {toml_text}"
         );
+    }
+
+    #[test]
+    fn context_menu_defaults_on_for_old_configs_and_round_trips() {
+        // 票 #123: 字段加入前的 config.toml 缺少该键 → 容器级 default 加载为
+        // true（不是 bool::default() 的 false）；显式关 / 开都能往返。
+        let path = tmp_path("ctx-absent");
+        std::fs::write(&path, "include_roots = [\"/x\"]\n").unwrap();
+        let cfg = load(&path).unwrap();
+        assert!(cfg.context_menu, "old config keeps the menu on by default");
+        assert!(Config::default().context_menu, "default is on");
+
+        let off = Config {
+            context_menu: false,
+            ..Default::default()
+        };
+        save(&off, &path).unwrap();
+        assert!(!load(&path).unwrap().context_menu, "explicit off round-trips");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("context_menu = false"), "field is written out: {text}");
     }
 
     #[test]
