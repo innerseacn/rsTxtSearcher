@@ -221,7 +221,7 @@ notify 事件按路径 500ms 静默期去抖，重命名（Rename Both）拆成 
 同一仓库在两个文件系统各有一份工作副本：Windows 侧（`D:\dev\rsTxtSearcher`）跑原生 MSVC 构建与 `npm run tauri dev`，WSL 侧（`~/work/rsTxtSearcher`）跑 Linux 测试。两边通过 git 同步；不把 `/mnt/c` 或 `\\wsl$\` 当作常规构建目录。
 
 **延迟平台能力（Deferred platform capability）**
-Windows 首版明确不做、但代码路径保留的系统集成：`rstxt://` URL scheme 与开机自启。macOS 侧继续使用；Windows 设置页隐藏自启开关，等独立 ticket 恢复。
+ADR-0006（2026-11-01）对 Windows 首版延后、但保留代码路径的系统集成的称呼：`rstxt://` URL scheme、开机自启、Explorer 右键「在此搜索」、NSIS 打包。这是**历史决策口径**：这些能力已由 #121 / #122 / #123 / #126（2026-11-07）在 Windows 侧落地（协议只在 release 构建注册、自启写 HKCU `Run` 且设置页开关不再隐藏、右键菜单写 HKCU `Directory\shell\rsTxtSearcher`、per-user NSIS 安装包）。ADR 原文按历史快照保留，现状见各 ADR 的「后续状态」注记与 `AGENTS.md`。相关代码多为 `#[cfg(windows)]`，WSL 三闸不编译，真机验收见 `docs/manual-test-checklist.md` E/L 区。macOS 侧沿用 `tauri-plugin-autostart` 与 `RunEvent::Opened`，行为一字未改。
 
 **Windows 路径键归一（Windows path-key normalization）**
 Windows 上把配置拼写保留为显示/主键，但前缀比较按大小写不敏感处理，以吸收盘符大小写与 junction 解析差异。v1 不引入文件 ID；`skip_hidden` 仍按点前缀，不读 Windows hidden 属性。

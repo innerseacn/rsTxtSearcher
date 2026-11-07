@@ -36,3 +36,7 @@
 - 应用需要注册 `rstxt://` URL scheme（macOS 需 `Info.plist` 里的 `CFBundleURLTypes`，Tauri 侧在 `tauri.conf.json` 配置），冷启动时也要处理「启动即带 URL/参数」的情形。
 - 四个实现面（托盘 / 热键 / 自启 / 参数+URL）**共用 `crates/app/src/lib.rs` 与根 `Cargo.toml`** → 必须串行或先做骨架票隔离文件冲突（见 map #107 的排布）。
 - 术语与既有约定见 `GLOSSARY.md`；本轮只落决策，实现另开执行票。
+
+## 后续状态（2026-11-07）
+
+本 ADR 的决策正文是 2026-10 的历史快照，不予改写。决策 3「macOS 优先，Windows/Linux 上对应入口隐藏或禁用」已两次更新：ADR-0006（2026-11-01）改为 Windows 原生成品、托盘/热键/单实例启用；随后 #121 / #122 / #123（2026-11-07）在 Windows 侧补齐 `rstxt://` 协议注册、HKCU 开机自启与 Explorer 右键菜单，对应入口不再隐藏或禁用。当前口径见 `AGENTS.md` 与 ADR-0006 的「后续状态」段。

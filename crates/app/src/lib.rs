@@ -2,8 +2,11 @@ mod autostart;
 mod context_menu;
 mod hotkey;
 mod ipc;
-// URL-scheme helpers stay compiled for macOS and unit tests; Windows deep-link
-// is a deferred platform capability (ADR-0006), so they are dead code there.
+// `launch` is compiled on every platform: `parse_argv` is the shared funnel for
+// cold-start argv, single-instance forwarding, and Windows `rstxt://` deep-link
+// tokens (#121). The macOS-only `handle_urls`/`handle_url` path has no caller on
+// Windows/Linux, so those helpers remain dead code there — keep the module-level
+// allow. (ADR-0006's "deferred capability" wording is historical; see its 后续状态.)
 #[allow(dead_code)]
 mod launch;
 mod relocate;

@@ -1,8 +1,15 @@
-//! Windows `rstxt://` 协议注册（票 #121，ADR-0006 Windows 原生）。
+//! Windows 注册表集成（票 #121 / #122 / #123，ADR-0006 Windows 原生）。
 //!
 //! 本模块只在 Windows 目标编译 —— 见 `lib.rs` 里 `#[cfg(windows)] mod
 //! shell_integration;` 的声明。WSL / Linux 下三闸不会链接 `windows-sys`、也不会
-//! 碰注册表。键树写在 `HKCU\Software\Classes\rstxt`（当前用户、无需管理员）：
+//! 碰注册表。三组功能共用下面的 `wide` / `Key` / `create_key` / `set_value` /
+//! `exe_path` / `delete_tree` / `delete_value` 等 helper：
+//! 1. `rstxt://` 协议键（#121，`register_protocol` / `remove_all`）；
+//! 2. 开机自启的 HKCU `Run` 与 `StartupApproved\Run` 值（#122，`autostart_set` /
+//!    `autostart_is_enabled`）；
+//! 3. Explorer 右键「在此搜索」两棵 `Directory\shell\rsTxtSearcher` 键（#123，
+//!    `context_menu_apply`）。
+//! 协议键写在 `HKCU\Software\Classes\rstxt`（当前用户、无需管理员）：
 //!
 //! ```text
 //! HKCU\Software\Classes\rstxt

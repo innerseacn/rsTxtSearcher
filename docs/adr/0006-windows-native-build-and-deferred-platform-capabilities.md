@@ -31,3 +31,12 @@
 - 没有 macOS CI 意味着 macOS 编译回归只能在 Mac 上发现；本阶段靠保留 cfg 分支和不触碰 macOS 入口控制风险。
 - Windows 安装包、`rstxt://`、开机自启、签名/公证、macOS CI/安装包各自留独立 ticket；本 ADR 不把它们纳入首跑。
 - 与 ADR-0005 的关系：ADR-0005 的「macOS 优先、Windows/Linux 入口隐藏或禁用」在本阶段更新为「Windows 原生成品、托盘/热键/单实例启用，URL scheme/自启延迟」。
+
+## 后续状态（2026-11-07，票 #121 / #122 / #123 / #126）
+
+本 ADR 的决策正文是 2026-11-01 的历史快照，不予改写；下面只记录其后续兑现情况，供读者对齐现状（当前口径以 `AGENTS.md` 为准）。
+
+- 决策 3 与 Considered Options「Windows 首版补齐 `rstxt://` 与开机自启：否」所列的三项延迟能力，已由独立执行票在 Windows 侧落地：#121 注册 `rstxt://` 协议键（仅 release 构建）并用 `parse_argv` 统一 URL/argv 漏斗；#122 用 HKCU `Run` 值实现开机自启，设置页自启开关不再隐藏（显隐改由后端 `platform()` 决定）；#123 实现 Explorer 右键「在此搜索」两棵 HKCU 键（`Config.context_menu` 默认开）；#126 落地 per-user NSIS 打包（`tauri.windows.conf.json`）、离线工具链预置与卸载钩子。
+- 因此「设置页隐藏自启开关」「Windows 首版不做」不再是当前事实；决策 3 / 决策 9 / 决策 21 / 决策 32 / 决策 33 描述的是当时的范围取舍，不是现状。GLOSSARY 的「延迟平台能力」词条同理保留作为历史术语。
+- 这些实现绝大多数位于 `#[cfg(windows)]` 模块（`shell_integration.rs` / `context_menu.rs` 的 Windows 分支 / NSIS 钩子），WSL 的三闸（cargo test/clippy/npm build）不编译也不链接它们；Windows 原生构建、注册表读写、安装/升级/卸载、菜单显示仍属 Windows 手测，见 `docs/manual-test-checklist.md` E/L 区，不能由 WSL 绿灯推定验收通过。
+- 决策 32「各自留独立 ticket」的排布已兑现；ADR-0005 决策 3 的「macOS 优先、Windows/Linux 入口隐藏或禁用」也随上述票在 Windows 侧解除。
