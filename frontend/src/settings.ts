@@ -256,16 +256,6 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   secEx.appendChild(skipRow); // Q1: skip_hidden stays at the section's first level
   main.appendChild(secEx);
 
-  // ---- interval ----
-  const { sec: secIv, inner: innerIv } = section("secInterval", "sec-interval", expanders);
-  const ivSel = select(
-    Object.entries(IV_KEYS).map(([v, k]) => [v, t(k)] as [string, string]),
-    cfg.scan_interval,
-  );
-  ivSel.id = "iv-sel";
-  innerIv.appendChild(ivSel);
-  main.appendChild(secIv);
-
   // ---- storage ----
   const { sec: secSt, inner: innerSt } = section("secStorage", "sec-storage", expanders);
   const dirRow = document.createElement("div");
@@ -432,6 +422,18 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   const watchLbl = rowLabel("labelWatchEnabled");
   watchLbl.htmlFor = "watch-enabled";
   watchRow.append(watchChk, watchLbl);
+  // #171: 扫描间隔并入本分区（原独立分区已删）；两个扫描节奏相邻，
+  // watchHint 置于两行之后，一句同时解释实时监控与周期补扫。
+  const ivRow = document.createElement("div");
+  ivRow.className = "set-row";
+  const ivLbl = rowLabel("secInterval");
+  ivLbl.htmlFor = "iv-sel";
+  const ivSel = select(
+    Object.entries(IV_KEYS).map(([v, k]) => [v, t(k)] as [string, string]),
+    cfg.scan_interval,
+  );
+  ivSel.id = "iv-sel";
+  ivRow.append(ivLbl, ivSel);
   const watchHint = document.createElement("div");
   watchHint.className = "set-hint";
   watchHint.textContent = t("watchHint");
@@ -509,9 +511,9 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
       autoErr.hidden = false;
     });
   if (hideAutostart) {
-    innerSvc.append(watchRow, watchHint, ctxRow, ctxHint, svcRow);
+    innerSvc.append(watchRow, ivRow, watchHint, ctxRow, ctxHint, svcRow);
   } else {
-    innerSvc.append(watchRow, watchHint, ctxRow, ctxHint, autoRow, autoHint, autoErr, svcRow);
+    innerSvc.append(watchRow, ivRow, watchHint, ctxRow, ctxHint, svcRow, autoRow, autoHint, autoErr);
   }
   main.appendChild(secSvc);
   void loadStatus(statusSpan);
@@ -520,7 +522,6 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   const SEC_KEYS: [TKey, string][] = [
     ["secRoots", "sec-roots"],
     ["secExclude", "sec-exclude"],
-    ["secInterval", "sec-interval"],
     ["secStorage", "sec-storage"],
     ["secAppearance", "sec-appearance"],
     ["secService", "sec-service"],
