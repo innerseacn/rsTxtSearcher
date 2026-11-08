@@ -1118,3 +1118,21 @@ body.splitting, body.splitting * { user-select: none; cursor: col-resize; }
 @media (max-width: 768px) {
   .preview-top { flex-wrap: wrap; }
 }
+
+/* ---- 全局热键按键录制（票 #169）-------------------------------
+   只加录制态类，复用既有 .set-btn.small 的「录制 / 清除」按钮；不改
+   #162 分隔条 / --split 相关规则。 */
+#hk-in.recording {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+#hk-in.recording::placeholder { color: var(--accent); opacity: 0.9; }
+.set-btn.small.recording {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.hk-status.recording { color: var(--accent); }
+.hk-status.invalid { color: var(--danger); }

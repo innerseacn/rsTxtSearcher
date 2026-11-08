@@ -147,7 +147,7 @@ const zh = {
   themeDark: "深色",
   labelLanguage: "语言",
   labelHotkey: "全局热键",
-  hotkeyHint: "留空 = 禁用热键。格式示例 CommandOrControl+Shift+Space；保存后立即生效，冲突或非法组合会报错。",
+  hotkeyHint: "点「录制」按下组合键填入；留空或点「清除」= 禁用，保存后立即生效。已绑定的组合无法录制，请先清除或手动输入；Win+L、Ctrl+Alt+Del 等系统组合同理。冲突或非法组合保存时会报错。",
   labelAutostart: "开机自启",
   autostartHint: "登录时自动启动（开关状态从系统登录项读回）。",
   autostartFailed: "设置开机自启失败：",
@@ -310,6 +310,11 @@ const zh = {
   reparseDone: "重新解析完成：已索引 {indexed} · 仍失败 {failed} · 已不在 {gone}",
   reparseBusy: "正在扫描，请稍后再试",
   reparseError: "重新解析失败：",
+  // #169 全局热键按键录制
+  hotkeyRecord: "录制",
+  hotkeyClear: "清除",
+  hotkeyRecording: "按下组合键…（Esc 取消）",
+  hotkeyInvalid: "无效组合：请至少按一个 Ctrl / Alt / Command 修饰键，或改用 F1–F24 / 小键盘 / 媒体键",
 } as const;
 
 export type TKey = keyof typeof zh;
@@ -461,7 +466,7 @@ const en: Record<TKey, string> = {
   themeDark: "Dark",
   labelLanguage: "Language",
   labelHotkey: "Global hotkey",
-  hotkeyHint: "Leave empty to disable. Format e.g. CommandOrControl+Shift+Space; takes effect immediately after saving, and conflicting or invalid combos are reported.",
+  hotkeyHint: "Click Record and press a shortcut. Empty or Clear disables the hotkey; it takes effect immediately after saving. An already-bound combo can't be recorded — clear it first or type it manually; the same goes for system combos like Win+L or Ctrl+Alt+Del. Conflicting or invalid combos are reported on save.",
   labelAutostart: "Launch at login",
   autostartHint: "Start automatically when you sign in (state read back from system login items).",
   autostartFailed: "Failed to change autostart: ",
@@ -627,6 +632,11 @@ const en: Record<TKey, string> = {
   reparseDone: "Re-parse complete: indexed {indexed} · still failed {failed} · gone {gone}",
   reparseBusy: "A scan is running; try again after it finishes",
   reparseError: "Re-parse failed: ",
+  // #169 Global-hotkey key recording
+  hotkeyRecord: "Record",
+  hotkeyClear: "Clear",
+  hotkeyRecording: "Press a shortcut… (Esc to cancel)",
+  hotkeyInvalid: "Invalid shortcut: hold at least one Ctrl / Alt / Command modifier, or use F1–F24 / numpad / media keys",
 };
 
 let lang: Lang = "zh";

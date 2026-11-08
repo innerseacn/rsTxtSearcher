@@ -25,6 +25,24 @@ const IV_KEYS: Record<string, TKey> = {
   daily: "ivDaily",
 };
 
+// #169: saveForm re-enters openSettings after every save, so a window-capture
+// keydown listener added per form would stack. Keep one detach handle and drop
+// the previous form's listener at the start of the next open.
+let detachHotkeyKeydown: (() => void) | null = null;
+
+/** #169: the single write entry point for the hotkey input. Recording results,
+ *  the Clear button and any programmatic backfill write #hk-in only through
+ *  here — #170 (W3, pre-save conflict detection) hooks its pre-check onto this
+ *  seam. A bubbling `input` event drives the layout's input/change listener so
+ *  a programmatic write still lights up the save button (markDirty only hears
+ *  DOM input/change, not a raw value assignment). */
+export function setHotkeyValue(next: string): void {
+  const input = document.getElementById("hk-in") as HTMLInputElement | null;
+  if (!input) return;
+  input.value = next;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 function section(
   titleKey: TKey,
   id: string,
@@ -120,6 +138,10 @@ export function refreshSettingsStatus(): void {
 }
 
 export async function openSettings(onSaved: () => void, opts?: { saved?: boolean }): Promise<void> {
+  // #169: a save re-enters openSettings; drop the previous form's capture
+  // listener before any await so it can never stack or keep swallowing keys.
+  detachHotkeyKeydown?.();
+  detachHotkeyKeydown = null;
   const body = document.getElementById("settings-body");
   if (!body) return;
   body.textContent = t("loading");
@@ -392,22 +414,120 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   hkRow.className = "set-row";
   const hkLbl = rowLabel("labelHotkey");
   hkLbl.htmlFor = "hk-in";
-  // 票 #115: 可编辑的全局热键；空串 = 禁用。冲突 / 非法组合在保存时经
-  // config_set（内部 hotkey::apply）报错，不会静默失败。
+  // 票 #115 / #169: 全局热键 —— 文本框仍可编辑可粘贴，新增「录制 / 清除」
+  // 两个入口；空串 = 禁用。冲突 / 非法组合在保存时经 config_set
+  // （内部 hotkey::apply）报错，不会静默失败。
+  const HK_PLACEHOLDER = "CommandOrControl+Shift+Space";
   const hkIn = document.createElement("input");
   hkIn.className = "set-input";
   hkIn.id = "hk-in";
   hkIn.type = "text";
   hkIn.autocomplete = "off";
   hkIn.spellcheck = false;
-  hkIn.placeholder = "CommandOrControl+Shift+Space";
+  hkIn.placeholder = HK_PLACEHOLDER;
+  // 初值回填是表单初始化（此刻 dirty 监听未挂、#hk-in 尚未入 DOM），刻意
+  // 不走 setHotkeyValue；录制结果 / 清除 / #170 预检才经那个唯一写入口。
   hkIn.value = cfg.hotkey;
-  hkRow.append(hkLbl, hkIn);
+  const recordBtn = document.createElement("button");
+  recordBtn.type = "button";
+  recordBtn.className = "set-btn small";
+  recordBtn.textContent = t("hotkeyRecord");
+  const clearBtn = document.createElement("button");
+  clearBtn.type = "button";
+  clearBtn.className = "set-btn small";
+  clearBtn.textContent = t("hotkeyClear");
+  hkRow.append(hkLbl, hkIn, recordBtn, clearBtn);
+  // 录制态提示：录制中显示「按下组合键…」，非法组合显示行内提示。
+  const hkMsg = document.createElement("div");
+  hkMsg.className = "set-hint hk-status";
+  hkMsg.hidden = true;
   const hkHint = document.createElement("div");
   hkHint.className = "set-hint";
   hkHint.textContent = t("hotkeyHint");
-  innerAp.append(themeRow, langRow, hkRow, hkHint);
+  innerAp.append(themeRow, langRow, hkRow, hkMsg, hkHint);
   main.appendChild(secAp);
+
+  // ---- #169 按键录制 ----
+  // accelerator token 就是 W3C KeyboardEvent.code 的名字（大小写不敏感，
+  // 见 vendor/global-hotkey/src/hotkey.rs::parse_key）：e.code 直接作主键，
+  // 不手写映射表、不用 e.key（受输入法与 Shift 影响）。修饰键固定顺序
+  // Command,Control,Alt,Shift —— hotkey::apply 用字符串比较去重，串须稳定。
+  const MODIFIER_CODES = new Set([
+    "ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight",
+    "AltLeft", "AltRight", "MetaLeft", "MetaRight",
+  ]);
+  // 无修饰键也合法的主键：F1–F24 / 小键盘 / 媒体键（票 #163 定案第 4 条）。
+  const isStandaloneMainKey = (code: string): boolean =>
+    /^F([1-9]|1[0-9]|2[0-4])$/.test(code) ||
+    code.startsWith("Numpad") ||
+    /^(Media|AudioVolume)/.test(code);
+
+  let recording = false;
+  const finishRecording = (invalidHint?: string): void => {
+    recording = false;
+    hkIn.classList.remove("recording");
+    hkIn.placeholder = HK_PLACEHOLDER;
+    recordBtn.classList.remove("recording");
+    recordBtn.textContent = t("hotkeyRecord");
+    if (invalidHint) {
+      hkMsg.textContent = invalidHint;
+      hkMsg.classList.remove("recording");
+      hkMsg.classList.add("invalid");
+      hkMsg.hidden = false;
+    } else {
+      hkMsg.hidden = true;
+      hkMsg.textContent = "";
+      hkMsg.classList.remove("recording", "invalid");
+    }
+  };
+  const startRecording = (): void => {
+    if (recording) return;
+    recording = true;
+    hkIn.classList.add("recording");
+    hkIn.placeholder = t("hotkeyRecording");
+    hkMsg.textContent = t("hotkeyRecording");
+    hkMsg.classList.remove("invalid");
+    hkMsg.classList.add("recording");
+    hkMsg.hidden = false;
+    recordBtn.classList.add("recording");
+    recordBtn.textContent = t("cancelBtn");
+    hkIn.focus();
+  };
+  const onRecordKeydown = (e: KeyboardEvent): void => {
+    if (!recording) return;
+    // window capture + stopPropagation 压住 main.ts 的 4 个 document 级 Esc
+    // handler 与 F3 预览导航；preventDefault 阻止字符落进输入框。
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.code === "Escape" || e.key === "Escape") {
+      finishRecording(); // Esc 只取消录制，设置页保持打开
+      return;
+    }
+    // 修饰键本身是组合的一部分，等真正的主键 keydown 再一次性收尾。
+    if (MODIFIER_CODES.has(e.code) || !e.code || e.code === "Unidentified") return;
+    const mods: string[] = [];
+    if (e.metaKey) mods.push("Command");
+    if (e.ctrlKey) mods.push("Control");
+    if (e.altKey) mods.push("Alt");
+    if (e.shiftKey) mods.push("Shift");
+    const hasNonShiftMod = e.metaKey || e.ctrlKey || e.altKey;
+    if (!hasNonShiftMod && !isStandaloneMainKey(e.code)) {
+      finishRecording(t("hotkeyInvalid")); // 裸字母等：行内提示、不写入
+      return;
+    }
+    setHotkeyValue([...mods, e.code].join("+")); // 唯一写入口
+    finishRecording();
+  };
+  window.addEventListener("keydown", onRecordKeydown, true);
+  detachHotkeyKeydown = () => window.removeEventListener("keydown", onRecordKeydown, true);
+  recordBtn.addEventListener("click", () => {
+    if (recording) finishRecording();
+    else startRecording();
+  });
+  clearBtn.addEventListener("click", () => {
+    if (recording) finishRecording();
+    setHotkeyValue(""); // 空串 = 禁用（config.rs 显式空串语义，不回退默认）
+  });
 
   // ---- service ----
   const { sec: secSvc, inner: innerSvc } = section("secService", "sec-service", expanders);
