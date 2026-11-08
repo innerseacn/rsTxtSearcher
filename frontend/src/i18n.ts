@@ -301,6 +301,8 @@ const zh = {
   launchErrMissingAction: "链接缺少动作，正确格式：rstxt://search?q=关键词",
   launchErrUnknownAction: "不支持的动作 “{action}”，只支持 search",
   launchErrMalformedUrl: "链接无法解析：{detail}",
+  // #162
+  splitterLabel: "调整搜索结果区与预览区宽度",
 } as const;
 
 export type TKey = keyof typeof zh;
@@ -609,6 +611,8 @@ const en: Record<TKey, string> = {
   launchErrMissingAction: "The link has no action; use rstxt://search?q=…",
   launchErrUnknownAction: "Unsupported action “{action}”; only search is supported",
   launchErrMalformedUrl: "Cannot parse the link: {detail}",
+  // #162
+  splitterLabel: "Resize results and preview panes",
 };
 
 let lang: Lang = "zh";
@@ -768,4 +772,7 @@ export function applyStaticText(): void {
   if (so) so.textContent = t("searching");
   const pe = document.getElementById("preview-empty");
   if (pe) pe.textContent = t("previewHint");
+  // #162：分隔条 aria-label 随语言切换（settings.ts 保存语言后会重调本函数）
+  const splitter = document.getElementById("splitter");
+  if (splitter) splitter.setAttribute("aria-label", t("splitterLabel"));
 }
