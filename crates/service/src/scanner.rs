@@ -130,6 +130,38 @@ pub enum UpdateOutcome {
     Failed,
 }
 
+/// #173: the one-line result of re-parsing a whole 未索引文件 group. The
+/// counts come straight from bucketing each file's [`UpdateOutcome`] — no
+/// second source of truth — so the panel's 「已索引 / 仍失败 / 已不在」 line
+/// always adds up to the group size it was run against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReparseCounts {
+    /// Files whose forced re-extraction succeeded (`UpdateOutcome::Indexed`).
+    pub indexed: usize,
+    /// Files still not in the index after the retry (`Failed` and any other
+    /// non-indexed verdict) — they stay in the group.
+    pub still_failed: usize,
+    /// Files that vanished between listing and executing (`Removed`/`Ignored`).
+    pub gone: usize,
+}
+
+impl ReparseCounts {
+    /// Attribute one file's verdict to exactly one bucket. `Forced` admission
+    /// never yields `Unchanged`/`UnchangedFailed`, and a parse-group file that
+    /// cannot be extracted any more stays `Failed` — so the mapping has no
+    /// ambiguous case.
+    fn record(&mut self, outcome: UpdateOutcome) {
+        match outcome {
+            UpdateOutcome::Indexed => self.indexed += 1,
+            UpdateOutcome::Removed | UpdateOutcome::Ignored => self.gone += 1,
+            UpdateOutcome::Failed
+            | UpdateOutcome::Unsupported
+            | UpdateOutcome::Unchanged
+            | UpdateOutcome::UnchangedFailed => self.still_failed += 1,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ScanError {
     Registry(rstxt_core::registry::Error),
@@ -481,6 +513,22 @@ impl Scanner {
         path: &Path,
         password: Option<&str>,
     ) -> Result<UpdateOutcome, ReextractError> {
+        let outcome = self.reextract_one_forced(path, password)?;
+        // Single-file interactive path: commit now so the UI's next search
+        // sees the unlocked content (a batch scan would commit at its end;
+        // the unlock has no "end" to lean on).
+        self.commit()?;
+        Ok(outcome)
+    }
+
+    /// #173: the no-commit core of a forced re-extract. Both the interactive
+    /// single-file path and the batch path run the same admission + extraction;
+    /// they differ only in *when* (and how often) the index is committed.
+    fn reextract_one_forced(
+        &mut self,
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<UpdateOutcome, ReextractError> {
         let path = &self.key_for(path);
         let (mtime, size, previous) = match self.admit(path, AdmitMode::Forced)? {
             Admit::Proceed {
@@ -491,23 +539,41 @@ impl Scanner {
             Admit::Removed => return Ok(UpdateOutcome::Removed),
             Admit::Ignored => return Ok(UpdateOutcome::Ignored),
             Admit::Unsupported => return Ok(UpdateOutcome::Unsupported),
-            // The whole point of this method: no signature check — extraction
-            // runs even though the mtime+size pair is unchanged, so Forced
-            // admission never reports Unchanged.
+            // The whole point of Forced admission: no signature check —
+            // extraction runs even though the mtime+size pair is unchanged.
             Admit::Unchanged { .. } => unreachable!("Forced admission never reports Unchanged"),
         };
-        let outcome = self
-            .extract_and_store(path, mtime, size, previous, password)
-            .map_err(ReextractError::from)?;
-        // Single-file interactive path: commit now so the UI's next search
-        // sees the unlocked content (a batch scan would commit at its end;
-        // the unlock has no "end" to lean on).
+        self.extract_and_store(path, mtime, size, previous, password)
+            .map_err(ReextractError::from)
+    }
+
+    /// #173: force-re-extract a whole group of paths with **one** index commit.
+    /// Unlike [`Self::reextract_with_password`], which commits after its single
+    /// file so an interactive unlock is immediately searchable, looping over
+    /// N files must not pay N commits (one per file). The loop re-extracts
+    /// without committing and a single [`Self::commit`] at the end publishes
+    /// everything at once. `password = None` throughout — this path never
+    /// unlocks encrypted containers, so a still-encrypted file simply fails
+    /// again instead of pretending to succeed.
+    pub fn reextract_many(&mut self, paths: &[PathBuf]) -> Result<ReparseCounts, ScanError> {
+        let mut counts = ReparseCounts::default();
+        for path in paths {
+            let outcome = match self.reextract_one_forced(path, None) {
+                Ok(outcome) => outcome,
+                // A batch carries no password, so the parser cannot answer
+                // WrongPassword; reachability guarded rather than panicking.
+                Err(ReextractError::WrongPassword) => UpdateOutcome::Failed,
+                Err(ReextractError::Scan(e)) => return Err(e),
+            };
+            counts.record(outcome);
+        }
+        // One commit for the whole group — never one per file.
         self.commit()?;
-        Ok(outcome)
+        Ok(counts)
     }
 
     /// Shared tail of [`Self::update_if_changed`] and
-    /// [`Self::reextract_with_password`]: run the extraction and write the
+    /// [`Self::reextract_one_forced`]: run the extraction and write the
     /// outcome to registry + index + failure log.
     fn extract_and_store(
         &mut self,
@@ -1052,5 +1118,21 @@ mod tests {
 
         assert_eq!(progress.files_failed, 1, "parser declined this file");
         assert_eq!(progress.files_errors, 0, "the scanner itself did not fail");
+    }
+
+    /// #173: the panel's summary line buckets every forced verdict into exactly
+    /// one of 「已索引 / 仍失败 / 已不在」, without double-counting. `Forced`
+    /// admission never yields `Unchanged`, so the buckets are unambiguous.
+    #[test]
+    fn reparse_counts_bucket_each_forced_outcome_once() {
+        let mut counts = ReparseCounts::default();
+        counts.record(UpdateOutcome::Indexed);
+        counts.record(UpdateOutcome::Indexed);
+        counts.record(UpdateOutcome::Failed);
+        counts.record(UpdateOutcome::Removed);
+        counts.record(UpdateOutcome::Ignored);
+        assert_eq!(counts.indexed, 2);
+        assert_eq!(counts.still_failed, 1);
+        assert_eq!(counts.gone, 2, "Removed + Ignored: files no longer there");
     }
 }

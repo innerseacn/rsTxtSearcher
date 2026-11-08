@@ -14,7 +14,7 @@ use tantivy::Index;
 
 use crate::config::{self, Config};
 use crate::scheduler::Scheduler;
-use crate::scanner::{ReextractError, ScanError, ScanProgress, Scanner, UpdateOutcome};
+use crate::scanner::{ReextractError, ReparseCounts, ScanError, ScanProgress, Scanner, UpdateOutcome};
 use crate::watcher::Watcher;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +85,37 @@ impl From<ReextractError> for UnlockError {
             ReextractError::Scan(ScanError::Index(te)) => {
                 UnlockError::Service(ServiceError::Index(te))
             }
+        }
+    }
+}
+
+/// #173: why re-parsing an entire 未索引文件 group did not complete. `Busy`
+/// is the explicit non-blocking answer: a scan owns the scanner mutex, so the
+/// batch never waits on it and never silently reads back an empty file list.
+#[derive(Debug)]
+pub enum ReparseError {
+    /// A scan owns the scanner; retry after it finishes.
+    Busy,
+    /// Internal failure (registry/index).
+    Service(ServiceError),
+}
+
+impl std::fmt::Display for ReparseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReparseError::Busy => write!(f, "a scan is running"),
+            ReparseError::Service(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ReparseError {}
+
+impl From<ScanError> for ReparseError {
+    fn from(e: ScanError) -> Self {
+        match e {
+            ScanError::Registry(re) => ReparseError::Service(ServiceError::Registry(re)),
+            ScanError::Index(te) => ReparseError::Service(ServiceError::Index(te)),
         }
     }
 }
@@ -488,6 +519,34 @@ impl Service {
             .map_err(UnlockError::from)
     }
 
+    /// #173: force-re-extract every file in one 未索引文件 group (across all
+    /// pages), with a single index commit at the end. Only the `parse` group
+    /// is offered in the UI; the IPC layer explicitly rejects the others.
+    ///
+    /// Non-blocking like [`Self::unlock_file`]: while a scan owns the scanner
+    /// this answers [`ReparseError::Busy`] instead of freezing the UI thread
+    /// (票 #55). Holding the scanner via [`Self::scanner_try`] is deliberate —
+    /// the cached `unindexed_files` path returns an empty vec during a scan and
+    /// would make the button look like a silent no-op, so here the full path
+    /// list is read straight from a consistent registry.
+    pub fn reparse_group(
+        &self,
+        group: UnindexedGroup,
+    ) -> Result<ReparseCounts, ReparseError> {
+        let Some(mut scanner) = self.scanner_try() else {
+            return Err(ReparseError::Busy);
+        };
+        // SQLite binds LIMIT as i64: `usize::MAX` wraps to -1, so ask for the
+        // whole group with `i64::MAX as usize` instead (offset 0, no paging).
+        let rows = unindexed::files(scanner.registry(), group, 0, i64::MAX as usize)
+            .map_err(|e| ReparseError::Service(ServiceError::Registry(e)))?;
+        let paths: Vec<PathBuf> = rows
+            .into_iter()
+            .map(|f| PathBuf::from(f.path))
+            .collect();
+        Ok(scanner.reextract_many(&paths)?)
+    }
+
     /// Non-blocking handle to the scanner: `None` while a scan owns it.
     fn scanner_try(&self) -> Option<MutexGuard<'_, Scanner>> {
         match self.scanner.try_lock() {
@@ -641,6 +700,39 @@ mod tests {
         held.join().unwrap();
         assert_eq!(service.failed_count().expect("count"), 0, "refreshed once free");
 
+        drop(service);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #173: a batch reparse must never block behind a running scan, and must
+    /// never take the "empty group" shortcut — it answers Busy explicitly.
+    #[test]
+    fn reparse_group_answers_busy_while_the_scanner_is_held() {
+        let base = std::env::temp_dir()
+            .join(format!("rstxt-svc-reparse-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let service =
+            Arc::new(Service::start_in(Config::default(), vec![], &base, |_| {}).unwrap());
+        assert!(service.wait_idle(Duration::from_secs(5)), "empty-roots scan ends");
+
+        let holder = Arc::clone(&service);
+        let held = std::thread::spawn(move || {
+            let _busy = holder.scanner.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+
+        let asker = Arc::clone(&service);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = asker.reparse_group(UnindexedGroup::Parse);
+            let _ = tx.send(matches!(r, Err(ReparseError::Busy)));
+        });
+        let was_busy = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reparse_group must answer Busy instead of waiting for the scanner");
+        assert!(was_busy);
+
+        held.join().unwrap();
         drop(service);
         let _ = std::fs::remove_dir_all(&base);
     }
