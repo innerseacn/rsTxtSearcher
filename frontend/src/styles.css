@@ -208,7 +208,7 @@ input:focus-visible,
 
 /* ---- layout ---- */
 #content { flex: 1; display: flex; min-height: 0; position: relative; }
-#main-view { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+#main-view { flex: 0 0 calc(var(--split) - var(--splitter-half)); display: flex; flex-direction: column; min-width: 0; }
 
 /* 结果表容器（票 #94）：接住原先由 #main-view 直接给 #table-scroll 的 flex 布局，
    同时作为查询中遮罩的定位上下文（遮罩只盖表头 + 行区，#result-meta 留在外面）。 */
@@ -460,8 +460,7 @@ input:focus-visible,
 
 /* ---- preview ---- */
 #preview-view {
-  width: 38%; max-width: 560px;
-  border-left: 1px solid var(--border);
+  flex: 1 1 0; min-width: 0;
   background: var(--panel); overflow: hidden;
   display: flex; flex-direction: column;
 }
@@ -1088,4 +1087,34 @@ input[type="checkbox"] { accent-color: var(--accent); }
 #failures-view::-webkit-scrollbar-thumb:active, .set-main::-webkit-scrollbar-thumb:active,
 #syntax-help::-webkit-scrollbar-thumb:active, .fp-pop::-webkit-scrollbar-thumb:active {
   background: var(--accent);
+}
+
+/* ---- 搜索结果区 / 预览区可拖动分隔条（票 #162，#164 定案 A）----
+   位置由 #content 上的 --split（结果区占 #content 的百分比）驱动，两列
+   flex 自动重排、零 JS 读尺寸、零表格重渲。--splitter-w=6px 命中区，
+   --splitter-half 是它的一半：main 与 preview 各扣半条宽后严格等宽。 */
+#content { --split: 50%; --splitter-w: 6px; --splitter-half: 3px; }
+#splitter {
+  flex: 0 0 var(--splitter-w);
+  position: relative; z-index: 3;
+  cursor: col-resize; touch-action: none;
+  background: transparent;
+}
+/* 变体 A：常态居中 1px 线（inset 0 2px 把线落在 6px 命中区中央） */
+#splitter::after {
+  content: ""; position: absolute; inset: 0 2px;
+  border-left: 1px solid var(--border);
+}
+/* hover / 键盘焦点：2px 蓝线 + 软底；焦点态可见 */
+#splitter:hover, #splitter:focus-visible { background: var(--accent-soft); }
+#splitter:hover::after, #splitter:focus-visible::after { border-left: 2px solid var(--accent); }
+#splitter:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* 按下 / 拖动中：整条高亮 + 2px 蓝线；全局禁选中并锁 col-resize 光标 */
+body.splitting #splitter { background: var(--accent-soft); }
+body.splitting #splitter::after { border-left: 2px solid var(--accent); }
+body.splitting, body.splitting * { user-select: none; cursor: col-resize; }
+/* 窄屏（≤768px，与 main.ts::drawerMq / 筛选底部抽屉同断点）：预览工具条折行，
+   配合 JS 的 px 下限夹取，窗口 < 两下限之和时结果区下限优先、预览拿剩余。 */
+@media (max-width: 768px) {
+  .preview-top { flex-wrap: wrap; }
 }

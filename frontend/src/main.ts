@@ -1826,6 +1826,99 @@ function wirePreviewNav(): void {
   });
 }
 
+// ---- 搜索结果区 / 预览区可拖动分隔条（#162，#164 定案 A）----
+// 位置存 0–1 比例（会话内有效，重启回 0.5，不进 config / 不用 localStorage）。
+// 拖动时只写 #content 上的 --split（结果区百分比），两列由 flex 自动重排、
+// 零表格重渲（table.ts 无 ResizeObserver）。可调旋钮集中在此，便于手测微调。
+const SPLITTER_PX = 6;        // 与 styles.css 的 --splitter-w 保持一致
+const MIN_MAIN_PX = 520;      // #table-head 网格硬下限 504px + 余量
+const MIN_PREVIEW_PX = 320;   // 起点值，按预览工具条实测合计微调
+const SNAP_PX = 8;            // 拖到 50% ±8px 磁吸到正中
+const KEY_STEP = 0.02;        // ←/→ 每按 2%
+let splitRatio = 0.5;
+
+function wireSplitter(): void {
+  const content = el("content");
+  const splitter = el("splitter");
+  const settingsView = el("settings-view");
+  const failuresView = el("failures-view");
+
+  // 抽屉（设置 / 失败报告）打开时禁拖禁键盘；预览空态不在此列，照常可拖。
+  const drawersOpen = (): boolean => !settingsView.hidden || !failuresView.hidden;
+
+  /** 按窗口宽 W 把比例夹到两侧 px 下限内，写 --split 并同步 aria-valuenow。
+   *  W 由调用方给：拖动用 pointerdown 缓存值（pointermove 不读 DOM），
+   *  resize / 键盘 / 双击读实时值。结果区下限优先：窗口过窄时预览只拿剩余。 */
+  const commit = (ratio: number, W: number): void => {
+    const usable = W - SPLITTER_PX;
+    if (usable <= 0) return;
+    const maxMain = Math.max(MIN_MAIN_PX, usable - MIN_PREVIEW_PX);
+    const mainPx = Math.min(Math.max(ratio * usable, MIN_MAIN_PX), maxMain);
+    splitRatio = mainPx / usable;
+    // --split 是结果区占 #content 的百分比；扣除半条宽后 main 与 preview 等宽。
+    const pct = ((mainPx + SPLITTER_PX / 2) / W) * 100;
+    content.style.setProperty("--split", `${pct}%`);
+    splitter.setAttribute("aria-valuenow", String(Math.round(splitRatio * 100)));
+  };
+  const currentWidth = (): number => content.clientWidth;
+
+  commit(splitRatio, currentWidth()); // 默认 50/50（CSS 初值已是 50%，这里按真窗口夹一次）
+
+  let dragW = 0;
+  let dragLeft = 0;
+  splitter.addEventListener("pointerdown", (e) => {
+    if (drawersOpen() || e.button !== 0) return;
+    const rect = content.getBoundingClientRect();
+    dragW = rect.width;
+    dragLeft = rect.left;
+    splitter.setPointerCapture(e.pointerId);
+    document.body.classList.add("splitting");
+    splitter.focus();
+  });
+
+  splitter.addEventListener("pointermove", (e) => {
+    if (!splitter.hasPointerCapture(e.pointerId)) return;
+    if (drawersOpen()) return;
+    const usable = dragW - SPLITTER_PX;
+    if (usable <= 0) return;
+    let mainPx = e.clientX - dragLeft - SPLITTER_PX / 2;
+    const centerPx = usable / 2;
+    if (Math.abs(mainPx - centerPx) <= SNAP_PX) mainPx = centerPx; // 50% 磁吸
+    commit(mainPx / usable, dragW);
+  });
+
+  const endDrag = (e: PointerEvent): void => {
+    if (splitter.hasPointerCapture(e.pointerId)) splitter.releasePointerCapture(e.pointerId);
+    document.body.classList.remove("splitting");
+  };
+  splitter.addEventListener("pointerup", endDrag);
+  splitter.addEventListener("pointercancel", endDrag);
+
+  splitter.addEventListener("dblclick", () => {
+    if (drawersOpen()) return;
+    commit(0.5, currentWidth());
+  });
+
+  splitter.addEventListener("keydown", (e) => {
+    if (drawersOpen()) return;
+    let r = splitRatio;
+    switch (e.key) {
+      case "ArrowLeft": r -= KEY_STEP; break;
+      case "ArrowRight": r += KEY_STEP; break;
+      case "Home": r = 0; break;
+      case "End": r = 1; break;
+      default: return;
+    }
+    e.preventDefault();
+    commit(r, currentWidth());
+  });
+
+  // 窗口 resize 按比例重算再被下限夹住；跨 768px 断点（复用 drawerMq）
+  // 时预览工具条折行，布局重新落位一次。
+  window.addEventListener("resize", () => commit(splitRatio, currentWidth()));
+  drawerMq.addEventListener("change", () => commit(splitRatio, currentWidth()));
+}
+
 function wireTable(): void {
   table = new VirtualTable((idx) => {
     patch({ selectedIndex: idx });
@@ -1960,6 +2053,7 @@ window.addEventListener("DOMContentLoaded", () => {
     wireFailures();
     wireTable();
     wirePreviewNav();
+    wireSplitter();
     wireProgress();
     await wireLaunch();
     await renderStatus();
