@@ -1,6 +1,7 @@
 import {
   openFile,
   revealDir,
+  reparseGroup,
   unindexedFiles,
   unindexedSummary,
   unlockFile,
@@ -34,6 +35,12 @@ const GROUP_HINT: Record<string, TKey> = {
   image: "hintImage",
   other: "hintOther",
 };
+
+/** #173: the one-line result of the most recent 「重新解析本组」 run. Kept at
+ *  panel level (not inside the drilldown) so it survives `panelRefresh()` even
+ *  when the parse group empties and its whole drilldown disappears. Cleared on
+ *  the next reparse and when the panel closes. */
+let reparseSummary: string | null = null;
 
 const REASON_KEY: Record<string, TKey> = {
   too_large: "reasonTooLarge",
@@ -293,6 +300,41 @@ async function exportGroupCsv(group: string): Promise<void> {
   );
 }
 
+/** #173: force-re-extract the whole parse group. The button disables itself
+ *  and shows 「处理中…」 while the async IPC runs (the command itself is async
+ *  so the window never freezes); on completion a panel-level summary line is
+ *  set and the whole panel is refreshed so counts / the selected group update.
+ *  Busy is reported as a clear line, never as an empty list or silent failure. */
+async function runReparse(
+  group: string,
+  count: number,
+  btn: HTMLButtonElement,
+  panelRefresh: () => void,
+): Promise<void> {
+  // Clear any previous result (and its DOM line) before the new run.
+  reparseSummary = null;
+  document.getElementById("reparse-result")?.remove();
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = t("reparseWorking");
+  try {
+    const out = await reparseGroup(group);
+    reparseSummary = t("reparseDone", {
+      indexed: out.indexed,
+      failed: out.still_failed,
+      gone: out.gone,
+    });
+  } catch (e) {
+    const code = String(e);
+    reparseSummary =
+      code === "scan_in_progress" ? t("reparseBusy") : `${t("reparseError")}${code}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label ?? t("reparseButton", { n: count });
+    panelRefresh();
+  }
+}
+
 /** The paged drilldown under one selected group. `panelRefresh` re-renders
  *  the whole panel (the unlock flow hands it to each row). */
 async function renderGroupDetail(
@@ -315,6 +357,21 @@ async function renderGroupDetail(
   host.appendChild(head);
 
   host.appendChild(line(t(GROUP_HINT[group] ?? "hintOther")));
+
+  // #173: only the parse group is actionable. `encrypted` unlocks per row,
+  // archive/image/other are rejected at admit time as Unsupported, so a
+  // forced re-extract there would be a guaranteed no-op — no button for them.
+  if (group === "parse" && count > 0) {
+    const reparseBtn = button(
+      t("reparseButton", { n: count }),
+      () => void runReparse(group, count, reparseBtn, panelRefresh),
+      "set-btn",
+    );
+    const bar = document.createElement("div");
+    bar.className = "fail-btns";
+    bar.appendChild(reparseBtn);
+    host.appendChild(bar);
+  }
 
   if (count === 0) {
     host.appendChild(line(t("unsupportedEmpty"), "fail-empty"));
@@ -386,7 +443,10 @@ export async function renderFailures(close: () => void): Promise<void> {
   head.className = "fail-head";
   const title = document.createElement("h1");
   title.textContent = t("unindexedTitle");
-  const btnClose = button("✕", close);
+  const btnClose = button("✕", () => {
+    reparseSummary = null;
+    close();
+  });
   btnClose.id = "failures-close";
   btnClose.className = "set-close";
   btnClose.setAttribute("aria-label", t("close"));
@@ -434,7 +494,16 @@ export async function renderFailures(close: () => void): Promise<void> {
 
   const panelRefresh = (): void => void renderFailures(close);
 
-  body.append(head, summaryLine, chips, detail);
+  body.append(head, summaryLine);
+  // #173: the reparse result lives at panel level, below the summary line —
+  // renderGroupDetail (the drilldown) is rebuilt by panelRefresh, so a result
+  // placed inside it would vanish the moment the parse group empties.
+  if (reparseSummary) {
+    const resultLine = line(reparseSummary, "fail-hint");
+    resultLine.id = "reparse-result";
+    body.appendChild(resultLine);
+  }
+  body.append(chips, detail);
   drawChips();
   const first = ordered.find((g) => g.key === selected);
   void renderGroupDetail(detail, selected, first?.count ?? 0, 0, panelRefresh);

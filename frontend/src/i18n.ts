@@ -183,8 +183,9 @@ const zh = {
   groupArchive: "压缩包",
   groupImage: "图片",
   groupOther: "其它不支持",
-  hintParse: "损坏、过大或超时的文件；修好源文件后重新扫描即可索引。",
-  hintEncrypted: "受密码保护；解锁或移除密码后重新扫描即可索引。",
+  // #173: hints point at their own action, no longer promise a plain rescan.
+  hintParse: "损坏、过大或超时的文件；修好源文件后点「重新解析本组」强制重抽取即可入库。",
+  hintEncrypted: "受密码保护；点「解锁并重试索引」输入密码即可重新抽取。",
   // ---- 解锁加密文件（票 #130）----
   unlockButton: "解锁并重试索引",
   unlockTitle: "解锁加密文件",
@@ -301,6 +302,12 @@ const zh = {
   launchErrMissingAction: "链接缺少动作，正确格式：rstxt://search?q=关键词",
   launchErrUnknownAction: "不支持的动作 “{action}”，只支持 search",
   launchErrMalformedUrl: "链接无法解析：{detail}",
+  // #173 重新解析本组（parse 组批量强制重抽取）
+  reparseButton: "重新解析本组 {n} 个文件",
+  reparseWorking: "处理中…",
+  reparseDone: "重新解析完成：已索引 {indexed} · 仍失败 {failed} · 已不在 {gone}",
+  reparseBusy: "正在扫描，请稍后再试",
+  reparseError: "重新解析失败：",
 } as const;
 
 export type TKey = keyof typeof zh;
@@ -488,8 +495,9 @@ const en: Record<TKey, string> = {
   groupArchive: "Archives",
   groupImage: "Images",
   groupOther: "Other unsupported",
-  hintParse: "Broken, oversized or timed-out files; fix the source and rescan to index them.",
-  hintEncrypted: "Password-protected; unlock or remove the password and rescan to index them.",
+  // #173: hints point at their own action, no longer promise a plain rescan.
+  hintParse: "Broken, oversized or timed-out files; after fixing the source, click “Re-parse this group” to force a fresh extraction.",
+  hintEncrypted: "Password-protected; click “Unlock & re-index” to enter the password and re-extract.",
   // ---- Unlock encrypted files (#130) ----
   unlockButton: "Unlock & re-index",
   unlockTitle: "Unlock encrypted file",
@@ -609,6 +617,12 @@ const en: Record<TKey, string> = {
   launchErrMissingAction: "The link has no action; use rstxt://search?q=…",
   launchErrUnknownAction: "Unsupported action “{action}”; only search is supported",
   launchErrMalformedUrl: "Cannot parse the link: {detail}",
+  // #173 Re-parse group (forced batch re-extract of the parse group)
+  reparseButton: "Re-parse {n} files in this group",
+  reparseWorking: "Working…",
+  reparseDone: "Re-parse complete: indexed {indexed} · still failed {failed} · gone {gone}",
+  reparseBusy: "A scan is running; try again after it finishes",
+  reparseError: "Re-parse failed: ",
 };
 
 let lang: Lang = "zh";

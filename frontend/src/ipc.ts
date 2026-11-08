@@ -219,6 +219,21 @@ export interface UnlockOut {
 export const unlockFile = (path: string, password: string): Promise<UnlockOut> =>
   invoke("unlock_file", { path, password });
 
+/** #173: the one-line result of re-parsing a whole 未索引文件 group. Counts
+ *  come straight from the backend's `UpdateOutcome` buckets. */
+export interface ReparseGroupOut {
+  indexed: number;
+  still_failed: number;
+  gone: number;
+}
+
+/** #173: force-re-extract every file in the `parse` group (across all pages)
+ *  with one index commit. Errors come back as strings: `scan_in_progress`
+ *  (Busy — never a silent empty list), `service_unavailable`,
+ *  `reparse_group_not_parse`, or the raw service error text. */
+export const reparseGroup = (group: string): Promise<ReparseGroupOut> =>
+  invoke("reparse_group", { group });
+
 /** Files whose extraction failed, path-ordered (backend caps at 500 per call). */
 export const failedFiles = (limit?: number): Promise<FailedFile[]> =>
   invoke("failed_files", { limit: limit ?? null });

@@ -16,7 +16,7 @@ use rstxt_parsers::table::{
 };
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::{ScanProgress, UpdateOutcome};
-use rstxt_service::service::{Service, ServiceStatus, UnlockError};
+use rstxt_service::service::{ReparseError, Service, ServiceStatus, UnlockError};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -1157,6 +1157,55 @@ pub fn unlock_file(
             UnlockError::Busy => "scan_in_progress".into(),
             UnlockError::WrongPassword => "wrong_password".into(),
             UnlockError::Service(se) => se.to_string(),
+        }),
+    }
+}
+
+// ---- reparse group (#173) ----
+
+/// #173: the one-line result of re-parsing a whole 未索引文件 group. Counts
+/// come straight from the service's `UpdateOutcome` buckets.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReparseGroupOut {
+    pub indexed: usize,
+    pub still_failed: usize,
+    pub gone: usize,
+}
+
+/// #173: force-re-extract every file in the `parse` group (across all pages)
+/// with one index commit, then let the panel refresh itself. Only `parse` is
+/// actionable — `encrypted` has its own unlock button, and the coverage-ledger
+/// groups (archive/image/other) are rejected at `admit` time as `Unsupported`,
+/// so a forced re-extract there would be a guaranteed no-op.
+///
+/// `async` (票 #55): a sync command body runs on the UI thread, and a whole
+/// group of files is far too much work to freeze the window for. Errors the
+/// frontend maps to zh/en: `scan_in_progress` (explicit Busy, never a silent
+/// empty list), `service_unavailable`, `reparse_group_not_parse`, plus the raw
+/// service error text for internal failures.
+#[tauri::command]
+pub async fn reparse_group(
+    state: State<'_, AppState>,
+    group: String,
+) -> Result<ReparseGroupOut, String> {
+    let parsed = rstxt_core::UnindexedGroup::from_key(&group)
+        .ok_or_else(|| format!("unknown unindexed group: {group}"))?;
+    if parsed != rstxt_core::UnindexedGroup::Parse {
+        return Err("reparse_group_not_parse".into());
+    }
+    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    let Some(s) = slot.as_ref() else {
+        return Err("service_unavailable".into());
+    };
+    match s.reparse_group(parsed) {
+        Ok(c) => Ok(ReparseGroupOut {
+            indexed: c.indexed,
+            still_failed: c.still_failed,
+            gone: c.gone,
+        }),
+        Err(e) => Err(match e {
+            ReparseError::Busy => "scan_in_progress".into(),
+            ReparseError::Service(se) => se.to_string(),
         }),
     }
 }
