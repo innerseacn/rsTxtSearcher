@@ -360,3 +360,10 @@
 - [ ] **两抽屉同开（触发词：两抽屉 / 同时打开 / 点进其中一个 / 只关另一个）** — 先开设置抽屉、再开未索引抽屉（两者可同开）：① 点真正的外部（主内容区）→ 两个都关；② 点进设置抽屉内部 → 只关未索引抽屉、设置抽屉保留；③ 点进未索引抽屉内部 → 只关设置抽屉、未索引抽屉保留；④ 点齿轮 / badge 仍只 toggle 各自抽屉。
   期望：①–④ 符合「各自的抽屉 + 触发元素」判定；`#137` 胶囊 click-outside 行为不回归（点抽屉照旧收起胶囊、点胶囊不会误开抽屉）。
 
+## O. 全局热键前置冲突检测（#170）
+
+- [ ] **录制/手动输入后立即提示 + 双语（触发词：热键 / 前置检测 / 被占用 / 保留 / 双语 / hotkey_check；改动文件 `crates/app/src/hotkey.rs`、`crates/app/src/ipc.rs`、`crates/app/src/lib.rs`、`frontend/src/ipc.ts`、`frontend/src/settings.ts`、`frontend/src/i18n.ts`、`frontend/src/styles.css`、`docs/manual-test-checklist.md`）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows）。怎么测：① 先让另一程序占用一个全局组合，展开设置「界面」分区 → 点「录制」按下该被占用组合，`#hk-in` 回填后**立即**在输入行下方看到红字「被占用」提示（不用等保存）；② 手动在 `#hk-in` 输入 `Super+L` / `Win+L` / `Control+Alt+Delete` / `F3`（或直接录制 F3）→ blur 或按 Enter 后看到 reserved 提示（系统/应用保留，不会生效）；③ 手动输入 `Ctrl+DefinitelyNotAKey` 或 `Ctrl+Shift` → blur/Enter 后看到 invalid 提示；④ 输入当前正在生效的组合（默认 `CommandOrControl+Shift+Space`）→ 提示「可用」（不误报被占用）；⑤ 留空 / 点「清除」→ 预检 ok、不报错；⑥ 切 English 保存重开 → 上述 5 类提示（ok / invalid / occupied / reserved / unverified）全英文无中文残留，切回中文同样无英文残留。
+  期望：①–⑥ 全部符合；提示是 advisory——点「保存设置」仍可保存（不禁用保存按钮）；预检绝不在每次 input 触发 IPC（只在录制完成 / 清除 / blur / Enter 各一次）。
+- [ ] **不阻断保存 / TOCTOU 回滚 / 探针不扰动当前绑定（回归）** — ① 预检显示「被占用」时仍点「保存设置」→ config_set → `hotkey::apply` 报错（`errSpan` 显示），且**旧绑定仍在**（切到别的窗口按旧热键仍能唤起）；② 预检 ok 但在保存瞬间组合被别的程序抢注 → 同样 apply 报错 + 旧绑定保留；③ 保留当前生效热键，对被占用 / reserved / 合法新组合各做几次前置检测后，切到别的窗口按当前热键 → 仍唤起主窗口并聚焦搜索框 `#q`（输入不清空），预览命中导航 F3 / Shift+F3 不受检测影响。
+  期望：check 前后 `HotkeyState.current` 不变（`unregister(prev)` 收窄、探针全程不动当前绑定、不用 `unregister_all`）；禁用 / 换绑 / 回滚三条路径行为不回归；`apply` 仍是最终裁决、`unregister_all()` 已收窄为 `unregister(prev)`；`npm run build` / `cargo test --offline --workspace` / `cargo clippy --offline --workspace --all-targets -- -D warnings` 三闸全绿。
+

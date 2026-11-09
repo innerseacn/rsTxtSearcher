@@ -189,6 +189,26 @@ export const configGet = (): Promise<Config> => invoke("config_get");
 
 export const configSet = (cfg: Config): Promise<void> => invoke("config_set", { cfg });
 
+/** #170 全局热键前置冲突检测的返回状态，settings.ts 按此走 i18n 出提示。 */
+export type HotkeyCheckStatus =
+  | "ok"
+  | "invalid"
+  | "occupied"
+  | "reserved"
+  | "unverified";
+
+/** #170 advisory 预检结果：`detail` 只带后端原始原因供排查（悬停可见）。 */
+export interface HotkeyCheckOutcome {
+  status: HotkeyCheckStatus;
+  /** 后端原始原因，仅 `invalid` / `occupied` / `unverified` 时有值。 */
+  detail?: string;
+}
+
+/** #170 查询一条 accelerator 的前置冲突检测（advisory，不阻断保存；最终裁决
+ *  仍是 config_set → hotkey::apply）。空串 = 禁用，返回 ok。 */
+export const hotkeyCheck = (accelerator: string): Promise<HotkeyCheckOutcome> =>
+  invoke("hotkey_check", { accelerator });
+
 /** Live OS autostart state (票 #115) — read back from the system, not a cached flag. */
 export const autostartGet = (): Promise<boolean> => invoke("autostart_get");
 

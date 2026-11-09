@@ -5,6 +5,8 @@ import {
   platform,
   configGet,
   configSet,
+  hotkeyCheck,
+  type HotkeyCheckStatus,
   dataDir,
   clearPointerPrevious,
   pointerStatus,
@@ -30,6 +32,35 @@ const IV_KEYS: Record<string, TKey> = {
 // the previous form's listener at the start of the next open.
 let detachHotkeyKeydown: (() => void) | null = null;
 
+// #170: 全局热键前置冲突检测（advisory）。唯一写入口 setHotkeyValue 与 #hk-in
+// 的 blur / Enter 都汇到这里：按 status 走 i18n 出提示，绝不阻断保存（apply 兜底）。
+// seq 防止慢 IPC 的旧结果覆盖用户后来输入的新值。
+let hotkeyCheckSeq = 0;
+const HOTKEY_CHECK_KEY: Record<HotkeyCheckStatus, TKey> = {
+  ok: "hotkeyCheckOk",
+  invalid: "hotkeyCheckInvalid",
+  occupied: "hotkeyCheckOccupied",
+  reserved: "hotkeyCheckReserved",
+  unverified: "hotkeyCheckUnverified",
+};
+function runHotkeyCheck(value: string): void {
+  // 设置页未开（无 #hk-check）就不发 IPC，避免无谓的试注册。
+  if (!document.getElementById("hk-check")) return;
+  const seq = ++hotkeyCheckSeq;
+  const render = (status: HotkeyCheckStatus, detail?: string): void => {
+    // 表单已关 / 期间又有更新的检测发出 → 丢弃这条过期结果。
+    const el = document.getElementById("hk-check") as HTMLElement | null;
+    if (!el || seq !== hotkeyCheckSeq) return;
+    el.textContent = t(HOTKEY_CHECK_KEY[status]);
+    el.className = `set-hint hk-check ${status}`;
+    el.title = detail ?? ""; // 后端原始原因，仅悬停可见供排查
+    el.hidden = false;
+  };
+  void hotkeyCheck(value)
+    .then((outcome) => render(outcome.status, outcome.detail))
+    .catch(() => render("unverified"));
+}
+
 /** #169: the single write entry point for the hotkey input. Recording results,
  *  the Clear button and any programmatic backfill write #hk-in only through
  *  here — #170 (W3, pre-save conflict detection) hooks its pre-check onto this
@@ -41,6 +72,7 @@ export function setHotkeyValue(next: string): void {
   if (!input) return;
   input.value = next;
   input.dispatchEvent(new Event("input", { bubbles: true }));
+  runHotkeyCheck(next); // #170 唯一写入口挂一次预检（录制结果 / 清除）
 }
 
 function section(
@@ -441,11 +473,27 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   const hkMsg = document.createElement("div");
   hkMsg.className = "set-hint hk-status";
   hkMsg.hidden = true;
+  // #170 预检提示（独立于录制态 hkMsg）：录制完成 / 清除 / blur / Enter 后
+  // 按后端 status 显示提示，advisory，不阻断保存（hotkey::apply 兜底）。
+  const hkCheck = document.createElement("div");
+  hkCheck.id = "hk-check";
+  hkCheck.className = "set-hint hk-check";
+  hkCheck.hidden = true;
   const hkHint = document.createElement("div");
   hkHint.className = "set-hint";
   hkHint.textContent = t("hotkeyHint");
-  innerAp.append(themeRow, langRow, hkRow, hkMsg, hkHint);
+  innerAp.append(themeRow, langRow, hkRow, hkMsg, hkCheck, hkHint);
   main.appendChild(secAp);
+
+  // #170：手动编辑的 #hk-in 在 blur / Enter 各触发一次预检；不做每次 input
+  // 调用（每次按键一次 IPC + 一次 RegisterHotKey 太重）。
+  hkIn.addEventListener("blur", () => runHotkeyCheck(hkIn.value));
+  hkIn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runHotkeyCheck(hkIn.value);
+    }
+  });
 
   // ---- #169 按键录制 ----
   // accelerator token 就是 W3C KeyboardEvent.code 的名字（大小写不敏感，

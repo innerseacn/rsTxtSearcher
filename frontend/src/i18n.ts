@@ -315,6 +315,12 @@ const zh = {
   hotkeyClear: "清除",
   hotkeyRecording: "按下组合键…（Esc 取消）",
   hotkeyInvalid: "无效组合：请至少按一个 Ctrl / Alt / Command 修饰键，或改用 F1–F24 / 小键盘 / 媒体键",
+  // #170 全局热键前置冲突检测（status 提示 + reserved 提示）
+  hotkeyCheckOk: "该组合可用",
+  hotkeyCheckInvalid: "无效组合：请检查按键与修饰键写法",
+  hotkeyCheckOccupied: "该组合已被占用，保存时可能失败",
+  hotkeyCheckReserved: "该组合由系统或应用保留，不会生效（如 Win+L、Ctrl+Alt+Del、F3 预览导航）",
+  hotkeyCheckUnverified: "无法确认该组合是否可用，保存时会再次校验",
 } as const;
 
 export type TKey = keyof typeof zh;
@@ -637,6 +643,12 @@ const en: Record<TKey, string> = {
   hotkeyClear: "Clear",
   hotkeyRecording: "Press a shortcut… (Esc to cancel)",
   hotkeyInvalid: "Invalid shortcut: hold at least one Ctrl / Alt / Command modifier, or use F1–F24 / numpad / media keys",
+  // #170 Global-hotkey pre-check (status + reserved hints)
+  hotkeyCheckOk: "This shortcut is available",
+  hotkeyCheckInvalid: "Invalid shortcut — check the key and modifier names",
+  hotkeyCheckOccupied: "This shortcut is taken; saving may fail",
+  hotkeyCheckReserved: "This shortcut is reserved by the system or app and won't work (e.g. Win+L, Ctrl+Alt+Del, F3 preview navigation)",
+  hotkeyCheckUnverified: "Couldn't verify this shortcut; it will be checked again on save",
 };
 
 let lang: Lang = "zh";

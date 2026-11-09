@@ -1136,3 +1136,11 @@ body.splitting, body.splitting * { user-select: none; cursor: col-resize; }
 }
 .hk-status.recording { color: var(--accent); }
 .hk-status.invalid { color: var(--danger); }
+
+/* ---- #170 全局热键前置冲突检测提示态 -------------------------------
+   #hk-check 是录制提示 hkMsg 之外的独立行内提示；基础样式走 .set-hint，
+   这里只按后端 status 上色，复用既有 token（不新增调色板）：
+   ok → calm accent，invalid/occupied/reserved → danger，unverified → muted。 */
+.hk-check.ok { color: var(--accent); }
+.hk-check.invalid, .hk-check.occupied, .hk-check.reserved { color: var(--danger); }
+.hk-check.unverified { color: var(--muted); }
