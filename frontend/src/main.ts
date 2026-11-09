@@ -49,7 +49,6 @@ import {
   EXT_GROUP_KEYS,
   chipsOf,
   clearChip,
-  countActive,
   extCounts,
   groupLabel,
   timeLabel,
@@ -490,13 +489,12 @@ function kindCapCount(f: FilterState): number {
   return (f.groupsExclude ? 1 : 0) + f.groups.length + (f.extsExclude ? 1 : 0) + f.exts.length;
 }
 
-/** 三胶囊的摘要 + 数字徽章 + 清空按钮的可用态（#137）。
+/** 三胶囊的摘要 + 数字徽章（#137）。
  *  名称/类型：无筛选「全部」，有筛选「N 项」+ 徽章；时间：预设名 / 自定义 /
- *  「全部」，单条件维度不挂数字徽章。明细仍由 #filter-chips 承担。 */
+ *  「全部」，单条件维度不挂数字徽章。明细仍由 #filter-chips 承担，
+ *  清空全部条件按钮（f-clear-chips）随 #filter-chips 一起显隐。 */
 function renderFilterBar(): void {
   const f = state.filters;
-  const clear = el2<HTMLButtonElement>("f-clear");
-  if (clear) clear.disabled = countActive(state.filters) === 0;
 
   const counts: Record<"name" | "kind", number> = { name: nameCapCount(f), kind: kindCapCount(f) };
   const sumIds = { name: "f-toggle-sum", kind: "f-cap-kind-sum" };
@@ -707,10 +705,6 @@ function wireFilters(): void {
     });
   }
 
-  el2("f-clear")?.addEventListener("click", () => {
-    clearAllFilters();
-    syncFilterInputs();
-  });
   el2("f-clear-chips")?.addEventListener("click", () => {
     clearAllFilters();
     syncFilterInputs();
@@ -808,11 +802,20 @@ function wireSort(): void {
  *  .unlock-overlay 一并排除，前者与各自 toggle 属同一次点击，后者是 body 级节点、
  *  抽屉的 contains() 覆盖不到。 */
 function isDrawerOutside(
+  event: Event,
   target: Node,
   drawerId: string,
   triggers: readonly (HTMLElement | null)[],
 ): boolean {
-  if (el2(drawerId)?.contains(target)) return false;
+  const drawer = el2(drawerId);
+  // #174/#175: composedPath() is captured at dispatch time, so it still lists
+  // the drawer among the ancestors even when a click handler removes the
+  // clicked node from the DOM mid-bubble — e.g. the settings roots-list
+  // re-render on "移除", the failures group-chip re-render on click, or the
+  // settings "清除" button's row.remove(). A live drawer.contains(target)
+  // check would wrongly report "outside" in those cases and collapse the
+  // drawer; the dispatch-time path does not.
+  if (drawer && event.composedPath().includes(drawer)) return false;
   for (const trigger of triggers) if (trigger?.contains(target)) return false;
   if (target instanceof Element && target.closest(".unlock-overlay")) return false;
   return true;
@@ -842,7 +845,7 @@ function wireNav(): void {
     const target = e.target as Node | null;
     if (!target) return;
     if (
-      isDrawerOutside(target, "settings-view", [
+      isDrawerOutside(e, target, "settings-view", [
         el2("nav-settings"),
         el2("failed-badge"),
       ])
@@ -874,7 +877,7 @@ function wireFailures(): void {
     const target = e.target as Node | null;
     if (!target) return;
     if (
-      isDrawerOutside(target, "failures-view", [
+      isDrawerOutside(e, target, "failures-view", [
         el2("nav-settings"),
         el2("failed-badge"),
       ])
@@ -1487,16 +1490,12 @@ function buildPreviewTools(): HTMLElement {
 
 /** Button label of the wrap toggle (票 #139): the text names the action the
  *  click performs, so a plain two-state button needs no extra state marker. */
-function previewWrapLabel(): string {
-  return previewWrapPref ? t("previewWrapOff") : t("previewWrapOn");
-}
-
-/** Syncs the toolbar toggle's label/aria state with `previewWrapPref`. */
+/** Syncs the toolbar wrap switch's visual/aria state with `previewWrapPref`. */
 function syncPreviewWrapButton(): void {
   const btn = document.getElementById("preview-wrap");
   if (!btn) return;
-  btn.textContent = previewWrapLabel();
-  btn.setAttribute("aria-pressed", String(previewWrapPref));
+  btn.classList.toggle("on", previewWrapPref);
+  btn.setAttribute("aria-checked", String(previewWrapPref));
 }
 
 /** Writes the wrap preference back through the settings config path (票 #139):
@@ -1792,8 +1791,13 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
     const wrapBtn = document.createElement("button");
     wrapBtn.id = "preview-wrap";
     wrapBtn.type = "button";
-    wrapBtn.textContent = previewWrapLabel();
-    wrapBtn.setAttribute("aria-pressed", String(previewWrapPref));
+    wrapBtn.className = "switch";
+    wrapBtn.setAttribute("role", "switch");
+    wrapBtn.setAttribute("aria-checked", String(previewWrapPref));
+    wrapBtn.innerHTML =
+      `<span class="switch-track"><span class="switch-knob"></span></span>` +
+      `<span class="switch-label">${t("previewWrap")}</span>`;
+    if (previewWrapPref) wrapBtn.classList.add("on");
     wrapBtn.addEventListener("click", togglePreviewWrap);
     btns.append(wrapBtn);
   }
@@ -1901,7 +1905,14 @@ function wireSplitter(): void {
   };
   const currentWidth = (): number => content.clientWidth;
 
-  commit(splitRatio, currentWidth()); // 默认 50/50（CSS 初值已是 50%，这里按真窗口夹一次）
+  const applySplit = (): void => commit(splitRatio, currentWidth());
+  applySplit(); // 默认 50/50（CSS 初值已是 50%，这里按真窗口夹一次）
+
+  // #176: Tauri webview 在 DOMContentLoaded 时未必已拿到最终窗宽——若此时按
+  // 偏小的「中间宽度」算出 --split，且之后不再发 resize 事件，默认比例就会
+  // 偏离 50%。在下一帧与 window 'load' 时各按最终布局重算一次兜底。
+  requestAnimationFrame(applySplit);
+  window.addEventListener("load", applySplit);
 
   let dragW = 0;
   let dragLeft = 0;

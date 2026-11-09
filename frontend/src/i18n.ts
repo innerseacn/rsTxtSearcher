@@ -112,8 +112,7 @@ const zh = {
   previewSourceNonUtf8: "非 UTF-8 编码，显示索引快照",
   previewModeTable: "表格",
   previewModeText: "原文",
-  previewWrapOn: "自动换行",
-  previewWrapOff: "不换行",
+  previewWrap: "自动换行",
   secRoots: "扫描根目录",
   addRoot: "添加目录…",
   removeRoot: "移除",
@@ -431,8 +430,7 @@ const en: Record<TKey, string> = {
   previewSourceNonUtf8: "Not UTF-8 — showing the index snapshot",
   previewModeTable: "Table",
   previewModeText: "Text",
-  previewWrapOn: "Wrap lines",
-  previewWrapOff: "No wrap",
+  previewWrap: "Wrap lines",
   secRoots: "Scan roots",
   addRoot: "Add folder…",
   removeRoot: "Remove",
@@ -763,7 +761,6 @@ export function applyStaticText(): void {
   fText("f-toggle-label", "fcapName");
   fText("f-cap-kind-label", "fcapKind");
   fText("f-cap-time-label", "fcapTime");
-  fText("f-clear", "filterClear");
   fText("f-clear-chips", "filterClearAll");
   fPlaceholder("f-name", "filterNamePlaceholder");
   fPlaceholder("f-path", "filterPathPlaceholder");

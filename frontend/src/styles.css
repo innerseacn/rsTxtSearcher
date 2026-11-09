@@ -236,8 +236,9 @@ input:focus-visible,
   font-size: var(--fs-md); font-family: inherit; outline: none;
 }
 #filter-bar > input:focus { border-color: var(--accent); }
+/* 文件名 / 路径 两个输入框等宽（用户 2026-11-09 请求）；flex 同值 → 同一行内平分剩余宽度 */
 #f-name { flex: 1 1 140px; min-width: 100px; }
-#f-path { flex: 1.4 1 180px; min-width: 110px; }
+#f-path { flex: 1 1 140px; min-width: 100px; }
 
 #filter-bar > button {
   flex: none; height: 28px; padding: 0 var(--sp-3);
@@ -493,9 +494,30 @@ input:focus-visible,
   font-size: var(--fs-xs); color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-.preview-btns { flex: none; display: flex; gap: var(--sp-1); }
+.preview-btns { flex: none; display: flex; gap: var(--sp-1); align-items: center; }
 .preview-modes { flex: none; display: flex; gap: var(--sp-1); }
 .preview-modes button.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+/* 自动换行 switch (票 #139): replaces the old text button. The knob shows the
+   on/off state, so the adjacent label only names the feature. Scoped to the
+   preview toolbar so the bare `.switch` class can't leak into other surfaces. */
+#preview-actions button.switch {
+  display: inline-flex; align-items: center; gap: var(--sp-1);
+  padding: 0; border: none; background: none; color: inherit;
+}
+#preview-actions button.switch:hover { border: none; color: inherit; }
+.switch-track {
+  position: relative; width: 34px; height: 18px; flex: none;
+  border-radius: 999px; background: var(--border);
+  transition: background 120ms ease;
+}
+.switch-knob {
+  position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+  border-radius: 50%; background: #fff; border: 1px solid rgba(0, 0, 0, 0.12);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  transition: left 120ms ease;
+}
+#preview-actions button.switch[aria-checked="true"] .switch-track { background: var(--accent); }
+#preview-actions button.switch[aria-checked="true"] .switch-knob { left: 18px; }
 #preview-actions button {
   padding: 3px var(--sp-2); font-size: var(--fs-sm); font-family: inherit;
   border: 1px solid var(--border); border-radius: var(--r-sm);
