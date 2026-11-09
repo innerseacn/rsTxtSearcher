@@ -803,6 +803,21 @@ function wireSort(): void {
   });
 }
 
+/** 点击抽屉外部自动收起（#172）：谓词只排除「本抽屉」自身——两个抽屉可同开，
+ *  点进其中一个时另一个仍被判为外部而关闭；触发按钮（齿轮 / badge）与 body 级
+ *  .unlock-overlay 一并排除，前者与各自 toggle 属同一次点击，后者是 body 级节点、
+ *  抽屉的 contains() 覆盖不到。 */
+function isDrawerOutside(
+  target: Node,
+  drawerId: string,
+  triggers: readonly (HTMLElement | null)[],
+): boolean {
+  if (el2(drawerId)?.contains(target)) return false;
+  for (const trigger of triggers) if (trigger?.contains(target)) return false;
+  if (target instanceof Element && target.closest(".unlock-overlay")) return false;
+  return true;
+}
+
 function wireNav(): void {
   const gear = el("nav-settings");
   const toggle = (): void => {
@@ -821,6 +836,18 @@ function wireNav(): void {
   gear.addEventListener("click", toggle);
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !el("settings-view").hidden) toggle();
+  });
+  document.addEventListener("click", (e) => {
+    if (el("settings-view").hidden) return;
+    const target = e.target as Node | null;
+    if (!target) return;
+    if (
+      isDrawerOutside(target, "settings-view", [
+        el2("nav-settings"),
+        el2("failed-badge"),
+      ])
+    )
+      toggle();
   });
 }
 
@@ -841,6 +868,18 @@ function wireFailures(): void {
   badge.addEventListener("click", () => (view.hidden ? open() : close()));
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !view.hidden) close();
+  });
+  document.addEventListener("click", (e) => {
+    if (view.hidden) return;
+    const target = e.target as Node | null;
+    if (!target) return;
+    if (
+      isDrawerOutside(target, "failures-view", [
+        el2("nav-settings"),
+        el2("failed-badge"),
+      ])
+    )
+      close();
   });
 }
 
