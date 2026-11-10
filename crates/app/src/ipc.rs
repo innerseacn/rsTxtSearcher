@@ -865,6 +865,20 @@ pub async fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config)
     Ok(())
 }
 
+// ---- hotkey pre-check (#170) ----
+
+/// #170 全局热键前置冲突检测（advisory，**不阻断保存**；最终裁决仍是
+/// `hotkey::apply`）。纯判定（解析 / 静态表 / 当前绑定短路）在
+/// `hotkey::classify`，这里把 `hotkey::check` 的结果原样透传给前端。
+///
+/// `async`（与 [`config_set`] 同理，票 #55）：探针要经插件的 `run_main_thread`
+/// 派发，留在 worker 线程才不会占住 UI 线程，也不会与持有同一把子系统锁的
+/// `apply` 抢主线程而死锁。
+#[tauri::command]
+pub async fn hotkey_check(app: AppHandle, accelerator: String) -> crate::hotkey::CheckOutcome {
+    crate::hotkey::check(&app, &accelerator)
+}
+
 /// Read back the live OS autostart state (票 #115): reflects a login item the
 /// user added or removed by hand, not a remembered flag.
 #[tauri::command]

@@ -364,3 +364,10 @@
 - [ ] **抽屉内自摘节点按钮不误收起（#174/#175，触发词：移除根目录 / 清除指针残留 / 未索引标签筛选；改动文件 `frontend/src/main.ts`）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`。怎么测：① 设置抽屉多添几个根目录 → 点其中一个「移除」→ 抽屉**保持打开**、列表里**仅该行消失**、其余仍在（无需 Save 也维持显示，Save 才落盘）；② 设置 → 存储位置若显「指针残留」行，点「清除」→ 抽屉保持打开、该行消失；③ 未索引文件页点「加密 / 压缩包 / 图片 / 不支持」等分组标签 → 抽屉**保持打开**、仅下钻切换该分组；④ 上述各按钮点击后，再点真正外部（主内容区）→ 仍正常收起（外部判定未被破坏）；⑤ 触发词复验：移除根目录后不出现「重开设置所有根目录清空」现象（之前是自摘节点导致 `composedPath` 误判外部所致）。
   期望：①–⑤ 全部符合；根因是 `isDrawerOutside` 改用 `event.composedPath()`（派发时捕获祖先链），修复点击会重渲染并摘除自身的按钮（移除根目录 / 清除残留 / 未索引标签）误判为外部而收起；外部点击收起行为不变；零 Rust 改动、零新依赖，`npm run build` 等三闸全绿。
 
+## O. 全局热键前置冲突检测（#170）
+
+- [ ] **录制/手动输入后立即提示 + 双语（触发词：热键 / 前置检测 / 被占用 / 保留 / 双语 / hotkey_check；改动文件 `crates/app/src/hotkey.rs`、`crates/app/src/ipc.rs`、`crates/app/src/lib.rs`、`frontend/src/ipc.ts`、`frontend/src/settings.ts`、`frontend/src/i18n.ts`、`frontend/src/styles.css`、`docs/manual-test-checklist.md`）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows）。怎么测：① 先让另一程序占用一个全局组合，展开设置「界面」分区 → 点「录制」按下该被占用组合，`#hk-in` 回填后**立即**在输入行下方看到红字「被占用」提示（不用等保存）；② 手动在 `#hk-in` 输入 `Super+L` / `Win+L` / `Control+Alt+Delete` / `F3`（或直接录制 F3）→ blur 或按 Enter 后看到 reserved 提示（系统/应用保留，不会生效）；③ 手动输入 `Ctrl+DefinitelyNotAKey` 或 `Ctrl+Shift` → blur/Enter 后看到 invalid 提示；④ 输入当前正在生效的组合（默认 `CommandOrControl+Shift+Space`）→ 提示「可用」（不误报被占用）；⑤ 留空 / 点「清除」→ 预检 ok、不报错；⑥ 切 English 保存重开 → 上述 5 类提示（ok / invalid / occupied / reserved / unverified）全英文无中文残留，切回中文同样无英文残留。
+  期望：①–⑥ 全部符合；提示是 advisory——点「保存设置」仍可保存（不禁用保存按钮）；预检绝不在每次 input 触发 IPC（只在录制完成 / 清除 / blur / Enter 各一次）。
+- [ ] **不阻断保存 / TOCTOU 回滚 / 探针不扰动当前绑定（回归）** — ① 预检显示「被占用」时仍点「保存设置」→ config_set → `hotkey::apply` 报错（`errSpan` 显示），且**旧绑定仍在**（切到别的窗口按旧热键仍能唤起）；② 预检 ok 但在保存瞬间组合被别的程序抢注 → 同样 apply 报错 + 旧绑定保留；③ 保留当前生效热键，对被占用 / reserved / 合法新组合各做几次前置检测后，切到别的窗口按当前热键 → 仍唤起主窗口并聚焦搜索框 `#q`（输入不清空），预览命中导航 F3 / Shift+F3 不受检测影响。
+  期望：check 前后 `HotkeyState.current` 不变（`unregister(prev)` 收窄、探针全程不动当前绑定、不用 `unregister_all`）；禁用 / 换绑 / 回滚三条路径行为不回归；`apply` 仍是最终裁决、`unregister_all()` 已收窄为 `unregister(prev)`；`npm run build` / `cargo test --offline --workspace` / `cargo clippy --offline --workspace --all-targets -- -D warnings` 三闸全绿。
+
