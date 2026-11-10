@@ -9,6 +9,7 @@
 //!    `autostart_is_enabled`）；
 //! 3. Explorer 右键「在此搜索」两棵 `Directory\shell\rsTxtSearcher` 键（#123，
 //!    `context_menu_apply`）。
+//!
 //! 协议键写在 `HKCU\Software\Classes\rstxt`（当前用户、无需管理员）：
 //!
 //! ```text
@@ -248,7 +249,7 @@ pub fn autostart_is_enabled() -> Result<bool, String> {
         return Ok(false);
     }
     let approved = read_value(AUTOSTART_APPROVED, AUTOSTART_VALUE)?;
-    let task_manager_enabled = approved.map_or(true, |bytes| {
+    let task_manager_enabled = approved.is_none_or(|bytes| {
         bytes.len() < 8 || bytes[bytes.len() - 8..].iter().all(|b| *b == 0)
     });
     Ok(task_manager_enabled)
