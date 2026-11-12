@@ -252,6 +252,15 @@ input:focus-visible,
 
 /* ---- 三胶囊 + 浮层（票 #137，原型 filter-panel-c）---- */
 .fcap-wrap { position: relative; flex: none; display: inline-flex; }
+/* #184 定案 A：透明伪元素吃掉按钮与浮层之间的 6px 缝隙，让 .fcap-wrap 的
+   hover 命中域几何连续——否则指针穿过缝隙时 mouseleave 先触发、浮层在抵达前就关。
+   高度由 JS 的具名常量 BRIDGE_PX 经 --bridge-px 驱动；z-index 低于 .fp-pop(40)。 */
+.fcap-wrap::after {
+  content: ""; position: absolute;
+  left: 0; right: 0; top: 100%;
+  height: var(--bridge-px, 6px);
+  z-index: 1;
+}
 #filter-bar .fcap {
   height: 28px; padding: 0 10px;
   display: inline-flex; align-items: center; gap: 5px;
@@ -266,6 +275,8 @@ input:focus-visible,
 #filter-bar .fcap[aria-expanded="true"] {
   border-color: var(--accent); color: var(--accent); background: var(--accent-soft);
 }
+/* #184：点击锁定（pin）态软环——移出不关，须点外部 / Esc。 */
+#filter-bar .fcap.pinned { box-shadow: 0 0 0 2px var(--accent-soft); }
 .fcap-sum { color: var(--muted); font-size: var(--fs-sm); }
 .fcap.on .fcap-sum, .fcap[aria-expanded="true"] .fcap-sum { color: var(--accent); }
 .fcap-caret { font-size: 10px; color: var(--muted); }
@@ -278,7 +289,7 @@ input:focus-visible,
 }
 
 .fp-pop {
-  position: absolute; top: calc(100% + 6px); left: 0; z-index: 40;
+  position: absolute; top: calc(100% + var(--bridge-px, 6px)); left: 0; z-index: 40;
   min-width: 300px; max-width: calc(100vw - 24px);
   max-height: min(70vh, 460px); overflow: auto;
   padding: var(--sp-3);
@@ -286,6 +297,12 @@ input:focus-visible,
   border: 1px solid var(--border);
   border-radius: var(--r-md);
   box-shadow: 0 10px 28px rgb(0 0 0 / 18%);
+}
+
+/* #184：触屏 / 无 hover 能力 / 窄屏底部抽屉不桥接（抽屉不与按钮相邻），
+   JS 侧 hoverMode() 同时关闭 hover 逻辑，回退点击路径。 */
+@media (hover: none), (pointer: coarse), (max-width: 768px) {
+  .fcap-wrap::after { display: none; }
 }
 
 /* 窄屏遮罩：只在 ≤768px 且 JS 置位（浮层开着）时显示 */

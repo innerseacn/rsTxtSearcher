@@ -453,9 +453,15 @@ function wireHelp(): void {
 // ——筛选只作用在已经取回的全量结果集上（#68 §5）。
 
 let extSearchTerm = "";
-// ---- 三胶囊开合（票 #137）----
+// ---- 三胶囊开合（票 #137 / #184）----
 // 名称/类型/时间三个胶囊，浮层容器一次只开一个；≤768px 时同一容器由 CSS
 // 切成底部抽屉（断点与 styles.css 的媒体查询保持一字不差）。
+// #184 定案 A：桌面且可 hover 的精确指针下改为「hover 打开 + 点击锁定」；手感参数
+// 全部集中在此，不散落魔数（交互原型 rstxt-183-hover-prototype.html 已自验 17/17）。
+const HOVER_INTENT_MS = 120;   // hover-intent 移入延迟：掠过不弹
+const CLOSE_GRACE_MS = 200;    // 移出宽限：兜底桥接之外的斜向移动
+const BRIDGE_PX = 6;           // 按钮与浮层间的几何缝隙，驱动 CSS 变量 --bridge-px
+const BREAKPOINT_PX = 768;     // 桌面/窄屏断点，与 styles.css @media 一字不差
 type FilterCapsule = "name" | "kind" | "time";
 const CAPS: readonly FilterCapsule[] = ["name", "kind", "time"];
 const CAP_BUTTON: Record<FilterCapsule, string> = {
@@ -470,7 +476,17 @@ const CAP_POPOVER: Record<FilterCapsule, string> = {
 };
 /** 当前展开的胶囊；null = 全关。展开时每次渲染都要刷新浮层内容（取值来自当前结果集）。 */
 let openCap: FilterCapsule | null = null;
-const drawerMq = window.matchMedia("(max-width: 768px)");
+const drawerMq = window.matchMedia(`(max-width: ${BREAKPOINT_PX}px)`);
+const hoverMq = window.matchMedia("(hover: hover) and (pointer: fine)");
+/** 定案 A 启用门槛（一处集中）：仅桌面（>768px）且指针设备支持 hover；
+ *  窄屏 / 触屏 / 键盘一律回退现有点击开抽屉与 toggle 路径。 */
+function hoverMode(): boolean {
+  return hoverMq.matches && !drawerMq.matches;
+}
+// hover 调度的全部状态；任何关闭路径都经 setCapsuleOpen(null) 统一清零，避免异步回弹。
+let hoverIntentTimer: number | undefined;
+let closeGraceTimer: number | undefined;
+let pinned = false;   // 点击锁定：移出不关，须点外部 / Esc 才关
 let nameTimer: number | undefined;
 let pathTimer: number | undefined;
 
@@ -633,8 +649,16 @@ function renderFilterPanel(): void {
   fillSelect("f-time", ["", "today", "yesterday", "60d"], (v) => timeLabel(v as TimePreset), f.timePreset);
 }
 
-/** 开关三胶囊（#137）：一次只开一个；aria-expanded 跟随各自胶囊（#f-toggle
- *  的开合语义原样保留在「名称」胶囊上）；≤768px 时给遮罩置位。 */
+/** 锁定态视觉（软环）跟随 pinned / openCap；与浮层内容刷新解耦。 */
+function renderPin(): void {
+  for (const c of CAPS) {
+    el2(CAP_BUTTON[c])?.classList.toggle("pinned", pinned && openCap === c);
+  }
+}
+
+/** 开关三胶囊（#137 / #184）：一次只开一个；aria-expanded 跟随各自胶囊（#f-toggle
+ *  的开合语义原样保留在「名称」胶囊上）；≤768px 时给遮罩置位。#184：关闭（cap=null）
+ *  时统一清掉 hover 待打开 / 待关闭定时器与锁定态，避免异步回弹把浮层又打开。 */
 function setCapsuleOpen(cap: FilterCapsule | null): void {
   openCap = cap;
   for (const c of CAPS) {
@@ -645,7 +669,14 @@ function setCapsuleOpen(cap: FilterCapsule | null): void {
   }
   const mask = el2("fp-mask");
   if (mask) mask.hidden = cap === null || !drawerMq.matches;
-  if (cap !== null) renderFilterPanel();
+  if (cap === null) {
+    cancelHoverIntent();
+    cancelCloseGrace();
+    pinned = false;
+  } else {
+    renderFilterPanel();
+  }
+  renderPin();
 }
 
 /** 桌面浮层右缘出视口时左移夹回（原型 filter-panel-c 的 place()）；
@@ -659,24 +690,93 @@ function clampPopover(cap: FilterCapsule): void {
   if (overflow > 0) pop.style.left = `${-overflow}px`;
 }
 
-/** 三胶囊的开合事件（#137）：点胶囊开/关（一次只开一个）；点胶囊与浮层之外
- *  关闭；Esc 关闭；≤768px 点遮罩收起；跨断点变化时直接收起。勾选走
- *  setFilters → renderAll，不开合——「勾选立即生效且浮层不关」。 */
+// ---- #184 定案 A 的 hover 调度（判定域挂在 .fcap-wrap：静态、不被 renderAll 重建）----
+function cancelHoverIntent(): void {
+  if (hoverIntentTimer !== undefined) window.clearTimeout(hoverIntentTimer);
+  hoverIntentTimer = undefined;
+}
+function cancelCloseGrace(): void {
+  if (closeGraceTimer !== undefined) window.clearTimeout(closeGraceTimer);
+  closeGraceTimer = undefined;
+}
+/** 打开 / 切换到 cap 的未锁定态。setCapsuleOpen 一次只开一个，故从相邻胶囊
+ *  滑过来是即时替换，不出现双浮层同框 / 闪烁。 */
+function openHoverCap(cap: FilterCapsule): void {
+  pinned = false;
+  setCapsuleOpen(cap);
+  clampPopover(cap);
+}
+function onWrapEnter(cap: FilterCapsule): void {
+  cancelCloseGrace();                            // 指针回到胶囊 / 浮层：撤销待关闭
+  if (!hoverMode() || openCap === cap) return;  // 门槛外 / 已开（含锁定）保持
+  cancelHoverIntent();                          // 滑到相邻胶囊：取消旧的待打开
+  if (openCap !== null) {
+    openHoverCap(cap);                          // 已有浮层 → 立即跟随切换
+    return;
+  }
+  hoverIntentTimer = window.setTimeout(() => {
+    hoverIntentTimer = undefined;
+    if (openCap === null && hoverMode()) openHoverCap(cap);
+  }, HOVER_INTENT_MS);
+}
+function onWrapLeave(cap: FilterCapsule): void {
+  cancelHoverIntent();                          // intent 期间离开 → 不打开
+  if (!hoverMode() || openCap !== cap || pinned) return;   // 锁定态移出不关
+  cancelCloseGrace();
+  closeGraceTimer = window.setTimeout(() => {
+    closeGraceTimer = undefined;
+    if (openCap === cap && !pinned) setCapsuleOpen(null);
+  }, CLOSE_GRACE_MS);
+}
+
+/** 三胶囊的开合事件（#137 / #184）。桌面 hover 模式：hover 打开 + 点击锁定（pin）；
+ *  点外部 / Esc / 跨断点收起（锁定态同样收起）。窄屏 / 触屏 / 键盘（click 的
+ *  detail===0）回退原点击开抽屉与 toggle 路径。勾选走 setFilters → renderAll，
+ *  不开合——「勾选立即生效且浮层不关」。外部点击用 composedPath（#174/#175：
+ *  浮层内自摘节点重建 DOM 时不误关）。 */
 function wireCapsules(): void {
+  // 具名常量 BRIDGE_PX 是唯一事实源：TS 侧经 CSS 变量驱动桥接高度与浮层缝隙。
+  document.documentElement.style.setProperty("--bridge-px", `${BRIDGE_PX}px`);
+  const wrapOf = (cap: FilterCapsule): Element | null =>
+    el2(CAP_BUTTON[cap])?.closest(".fcap-wrap") ?? null;
   for (const cap of CAPS) {
-    el2<HTMLButtonElement>(CAP_BUTTON[cap])?.addEventListener("click", () => {
-      const next = openCap === cap ? null : cap;
-      setCapsuleOpen(next);
-      if (next !== null) clampPopover(next);
+    const btn = el2<HTMLButtonElement>(CAP_BUTTON[cap]);
+    const wrap = wrapOf(cap);
+    wrap?.addEventListener("mouseenter", () => onWrapEnter(cap));
+    wrap?.addEventListener("mouseleave", () => onWrapLeave(cap));
+    btn?.addEventListener("click", (e) => {
+      const keyboard = e.detail === 0;   // 键盘 Enter / Space 触发的 click
+      cancelHoverIntent();
+      cancelCloseGrace();
+      if (!hoverMode() || keyboard) {
+        // 回退路径：点击 toggle（一次只开一个），保留键盘与窄屏 / 触屏语义。
+        pinned = false;
+        const next = openCap === cap ? null : cap;
+        setCapsuleOpen(next);
+        if (next !== null) clampPopover(next);
+        return;
+      }
+      // hover 模式 + 指针点击 = 锁定 / 解锁（pin）：解锁只退视觉、保持打开。
+      if (openCap !== cap) {
+        pinned = true;
+        setCapsuleOpen(cap);           // 未开则打开 / 开着别的则立即切换
+        clampPopover(cap);
+      } else {
+        pinned = !pinned;
+        renderPin();
+      }
     });
   }
   document.addEventListener("click", (e) => {
     if (openCap === null) return;
-    const target = e.target as Node | null;
-    if (!target) return;
+    // #174/#175：派发时捕获祖先链。浮层内控件若在 click 中重建并摘除自身节点，
+    // 实时 contains(target) 会误判「外部」而收起；composedPath 不会。
+    // .fp-pop 是 .fcap-wrap 的后代、桥接伪元素命中 wrap，故一次 wrap 判定即覆盖
+    // 胶囊按钮 + 6px 缝隙 + 浮层。
+    const path = e.composedPath();
     for (const cap of CAPS) {
-      if (el2(CAP_BUTTON[cap])?.contains(target)) return;
-      if (el2(CAP_POPOVER[cap])?.contains(target)) return;
+      const wrap = wrapOf(cap);
+      if (wrap && path.includes(wrap)) return;
     }
     setCapsuleOpen(null);
   });

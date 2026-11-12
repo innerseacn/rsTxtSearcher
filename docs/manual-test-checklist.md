@@ -371,3 +371,18 @@
 - [ ] **不阻断保存 / TOCTOU 回滚 / 探针不扰动当前绑定（回归）** — ① 预检显示「被占用」时仍点「保存设置」→ config_set → `hotkey::apply` 报错（`errSpan` 显示），且**旧绑定仍在**（切到别的窗口按旧热键仍能唤起）；② 预检 ok 但在保存瞬间组合被别的程序抢注 → 同样 apply 报错 + 旧绑定保留；③ 保留当前生效热键，对被占用 / reserved / 合法新组合各做几次前置检测后，切到别的窗口按当前热键 → 仍唤起主窗口并聚焦搜索框 `#q`（输入不清空），预览命中导航 F3 / Shift+F3 不受检测影响。
   期望：check 前后 `HotkeyState.current` 不变（`unregister(prev)` 收窄、探针全程不动当前绑定、不用 `unregister_all`）；禁用 / 换绑 / 回滚三条路径行为不回归；`apply` 仍是最终裁决、`unregister_all()` 已收窄为 `unregister(prev)`；`npm run build` / `cargo test --offline --workspace` / `cargo clippy --offline --workspace --all-targets -- -D warnings` 三闸全绿。
 
+## S. 三胶囊 hover 展开（#184）
+
+> 定案 A（#183，2026-11-11）：桌面 hover 打开 + 点击锁定（pin）+ 6px 几何桥接/移出宽限 + 相邻立即切换 + 一次只开一个；零 Rust / 零 config / 零 ipc / 零 per-OS 分支。手感参数集中在 `frontend/src/main.ts` 一处具名常量（`HOVER_INTENT_MS=120` / `CLOSE_GRACE_MS=200` / `BRIDGE_PX=6` / `BREAKPOINT_PX=768`），不散落魔数；值降级为具名常量，手感由本节覆盖。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。
+
+- [ ] **hover 打开 / 移入延迟 / 移出宽限 / 6px 缝隙可达（触发词：hover / 悬停 / 掠过 / 宽限 / 缝隙 / 120 / 200；改动文件 `frontend/src/main.ts`、`frontend/src/styles.css`、`docs/manual-test-checklist.md`）** — 窗口宽于 768px 且接鼠标，把指针移到「名称」胶囊上停住；再快速掠过三个胶囊不停留；接着把指针从按钮缓慢竖直下移、穿过按钮与浮层之间那 6px 缝隙进入浮层。
+  期望：停住约 120ms 内浮层在胶囊下方展开；快速掠过不弹浮层；指针离开胶囊与浮层区域约 200ms 后浮层才收起（不是立刻消失）；下移穿过 6px 缝隙全程浮层保持展开、勾选框可点（几何桥接 + 短宽限双保险，不出现「指针还没到浮层就关」）。
+- [ ] **点击锁定 / 连续勾选 / 点外部与 Esc 收起（触发词：锁定 / pin / 软环 / 连续勾选 / 点外部 / Esc）** — hover 展开「类型」胶囊后点一下该胶囊（出现软环 = 锁定），把指针移到浮层外任意处停留，再回浮层连勾多个类别/扩展名；最后分别试点主内容区、按 Esc、再点该胶囊解锁。
+  期望：锁定后移出不关、软环可见；浮层内连续勾选即时生效（chips 与结果即时更新）且浮层始终不关、不出现双浮层同框；点外部 / Esc 立即收起并清掉锁定（软环消失）；再点胶囊解锁后恢复 hover 态（移出按宽限收起），勾选不关契约与 #137 一致。
+- [ ] **相邻立即切换 / 一次只开一个（触发词：相邻 / 立即切换 / 一次一个 / 闪烁 / 双浮层）** — 展开任一胶囊后把指针横向滑到相邻胶囊，来回滑几次。
+  期望：浮层即时跟到新胶囊，任何时刻最多一个浮层、无双浮层同框、无闪烁；切换会取消旧胶囊的待关闭计时（滑走再滑回不误关）。
+- [ ] **窄屏 / 触屏回退点击抽屉（触发词：768 / 抽屉 / 触屏 / 点击 / 遮罩 / 跨断点）** — 把窗口缩到 ≤768px（或在触屏 / 无精确指针设备），依次点三个胶囊；开合期间把窗口拉回宽屏。
+  期望：不出现 hover 展开，仍是一次点击开底部抽屉（整宽 + 遮罩 + 抓手、无「完成」按钮）、再点收起；点遮罩 / Esc / 跨断点自动收起且清理锁定态；窄屏下不桥接那 6px 缝隙、无误触；`#fp-mask` 遮罩层级正常。
+- [ ] **键盘路径 / ARIA / 双语 / 右缘夹回 / 自摘节点防回归（触发词：Tab / Enter / Space / aria-expanded / English / clamp / composedPath）** — 用 Tab 聚焦胶囊按 Enter / Space 展开、勾选、Esc 收起；把窗口右缘留给靠右的「时间」胶囊使浮层出视口；设置里切 English 再切回中文；在浮层内点会重建自身 DOM 的控件（类别/扩展名勾选、全选/清空）。
+  期望：键盘走原点击 toggle 路径（不出现锁定软环）、`aria-expanded` 随开合同步、焦点态可见；浮层右缘出视口时左移夹回（`clampPopover` 不变）；`aria-expanded` / `aria-controls` / focus 路径与 zh/en 文案无回归；浮层内自摘节点按钮不误关（`composedPath()` 外部判定，#174/#175 不回归）；`.on` / 徽章 / chips / 命中数状态回显照旧。
+
