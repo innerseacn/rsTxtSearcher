@@ -1978,7 +1978,10 @@ const MIN_MAIN_PX = 520;      // #table-head 网格硬下限 504px + 余量
 const MIN_PREVIEW_PX = 320;   // 起点值，按预览工具条实测合计微调
 const SNAP_PX = 8;            // 拖到 50% ±8px 磁吸到正中
 const KEY_STEP = 0.02;        // ←/→ 每按 2%
-let splitRatio = 0.5;
+// 只存「用户意图比例」（拖动 / 键盘 / 双击写入），永不按窗宽夹紧（#187 / #186 定案 A）。
+// 夹紧后的实际显示比例由 commit() 局部计算并写 DOM——两者分离，窄窗夹紧值不再污染意图，
+// 兜底重算 / resize / 跨断点都按用户拖过的意图重新落位，默认 50/50 不会被固化成 76:24。
+let intentRatio = 0.5;
 
 function wireSplitter(): void {
   const content = el("content");
@@ -1991,28 +1994,32 @@ function wireSplitter(): void {
 
   /** 按窗口宽 W 把比例夹到两侧 px 下限内，写 --split 并同步 aria-valuenow。
    *  W 由调用方给：拖动用 pointerdown 缓存值（pointermove 不读 DOM），
-   *  resize / 键盘 / 双击读实时值。结果区下限优先：窗口过窄时预览只拿剩余。 */
+   *  resize / 键盘 / 双击读实时值。结果区下限优先：窗口过窄时预览只拿剩余。
+   *  ratio 是用户意图，不写回模块变量；shown 是夹紧后实际比例，仅用于 DOM。 */
   const commit = (ratio: number, W: number): void => {
     const usable = W - SPLITTER_PX;
     if (usable <= 0) return;
     const maxMain = Math.max(MIN_MAIN_PX, usable - MIN_PREVIEW_PX);
     const mainPx = Math.min(Math.max(ratio * usable, MIN_MAIN_PX), maxMain);
-    splitRatio = mainPx / usable;
+    const shown = mainPx / usable;
     // --split 是结果区占 #content 的百分比；扣除半条宽后 main 与 preview 等宽。
     const pct = ((mainPx + SPLITTER_PX / 2) / W) * 100;
     content.style.setProperty("--split", `${pct}%`);
-    splitter.setAttribute("aria-valuenow", String(Math.round(splitRatio * 100)));
+    splitter.setAttribute("aria-valuenow", String(Math.round(shown * 100)));
   };
   const currentWidth = (): number => content.clientWidth;
 
-  const applySplit = (): void => commit(splitRatio, currentWidth());
+  const applySplit = (): void => commit(intentRatio, currentWidth());
   applySplit(); // 默认 50/50（CSS 初值已是 50%，这里按真窗口夹一次）
 
-  // #176: Tauri webview 在 DOMContentLoaded 时未必已拿到最终窗宽——若此时按
+  // #176 / #187: Tauri webview 在 DOMContentLoaded 时未必已拿到最终窗宽——若此时按
   // 偏小的「中间宽度」算出 --split，且之后不再发 resize 事件，默认比例就会
-  // 偏离 50%。在下一帧与 window 'load' 时各按最终布局重算一次兜底。
+  // 偏离 50%。在下一帧与 window 'load' 时各按最终布局重算一次兜底；重算读的是
+  // 意图比例，不会再被夹紧值污染。wireSplitter 在 await configGet() 之后才挂 load，
+  // 此时 load 可能已触发（监听永不回调），故 readyState 已 complete 时立即补算一次。
   requestAnimationFrame(applySplit);
   window.addEventListener("load", applySplit);
+  if (document.readyState === "complete") applySplit();
 
   let dragW = 0;
   let dragLeft = 0;
@@ -2034,7 +2041,8 @@ function wireSplitter(): void {
     let mainPx = e.clientX - dragLeft - SPLITTER_PX / 2;
     const centerPx = usable / 2;
     if (Math.abs(mainPx - centerPx) <= SNAP_PX) mainPx = centerPx; // 50% 磁吸
-    commit(mainPx / usable, dragW);
+    intentRatio = mainPx / usable;
+    commit(intentRatio, dragW);
   });
 
   const endDrag = (e: PointerEvent): void => {
@@ -2046,12 +2054,13 @@ function wireSplitter(): void {
 
   splitter.addEventListener("dblclick", () => {
     if (drawersOpen()) return;
-    commit(0.5, currentWidth());
+    intentRatio = 0.5;
+    commit(intentRatio, currentWidth());
   });
 
   splitter.addEventListener("keydown", (e) => {
     if (drawersOpen()) return;
-    let r = splitRatio;
+    let r = intentRatio;
     switch (e.key) {
       case "ArrowLeft": r -= KEY_STEP; break;
       case "ArrowRight": r += KEY_STEP; break;
@@ -2060,13 +2069,14 @@ function wireSplitter(): void {
       default: return;
     }
     e.preventDefault();
-    commit(r, currentWidth());
+    intentRatio = r;
+    commit(intentRatio, currentWidth());
   });
 
   // 窗口 resize 按比例重算再被下限夹住；跨 768px 断点（复用 drawerMq）
-  // 时预览工具条折行，布局重新落位一次。
-  window.addEventListener("resize", () => commit(splitRatio, currentWidth()));
-  drawerMq.addEventListener("change", () => commit(splitRatio, currentWidth()));
+  // 时预览工具条折行，布局重新落位一次。均读意图比例，不被夹紧结果固化。
+  window.addEventListener("resize", () => commit(intentRatio, currentWidth()));
+  drawerMq.addEventListener("change", () => commit(intentRatio, currentWidth()));
 }
 
 function wireTable(): void {
