@@ -356,21 +356,28 @@ async function renderGroupDetail(
   head.append(title, button(t("csvExport"), () => void exportGroupCsv(group), "fail-export"));
   host.appendChild(head);
 
-  host.appendChild(line(t(GROUP_HINT[group] ?? "hintOther")));
-
-  // #173: only the parse group is actionable. `encrypted` unlocks per row,
-  // archive/image/other are rejected at admit time as Unsupported, so a
-  // forced re-extract there would be a guaranteed no-op — no button for them.
   if (group === "parse" && count > 0) {
+    // #189 定案 B：说明 + 按钮合成一条行动条，整条随按钮一起显隐（parse 且
+    // count>0 才出现）。真的不渲染旧的 .fail-hint 单行与 .fail-btns 容器 ——
+    // 隐藏节点仍会进 a11y 树，正是「看不到按钮」最容易复发的形态。
+    // 仅 parse 组有强制重抽入口：encrypted 逐行解锁，archive/image/other 在
+    // admit 时就判为 Unsupported，强制重抽必是 no-op（#168 定案不破）。
+    const actionBar = document.createElement("div");
+    actionBar.className = "fail-action-bar";
+    const txt = document.createElement("span");
+    txt.className = "txt";
+    txt.textContent = t("hintParse");
     const reparseBtn = button(
       t("reparseButton", { n: count }),
       () => void runReparse(group, count, reparseBtn, panelRefresh),
-      "set-btn",
+      "cta",
     );
-    const bar = document.createElement("div");
-    bar.className = "fail-btns";
-    bar.appendChild(reparseBtn);
-    host.appendChild(bar);
+    actionBar.append(txt, reparseBtn);
+    host.appendChild(actionBar);
+  } else {
+    // 其余四组的单行 hint 原样保留；parse 组 count===0 也保持现状（该场景
+    // 的 hint 口径归 #188，本票不动）。
+    host.appendChild(line(t(GROUP_HINT[group] ?? "hintOther")));
   }
 
   if (count === 0) {

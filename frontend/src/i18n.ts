@@ -183,7 +183,7 @@ const zh = {
   groupImage: "图片",
   groupOther: "其它不支持",
   // #173: hints point at their own action, no longer promise a plain rescan.
-  hintParse: "损坏、过大或超时的文件；修好源文件后点「重新解析本组」强制重抽取即可入库。",
+  hintParse: "损坏、过大或超时的文件；修好源文件后强制重抽取即可入库。",
   hintEncrypted: "受密码保护；点「解锁并重试索引」输入密码即可重新抽取。",
   // ---- 解锁加密文件（票 #130）----
   unlockButton: "解锁并重试索引",
@@ -507,7 +507,7 @@ const en: Record<TKey, string> = {
   groupImage: "Images",
   groupOther: "Other unsupported",
   // #173: hints point at their own action, no longer promise a plain rescan.
-  hintParse: "Broken, oversized or timed-out files; after fixing the source, click “Re-parse this group” to force a fresh extraction.",
+  hintParse: "Broken, oversized or timed-out files; after fixing the source, force a fresh extraction to index them.",
   hintEncrypted: "Password-protected; click “Unlock & re-index” to enter the password and re-extract.",
   // ---- Unlock encrypted files (#130) ----
   unlockButton: "Unlock & re-index",

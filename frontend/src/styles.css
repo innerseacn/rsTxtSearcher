@@ -865,6 +865,35 @@ input[type="checkbox"] { accent-color: var(--accent); }
 }
 .fail-btns button:hover { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 
+/* ---- #189 解析失败组「重新解析本组」行动条（定案 B，静态原型第 3 块 B）----
+   parse 且 count>0 才渲染整条：左侧说明复用 hintParse，右侧实心 accent 主按钮。
+   尺寸/配色来源 rstxt-178-reparse-button-prototype.html 第 3 块 B（条 --accent-soft
+   底 + 1px --border + 左 3px --accent 竖条 + --r-sm + --sp-3；按钮 32px / --fs-md
+   / 600 / 实心 --accent / --panel 字 / ↻ 15px），全部复用既有 token，不新增设计
+   令牌；深/浅两套配色在 :4-90 已赋值，prefers-color-scheme 与 data-theme 两条
+   路径都走这些变量。↻ 用 ::before 字符而非 inline span：runReparse() 以
+   btn.textContent 改写按钮文本（「处理中…」/ 恢复原文），图标须独立于文本节点
+   才能在处理中与恢复后都常驻，也不产生会进 a11y 树的重复/隐藏节点。 */
+.fail-action-bar {
+  display: flex; align-items: center; gap: var(--sp-3);
+  margin: var(--sp-3) 0; padding: var(--sp-3);
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--r-sm);
+}
+.fail-action-bar .txt { flex: 1; font-size: var(--fs-sm); color: var(--fg); }
+.fail-action-bar .cta {
+  height: 32px; padding: 0 var(--sp-3); flex: none;
+  font-size: var(--fs-md); font-weight: 600; font-family: inherit;
+  border: 1px solid var(--accent); border-radius: var(--r-sm);
+  background: var(--accent); color: var(--panel); cursor: pointer;
+  display: inline-flex; align-items: center; gap: var(--sp-2);
+}
+.fail-action-bar .cta::before { content: "↻"; font-size: 15px; line-height: 1; }
+.fail-action-bar .cta:hover:not(:disabled) { filter: brightness(1.08); }
+.fail-action-bar .cta:disabled { opacity: 0.65; cursor: default; }
+
 /* ---- 语法速查面板 + 人话解释（票 #75）---- */
 #q-help {
   flex: none; width: var(--control-h); height: var(--control-h);
