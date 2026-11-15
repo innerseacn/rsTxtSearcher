@@ -873,7 +873,9 @@ input[type="checkbox"] { accent-color: var(--accent); }
    令牌；深/浅两套配色在 :4-90 已赋值，prefers-color-scheme 与 data-theme 两条
    路径都走这些变量。↻ 用 ::before 字符而非 inline span：runReparse() 以
    btn.textContent 改写按钮文本（「处理中…」/ 恢复原文），图标须独立于文本节点
-   才能在处理中与恢复后都常驻，也不产生会进 a11y 树的重复/隐藏节点。 */
+   才能在处理中与恢复后都常驻。`content: "↻" / ""` 的空替代文本让 ↻ 对辅助
+   技术纯装饰——Chromium/WebView2 默认把 ::before 文本并入按钮 accessible name，
+   加空 alt 后按钮名仍为「重新解析本组 N 个文件」；结构上亦无重复 / 隐藏节点。 */
 .fail-action-bar {
   display: flex; align-items: center; gap: var(--sp-3);
   margin: var(--sp-3) 0; padding: var(--sp-3);
@@ -890,7 +892,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
   background: var(--accent); color: var(--panel); cursor: pointer;
   display: inline-flex; align-items: center; gap: var(--sp-2);
 }
-.fail-action-bar .cta::before { content: "↻"; font-size: 15px; line-height: 1; }
+.fail-action-bar .cta::before { content: "↻" / ""; font-size: 15px; line-height: 1; }
 .fail-action-bar .cta:hover:not(:disabled) { filter: brightness(1.08); }
 .fail-action-bar .cta:disabled { opacity: 0.65; cursor: default; }
 
