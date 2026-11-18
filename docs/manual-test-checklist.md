@@ -388,3 +388,10 @@
 - [ ] **键盘路径 / ARIA / 双语 / 右缘夹回 / 自摘节点防回归（触发词：Tab / Enter / Space / aria-expanded / English / clamp / composedPath）** — 用 Tab 聚焦胶囊按 Enter / Space 展开、勾选、Esc 收起；把窗口右缘留给靠右的「时间」胶囊使浮层出视口；设置里切 English 再切回中文；在浮层内点会重建自身 DOM 的控件（类别/扩展名勾选、全选/清空）。
   期望：键盘走原点击 toggle 路径（不出现锁定软环）、`aria-expanded` 随开合同步、焦点态可见；浮层右缘出视口时左移夹回（`clampPopover` 不变）；`aria-expanded` / `aria-controls` / focus 路径与 zh/en 文案无回归；浮层内自摘节点按钮不误关（`composedPath()` 外部判定，#174/#175 不回归）；`.on` / 徽章 / chips / 命中数状态回显照旧。
 
+## U. 未索引面板「扫描中」Busy 反馈 + 加密组空态 hint（#197）
+
+- [ ] **扫描中打开未索引面板看 Busy、无「全部已索引」假象（触发词：立即扫描 / 扫描中 / 未索引面板 / Busy / 稍后再试）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生 dev 窗口）。怎么测：点「立即扫描」，在扫描尚未结束时立刻打开「未索引文件」抽屉；再等扫描结束后重新打开同一面板。
+  期望：扫描中面板只显示一行「正在扫描，请稍后再试」，不出现「所有文件都已进入索引」汇总行、也不出现五个 0 的分组 chip；扫描结束后重开面板恢复真实计数、chip 与下钻按钮。Windows 原生 dev 窗口实测为准，`npm run build` 绿不能单独证明。
+- [ ] **加密组 count=0 / count>0 的 hint 指路（触发词：加密 / 解锁并重试索引 / 空 / hintEncrypted / 下钻）** — 分别在加密组 count=0（无逐行解锁按钮）与 count>0（有逐行解锁按钮）两种状态下选中「加密」组下钻，看是否出现指路行；设置里切 English 再切回中文各看一遍。
+  期望：count=0 时不出现「点『解锁并重试索引』…」指路行，只由 `unsupportedEmpty` 承载「空」语义；count>0 时指路行与逐行解锁按钮照常出现在 action 区；解析组 action-bar（#189）、其它四组 hint、`reparseGroup` 的 `scan_in_progress` Busy 文案、解锁弹窗全部零回归；中英随之切换无残留。
+
