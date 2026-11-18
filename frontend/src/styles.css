@@ -47,11 +47,12 @@
 }
 
 :root[data-theme="dark"] {
-  color: #e7e9ee;
+  color: var(--fg);
   --bg: #1b1d22;
   --panel: #23262d;
   --input: #1f2229;
   --border: #3a3f49;
+  --fg: #e7e9ee;
   --accent: #6ea0ff;
   --accent-soft: #2a3550;
   --muted: #9aa3b2;
@@ -70,11 +71,12 @@
    out via :not, explicit dark ([data-theme="dark"]) already matches. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    color: #e7e9ee;
+    color: var(--fg);
     --bg: #1b1d22;
     --panel: #23262d;
     --input: #1f2229;
     --border: #3a3f49;
+    --fg: #e7e9ee;
     --accent: #6ea0ff;
     --accent-soft: #2a3550;
     --muted: #9aa3b2;
@@ -828,6 +830,13 @@ input[type="checkbox"] { accent-color: var(--accent); }
 :root[data-theme="dark"] .fail-reason-timeout { background: #4d3d14; color: #e0b341; }
 :root[data-theme="dark"] .fail-reason-parse { background: #2f2a55; color: #a99df0; }
 :root[data-theme="dark"] .fail-reason-encrypted { background: #4d1b2d; color: #f08fb4; }
+
+/* 原因徽标深色覆盖双路径：显式深色 + 跟随系统深色（对照 .f-select 的写法） */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .fail-reason-timeout { background: #4d3d14; color: #e0b341; }
+  :root:not([data-theme="light"]) .fail-reason-parse { background: #2f2a55; color: #a99df0; }
+  :root:not([data-theme="light"]) .fail-reason-encrypted { background: #4d1b2d; color: #f08fb4; }
+}
 
 /* ---- 未索引文件面板：五个原因分组并列（票 #129）---- */
 .fail-groups {
