@@ -2,6 +2,7 @@ import {
   openFile,
   revealDir,
   reparseGroup,
+  serviceStatus,
   unindexedFiles,
   unindexedSummary,
   unlockFile,
@@ -374,9 +375,11 @@ async function renderGroupDetail(
     );
     actionBar.append(txt, reparseBtn);
     host.appendChild(actionBar);
-  } else {
-    // 其余四组的单行 hint 原样保留；parse 组 count===0 也保持现状（该场景
-    // 的 hint 口径归 #188，本票不动）。
+  } else if (group !== "encrypted" || count > 0) {
+    // #197: encrypted 组 count===0 时不渲染「点『解锁并重试索引』」指路行 ——
+    // 此时没有解锁按钮可点，指路落空；「空」语义由下面的 unsupportedEmpty 承载。
+    // 其余四组与 encrypted count>0 维持现状（parse count===0 的 hint 口径归 #188，
+    // 本票不动）。
     host.appendChild(line(t(GROUP_HINT[group] ?? "hintOther")));
   }
 
@@ -436,6 +439,19 @@ export async function renderFailures(close: () => void): Promise<void> {
   const body = document.getElementById("failures-body");
   if (!body) return;
   body.textContent = t("loading");
+
+  // #197: 扫描中输入的是部分索引，此时五个 0 的 chip 与「所有文件都已进入
+  // 索引」是假象；整面板换成一行 Busy 文案。serviceStatus 是只读命令、零写入；
+  // 查询失败不应挡住面板，故吞掉错误按原路径继续。
+  try {
+    const status = await serviceStatus();
+    if (status.state === "scanning") {
+      body.textContent = t("reparseBusy");
+      return;
+    }
+  } catch {
+    // 状态查询失败：不阻断，按原路径渲染
+  }
 
   let summary: UnindexedGroupSummary[];
   try {
