@@ -12,6 +12,8 @@ dist
 dist-ssr
 *.local
 
+.codebuddy/
+
 # Rust workspace build output (vendor/ is intentionally NOT ignored — offline spec)
 /target/
 
