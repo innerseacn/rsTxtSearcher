@@ -1,10 +1,11 @@
-//! Tray icon (ADR-0005 决策 5)：常驻菜单栏，标题文字即索引状态。
+//! Tray icon (ADR-0005 决策 5)：常驻菜单栏，索引状态经悬停 tooltip 表达。
 //!
 //! 状态源与 `ipc::service_status` 相同（`AppState.service`），托盘线程按固定
-//! 间隔读取并刷新标题；菜单项提供打开窗口 / 暂停扫描 / 立即扫描 / 退出应用。
+//! 间隔读取并刷新 tooltip；菜单栏不再显示标题文字。菜单项提供打开窗口 /
+//! 暂停扫描 / 立即扫描 / 退出应用。
 //! 「暂停扫描」复用 service 的 watcher 开关（票 #99 的 `set_watching`）——不
 //! 改动 `ipc.rs` 或 `crates/service` 的 API。
-//! 票 #159：标题状态词与菜单文案跟随 `config.language`（zh/en）。`setup` 启动
+//! 票 #159：tooltip 状态词与菜单文案跟随 `config.language`（zh/en）。`setup` 启动
 //! 时读一次 config，之后语言只走 `TrayState.lang` 内存槽；设置页保存后由
 //! `ipc::config_set` 调 `apply_language` 就地重标，不重建托盘、不动刷新线程。
 
@@ -24,7 +25,7 @@ use crate::ipc::AppState;
 /// （`AppState.service` 与 `TrayState.lang`），不读盘、不解析 TOML。
 const REFRESH: Duration = Duration::from_secs(1);
 
-/// 托盘菜单里表达的扫描状态短词（ADR-0005 决策 5：不用多套模板图）。
+/// 悬停 tooltip 里表达的扫描状态短词（ADR-0005 决策 5：不用多套模板图）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Idle,
@@ -35,7 +36,7 @@ pub enum Status {
 }
 
 impl Status {
-    /// macOS 菜单栏标题长度受限，状态一律短词。zh 保留既有四词；en 采用票面
+    /// 状态一律短词（原菜单栏标题长度受限，现走 tooltip 仍沿用短词）。zh 保留既有四词；en 采用票面
     /// 指定的 Idle / Indexing / Done / Pending N —— 其中 Indexing 与前端
     /// `i18n.ts` 的 `stateScanning` 一致，Idle 是票面指定词（前端空闲状态词是
     /// Ready），Done / Pending N 在前端无对应键（票 #159）。
@@ -98,7 +99,7 @@ fn current_lang(app: &AppHandle) -> Language {
         .unwrap_or_default()
 }
 
-/// 服务状态 → 指定语言的标题（纯计算）。setup 的初始标题用它：此时
+/// 服务状态 → 指定语言的状态词（纯计算）。setup 的初始 tooltip 用它：此时
 /// `TrayState` 尚未注册，语言由调用方显式传入。
 fn title_for(app: &AppHandle, lang: Language) -> String {
     let title = match app.try_state::<AppState>() {
@@ -170,15 +171,15 @@ struct TrayState {
     tray: TrayIcon<Wry>,
 }
 
-/// 设置页切语言后立即重标标题与四个菜单项（票 #159）：照 `set_paused` 的
-/// `set_text` 做法就地改文案，不重建托盘、不重启刷新线程。先把语言写进
-/// `TrayState.lang` 内存槽，`set_paused`、1s 刷新线程与这里的标题都从同一槽
-/// 读，所以下一个周期内不会闪回旧语言，且全程不读盘。
+/// 设置页切语言后立即重标 tooltip 状态与四个菜单项（票 #159）：照 `set_paused`
+/// 的 `set_text` 做法就地改文案，不重建托盘、不重启刷新线程。先把语言写进
+/// `TrayState.lang` 内存槽，`set_paused`、1s 刷新线程与这里的 tooltip 都从同一
+/// 槽读，所以下一个周期内不会闪回旧语言，且全程不读盘。
 pub fn apply_language(app: &AppHandle, lang: Language) {
     let Some(state) = app.try_state::<TrayState>() else {
         return;
     };
-    // 先更新内存语言槽，再 set_text / set_title：current_title 会读回新语言。
+    // 先更新内存语言槽，再 set_text / set_tooltip：current_title 会读回新语言。
     state.lang.store(lang_bits(lang), Ordering::SeqCst);
     let labels = menu_labels(lang);
     let _ = state.open.set_text(labels.open);
@@ -187,9 +188,8 @@ pub fn apply_language(app: &AppHandle, lang: Language) {
         .set_text(pause_label(lang, state.paused.load(Ordering::SeqCst)));
     let _ = state.scan.set_text(labels.scan);
     let _ = state.quit.set_text(labels.quit);
-    let title = current_title(app);
-    let _ = state.tray.set_title(Some(&title));
-    let _ = state.tray.set_tooltip(Some(title.as_str()));
+    let status = current_title(app);
+    let _ = state.tray.set_tooltip(Some(status.as_str()));
 }
 
 /// 设置页可能已经关掉 watcher（票 #99）：托盘菜单必须读回同一事实，
@@ -293,8 +293,8 @@ pub fn setup(app: &AppHandle) {
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
         .show_menu_on_left_click(true)
-        .tooltip("rsTxtSearcher")
-        .title(title_for(app, lang))
+        // 菜单栏不显示标题文字；初始 tooltip 直接给当前状态，避免首秒只显示应用名。
+        .tooltip(title_for(app, lang))
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "tray.open" => open_window(app),
             "tray.pause" => set_paused(app, &handler_paused, &handler_pause),
@@ -325,7 +325,7 @@ pub fn setup(app: &AppHandle) {
     });
 
     // 状态刷新：只读内存 state（AppState.service + TrayState.lang），不阻塞 UI
-    // 线程、不读盘。语言由 apply_language 就地维护在 TrayState.lang，标题在下
+    // 线程、不读盘。语言由 apply_language 就地维护在 TrayState.lang，tooltip 在下
     // 一个 1s 周期内跟随新语言（票 #159）；循环体不因语言切换而改动。
     let handle = app.clone();
     let _ = std::thread::Builder::new()
@@ -333,13 +333,11 @@ pub fn setup(app: &AppHandle) {
         .spawn(move || {
             let mut last = String::new();
             loop {
-                let title = current_title(&handle);
-                if title != last {
-                    // macOS shows the menu-bar title; Windows has no tray title,
-                    // so the tooltip carries the same status there.
-                    let _ = tray.set_title(Some(&title));
-                    let _ = tray.set_tooltip(Some(title.as_str()));
-                    last = title;
+                let status = current_title(&handle);
+                if status != last {
+                    // 状态只在悬停 tooltip 展示；macOS 菜单栏不再显示标题文字。
+                    let _ = tray.set_tooltip(Some(status.as_str()));
+                    last = status;
                 }
                 std::thread::sleep(REFRESH);
             }
@@ -365,7 +363,8 @@ mod tests {
         assert_eq!(Status::Indexing.label(Language::En), "Indexing");
         assert_eq!(Status::Done.label(Language::En), "Done");
         assert_eq!(Status::Pending(3).label(Language::En), "Pending 3");
-        // macOS 菜单栏短词预算随语言参数化：中文沿用既有 ≤10；英文按票面词表
+        // 悬停 tooltip 状态短词预算随语言参数化（标题文字已移除，状态只走 tooltip）：
+        // 中文沿用既有 ≤10；英文按票面词表
         // 实测最大为 "Pending 12345" = 13 字符（词根 Pending 比中文「待处理」长），
         // 取 16 = 实测 13 + 3 字符余量，避免悄悄放宽断言（票 #159）。
         for (lang, budget) in [(Language::Zh, 10), (Language::En, 16)] {
@@ -387,7 +386,7 @@ mod tests {
 
     #[test]
     fn mapping_covers_every_status_branch() {
-        // 扫描中压过失败数：标题反映「正在做什么」。
+        // 扫描中压过失败数：状态词反映「正在做什么」。
         assert_eq!(status_for(Some(&scanning()), 0), Status::Indexing);
         assert_eq!(status_for(Some(&scanning()), 9), Status::Indexing);
         // 无根目录 = 空闲（即使有历史失败，先报待处理）。
