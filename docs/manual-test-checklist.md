@@ -409,3 +409,14 @@
   期望：扫描中面板只显示一行「正在扫描，请稍后再试」，不出现「所有文件都已进入索引」汇总行、也不出现五个 0 的分组 chip；扫描结束后重开面板恢复真实计数、chip 与下钻按钮。Windows 原生 dev 窗口实测为准，`npm run build` 绿不能单独证明。
 - [ ] **加密组 count=0 / count>0 的 hint 指路（触发词：加密 / 解锁并重试索引 / 空 / hintEncrypted / 下钻）** — 分别在加密组 count=0（无逐行解锁按钮）与 count>0（有逐行解锁按钮）两种状态下选中「加密」组下钻，看是否出现指路行；设置里切 English 再切回中文各看一遍。
   期望：count=0 时不出现「点『解锁并重试索引』…」指路行，只由 `unsupportedEmpty` 承载「空」语义；count>0 时指路行与逐行解锁按钮照常出现在 action 区；解析组 action-bar（#189）、其它四组 hint、`reparseGroup` 的 `scan_in_progress` Busy 文案、解锁弹窗全部零回归；中英随之切换无残留。
+
+## V. 隐私就地索引 阶段1 存储布局（#210）
+
+> 定案 A（#201）：标记 root 的正文与失败账本都留在 `<root>/.rstxt-index/{index,meta.db}`，复制目录即带走索引、删除目录即索引消失。本阶段只建库 / 建配置 / 建排除规则；查询路由（阶段 2）、agent 双轨（阶段 3）、边界手测（阶段 4）尚未落地，故下列「正文不进全局库」须等后续阶段完成后才能最终勾选。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。数据落盘位置属自动化难判定项，须人工勾验。
+
+- [ ] **就地库在标记 root 内生成（触发词：local_index_roots / .rstxt-index / 就地索引 / 目录内生成；改动文件 `crates/service/src/config.rs`、`crates/service/src/service.rs`、`crates/service/src/scanner.rs`、`docs/manual-test-checklist.md`）** — 在 config.toml 设 `include_roots = ["D:\\tmp\\rstxt-private"]` 且 `local_index_roots` 含同一路径，重启应用。
+  期望：`<root>/.rstxt-index/index/meta.json` 与 `<root>/.rstxt-index/meta.db` 真实生成，主库 `~/.rstxt/index` + `meta.db` 照常存在；把 root 目录整体复制到别处再单独扫描，就地库随目录走；把原目录删除后就地库随之消失，全局库不留该 root 的残行。`local_index_roots` 不在 `include_roots` 内时保存/启动明确报错，不静默生效。
+- [ ] **`.rstxt-index/` 不被当语料自索引（触发词：自索引 / skip_hidden=false / exclude_dirs / 扫描文件数）** — 同一 root 下放若干普通文本；分别以 `skip_hidden = true`（默认）与 `skip_hidden = false`、以及把 `exclude_dirs` 改成不含 `.rstxt-index` 的自定义列表各重启扫描一次，看搜索结果与扫描文件数。
+  期望：三种配置下 `.rstxt-index/` 里的 `meta.json` / `meta.db` / segment 文件都不出现在搜索结果、不进任何库的 `files` 表；普通文本照常可搜。`skip_hidden=false` 也不因点前缀防护失效而漏掉这条单一事实源的剪枝。
+- [ ] **只读 / 无写权限 root 跳过并告警，不回退全局（触发词：只读 / 无权限 / 跳过 / 告警 / 不外泄）** — 把一个标记 root 设为只读（或把 `<root>/.rstxt-index` 路径占成一个普通文件），重启应用。
+  期望：该 root 的就地库建不起来时应用仍正常启动、主库照常可用；启动日志有 `rstxt: cannot create local index at … (skipped)`（或 root 不存在时的 `does not exist (skipped)`）；该 root 的正文**绝不**被写进全局 `~/.rstxt/index`（隐私不外泄）。目录被移动 / 重命名后是重建索引，不做 path term 自修复。

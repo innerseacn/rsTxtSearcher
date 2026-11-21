@@ -143,6 +143,23 @@ impl From<config::ConfigError> for ServiceError {
 
 type ProgressFn = Arc<dyn Fn(&ScanProgress) + Send + Sync>;
 
+/// #201 阶段 1：一个标记 root 的就地索引整套句柄（`<root>/.rstxt-index/`）。
+/// 正文（`content` / `content_fuzzy`）与失败账本（`meta.db`）都随目录走。
+/// 阶段 1 只建库并持有句柄；查询 / 写入路由留给阶段 2，因此这里**不**接进
+/// scanner，扫描行为与本字段加入前逐字节一致。
+pub struct LocalIndex {
+    /// 标记要就地索引的扫描 root。
+    pub root: PathBuf,
+    /// `<root>/.rstxt-index`，由 root 推导，不另存指针文件。
+    pub data_dir: PathBuf,
+    pub index: Index,
+    /// `rusqlite::Connection` / tantivy's writer are `Send` but not `Sync`, so
+    /// they must be behind a mutex for `Service` to stay `Sync` (Tauri state
+    /// and the existing `Arc<Service>` tests require it).
+    pub registry: Mutex<Registry>,
+    pub indexer: Mutex<Indexer>,
+}
+
 /// Upper bound on how long [`Service::shutdown`] waits for a running scan to
 /// notice the cancel flag. The per-file cancel point makes a normal stop take
 /// well under a second; the bound only caps a pathological file (extraction
@@ -182,6 +199,8 @@ pub struct Service {
     stop: Arc<AtomicBool>,
     /// Cached failure snapshot; see [`FailedSnapshot`].
     failed_cache: Mutex<FailedSnapshot>,
+    /// #201 阶段 1：建好的就地索引库，空 vec 表示 config 没有标记任何 root。
+    local_indexes: Vec<LocalIndex>,
 }
 
 impl Service {
@@ -204,6 +223,10 @@ impl Service {
         data_dir: &Path,
         on_progress: impl Fn(&ScanProgress) + Send + Sync + 'static,
     ) -> Result<Service, ServiceError> {
+        // #201: reject a local root that is not also a scan root before any
+        // directory is created — an inconsistent config must fail explicitly.
+        cfg.validate().map_err(ServiceError::Config)?;
+
         std::fs::create_dir_all(data_dir)?;
 
         // Same schema pre-flight as `setup_state`: start_in is also entered
@@ -226,6 +249,28 @@ impl Service {
         let last_progress = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let on_progress: ProgressFn = Arc::new(on_progress);
+
+        // #201 阶段 1：主库照旧（上面那套 index/ + meta.db 逐字节不变）；
+        // 每个标记 root 在自己的 `<root>/.rstxt-index/` 下另建一套。任何建库
+        // 失败（只读、无权限、路径被普通文件占用、root 已不存在）只跳过该
+        // root 并告警，绝不回退全局库——那会把隐私语料写进 `~/.rstxt/index`。
+        let mut local_indexes = Vec::new();
+        for root in &cfg.local_index_roots {
+            if !root.is_dir() {
+                eprintln!(
+                    "rstxt: local index root {} does not exist (skipped)",
+                    root.display()
+                );
+                continue;
+            }
+            match build_local_index(root) {
+                Ok(set) => local_indexes.push(set),
+                Err(e) => eprintln!(
+                    "rstxt: cannot create local index at {}: {e} (skipped)",
+                    config::local_index_dir(root).display()
+                ),
+            }
+        }
 
         // 票 #99: `watch_enabled = false` starts the service without a watcher;
         // the scheduler and the initial scan are untouched, so the index still
@@ -280,6 +325,7 @@ impl Service {
             scheduler: Some(scheduler),
             stop,
             failed_cache: Mutex::new(FailedSnapshot::default()),
+            local_indexes,
         };
 
         // initial full scan: flag flips synchronously, so status() never
@@ -292,6 +338,12 @@ impl Service {
     /// when one is already running.
     pub fn scan_now(&self) -> bool {
         self.spawn_scan()
+    }
+
+    /// #201 阶段 1：启动时建好的就地索引库（`local_index_roots` 的顺序）。
+    /// 阶段 1 不路由查询；暴露出来是为了让单测与阶段 2 能核验落盘布局与句柄。
+    pub fn local_indexes(&self) -> &[LocalIndex] {
+        &self.local_indexes
     }
 
     pub fn status(&self) -> ServiceStatus {
@@ -663,6 +715,27 @@ fn open_or_create_index(index_dir: &Path) -> Result<Index, ServiceError> {
     Ok(rstxt_core::schema::open_index_or_create(index_dir)?)
 }
 
+/// #201 阶段 1：在 `<root>/.rstxt-index/` 下建一套完整的就地库。复用主库的
+/// 三个入口（schema pre-flight / index / registry / Indexer），不引入新依赖，
+/// 也不另存指针文件。调用者只对 `Ok` 的库保留句柄，失败交给上层跳过 + 告警。
+fn build_local_index(root: &Path) -> Result<LocalIndex, ServiceError> {
+    let data_dir = config::local_index_dir(root);
+    std::fs::create_dir_all(&data_dir)?;
+    rstxt_core::schema::ensure_index_schema(&data_dir)?;
+    let index = open_or_create_index(&data_dir.join("index"))?;
+    let registry = Registry::open(&data_dir.join("meta.db"))?;
+    // `Index` is an Arc-backed handle: clone it into the writer so the LocalIndex
+    // keeps a reader-capable handle for stage 2 without a second open.
+    let indexer = Indexer::new(index.clone(), 1, 15_000_000)?;
+    Ok(LocalIndex {
+        root: root.to_path_buf(),
+        data_dir,
+        index,
+        registry: Mutex::new(registry),
+        indexer: Mutex::new(indexer),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,5 +808,110 @@ mod tests {
         held.join().unwrap();
         drop(service);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #201 阶段 1：主库路径逐字节不变；就地库只长在标记的 root 下，且
+    /// `.rstxt-index/` 里的文件绝不被当语料写进任何库。
+    #[test]
+    fn local_index_built_in_place_and_main_library_unchanged() {
+        let base = std::env::temp_dir().join(format!("rstxt-svc-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "privacy text").unwrap();
+        let data_dir = base.join("global");
+
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            local_index_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let service = Service::start_in(cfg, vec![root.clone()], &data_dir, |_| {}).unwrap();
+        assert!(service.wait_idle(Duration::from_secs(10)), "initial scan ends");
+
+        let local_dir = config::local_index_dir(&root);
+        assert!(
+            local_dir.join("index").join("meta.json").exists(),
+            "local Tantivy index created under the root"
+        );
+        assert!(
+            local_dir.join("meta.db").exists(),
+            "local failure ledger created under the root"
+        );
+        assert!(data_dir.join("index").join("meta.json").exists(), "main index unchanged");
+        assert!(data_dir.join("meta.db").exists(), "main ledger unchanged");
+
+        assert_eq!(service.local_indexes().len(), 1);
+        assert_eq!(service.local_indexes()[0].root, root);
+        assert_eq!(service.local_indexes()[0].data_dir, local_dir);
+
+        let rows = service
+            .scanner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .registry()
+            .list()
+            .unwrap();
+        assert!(
+            rows.iter().all(|r| !r.path.contains(config::LOCAL_INDEX_DIR_NAME)),
+            "in-place index must never become scan corpus: {:?}",
+            rows.iter().map(|r| &r.path).collect::<Vec<_>>()
+        );
+
+        drop(service);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #201: a failed local build (here a plain file occupying the index dir,
+    /// which fails `create_dir_all` on every platform) is skipped with a
+    /// warning and never falls back to the global library.
+    #[test]
+    fn unwritable_local_root_is_skipped_and_main_library_starts() {
+        let base =
+            std::env::temp_dir().join(format!("rstxt-svc-local-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("blocked");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(config::local_index_dir(&root), "occupied").unwrap();
+        let data_dir = base.join("global");
+
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            local_index_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let service = Service::start_in(cfg, vec![root], &data_dir, |_| {}).unwrap();
+        assert!(service.wait_idle(Duration::from_secs(10)), "initial scan ends");
+
+        assert!(
+            service.local_indexes().is_empty(),
+            "the failed root must be skipped, not routed to the main library"
+        );
+        assert!(data_dir.join("index").join("meta.json").exists());
+        assert!(data_dir.join("meta.db").exists());
+
+        drop(service);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn start_in_rejects_invalid_local_root_before_creating_anything() {
+        let base =
+            std::env::temp_dir().join(format!("rstxt-svc-local-invalid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("global");
+        let cfg = Config {
+            include_roots: vec![],
+            local_index_roots: vec![PathBuf::from("/not/a/scan/root")],
+            ..Default::default()
+        };
+        let err = Service::start_in(cfg, vec![], &data_dir, |_| {})
+            .err()
+            .expect("invalid config must fail before startup");
+        assert!(
+            matches!(err, ServiceError::Config(config::ConfigError::InvalidLocalIndexRoots(_))),
+            "got {err:?}"
+        );
+        assert!(!data_dir.exists(), "no directory created on an invalid config");
     }
 }

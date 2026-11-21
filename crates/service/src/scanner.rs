@@ -14,7 +14,7 @@ use rstxt_core::registry::{
 use rstxt_core::shards::FileShard;
 use walkdir::{DirEntry, WalkDir};
 
-use crate::config::Config;
+use crate::config::{self, Config};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScanProgress {
@@ -413,6 +413,16 @@ impl Scanner {
         // write the same file under two spellings.
         let path = &self.key_for(path);
         let path_str = path.to_string_lossy().into_owned();
+
+        // #201: the in-place index is never corpus, even with `skip_hidden =
+        // false` (notify events bypass the walk's directory pruning entirely).
+        // Drop a stale row if the rules just started excluding this path.
+        if local_index_below(path, &self.root_spellings()) {
+            if self.registry.get(&path_str)?.is_some() {
+                self.remove_file(path)?;
+            }
+            return Ok(Admit::Ignored);
+        }
 
         // 票 #81: `skip_hidden` governs file names too, and a notify event must
         // land on the same verdict as the walk that would have reached it. An
@@ -854,6 +864,9 @@ impl Scanner {
     /// recognises every spelling of every root, so the walk and the watcher
     /// cannot reach opposite verdicts (#81, #84).
     fn should_skip_file(&self, path: &Path) -> bool {
+        if local_index_below(path, &self.root_spellings()) {
+            return true; // #201: in-place index files are never corpus
+        }
         if self.config.skip_hidden && hidden_below(path, &self.root_spellings()) {
             return true;
         }
@@ -1033,6 +1046,24 @@ fn hidden_below<T: AsRef<Path>>(path: &Path, roots: &[T]) -> bool {
     })
 }
 
+/// #201: a path component named `.rstxt-index` below a scan root is an
+/// in-place index, never corpus. Unlike [`hidden_below`] this does **not**
+/// depend on `skip_hidden`: a user who re-enables hidden scanning or replaces
+/// `exclude_dirs` must still not index their own index files. The notify funnel
+/// reaches `admit()` without passing through `should_descend` / `should_skip_file`,
+/// so the single-file admission chain guards it too.
+fn local_index_below<T: AsRef<Path>>(path: &Path, roots: &[T]) -> bool {
+    roots.iter().any(|root| {
+        strip_prefix_ci(path, root.as_ref()).is_some_and(|rel| {
+            rel.components().any(|c| {
+                c.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(config::LOCAL_INDEX_DIR_NAME)
+            })
+        })
+    })
+}
+
 fn should_descend(cfg: &Config, entry: &DirEntry) -> bool {
     if entry.depth() == 0 {
         return true; // the root itself, even when hidden
@@ -1041,6 +1072,9 @@ fn should_descend(cfg: &Config, entry: &DirEntry) -> bool {
         return true; // file-level skips happen in the scan loop
     }
     let name = entry.file_name().to_string_lossy().to_lowercase();
+    if name.eq_ignore_ascii_case(config::LOCAL_INDEX_DIR_NAME) {
+        return false; // #201: never descend into an in-place index dir
+    }
     if cfg.skip_hidden && name.starts_with('.') {
         return false;
     }
@@ -1134,5 +1168,99 @@ mod tests {
         assert_eq!(counts.indexed, 2);
         assert_eq!(counts.still_failed, 1);
         assert_eq!(counts.gone, 2, "Removed + Ignored: files no longer there");
+    }
+
+    /// #201: the in-place index directory is pruned by the walk regardless of
+    /// `skip_hidden` (which is `true` by default but is user-configurable).
+    #[test]
+    fn local_index_dir_is_pruned_even_with_hidden_scanning_on() {
+        let base =
+            std::env::temp_dir().join(format!("rstxt-scanner-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("docs");
+        let local = config::local_index_dir(&root);
+        let notes = root.join("notes");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(local.join("meta.json"), "{}").unwrap();
+
+        let entries: Vec<DirEntry> = WalkDir::new(&root)
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect();
+        let local_entry = entries
+            .iter()
+            .find(|e| e.path() == local.as_path())
+            .expect("local index dir was walked");
+        let notes_entry = entries
+            .iter()
+            .find(|e| e.path() == notes.as_path())
+            .expect("ordinary dir was walked");
+
+        for skip_hidden in [true, false] {
+            let cfg = Config {
+                skip_hidden,
+                ..Default::default()
+            };
+            assert!(
+                !should_descend(&cfg, local_entry),
+                "skip_hidden={skip_hidden} must still prune the in-place index dir"
+            );
+            assert!(
+                should_descend(&cfg, notes_entry),
+                "an ordinary directory must still be descended"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_index_below_matches_only_components_under_a_root() {
+        let roots = vec![Path::new("/data/docs")];
+        assert!(local_index_below(
+            Path::new("/data/docs/.rstxt-index/index/meta.json"),
+            &roots
+        ));
+        assert!(local_index_below(
+            Path::new("/data/docs/sub/.RSTXT-INDEX/x.txt"),
+            &roots
+        ));
+        assert!(!local_index_below(Path::new("/data/docs/notes/a.txt"), &roots));
+        assert!(!local_index_below(
+            Path::new("/elsewhere/.rstxt-index/a.txt"),
+            &roots
+        ));
+    }
+
+    /// #201: notify events go straight to `admit()` and never pass the walk's
+    /// directory pruning, so the admission chain itself must reject index files
+    /// when `skip_hidden = false`.
+    #[test]
+    fn admit_ignores_local_index_files_when_hidden_scanning_is_off() {
+        let base =
+            std::env::temp_dir().join(format!("rstxt-scanner-admit-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("docs");
+        let index_file = config::local_index_dir(&root).join("index").join("seg.bin");
+        std::fs::create_dir_all(index_file.parent().unwrap()).unwrap();
+        std::fs::write(&index_file, "index bytes").unwrap();
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let registry = Registry::open(&data.join("meta.db")).unwrap();
+        let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
+        let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+        let cfg = Config {
+            include_roots: vec![root],
+            skip_hidden: false,
+            ..Default::default()
+        };
+        let mut scanner = Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"));
+
+        let outcome = scanner.update_if_changed(&index_file).unwrap();
+        assert!(matches!(outcome, UpdateOutcome::Ignored), "got {outcome:?}");
+        assert_eq!(scanner.registry().count_files().unwrap(), 0, "no corpus row");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

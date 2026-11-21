@@ -74,11 +74,39 @@ pub enum Language {
     En,
 }
 
+/// #201 阶段 1：就地（隐私）索引目录名。这是**单一事实源** —— 默认
+/// `exclude_dirs`、`local_index_dir()` 以及 scanner 的目录/文件剪枝都引用它，
+/// 避免各处硬编码漂移。
+pub const LOCAL_INDEX_DIR_NAME: &str = ".rstxt-index";
+
+/// 由 root 推导就地索引的数据目录（`<root>/.rstxt-index`）。不写指针文件，
+/// 也不进全局 `data_dir()` 解析链：复制目录即带走索引，删除目录即索引消失。
+pub fn local_index_dir(root: &Path) -> PathBuf {
+    root.join(LOCAL_INDEX_DIR_NAME)
+}
+
+/// 同一个 root 的两种拼写是否相等。Windows 路径大小写不敏感（与
+/// `scanner::strip_prefix_ci` 的路线一致），别处则按字节比较。
+fn same_root(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Empty by default (Q1c): roots are added through the Step 5 settings page.
     pub include_roots: Vec<PathBuf>,
+    /// #201 阶段 1：就地索引的 root 列表，与 `include_roots` 平行，且必须是其
+    /// 子集（见 [`Config::validate`]）。空默认让旧 config 加载为「无就地索引」，
+    /// 行为逐字节不变；阶段 1 只据此建库，查询路由留给阶段 2。
+    pub local_index_roots: Vec<PathBuf>,
     /// Directory names (case-insensitive, exact) to prune.
     pub exclude_dirs: Vec<String>,
     /// Filename patterns (case-insensitive): matched when the name starts or
@@ -123,11 +151,38 @@ pub struct Config {
 /// (票 #115) can change it, and `""` disables registration entirely.
 pub const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+Space";
 
+impl Config {
+    /// #201 阶段 1：就地索引的 root 必须是扫描 root 的子集，否则「索引留在
+    /// 本目录」与「目录内容被扫描」互相矛盾。
+    ///
+    /// 校验放在两个闸门而非 `load`：保存前（[`save`]，IPC 的 config_set 自动
+    /// 受益）与服务启动（[`crate::service::Service::start_in`]）。`load` 保持
+    /// 宽松，让热键 / 托盘 / 右键菜单等旁路读取旧配置的行为完全不变。
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let invalid: Vec<PathBuf> = self
+            .local_index_roots
+            .iter()
+            .filter(|r| !self.include_roots.iter().any(|inc| same_root(inc, r)))
+            .cloned()
+            .collect();
+        if invalid.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::InvalidLocalIndexRoots(invalid))
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
             include_roots: Vec::new(),
+            local_index_roots: Vec::new(),
             exclude_dirs: [
+                // #201: pin the in-place index dir so it is never scan corpus,
+                // even when `skip_hidden = false` (the scanner also guards it
+                // unconditionally via the same constant).
+                LOCAL_INDEX_DIR_NAME,
                 "node_modules",
                 "target",
                 "build",
@@ -175,6 +230,8 @@ pub enum ConfigError {
     Io(std::io::Error),
     Toml(toml::de::Error),
     Serialize(toml::ser::Error),
+    /// #201: a local-index root is configured but not also an include root.
+    InvalidLocalIndexRoots(Vec<PathBuf>),
 }
 
 impl fmt::Display for ConfigError {
@@ -183,6 +240,15 @@ impl fmt::Display for ConfigError {
             ConfigError::Io(e) => write!(f, "config io: {e}"),
             ConfigError::Toml(e) => write!(f, "config parse: {e}"),
             ConfigError::Serialize(e) => write!(f, "config serialize: {e}"),
+            ConfigError::InvalidLocalIndexRoots(roots) => write!(
+                f,
+                "local_index_roots not in include_roots: {}",
+                roots
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 }
@@ -217,7 +283,12 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 }
 
 /// Write the config (creating parent directories as needed).
+///
+/// #201: validate the local-index subset before writing so an inconsistent
+/// config never reaches disk (and never silently loses its local indexes on
+/// the next service restart).
 pub fn save(config: &Config, path: &Path) -> Result<(), ConfigError> {
+    config.validate()?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -244,11 +315,16 @@ mod tests {
     fn default_config_matches_v1_decision() {
         let cfg = Config::default();
         assert!(cfg.include_roots.is_empty(), "Q1c: empty by default");
+        assert!(
+            cfg.local_index_roots.is_empty(),
+            "#201: no in-place indexes by default"
+        );
         assert!(cfg.skip_hidden);
         assert_eq!(cfg.scan_interval, ScanInterval::ThirtyMinutes);
         assert!(cfg.watch_enabled, "watcher on by default (#99 keeps v1 behavior)");
         assert!(cfg.preview_wrap, "preview wraps by default (#139)");
         for d in [
+            LOCAL_INDEX_DIR_NAME,
             "node_modules",
             "target",
             "vendor",
@@ -454,5 +530,72 @@ preview_wrap = false
         assert_eq!(back.theme, Theme::Dark);
         assert_eq!(back.language, Language::En);
         assert_eq!(back.hotkey, "CommandOrControl+K");
+    }
+
+    #[test]
+    fn old_config_loads_without_local_index_roots() {
+        // #201: a config written before the field existed must load as
+        // "no in-place indexing" and keep every other value untouched.
+        let path = tmp_path("no-local-roots");
+        std::fs::write(&path, "include_roots = [\"/data/docs\"]\n").unwrap();
+        let cfg = load(&path).unwrap();
+        assert!(cfg.local_index_roots.is_empty());
+        assert_eq!(cfg.include_roots, vec![PathBuf::from("/data/docs")]);
+        assert!(cfg.validate().is_ok(), "empty subset is always valid");
+    }
+
+    #[test]
+    fn local_index_roots_round_trip_and_path_derivation() {
+        let path = tmp_path("local-roots");
+        let cfg = Config {
+            include_roots: vec![PathBuf::from("/data/docs"), PathBuf::from("/data/other")],
+            local_index_roots: vec![PathBuf::from("/data/docs")],
+            ..Default::default()
+        };
+        save(&cfg, &path).unwrap();
+        let back = load(&path).unwrap();
+        assert_eq!(back, cfg);
+        assert_eq!(
+            local_index_dir(&cfg.local_index_roots[0]),
+            PathBuf::from("/data/docs").join(LOCAL_INDEX_DIR_NAME)
+        );
+        assert!(back.validate().is_ok(), "subset relation is preserved");
+    }
+
+    #[test]
+    fn validate_rejects_local_root_outside_include_roots() {
+        let cfg = Config {
+            include_roots: vec![PathBuf::from("/data/docs")],
+            local_index_roots: vec![PathBuf::from("/elsewhere")],
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::InvalidLocalIndexRoots(roots) if roots == &[PathBuf::from("/elsewhere")]),
+            "got {err:?}"
+        );
+        assert!(err.to_string().contains("/elsewhere"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_root_is_case_insensitive_on_windows() {
+        assert!(same_root(
+            Path::new(r"D:\Docs"),
+            Path::new(r"d:\docs")
+        ));
+        assert!(!same_root(Path::new(r"D:\Docs"), Path::new(r"D:\Other")));
+    }
+
+    #[test]
+    fn save_refuses_invalid_subset_without_writing_file() {
+        let path = tmp_path("invalid-subset");
+        let cfg = Config {
+            include_roots: vec![PathBuf::from("/data/docs")],
+            local_index_roots: vec![PathBuf::from("/elsewhere")],
+            ..Default::default()
+        };
+        assert!(matches!(save(&cfg, &path), Err(ConfigError::InvalidLocalIndexRoots(_))));
+        assert!(!path.exists(), "an invalid config must never reach disk");
     }
 }
