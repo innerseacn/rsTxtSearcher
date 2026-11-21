@@ -433,3 +433,18 @@
   期望：状态栏 `failed_total` 与覆盖率 headline 覆盖主 + N 就地库；解析失败 / 加密 / 压缩包 / 图片 / 其它五组计数 = 各自下钻行数；下钻列表含就地库条目、同一 path 只出现一次；#98 的「不支持」账与失败账仍互不串账；扫描进行中面板不冻结、不显示半成品数字（沿用快照契约）。
 - [ ] **无就地库回归 + CLI/MCP 双轨不受影响（触发词：退化 / 单库 / agent / CLI / MCP / 零写）** — 清空 `local_index_roots` 重启，复跑一次常规搜索 / 预览 / 失败报告；再用 `rstxt-agent` 的 CLI 与 MCP 各查一次。
   期望：无就地库时所有查询 / 报告行为与改动前逐字节一致；agent 双轨输出口径不变、不因本阶段改动产生任何写操作（agent 多库改造属阶段 3，本阶段不得提前引入写路径）。
+
+## X. agent 只读双轨支持多就地库（#212 / #201 阶段 3）
+
+> 承接阶段 1（#210）的 `<root>/.rstxt-index/{index,meta.db}` 与阶段 2（#211）的 ReaderSet 归并。`DataPaths` 从 `config.toml` 的 `local_index_roots` 只读推导就地库目录，`rstxt-agent` CLI / MCP 的 `search`（及 `preview` 按 path 定位）fan-out 到主库 + N 就地库；全程只用 `open_index_reader` / `ReadOnlyRegistry`，无 `create_dir_all` / 无写 mtime / 无 `data-dir.log`。`stats` / `failures` 仍只读主库 `meta.db`（输出形状不变，本阶段不并多库账本）。零写 / 数据落盘属自动化难判定项，须人工勾验；WSL 闸门（`cargo test` / `clippy`）只证明代码绿，不证明 Windows 原生窗口实际结果。
+
+- [ ] **CLI/MCP 查询覆盖就地库且按 path 去重（触发词：local_index_roots / agent / CLI / MCP / 跨库 / 同 path 不重复；改动文件 `crates/core/src/agent_api.rs`、`crates/agent/src/{ops,model,mcp,cli}`）** — 配置 `local_index_roots` 含一个真实目录（其下放若干唯一文本，其中一条 path 同时也在主库），重启应用让就地库建好后，分别用 `rstxt-agent search <query>` 与 `rstxt-agent mcp` 的 `tools/call search` 查一个同时命中两库的词。
+  期望：命中来自两库之和，同一 path 只出现一行；`total` 与列表一致、翻页无跳动、排序口径与单库一致；`--offset/--limit` 与筛选 / 排序照常生效；JSON 字段名与无就地库时完全一致，新库只扩充结果集。
+- [ ] **就地库命中可预览（触发词：preview / 就地库 / 按 path 定位 / 分片）** — 对上一步里只在就地库有正文的文件执行 `rstxt-agent preview <path>`（文本与容器各一个）。
+  期望：文本走磁盘分块、容器取该文件所属就地库的分片；主库无此 path 时不返回空快照冒充命中；删掉该就地库目录后预览不再返回其残留正文。
+- [ ] **只读零写：mtime 不变、无副产物（触发词：零写 / mtime / data-dir.log / schema 漂移 / 只读）** — 记录 `<root>/.rstxt-index/{index,meta.db}` 与主库 `meta.db` 的 mtime 和目录文件清单，跑一遍上述 CLI/MCP 查询；再把某就地库的 `index/meta.json` 改成漂移 schema 后重查。
+  期望：查询前后所有 `meta.db` / `index` 文件 mtime 与清单逐项一致，不产生 `logs/data-dir.log` 或其它新文件；就地库被移动 / 删除时对应结果自然消失，不残留；schema 漂移的就地库被明确拒绝（不静默跳过、不读错字段序号），应用与 CLI/MCP 不因此写任何文件。
+- [ ] **无就地库时输出逐字节回归（触发词：退化 / 单库 / 逐字节 / 口径不变）** — 清空 `local_index_roots` 重启，对同一组查询分别留存 CLI 与 MCP 的 JSON 输出，与阶段 3 前基线对比。
+  期望：无就地库时 `search` / `preview` / `stats` / `failures` 输出与改动前逐字节一致；`at()` 测试注入与 `--data-dir` 风格覆盖仍可用，不因读 config 产生写操作。
+- [ ] **阶段 4 边界仍待收口（触发词：阶段4 / #213 / 正文不进全局库 / 边界手测）** — 本阶段只验证 agent 只读双轨；阶段 1 遗留的「就地 root 正文不写进全局库」与跨库边界手测由 #213 收口。
+  期望：本节勾验不替代阶段 4 的边界手测；5 项全部 PASS 后方进入 #213，关票仍须 `git status --short` 为空、CI 绿、手测逐项 PASS。

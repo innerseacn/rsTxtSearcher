@@ -9,13 +9,15 @@ use std::path::Path;
 use std::time::Instant;
 
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone};
-use rstxt_core::agent_api::{open_index_reader, DataPaths, ReadOnlyRegistry};
+use rstxt_core::agent_api::{open_all_index_readers, open_index_reader, DataPaths, ReadOnlyRegistry};
 use rstxt_core::ext_group::ext_group_for_path;
 use rstxt_core::preview::{
     self as core_preview, PreviewReason as CorePreviewReason, PreviewSource as CorePreviewSource,
     SEARCH_GUARD,
 };
-use rstxt_core::search::{export_terms, search_with_total, Mode as CoreMode, SearchOptions};
+use rstxt_core::search::{
+    export_terms, search_with_total, search_with_total_multi, Mode as CoreMode, SearchOptions,
+};
 use rstxt_core::unindexed::{self, UnindexedFile, UnindexedGroup};
 
 use crate::error::Error;
@@ -35,15 +37,24 @@ pub fn search(paths: &DataPaths, params: &SearchParams) -> Result<SearchOut, Err
     let limit = params.limit();
     let offset = params.offset();
 
-    let reader = open_index_reader(&paths.index_dir()).map_err(Error::from_core)?;
     let options = SearchOptions {
         mode: to_core_mode(mode),
         limit: SEARCH_GUARD,
         offset: 0,
     };
     let started = Instant::now();
-    let (hits, total, total_is_lower_bound) =
-        search_with_total(&reader, &params.query, &options).map_err(search_error)?;
+    let (hits, total, total_is_lower_bound) = if paths.local_index_dirs.is_empty() {
+        // No in-place libraries: keep the exact single-library path so the
+        // CLI/MCP output stays byte-identical to the pre-stage-3 behaviour.
+        let reader = open_index_reader(&paths.index_dir()).map_err(Error::from_core)?;
+        search_with_total(&reader, &params.query, &options).map_err(search_error)?
+    } else {
+        // Main + N in-place libraries: stage 2's merge does the path dedup and
+        // union total; only the reader set is new here (stage 3).
+        let readers = open_all_index_readers(paths).map_err(Error::from_core)?;
+        let refs: Vec<_> = readers.iter().collect();
+        search_with_total_multi(&refs, &params.query, &options).map_err(search_error)?
+    };
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let terms = export_terms(&params.query, to_core_mode(mode));
     let truncated =
@@ -93,8 +104,22 @@ pub fn search(paths: &DataPaths, params: &SearchParams) -> Result<SearchOut, Err
 }
 
 pub fn preview(paths: &DataPaths, params: &PreviewParams) -> Result<PreviewOut, Error> {
-    let reader = open_index_reader(&paths.index_dir()).map_err(Error::from_core)?;
-    Ok(preview_of(&reader, &params.path, params.offset))
+    let readers = open_all_index_readers(paths).map_err(Error::from_core)?;
+    let mut fallback: Option<PreviewOut> = None;
+    for reader in &readers {
+        let out = preview_of(reader, &params.path, params.offset);
+        // A hit may live in any library. Disk text and container extracts are
+        // authoritative; only a no-hit snapshot is worth trying the next
+        // library for. With no in-place libraries this returns the one main
+        // library result, identical to the pre-stage-3 behaviour.
+        if out.source != PreviewSource::Snapshot {
+            return Ok(out);
+        }
+        if fallback.is_none() {
+            fallback = Some(out);
+        }
+    }
+    Ok(fallback.expect("open_all_index_readers always returns the main reader"))
 }
 
 pub fn stats(paths: &DataPaths) -> Result<StatsOut, Error> {
@@ -882,5 +907,99 @@ mod tests {
             }
         }
         assert!(checked > 0, "no agent-runnable vector case");
+    }
+
+    // ---- #201 stage 3: CLI/MCP search fan-out over in-place libraries ----
+
+    fn index_dir_with(data_dir: &std::path::Path, docs: &[(&str, &str)]) {
+        let index_dir = data_dir.join("index");
+        std::fs::create_dir_all(&index_dir).unwrap();
+        let index =
+            tantivy::Index::create_in_dir(&index_dir, rstxt_core::schema::build_schema()).unwrap();
+        rstxt_core::schema::register_tokenizers(&index);
+        let mut writer = rstxt_core::indexer::Indexer::new(index, 1, 15_000_000).unwrap();
+        for (i, (path, body)) in docs.iter().enumerate() {
+            let record = rstxt_core::registry::FileRecord {
+                path: (*path).into(),
+                ext: "txt".into(),
+                category: "text".into(),
+                mtime_i64: 1_700_000_000 + i as i64,
+                size: body.len() as i64,
+                indexed_at: Some(1_700_000_100),
+                status: rstxt_core::registry::FileStatus::Indexed,
+                fail_detail: None,
+                failed_at: None,
+            };
+            writer.upsert(&record, body).unwrap();
+        }
+        writer.commit().unwrap();
+    }
+
+    #[test]
+    fn search_without_local_libraries_keeps_the_single_library_path() {
+        let dir = unique_test_dir("single");
+        let main_dir = dir.join("main");
+        index_dir_with(&main_dir, &[("/only/main.txt", "singlelibtoken")]);
+        let paths = DataPaths::at(&main_dir);
+        assert!(paths.local_index_dirs.is_empty());
+        let params = SearchParams {
+            query: "singlelibtoken".into(),
+            mode: None,
+            limit: None,
+            offset: None,
+            sort: None,
+            filters: None,
+        };
+        let out = search(&paths, &params).unwrap();
+        assert_eq!(out.total, 1);
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].path, "/only/main.txt");
+        remove_dir_all_retry(&dir);
+    }
+
+    #[test]
+    fn search_fans_out_to_in_place_libraries_and_dedups_by_path() {
+        let dir = unique_test_dir("fanout");
+        let main_dir = dir.join("main");
+        let local = dir.join("local").join(".rstxt-index");
+        index_dir_with(&main_dir, &[("/m/main.txt", "agentfanouttoken")]);
+        index_dir_with(
+            &local,
+            &[
+                ("/m/main.txt", "agentfanouttoken"), // mirrored path
+                ("/l/only.txt", "agentfanouttoken"),
+            ],
+        );
+        let paths = DataPaths::at_with_local_dirs(&main_dir, [local]);
+        let params = SearchParams {
+            query: "agentfanouttoken".into(),
+            mode: None,
+            limit: None,
+            offset: None,
+            sort: None,
+            filters: None,
+        };
+
+        let out = search(&paths, &params).unwrap();
+        assert_eq!(out.total, 2, "mirrored path is counted once across libraries");
+        let mut got: Vec<&str> = out.hits.iter().map(|hit| hit.path.as_str()).collect();
+        got.sort();
+        assert_eq!(got, vec!["/l/only.txt", "/m/main.txt"]);
+        assert_eq!(out.filtered_total, 2);
+
+        // The fan-out path must work in both query modes; a precise-only
+        // regression test would leave the TopDocs collector unproven.
+        let fuzzy = SearchParams {
+            mode: Some("fuzzy".into()),
+            query: "agentfanouttoken".into(),
+            limit: None,
+            offset: None,
+            sort: None,
+            filters: None,
+        };
+        let out = search(&paths, &fuzzy).unwrap();
+        assert_eq!(out.total, 2, "fuzzy fan-out keeps the same union total");
+        assert!(!out.hits.is_empty(), "fuzzy fan-out must actually match via TopDocs");
+        remove_dir_all_retry(&dir);
     }
 }
