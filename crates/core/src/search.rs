@@ -696,13 +696,18 @@ pub fn search_with_total_multi(
     if readers.is_empty() {
         return Ok((Vec::new(), 0, false));
     }
-    // Each library must yield its own window from the start: the global window
-    // is applied after the cross-library merge, so slicing per library first
-    // would drop rows that belong in the global top-N.
+    // Fetch every distinct hit from each library, not just the caller's page.
+    // Both `total` and the overlap (paths mirrored across libraries) describe
+    // the cross-library union and must not depend on the window: a mirrored
+    // path outside one library's page would otherwise not cancel out and
+    // inflate `total`. The global window is applied after the merge below.
+    // This leaves scoring, VERIFY_BUDGET and the single-library functions
+    // untouched — it only widens the fan-out read (see `rank_limit`, whose
+    // `legacy_cap` value is unchanged).
     let per_opts = SearchOptions {
         mode: opts.mode,
         offset: 0,
-        limit: opts.offset.saturating_add(opts.limit.max(1)),
+        limit: opts.offset.saturating_add(usize::MAX),
     };
     let mut merged: Vec<Hit> = Vec::new();
     let mut sum_total = 0usize;
@@ -2217,5 +2222,40 @@ mod tests {
         .unwrap();
         assert_eq!(page.1, 3, "total is independent of the window");
         assert_eq!(page.0.len(), 2);
+    }
+
+    #[test]
+    fn multi_search_total_is_the_full_union_not_a_windowed_overlap() {
+        // Two libraries holding the exact same five paths. With limit=2 the
+        // old code only saw the two windowed paths in each library, so the
+        // three mirrored paths outside the window were never subtracted:
+        // total came back 8 (= 10 - 2) instead of the real union, 5.
+        let docs = [
+            ("/s/1.txt", "全量样本"),
+            ("/s/2.txt", "全量样本"),
+            ("/s/3.txt", "全量样本"),
+            ("/s/4.txt", "全量样本"),
+            ("/s/5.txt", "全量样本"),
+        ];
+        let main = reader_with(&docs);
+        let local = reader_with(&docs);
+        let readers: Vec<&IndexReader> = vec![&main, &local];
+        let (hits, total, lower_bound) = search_with_total_multi(
+            &readers,
+            "全量样本",
+            &SearchOptions {
+                mode: Mode::Precise,
+                limit: 2,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            total, 5,
+            "total is the cross-library union of distinct paths, not a windowed overlap"
+        );
+        assert!(!lower_bound);
+        assert_eq!(hits.len(), 2, "the caller's window still applies after the merge");
+        assert_eq!(paths(&hits).len(), 2, "windowed hits stay distinct");
     }
 }
