@@ -704,11 +704,6 @@ pub fn search_with_total_multi(
     // This leaves scoring, VERIFY_BUDGET and the single-library functions
     // untouched — it only widens the fan-out read (see `rank_limit`, whose
     // `legacy_cap` value is unchanged).
-    let per_opts = SearchOptions {
-        mode: opts.mode,
-        offset: 0,
-        limit: opts.offset.saturating_add(usize::MAX),
-    };
     let mut merged: Vec<Hit> = Vec::new();
     let mut sum_total = 0usize;
     let mut total_is_lower_bound = false;
@@ -716,6 +711,17 @@ pub fn search_with_total_multi(
     // shard: each library has already grouped its shards by path).
     let mut per_path: HashMap<String, usize> = HashMap::new();
     for reader in readers {
+        // Bounded full read: distinct files per library ≤ num_docs, so a limit
+        // of `num_docs` returns every distinct hit needed for the union/overlap
+        // while keeping `rank_limit` and TopDocs' collector bounded. Never use
+        // `usize::MAX` here — on the fuzzy path it overflows TopNComputer's
+        // `vec_cap` (top_n * 2). num_docs == 0 is absorbed by downstream
+        // `.max(1)`.
+        let per_opts = SearchOptions {
+            mode: opts.mode,
+            offset: 0,
+            limit: reader.searcher().num_docs() as usize,
+        };
         let (hits, total, lower_bound) = search_with_total(reader, query_str, &per_opts)?;
         sum_total = sum_total.saturating_add(total);
         total_is_lower_bound |= lower_bound;
@@ -2257,5 +2263,39 @@ mod tests {
         assert!(!lower_bound);
         assert_eq!(hits.len(), 2, "the caller's window still applies after the merge");
         assert_eq!(paths(&hits).len(), 2, "windowed hits stay distinct");
+    }
+
+    #[test]
+    fn multi_search_fuzzy_mode_uses_bounded_topdocs_and_keeps_union_total() {
+        // #211 regression: the fan-out must read each library with a bounded
+        // full limit. `usize::MAX` overflows TopNComputer's `vec_cap` (top_n *
+        // 2) on the fuzzy path once it reaches TopDocs — every test above is
+        // Mode::Precise and bypasses that collector, so only a real fuzzy run
+        // catches it. Simply finishing this test proves there is no panic/OOM.
+        let main = reader_with(&[
+            ("/f/1.txt", "模糊跨库样本"),
+            ("/f/shared.txt", "模糊跨库样本"),
+        ]);
+        let local = reader_with(&[
+            ("/f/shared.txt", "模糊跨库样本"),
+            ("/l/2.txt", "模糊跨库样本"),
+        ]);
+        let readers: Vec<&IndexReader> = vec![&main, &local];
+        let (hits, total, lower_bound) = search_with_total_multi(
+            &readers,
+            "模糊跨库样本",
+            &SearchOptions {
+                mode: Mode::Fuzzy,
+                limit: 2,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        // main(2) + local(2) - shared(1) = 3 distinct paths.
+        assert_eq!(total, 3, "fuzzy total is the cross-library distinct union");
+        assert!(!lower_bound, "fuzzy never reports a lower bound");
+        assert!(!hits.is_empty(), "the fuzzy query must actually match via TopDocs");
+        assert!(hits.len() <= 2, "the caller's window still applies after the merge");
+        assert_eq!(paths(&hits).len(), hits.len(), "windowed hits stay distinct");
     }
 }
