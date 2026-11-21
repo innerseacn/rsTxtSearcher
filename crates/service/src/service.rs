@@ -216,6 +216,10 @@ pub struct Service {
     /// them so "skipped" never degrades to "fell back to the global library",
     /// and the watcher drops their events instead of redirecting them.
     local_roots: Vec<PathBuf>,
+    /// #201 stage 4: `roots − local_roots`. Only these are handed to the global
+    /// scanner's full scans (scheduler + manual/startup); local roots are
+    /// scanned by their own libraries instead. Invariant 1.
+    global_roots: Vec<PathBuf>,
 }
 
 impl Service {
@@ -245,6 +249,18 @@ impl Service {
         // #201 stage 4: every configured in-place root is off-limits to the
         // global library, whether or not its own library built successfully.
         let local_roots = cfg.local_index_roots.clone();
+        // Invariant 1/6: the global scanner scans only `include_roots −
+        // local_index_roots`, and its config/spelling table must NOT own any
+        // local root — otherwise a resolved-spelling watcher event could be
+        // misrouted into the global library. Case-folding via `same_root`
+        // (Windows) as required by AGENTS.md:60.
+        let global_roots: Vec<PathBuf> = roots
+            .iter()
+            .filter(|r| !local_roots.iter().any(|l| same_root(l, r)))
+            .cloned()
+            .collect();
+        let mut global_cfg = cfg.clone();
+        global_cfg.include_roots = global_roots.clone();
 
         std::fs::create_dir_all(data_dir)?;
 
@@ -263,7 +279,7 @@ impl Service {
             Scanner::new(
                 registry,
                 indexer,
-                cfg.clone(),
+                global_cfg,
                 global_failures_log.clone(),
             )
             // stage 4: never index a configured in-place root into the global
@@ -332,7 +348,7 @@ impl Service {
             let sched_scanner = scanner.clone();
             let sched_scanning = scanning.clone();
             let sched_progress = last_progress.clone();
-            let sched_roots = roots.clone();
+            let sched_roots = global_roots.clone();
             let sched_cb = on_progress.clone();
             let sched_stop = stop.clone();
             let sched_locals = local_scan_targets.clone();
@@ -369,6 +385,7 @@ impl Service {
             failed_cache: Mutex::new(FailedSnapshot::default()),
             local_indexes,
             local_roots,
+            global_roots,
         };
 
         // initial full scan: flag flips synchronously, so status() never
@@ -773,7 +790,7 @@ impl Service {
             return false; // coalesce with the running scan
         }
         let scanner = self.scanner.clone();
-        let roots = self.roots.clone();
+        let roots = self.global_roots.clone();
         let locals: Vec<(PathBuf, Arc<Mutex<Scanner>>)> = self
             .local_indexes
             .iter()
@@ -1205,6 +1222,60 @@ mod tests {
         assert_eq!(rollup[0].count, 2);
 
         drop(service);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #201 stage 4 upgrade path: a pre-stage-4 build put the privacy root's
+    /// content in the global library. On the first scan after the root becomes
+    /// an in-place root, the global deletion sweep must drop that stale row
+    /// (and its coverage row), leaving no residual global copy.
+    #[test]
+    fn stale_global_rows_for_local_root_are_swept_on_upgrade() {
+        let base = std::env::temp_dir().join(format!("rstxt-svc-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("private");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("secret.txt"), "privacy body").unwrap();
+        let data_dir = base.join("global");
+
+        // pre-stage-4 config: the root is a plain include root, so the global
+        // library really holds its row.
+        let old_cfg = Config {
+            include_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let old = Service::start_in(old_cfg, vec![root.clone()], &data_dir, |_| {}).unwrap();
+        assert!(old.wait_idle(Duration::from_secs(10)), "old scan ends");
+        {
+            let g = old.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(g.registry().list().unwrap().iter().any(|r| {
+                crate::scanner::path_under_root(Path::new(&r.path), &root)
+            }), "pre-stage-4 build really left a global row");
+        }
+        drop(old);
+
+        // upgrade: same root is now configured as an in-place root.
+        let new_cfg = Config {
+            include_roots: vec![root.clone()],
+            local_index_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let upgraded = Service::start_in(new_cfg, vec![root.clone()], &data_dir, |_| {}).unwrap();
+        assert!(upgraded.wait_idle(Duration::from_secs(10)), "upgrade scan ends");
+        {
+            let g = upgraded.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+            let leaked: Vec<_> = g.registry().list().unwrap().into_iter()
+                .filter(|r| crate::scanner::path_under_root(Path::new(&r.path), &root))
+                .map(|r| r.path).collect();
+            assert!(leaked.is_empty(), "stale global rows must be swept: {leaked:?}");
+        }
+        {
+            let local = &upgraded.local_indexes()[0];
+            let guard = local.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(guard.registry().list().unwrap().iter().any(|r| r.path.ends_with("secret.txt")),
+                "content now lives in the in-place library");
+        }
+        drop(upgraded);
         let _ = std::fs::remove_dir_all(&base);
     }
 

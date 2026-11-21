@@ -50,7 +50,13 @@ fn target_index(path: &Path, locals: &[WatchTarget]) -> Option<usize> {
     let mut best: Option<usize> = None;
     let mut best_len = 0usize;
     for (i, target) in locals.iter().enumerate() {
-        if crate::scanner::path_under_root(path, &target.root) {
+        // check every spelling of the root, not just the configured one: a
+        // notify event may arrive symlink-resolved and must still be owned by
+        // this library (never fall through to the global scanner).
+        if crate::scanner::root_spellings_of(&target.root)
+            .iter()
+            .any(|s| crate::scanner::path_under_root(path, s))
+        {
             let len = target.root.as_os_str().as_encoded_bytes().len();
             if len > best_len {
                 best = Some(i);
@@ -285,6 +291,37 @@ mod tests {
             root: PathBuf::from(root),
             scanner: None,
         }
+    }
+
+    /// #201 stage 4 (coordinator invariant 6): a symlink-resolved event path
+    /// must still be owned by the local library whose root was configured by
+    /// the other spelling — otherwise it falls through to the global scanner
+    /// and breaks the isolation. Uses the scanner's own `RootSpelling` set.
+    #[cfg(unix)]
+    #[test]
+    fn target_index_routes_symlink_resolved_event_to_local_root() {
+        let base = std::env::temp_dir().join(format!(
+            "rstxt-watch-spell-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real").join("private");
+        std::fs::create_dir_all(&real).unwrap();
+        let link_parent = base.join("link");
+        std::fs::create_dir_all(&link_parent).unwrap();
+        let link = link_parent.join("private");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let locals = vec![WatchTarget {
+            root: link.clone(),
+            scanner: None,
+        }];
+        // notify reports the canonical path; config held the symlink spelling.
+        assert_eq!(target_index(&real.join("a.txt"), &locals), Some(0));
+        assert_eq!(target_index(&link.join("b.txt"), &locals), Some(0));
+        assert_eq!(target_index(&base.join("elsewhere").join("c.txt"), &locals), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

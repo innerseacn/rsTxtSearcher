@@ -853,7 +853,16 @@ impl Scanner {
             // the configured spelling, so this mostly agrees with `roots` — but
             // a row left behind by an older build (or by a root that has since
             // been re-pointed) still gets swept instead of lingering forever.
-            if self.under_any_root(Path::new(&rec.path)) {
+            // #201 stage 4: also sweep stale rows a pre-stage-4 build left
+            // under a configured in-place root. Those roots are deliberately
+            // NOT in this scanner's (filtered) spelling table, so
+            // `under_any_root` alone would let the privacy row linger forever.
+            let owned = self.under_any_root(Path::new(&rec.path))
+                || self
+                    .local_roots
+                    .iter()
+                    .any(|r| path_under_root(Path::new(&rec.path), r));
+            if owned {
                 self.registry.remove(&rec.path)?;
                 self.indexer.remove(&rec.path)?;
                 self.pending_ops += 1;
@@ -868,7 +877,14 @@ impl Scanner {
             if seen.contains(&f.path) {
                 continue;
             }
-            if self.under_any_root(Path::new(&f.path)) {
+            // #201 stage 4: same stale-row cleanup for the coverage ledger
+            // (pre-stage-4 rows under a local root).
+            let owned = self.under_any_root(Path::new(&f.path))
+                || self
+                    .local_roots
+                    .iter()
+                    .any(|r| path_under_root(Path::new(&f.path), r));
+            if owned {
                 self.registry.remove_unsupported(&f.path)?;
                 self.pending_ops += 1;
                 progress.files_unsupported_removed += 1;
@@ -1032,6 +1048,15 @@ pub(crate) fn path_under_root(path: &Path, root: &Path) -> bool {
 /// place (no duplicate of `config::same_root`).
 pub(crate) fn same_root(a: &Path, b: &Path) -> bool {
     path_under_root(a, b) && path_under_root(b, a)
+}
+
+/// #201 stage 4: every accepted spelling of `root` — the configured path plus
+/// its canonicalized form, exactly the set [`RootSpelling`] keys paths with.
+/// The watcher routes an event by all of these so a symlink-resolved path
+/// (`/var/…` → `/private/var/…`) still lands in the library that owns the root
+/// instead of falling through to the global scanner.
+pub(crate) fn root_spellings_of(root: &Path) -> Vec<PathBuf> {
+    RootSpelling::new(root).all_spellings()
 }
 
 fn strip_prefix_ci(path: &Path, base: &Path) -> Option<PathBuf> {
