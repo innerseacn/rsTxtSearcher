@@ -32,6 +32,35 @@ struct Pending {
     touched: Instant,
 }
 
+/// #201 stage 4: one configured in-place root and the scanner that owns its
+/// library. `scanner = None` means the root was skipped at build time (read-only
+/// / no write permission / path occupied) — events below it are dropped, never
+/// redirected to the global library, so a privacy root cannot leak through the
+/// watcher even when its own library could not be created.
+pub struct WatchTarget {
+    pub root: PathBuf,
+    pub scanner: Option<Arc<Mutex<Scanner>>>,
+}
+
+/// Which configured in-place root owns `path` (longest matching root wins, the
+/// same rule the IPC `ReaderSet::reader_for` uses). `None` means the global
+/// library. Uses the scanner's path-identity rule so Windows case drift cannot
+/// misroute an event.
+fn target_index(path: &Path, locals: &[WatchTarget]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut best_len = 0usize;
+    for (i, target) in locals.iter().enumerate() {
+        if crate::scanner::path_under_root(path, &target.root) {
+            let len = target.root.as_os_str().as_encoded_bytes().len();
+            if len > best_len {
+                best = Some(i);
+                best_len = len;
+            }
+        }
+    }
+    best
+}
+
 pub struct Watcher {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -45,9 +74,24 @@ impl Watcher {
     /// instead of failing: one bad root must never keep the whole app from
     /// starting (a `d---------` parent dir used to abort Tauri's setup hook
     /// with `io: No path was found. about [...]`).
+    /// Global-only watcher (no in-place libraries). Kept for the existing
+    /// notify integration tests and for services with no `local_index_roots`.
     pub fn start(
         roots: &[PathBuf],
         scanner: Arc<Mutex<Scanner>>,
+        watch_log: &Path,
+    ) -> notify::Result<Watcher> {
+        Self::start_routed(roots, scanner, Vec::new(), watch_log)
+    }
+
+    /// #201 stage 4: watch every root but route each event to the library that
+    /// owns its path — a local root's own in-place scanner, the global scanner
+    /// otherwise. A skipped local root has no scanner and its events are
+    /// dropped rather than leaked into the global library.
+    pub fn start_routed(
+        roots: &[PathBuf],
+        scanner: Arc<Mutex<Scanner>>,
+        local_targets: Vec<WatchTarget>,
         watch_log: &Path,
     ) -> notify::Result<Watcher> {
         let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
@@ -64,7 +108,7 @@ impl Watcher {
         let flag = stop.clone();
         let handle = thread::Builder::new()
             .name("rstxt-watcher".into())
-            .spawn(move || run(rx, scanner, flag))
+            .spawn(move || run(rx, scanner, local_targets, flag))
             .expect("spawn watcher thread");
 
         Ok(Watcher {
@@ -126,6 +170,7 @@ fn classify(kind: &EventKind) -> Option<Action> {
 fn run(
     rx: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
     scanner: Arc<Mutex<Scanner>>,
+    local_targets: Vec<WatchTarget>,
     stop: Arc<AtomicBool>,
 ) {
     let mut pending: HashMap<PathBuf, Pending> = HashMap::new();
@@ -187,24 +232,71 @@ fn run(
             .map(|(k, _)| k.clone())
             .collect();
         if !due.is_empty() {
-            // try_lock: never block behind a running full scan — pending
-            // stays queued and drains on a later tick (idempotent anyway)
-            let Ok(mut guard) = scanner.try_lock() else {
-                continue;
-            };
-            for path in due {
-                if let Some(p) = pending.remove(&path) {
-                    match p.action {
-                        Action::Update => {
-                            let _ = guard.update_if_changed(&path);
-                        }
-                        Action::Remove => {
-                            let _ = guard.remove_file(&path);
+            // #201 stage 4: bucket each event by the library that owns its
+            // path, so a local root's create/modify/delete lands in that
+            // root's in-place library — never the global one. Index 0 is the
+            // global scanner, 1.. are `local_targets` (longest-root wins).
+            let mut buckets: Vec<Vec<PathBuf>> = vec![Vec::new(); local_targets.len() + 1];
+            for path in &due {
+                let idx = target_index(path, &local_targets).map_or(0, |i| i + 1);
+                buckets[idx].push(path.clone());
+            }
+            for (idx, bucket) in buckets.iter().enumerate() {
+                if bucket.is_empty() {
+                    continue;
+                }
+                let target = if idx == 0 {
+                    Some(&scanner)
+                } else {
+                    // a skipped (read-only) local root has no scanner: drop its
+                    // events instead of leaking them into the global library
+                    local_targets[idx - 1].scanner.as_ref()
+                };
+                let Some(target) = target else { continue };
+                // try_lock: never block behind a running full scan — pending
+                // stays queued and drains on a later tick (idempotent anyway)
+                let Ok(mut guard) = target.try_lock() else {
+                    continue;
+                };
+                for path in bucket {
+                    if let Some(p) = pending.remove(path) {
+                        match p.action {
+                            Action::Update => {
+                                let _ = guard.update_if_changed(path);
+                            }
+                            Action::Remove => {
+                                let _ = guard.remove_file(path);
+                            }
                         }
                     }
                 }
+                let _ = guard.commit();
             }
-            let _ = guard.commit();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(root: &str) -> WatchTarget {
+        WatchTarget {
+            root: PathBuf::from(root),
+            scanner: None,
+        }
+    }
+
+    #[test]
+    fn target_index_routes_by_longest_local_root() {
+        let locals = vec![target("/data/docs"), target("/data/docs/private")];
+        // nested root wins over its parent
+        assert_eq!(target_index(Path::new("/data/docs/private/a.txt"), &locals), Some(1));
+        // parent root still owns its own files
+        assert_eq!(target_index(Path::new("/data/docs/public/a.txt"), &locals), Some(0));
+        // a path merely sharing a string prefix is not "under" the root
+        assert_eq!(target_index(Path::new("/data/docscape/a.txt"), &locals), None);
+        // outside every local root => global
+        assert_eq!(target_index(Path::new("/elsewhere/a.txt"), &locals), None);
     }
 }

@@ -290,6 +290,16 @@ pub struct Scanner {
     /// in production, a temp path in tests. Required rather than optional — a
     /// failure nobody can find afterwards is the same as a silent failure (#51).
     failures_log: PathBuf,
+    /// #201 stage 4: configured in-place roots that belong to their **own**
+    /// libraries, never to this one. Set only on the global scanner; a
+    /// per-library scanner leaves it empty so it can index its own root. A
+    /// path below any of these is refused by both the walk
+    /// ([`Scanner::should_skip_file`]) and the notify funnel
+    /// ([`Scanner::admit`]), and any row a pre-stage-4 build left in this
+    /// library is swept on the next scan because it is never `seen` (privacy
+    /// cleanup on upgrade). Read-only roots that failed to build are included
+    /// here too — "skipped" must never mean "fell back to the global library".
+    local_roots: Vec<PathBuf>,
 }
 
 /// Which entry point is asking for admission, and therefore whether an
@@ -346,7 +356,17 @@ impl Scanner {
             roots,
             pending_ops: 0,
             failures_log,
+            local_roots: Vec::new(),
         }
+    }
+
+    /// #201 stage 4: mark the roots whose content lives in a separate in-place
+    /// library. The global scanner receives every configured
+    /// `local_index_roots` entry; a per-library scanner keeps the default empty
+    /// set. Consumed by [`Scanner::should_skip_file`] / [`Scanner::admit`].
+    pub(crate) fn with_local_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.local_roots = roots;
+        self
     }
 
     /// The one place a path becomes a registry/index key (票 #84).
@@ -413,6 +433,17 @@ impl Scanner {
         // write the same file under two spellings.
         let path = &self.key_for(path);
         let path_str = path.to_string_lossy().into_owned();
+
+        // #201 stage 4: a configured in-place root belongs to its own library,
+        // never this one. The watcher normally routes its events to that
+        // library; this guard is the backstop for any event that reaches the
+        // global scanner by another path (and sweeps a pre-stage-4 stale row).
+        if self.local_roots.iter().any(|r| strip_prefix_ci(path, r).is_some()) {
+            if self.registry.get(&path_str)?.is_some() {
+                self.remove_file(path)?;
+            }
+            return Ok(Admit::Ignored);
+        }
 
         // #201: the in-place index is never corpus, even with `skip_hidden =
         // false` (notify events bypass the walk's directory pruning entirely).
@@ -756,9 +787,24 @@ impl Scanner {
         let mut cancelled = false;
         'roots: for root in roots {
             let cfg = self.config.clone();
-            let walker = WalkDir::new(root)
-                .into_iter()
-                .filter_entry(move |e| should_descend(&cfg, e));
+            let local_roots = self.local_roots.clone();
+            let walker = WalkDir::new(root).into_iter().filter_entry(move |e| {
+                if !should_descend(&cfg, e) {
+                    return false;
+                }
+                // #201 stage 4: never walk a configured in-place root from the
+                // global scan — its content belongs to its own library, and
+                // walking it here would read every privacy file twice. Applies
+                // to the root itself and to one nested under a global root.
+                if e.file_type().is_dir()
+                    && local_roots
+                        .iter()
+                        .any(|r| path_under_root(e.path(), r))
+                {
+                    return false;
+                }
+                true
+            });
             for entry_res in walker {
                 if stop.load(Ordering::Relaxed) {
                     cancelled = true;
@@ -864,6 +910,17 @@ impl Scanner {
     /// recognises every spelling of every root, so the walk and the watcher
     /// cannot reach opposite verdicts (#81, #84).
     fn should_skip_file(&self, path: &Path) -> bool {
+        // #201 stage 4: content of a configured in-place root is scanned into
+        // that root's own library only — never into this (global) one. Skipping
+        // it here also means the deletion sweep (which only trusts `seen`)
+        // removes any stale row a pre-stage-4 build left behind.
+        if self
+            .local_roots
+            .iter()
+            .any(|r| strip_prefix_ci(path, r).is_some())
+        {
+            return true;
+        }
         if local_index_below(path, &self.root_spellings()) {
             return true; // #201: in-place index files are never corpus
         }
@@ -962,6 +1019,21 @@ struct RootSpelling {
 /// this helper the event would miss the root and create a second registry row.
 /// The remainder keeps the reported spelling; only the prefix comparison is
 /// case-folded, and the result is joined onto the configured spelling.
+/// #201 stage 4: whether `path` sits at or below `root`, using the same
+/// component-wise, case-folded-on-Windows comparison as the scanner's own path
+/// identity ([`strip_prefix_ci`]). Used by the watcher to route a file event to
+/// the library that owns it instead of guessing from a raw string prefix.
+pub(crate) fn path_under_root(path: &Path, root: &Path) -> bool {
+    strip_prefix_ci(path, root).is_some()
+}
+
+/// #201 stage 4: whether two roots name the same directory. Reuses
+/// [`strip_prefix_ci`] in both directions so the case-folding rule stays in one
+/// place (no duplicate of `config::same_root`).
+pub(crate) fn same_root(a: &Path, b: &Path) -> bool {
+    path_under_root(a, b) && path_under_root(b, a)
+}
+
 fn strip_prefix_ci(path: &Path, base: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {

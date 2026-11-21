@@ -15,8 +15,10 @@ use tantivy::Index;
 
 use crate::config::{self, Config};
 use crate::scheduler::Scheduler;
-use crate::scanner::{ReextractError, ReparseCounts, ScanError, ScanProgress, Scanner, UpdateOutcome};
-use crate::watcher::Watcher;
+use crate::scanner::{
+    same_root, ReextractError, ReparseCounts, ScanError, ScanProgress, Scanner, UpdateOutcome,
+};
+use crate::watcher::{WatchTarget, Watcher};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceStatus {
@@ -146,19 +148,26 @@ type ProgressFn = Arc<dyn Fn(&ScanProgress) + Send + Sync>;
 
 /// #201 阶段 1：一个标记 root 的就地索引整套句柄（`<root>/.rstxt-index/`）。
 /// 正文（`content` / `content_fuzzy`）与失败账本（`meta.db`）都随目录走。
-/// 阶段 1 只建库并持有句柄；查询 / 写入路由留给阶段 2，因此这里**不**接进
-/// scanner，扫描行为与本字段加入前逐字节一致。
+/// 阶段 4 起该库由自己的 [`Scanner`] 独占写入（registry / indexer 都在
+/// scanner 里），查询 / 报告 / agent 复用阶段 2/3 已落地的 fan-out。
 pub struct LocalIndex {
     /// 标记要就地索引的扫描 root。
     pub root: PathBuf,
     /// `<root>/.rstxt-index`，由 root 推导，不另存指针文件。
     pub data_dir: PathBuf,
+    /// Reader-capable handle into the same index the scanner writes; IPC
+    /// stage 2 opens its read-only `IndexReader` from this.
     pub index: Index,
     /// `rusqlite::Connection` / tantivy's writer are `Send` but not `Sync`, so
     /// they must be behind a mutex for `Service` to stay `Sync` (Tauri state
-    /// and the existing `Arc<Service>` tests require it).
-    pub registry: Mutex<Registry>,
-    pub indexer: Mutex<Indexer>,
+    /// and the existing `Arc<Service>` tests require it). `Arc` lets the
+    /// watcher and the scan thread share it with the owning `Service`.
+    pub scanner: Arc<Mutex<Scanner>>,
+    /// Second connection to the same in-place `meta.db`, used only by the
+    /// failure / coverage report methods. Keeps those reads short-lived and
+    /// non-blocking (票 #55): the library's own `Scanner` holds its connection
+    /// for a whole scan, but reports never wait on that mutex.
+    pub report_registry: Mutex<Registry>,
 }
 
 /// Upper bound on how long [`Service::shutdown`] waits for a running scan to
@@ -202,6 +211,11 @@ pub struct Service {
     failed_cache: Mutex<FailedSnapshot>,
     /// #201 阶段 1：建好的就地索引库，空 vec 表示 config 没有标记任何 root。
     local_indexes: Vec<LocalIndex>,
+    /// #201 stage 4: every configured in-place root, including ones skipped at
+    /// build time (read-only / missing). The global scanner refuses all of
+    /// them so "skipped" never degrades to "fell back to the global library",
+    /// and the watcher drops their events instead of redirecting them.
+    local_roots: Vec<PathBuf>,
 }
 
 impl Service {
@@ -228,6 +242,10 @@ impl Service {
         // directory is created — an inconsistent config must fail explicitly.
         cfg.validate().map_err(ServiceError::Config)?;
 
+        // #201 stage 4: every configured in-place root is off-limits to the
+        // global library, whether or not its own library built successfully.
+        let local_roots = cfg.local_index_roots.clone();
+
         std::fs::create_dir_all(data_dir)?;
 
         // Same schema pre-flight as `setup_state`: start_in is also entered
@@ -240,12 +258,18 @@ impl Service {
         let indexer = Indexer::new(index, 1, 15_000_000)?;
         // Declined files are written here so a scan never loses a file without a
         // trace (the meta.db status column follows with #26 E1).
-        let scanner = Arc::new(Mutex::new(Scanner::new(
-            registry,
-            indexer,
-            cfg.clone(),
-            data_dir.join("logs").join("scan-failures.log"),
-        )));
+        let global_failures_log = data_dir.join("logs").join("scan-failures.log");
+        let scanner = Arc::new(Mutex::new(
+            Scanner::new(
+                registry,
+                indexer,
+                cfg.clone(),
+                global_failures_log.clone(),
+            )
+            // stage 4: never index a configured in-place root into the global
+            // library; stale rows from older builds are swept on the first scan.
+            .with_local_roots(local_roots.clone()),
+        ));
         let scanning = Arc::new(AtomicBool::new(false));
         let last_progress = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
@@ -255,6 +279,7 @@ impl Service {
         // 每个标记 root 在自己的 `<root>/.rstxt-index/` 下另建一套。任何建库
         // 失败（只读、无权限、路径被普通文件占用、root 已不存在）只跳过该
         // root 并告警，绝不回退全局库——那会把隐私语料写进 `~/.rstxt/index`。
+        // 阶段 4：就地库由自己的 scanner 扫入正文（见 build_local_index）。
         let mut local_indexes = Vec::new();
         for root in &cfg.local_index_roots {
             if !root.is_dir() {
@@ -264,7 +289,7 @@ impl Service {
                 );
                 continue;
             }
-            match build_local_index(root) {
+            match build_local_index(root, &cfg, &global_failures_log) {
                 Ok(set) => local_indexes.push(set),
                 Err(e) => eprintln!(
                     "rstxt: cannot create local index at {}: {e} (skipped)",
@@ -272,6 +297,13 @@ impl Service {
                 ),
             }
         }
+        // Scan targets = only the libraries that actually built; every
+        // configured root (incl. skipped ones) is already refused by the
+        // global scanner's `local_roots` backstop above.
+        let local_scan_targets: Vec<(PathBuf, Arc<Mutex<Scanner>>)> = local_indexes
+            .iter()
+            .map(|l| (l.root.clone(), Arc::clone(&l.scanner)))
+            .collect();
 
         // 票 #99: `watch_enabled = false` starts the service without a watcher;
         // the scheduler and the initial scan are untouched, so the index still
@@ -280,10 +312,17 @@ impl Service {
         let watcher = if cfg.watch_enabled {
             // Unwatchable roots are skipped + logged inside `Watcher::start`; a
             // missing or unreadable root must not keep the service (and therefore
-            // the whole app) from starting.
+            // the whole app) from starting. Stage 4: route each in-place root's
+            // events to its own library; skipped roots have no scanner and their
+            // events are dropped, never redirected to the global library.
             Some(
-                Watcher::start(&roots, scanner.clone(), &watch_log)
-                    .map_err(|e| ServiceError::Io(std::io::Error::other(e)))?,
+                Watcher::start_routed(
+                    &roots,
+                    Arc::clone(&scanner),
+                    watch_targets_for(&local_roots, &local_indexes),
+                    &watch_log,
+                )
+                .map_err(|e| ServiceError::Io(std::io::Error::other(e)))?,
             )
         } else {
             None
@@ -296,6 +335,7 @@ impl Service {
             let sched_roots = roots.clone();
             let sched_cb = on_progress.clone();
             let sched_stop = stop.clone();
+            let sched_locals = local_scan_targets.clone();
             move || {
                 if sched_stop.load(Ordering::SeqCst) {
                     return;
@@ -306,6 +346,7 @@ impl Service {
                 run_scan(
                     &sched_scanner,
                     &sched_roots,
+                    &sched_locals,
                     &sched_scanning,
                     &sched_progress,
                     &sched_cb,
@@ -327,6 +368,7 @@ impl Service {
             stop,
             failed_cache: Mutex::new(FailedSnapshot::default()),
             local_indexes,
+            local_roots,
         };
 
         // initial full scan: flag flips synchronously, so status() never
@@ -379,8 +421,13 @@ impl Service {
         match (enabled, self.watcher.is_some()) {
             (true, false) => {
                 self.watcher = Some(
-                    Watcher::start(&self.roots, self.scanner.clone(), &self.watch_log)
-                        .map_err(|e| ServiceError::Io(std::io::Error::other(e)))?,
+                    Watcher::start_routed(
+                        &self.roots,
+                        Arc::clone(&self.scanner),
+                        watch_targets_for(&self.local_roots, &self.local_indexes),
+                        &self.watch_log,
+                    )
+                    .map_err(|e| ServiceError::Io(std::io::Error::other(e)))?,
                 );
             }
             (false, true) => {
@@ -428,8 +475,8 @@ impl Service {
                 .clone()
         };
         for local in &self.local_indexes {
-            let registry = local.registry.lock().unwrap_or_else(PoisonError::into_inner);
-            rows.extend(registry.list_failed()?);
+            let reg = local.report_registry.lock().unwrap_or_else(PoisonError::into_inner);
+            rows.extend(reg.list_failed()?);
         }
         rows.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(Self::dedup_by_path(rows, |r| &r.path))
@@ -452,8 +499,8 @@ impl Service {
                 .clone()
         };
         for local in &self.local_indexes {
-            let registry = local.registry.lock().unwrap_or_else(PoisonError::into_inner);
-            rows.extend(registry.list_unsupported_files()?);
+            let reg = local.report_registry.lock().unwrap_or_else(PoisonError::into_inner);
+            rows.extend(reg.list_unsupported_files()?);
         }
         rows.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(Self::dedup_by_path(rows, |f| &f.path))
@@ -727,6 +774,11 @@ impl Service {
         }
         let scanner = self.scanner.clone();
         let roots = self.roots.clone();
+        let locals: Vec<(PathBuf, Arc<Mutex<Scanner>>)> = self
+            .local_indexes
+            .iter()
+            .map(|l| (l.root.clone(), Arc::clone(&l.scanner)))
+            .collect();
         let scanning = self.scanning.clone();
         let progress = self.last_progress.clone();
         let cb = self.on_progress.clone();
@@ -734,7 +786,7 @@ impl Service {
             .name("rstxt-scan".into())
             .spawn({
                 let stop = self.stop.clone();
-                move || run_scan(&scanner, &roots, &scanning, &progress, &cb, &stop)
+                move || run_scan(&scanner, &roots, &locals, &scanning, &progress, &cb, &stop)
             })
             .expect("spawn scan thread");
         let mut slot = self.scan_thread.lock().unwrap_or_else(PoisonError::into_inner);
@@ -787,21 +839,41 @@ impl Drop for Service {
 /// Assumes `scanning` is already true (set by the caller); always clears it.
 /// `stop` is the service-wide cancel flag: a shutdown ends the scan within
 /// one file (票 #55) instead of waiting for every remaining file.
+///
+/// #201 stage 4: the global library is scanned first (with every configured
+/// in-place root excluded by the scanner's `local_roots` backstop), then each
+/// built in-place library scans its own root into its own index/meta.db. The
+/// `scanning` flag spans the whole sequence, so status/progress callers never
+/// see a half-finished middle state.
 fn run_scan(
     scanner: &Arc<Mutex<Scanner>>,
     roots: &[PathBuf],
+    locals: &[(PathBuf, Arc<Mutex<Scanner>>)],
     scanning: &AtomicBool,
     store: &Mutex<Option<ScanProgress>>,
     cb: &ProgressFn,
     stop: &AtomicBool,
 ) {
-    let mut guard = scanner.lock().unwrap_or_else(PoisonError::into_inner);
-    let result = guard.scan_cancellable(roots, stop, |p| {
+    let emit = |p: &ScanProgress| {
         *store.lock().unwrap_or_else(PoisonError::into_inner) = Some(p.clone());
         cb(p);
-    });
-    if let Ok(final_progress) = result {
-        *store.lock().unwrap_or_else(PoisonError::into_inner) = Some(final_progress);
+    };
+    {
+        let mut guard = scanner.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = guard.scan_cancellable(roots, stop, &emit);
+        if let Ok(final_progress) = result {
+            emit(&final_progress);
+        }
+    }
+    for (root, local) in locals {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut guard = local.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = guard.scan_cancellable(std::slice::from_ref(root), stop, &emit);
+        if let Ok(final_progress) = result {
+            emit(&final_progress);
+        }
     }
     scanning.store(false, Ordering::SeqCst);
 }
@@ -811,10 +883,11 @@ fn open_or_create_index(index_dir: &Path) -> Result<Index, ServiceError> {
     Ok(rstxt_core::schema::open_index_or_create(index_dir)?)
 }
 
-/// #201 阶段 1：在 `<root>/.rstxt-index/` 下建一套完整的就地库。复用主库的
+/// #201 阶段 1/4：在 `<root>/.rstxt-index/` 下建一套完整的就地库。复用主库的
 /// 三个入口（schema pre-flight / index / registry / Indexer），不引入新依赖，
-/// 也不另存指针文件。调用者只对 `Ok` 的库保留句柄，失败交给上层跳过 + 告警。
-fn build_local_index(root: &Path) -> Result<LocalIndex, ServiceError> {
+/// 也不另存指针文件。阶段 4 起该库由自己的 `Scanner` 独占写入；`local_roots`
+/// 留空——它要扫描自己的 root，不能把自身当成"别人的就地库"而跳过。
+fn build_local_index(root: &Path, cfg: &Config, failures_log: &Path) -> Result<LocalIndex, ServiceError> {
     let data_dir = config::local_index_dir(root);
     std::fs::create_dir_all(&data_dir)?;
     rstxt_core::schema::ensure_index_schema(&data_dir)?;
@@ -823,13 +896,38 @@ fn build_local_index(root: &Path) -> Result<LocalIndex, ServiceError> {
     // `Index` is an Arc-backed handle: clone it into the writer so the LocalIndex
     // keeps a reader-capable handle for stage 2 without a second open.
     let indexer = Indexer::new(index.clone(), 1, 15_000_000)?;
+    // Second connection for report methods: SQLite allows concurrent readers
+    // with the scanner's writer, and reports never wait on the scan mutex.
+    let report_registry = Registry::open(&data_dir.join("meta.db"))?;
+    let scanner = Arc::new(Mutex::new(Scanner::new(
+        registry,
+        indexer,
+        cfg.clone(),
+        failures_log.to_path_buf(),
+    )));
     Ok(LocalIndex {
         root: root.to_path_buf(),
         data_dir,
         index,
-        registry: Mutex::new(registry),
-        indexer: Mutex::new(indexer),
+        scanner,
+        report_registry: Mutex::new(report_registry),
     })
+}
+
+/// #201 stage 4: build the watcher's routing table. Every configured local
+/// root gets an entry; a root whose library failed to build has `scanner=None`
+/// so its events are dropped (never redirected to the global library).
+fn watch_targets_for(local_roots: &[PathBuf], local_indexes: &[LocalIndex]) -> Vec<WatchTarget> {
+    local_roots
+        .iter()
+        .map(|root| WatchTarget {
+            root: root.clone(),
+            scanner: local_indexes
+                .iter()
+                .find(|l| same_root(&l.root, root))
+                .map(|l| Arc::clone(&l.scanner)),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1066,7 +1164,10 @@ mod tests {
         }
         {
             let local = &service.local_indexes()[0];
-            let reg = local.registry.lock().unwrap_or_else(PoisonError::into_inner);
+            // Seed the in-place meta.db through a second connection: the
+            // library's own scanner owns the long-lived handle, and SQLite
+            // serialises the two connections for this sequential test.
+            let reg = Registry::open(&local.data_dir.join("meta.db")).unwrap();
             reg.upsert(&failed("/shared.bin", FailReason::Parse)).unwrap();
             reg.upsert(&failed("/local-only.bin", FailReason::Encrypted)).unwrap();
             reg.record_unsupported(&unsupported("/local-only.zzz", "zzz")).unwrap();
@@ -1106,4 +1207,211 @@ mod tests {
         drop(service);
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// #201 stage 4: a configured in-place root's content is written ONLY into
+    /// its own library. The global library keeps no `files` row and no
+    /// `unsupported` row for it — not on the initial scan, not after a re-scan.
+    /// This is the boundary stage 1/2 left open (see checklist V/W).
+    #[test]
+    fn local_root_content_never_enters_global_library() {
+        let base = std::env::temp_dir().join(format!("rstxt-svc-isolate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("private");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("secret.txt"), "privacy body").unwrap();
+        std::fs::write(root.join("blob.zzz"), "x").unwrap(); // no extractor
+        let data_dir = base.join("global");
+
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            local_index_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let service = Service::start_in(cfg, vec![root.clone()], &data_dir, |_| {}).unwrap();
+        assert!(service.wait_idle(Duration::from_secs(10)), "initial scan ends");
+
+        let assert_global_isolated = |svc: &Service| {
+            let g = svc.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+            let rows = g.registry().list().unwrap();
+            assert!(
+                rows.iter().all(|r| !crate::scanner::path_under_root(Path::new(&r.path), &root)),
+                "global files leaked: {:?}",
+                rows.iter().map(|r| &r.path).collect::<Vec<_>>()
+            );
+            let uns = g.registry().list_unsupported_files().unwrap();
+            assert!(
+                uns.iter().all(|f| !crate::scanner::path_under_root(Path::new(&f.path), &root)),
+                "global unsupported ledger leaked"
+            );
+        };
+        assert_global_isolated(&service);
+        {
+            let local = &service.local_indexes()[0];
+            let guard = local.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+            let rows = guard.registry().list().unwrap();
+            assert!(
+                rows.iter().any(|r| r.path.ends_with("secret.txt")),
+                "local library must hold the privacy file: {:?}",
+                rows.iter().map(|r| &r.path).collect::<Vec<_>>()
+            );
+        }
+
+        // a new file added after startup still lands in the local library only
+        std::fs::write(root.join("secret2.txt"), "more privacy").unwrap();
+        assert!(service.scan_now(), "rescan starts");
+        assert!(service.wait_idle(Duration::from_secs(10)), "rescan ends");
+        assert_global_isolated(&service);
+        {
+            let local = &service.local_indexes()[0];
+            let guard = local.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+            let rows = guard.registry().list().unwrap();
+            assert!(rows.iter().any(|r| r.path.ends_with("secret2.txt")));
+        }
+
+        drop(service);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #201 stage 4: a local root that failed to build (here its index dir is
+    /// occupied by a plain file) is skipped — its content must NOT fall back to
+    /// the global library, or the privacy boundary is broken exactly where the
+    /// user least expects it.
+    #[test]
+    fn skipped_local_root_never_falls_back_to_global() {
+        let base =
+            std::env::temp_dir().join(format!("rstxt-svc-skip-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("blocked");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(config::local_index_dir(&root), "occupied").unwrap();
+        std::fs::write(root.join("secret.txt"), "privacy body").unwrap();
+        let data_dir = base.join("global");
+
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            local_index_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let service = Service::start_in(cfg, vec![root.clone()], &data_dir, |_| {}).unwrap();
+        assert!(service.wait_idle(Duration::from_secs(10)), "initial scan ends");
+        assert!(service.local_indexes().is_empty(), "root was skipped");
+
+        let g = service.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+        let rows = g.registry().list().unwrap();
+        assert!(
+            rows.iter().all(|r| !crate::scanner::path_under_root(Path::new(&r.path), &root)),
+            "skipped read-only root must not leak into global: {:?}",
+            rows.iter().map(|r| &r.path).collect::<Vec<_>>()
+        );
+        drop(g);
+        drop(service);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #201 stage 4: deleting the directory makes the in-place index disappear
+    /// with it, the global library keeps no row for the root, and a restart with
+    /// the (now missing) root still configured skips it instead of rebuilding a
+    /// stale global copy.
+    #[test]
+    fn deleting_local_root_clears_rows_in_both_libraries() {
+        let base = std::env::temp_dir().join(format!("rstxt-svc-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("private");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("secret.txt"), "privacy body").unwrap();
+        let data_dir = base.join("global");
+
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            local_index_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let service = Service::start_in(cfg, vec![root.clone()], &data_dir, |_| {}).unwrap();
+        assert!(service.wait_idle(Duration::from_secs(10)), "initial scan ends");
+        let local_index_dir = config::local_index_dir(&root);
+        assert!(local_index_dir.join("index").join("meta.json").exists());
+        {
+            let local = &service.local_indexes()[0];
+            let guard = local.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(!guard.registry().list().unwrap().is_empty(), "local indexed the file");
+        }
+        let assert_global_clean = |svc: &Service| {
+            let g = svc.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                g.registry().list().unwrap().iter().all(|r| {
+                    !crate::scanner::path_under_root(Path::new(&r.path), &root)
+                }),
+                "global must have no row for the in-place root"
+            );
+        };
+        assert_global_clean(&service);
+
+        // deleting the root takes its whole in-place index with it
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!local_index_dir.exists(), "in-place index vanished with the directory");
+        assert!(service.scan_now(), "rescan starts");
+        assert!(service.wait_idle(Duration::from_secs(10)), "rescan ends");
+        assert_global_clean(&service);
+        drop(service);
+
+        // a restart with the same config (root now missing) skips the local
+        // library and never rebuilds a global copy of the old privacy content
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            local_index_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let restarted = Service::start_in(cfg, vec![root.clone()], &data_dir, |_| {}).unwrap();
+        assert!(restarted.wait_idle(Duration::from_secs(10)), "restart scan ends");
+        assert!(restarted.local_indexes().is_empty(), "missing root skipped on restart");
+        assert_global_clean(&restarted);
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #201 stage 4: the `.rstxt-index` self-exclusion is a single source of
+    /// truth and does not depend on `skip_hidden` — with hidden scanning on, the
+    /// in-place index files never become corpus in either library.
+    #[test]
+    fn self_index_stays_excluded_with_hidden_scanning_off() {
+        let base = std::env::temp_dir().join(format!("rstxt-svc-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("plain.txt"), "hello").unwrap();
+        let local = config::local_index_dir(&root);
+        std::fs::create_dir_all(local.join("index")).unwrap();
+        std::fs::write(local.join("index").join("seg.bin"), "fake index bytes").unwrap();
+        let data_dir = base.join("global");
+
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            local_index_roots: vec![root.clone()],
+            skip_hidden: false,
+            ..Default::default()
+        };
+        let service = Service::start_in(cfg, vec![root.clone()], &data_dir, |_| {}).unwrap();
+        assert!(service.wait_idle(Duration::from_secs(10)), "initial scan ends");
+
+        let no_self_index = |rows: &[FileRecord]| {
+            assert!(
+                rows.iter().all(|r| !r.path.contains(config::LOCAL_INDEX_DIR_NAME)),
+                "self-index leaked: {:?}",
+                rows.iter().map(|r| &r.path).collect::<Vec<_>>()
+            );
+        };
+        {
+            let g = service.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+            no_self_index(&g.registry().list().unwrap());
+        }
+        {
+            let local = &service.local_indexes()[0];
+            let guard = local.scanner.lock().unwrap_or_else(PoisonError::into_inner);
+            no_self_index(&guard.registry().list().unwrap());
+        }
+
+        drop(service);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

@@ -448,3 +448,23 @@
   期望：无就地库时 `search` / `preview` / `stats` / `failures` 输出与改动前逐字节一致；`at()` 测试注入与 `--data-dir` 风格覆盖仍可用，不因读 config 产生写操作。
 - [ ] **阶段 4 边界仍待收口（触发词：阶段4 / #213 / 正文不进全局库 / 边界手测）** — 本阶段只验证 agent 只读双轨；阶段 1 遗留的「就地 root 正文不写进全局库」与跨库边界手测由 #213 收口。
   期望：本节勾验不替代阶段 4 的边界手测；5 项全部 PASS 后方进入 #213，关票仍须 `git status --short` 为空、CI 绿、手测逐项 PASS。
+
+
+## Y. 隐私就地索引 阶段4 删除/移动/watcher 一致性与边界手测（#213 / #201 阶段 4 收口）
+
+> 定案 A（#201）的收口阶段。阶段 1（#210）建库、阶段 2（#211）查询/报告 fan-out、阶段 3（#212）agent 双轨已落地；本阶段补齐**写入隔离**——就地 root 的正文/失败账本只进 `<root>/.rstxt-index/{index,meta.db}`，全局库一个行都不建（含只读跳过的 root，绝不回退全局），watcher 按路径把增删事件路由到对应就地库，目录删除=就地索引随目录消失。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。隐私与数据落盘位置属自动化难判定项，须人工勾验；WSL 闸门（`cargo test` / `clippy`）只证明代码绿，不证明 Windows 原生窗口的实际结果。V/W/X 三节的 checkbox 仍按各自阶段口径勾验，本节负责收口语义。
+
+- [ ] **① 就地索引在目录内生成且正文不进全局（触发词：local_index_roots / .rstxt-index / 就地索引 / 正文不外泄；改动文件 `crates/service/src/service.rs`、`crates/service/src/scanner.rs`、`crates/service/src/watcher.rs`）** — config.toml 设 `local_index_roots = ["D:\\tmp\\rstxt-private"]`（同时在 `include_roots` 内），其下放若干唯一文本 + 一个无提取器文件，重启应用等首扫结束。
+  期望：`D:\tmp\rstxt-private\.rstxt-index\index\meta.json` 与 `.rstxt-index\meta.db` 生成；用文本搜这些唯一词，命中来自就地库；用 `sqlite3` 查全局 `~/.rstxt/meta.db` 的 `files` / `unsupported_file` 两表，**没有任何路径落在 `D:\tmp\rstxt-private` 下**（正文与失败账本都随目录走，未进全局）。把整个目录复制到别处再单独打开，就地库随目录走。
+- [ ] **② 全局 + 就地混合搜索 / 预览 / 报告正确（触发词：fan-out / 跨库 / 同 path 不重复 / total / 预览定位 / 失败报告）** — 全局 root 与就地 root 各放若干可搜文本，各造几条失败 / 无提取器文件（其中一条 path 两库都写以验去重），搜一个同时命中两库的词并开预览 / 表格预览 / 未索引面板。
+  期望：命中两库之和、同一 path 只一行、`total` 与列表一致、分页/排序口径不变；就地库文件的预览取该文件所属库的分片；失败 / 覆盖率 headline 与下钻覆盖主 + 就地库、同 path 去重、`#98` 两本账互不串账。本阶段不改变 V/W 已验的归并语义，只验证就地库现在**真有内容**可供 fan-out。
+- [ ] **③ 删除目录后就地索引消失、全局无残行（触发词：删除 / 随目录消失 / 全局无残行 / 重建）** — 在应用运行中用资源管理器删除整个就地 root（含 `.rstxt-index`），等 watcher 冷却 + 一次定时/手动扫描后搜原唯一词，再查全局 `files` / `unsupported_file`。
+  期望：原命中全部消失、无残留正文；全局 `meta.db` 对该 root 无任何残行（阶段 4 起全局从未为就地 root 建行，删除自然无残行）；watcher 的 remove 事件落到就地库、不往全局写；删完再重新建同名目录并加为 root，是**重建**索引而非恢复旧数据。
+- [ ] **④ 目录移动 / 重命名后需重建（触发词：移动 / 重命名 / 重建 / 不做 path term 自修复）** — 把就地 root 整体移动或改名（保留其中的 `.rstxt-index`），重启应用后搜原路径与新路径下的词。
+  期望：符合定案——不做 path term 自修复；旧 root 不再就地索引，新位置若需索引必须重新配置为 `local_index_roots` 并重建；不出现"移动后旧索引静默失效但全局留残"的中间态。
+- [ ] **⑤ 只读 / 无写权限目录跳过 + 告警、不回退全局（触发词：只读 / 无权限 / 跳过 / 告警 / 不外泄）** — 把一个标记 root 设为只读（或把 `<root>/.rstxt-index` 占成普通文件），放一个唯一词文件，重启应用。
+  期望：应用正常启动、主库照常可用；日志有 `rstxt: cannot create local index at … (skipped)`；该 root 的正文**绝不**被写进全局 `~/.rstxt/index`（阶段 4 把已配置的就地 root 全部排除在全局库之外，含建库失败的 root）；watcher 对该 root 的事件被丢弃、不跨库落到全局。
+- [ ] **⑥ CLI / MCP 只读覆盖就地库且零写（触发词：agent / CLI / MCP / 多就地库 / 零写 / mtime）** — 配好就地库并让其含唯一词后，用 `rstxt-agent search <词>` 与 `rstxt-agent mcp` 的 `tools/call search` 各查一次，记录 `<root>/.rstxt-index/{index,meta.db}` 与主库 `meta.db` 的 mtime / 文件清单前后对比。
+  期望：命中覆盖就地库、按 path 去重、`total` 一致；查询前后所有 `meta.db` / `index` 的 mtime 与清单逐项不变、不产生 `logs/data-dir.log` 或其它写文件（复用 #212 的只读 fan-out，本阶段不改变其零写契约）。
+- [ ] **⑦ `skip_hidden=false` 不自索引（触发词：skip_hidden=false / 自索引 / exclude_dirs / 单一事实源）** — 把 config 的 `skip_hidden` 设为 `false`（并把 `exclude_dirs` 改成不含 `.rstxt-index` 的自定义列表），就地 root 下放普通文本，重启后搜 `.rstxt-index` 里 `meta.json` / `meta.db` 的内容片段并查两库 `files` 表。
+  期望：`.rstxt-index/` 里的索引文件在任何配置下都不进任何库的语料、不出现在搜索结果；普通文本照常可搜（阶段 1 的点前缀 + `exclude_dirs` pin 双重保证，阶段 4 在 scanner 准入链再确认一次）。
