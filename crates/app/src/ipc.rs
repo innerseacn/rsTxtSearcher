@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -8,7 +8,7 @@ use rstxt_core::preview::{
 };
 use rstxt_core::query::{explain as explain_query, Clause, ClauseKind};
 use rstxt_core::search::{
-    export_terms, search_with_total as core_search_with_total, Hit, Mode, SearchError,
+    export_terms, search_with_total_multi as core_search_with_total_multi, Hit, Mode, SearchError,
     SearchOptions,
 };
 use rstxt_parsers::table::{
@@ -29,8 +29,78 @@ pub(crate) struct AppState {
     /// scheduler. `service_status` never touches this lock, so a restart in
     /// progress cannot stall the status poll on the UI thread.
     pub restart: Mutex<()>,
-    pub reader: Mutex<tantivy::IndexReader>,
+    /// #201 stage 2: the main reader plus one reader per in-place library.
+    /// Replaces the old single `reader` so every query/report command can
+    /// fan out; with no in-place roots this degrades to exactly one reader.
+    pub readers: Mutex<ReaderSet>,
     pub config_path: PathBuf,
+}
+
+/// One in-place library opened at startup (#201 stage 2). The reader is
+/// read-only like the agent's (stage 3); the root is the path prefix that
+/// decides which library a preview/snippet path belongs to.
+struct LocalReader {
+    root: PathBuf,
+    reader: tantivy::IndexReader,
+}
+
+/// #201 stage 2: all readers the IPC commands read from. The main library
+/// comes first; each `local_index_roots` entry built in stage 1 contributes
+/// one more reader, opened from its `<root>/.rstxt-index/index`.
+pub(crate) struct ReaderSet {
+    main: tantivy::IndexReader,
+    locals: Vec<LocalReader>,
+}
+
+impl ReaderSet {
+    /// Open one reader per in-place library the service built in stage 1.
+    /// Called once during setup, before `Service` is moved into `AppState`.
+    fn open(main: tantivy::IndexReader, service: &Service) -> Result<Self, String> {
+        let mut locals = Vec::new();
+        for local in service.local_indexes() {
+            let reader = local.index.reader().map_err(|e| e.to_string())?;
+            locals.push(LocalReader {
+                root: local.root.clone(),
+                reader,
+            });
+        }
+        Ok(Self { main, locals })
+    }
+
+    /// Refresh every reader so a commit made since the last command is visible.
+    fn reload_all(&self) {
+        let _ = self.main.reload();
+        for local in &self.locals {
+            let _ = local.reader.reload();
+        }
+    }
+
+    /// All readers, main first — the fan-out set for `search`.
+    fn all(&self) -> Vec<&tantivy::IndexReader> {
+        let mut readers = Vec::with_capacity(self.locals.len() + 1);
+        readers.push(&self.main);
+        readers.extend(self.locals.iter().map(|l| &l.reader));
+        readers
+    }
+
+    /// Resolve which library owns `path`: a path below an in-place root uses
+    /// that library's reader (the longest matching root wins for nested roots),
+    /// everything else falls back to the main library. This keeps preview /
+    /// snippet on the same path boundary the search fan-out dedups by.
+    fn reader_for(&self, path: &str) -> &tantivy::IndexReader {
+        let mut best: Option<&tantivy::IndexReader> = None;
+        let mut best_len = 0usize;
+        for local in &self.locals {
+            if Path::new(path).starts_with(&local.root) {
+                let len = local.root.as_os_str().as_encoded_bytes().len();
+                if len > best_len {
+                    best = Some(&local.reader);
+                    best_len = len;
+                }
+            }
+        }
+        best.unwrap_or(&self.main)
+    }
 }
 
 /// Rows shipped per table-preview window (票 #90): enough to overscan a tall
@@ -365,10 +435,15 @@ pub fn setup_state(app: &AppHandle) -> Result<(), String> {
     let reader = index.reader().map_err(|e| e.to_string())?;
     drop(index);
     let service = start_service(app, &cfg, &data_dir)?;
+    // #201 stage 2: open one reader per in-place library before the service
+    // moves into AppState. Failure to open a local reader is fatal here — the
+    // library was just built in stage 1, so an unreadable one is a real error,
+    // not a "skip the private corpus" fallback.
+    let readers = ReaderSet::open(reader, &service)?;
     app.manage(AppState {
         service: Mutex::new(Some(service)),
         restart: Mutex::new(()),
-        reader: Mutex::new(reader),
+        readers: Mutex::new(readers),
         config_path,
     });
     Ok(())
@@ -399,20 +474,32 @@ pub fn platform() -> &'static str {
 
 #[tauri::command]
 pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, String> {
-    let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
-    let _ = reader.reload();
-    search_payload(&reader, &req)
+    let readers = state.readers.lock().map_err(|_| "reader lock poisoned")?;
+    readers.reload_all();
+    search_payload_multi(&readers.all(), &req)
 }
 
 /// Body of [`search`] split out so the guard/truncation contract is testable
 /// without a Tauri `State` (#70). One DocSet pass produces hits + exact total
 /// (#69); `truncated` is honest — `hits.len() < total` means the guard cut.
+#[cfg(test)]
 fn search_payload(reader: &tantivy::IndexReader, req: &SearchReq) -> Result<SearchOut, String> {
+    search_payload_multi(&[reader], req)
+}
+
+/// #201 stage 2: fan the query out to the main + N in-place readers, merge by
+/// path with the exact `search.rs` semantics, and wrap in the same wire DTO.
+/// With a single reader (`readers.len() == 1`) this is identical to
+/// [`search_payload`] on that reader — the degenerate ReaderSet case.
+fn search_payload_multi(
+    readers: &[&tantivy::IndexReader],
+    req: &SearchReq,
+) -> Result<SearchOut, String> {
     let opts = build_opts(req);
     let terms = export_terms(&req.query, opts.mode);
     let started = Instant::now();
     let (hits, total, total_is_lower_bound) =
-        core_search_with_total(reader, &req.query, &opts).map_err(|e| err_payload(&e))?;
+        core_search_with_total_multi(readers, &req.query, &opts).map_err(|e| err_payload(&e))?;
     // Two independent ceilings, one honest flag each:
     // - `hits.len() < total` — the guard cut rows below the match count;
     // - at the cap with a lower-bound total — matches beyond the budget may
@@ -580,9 +667,13 @@ pub fn preview(
     path: String,
     offset: Option<u64>,
 ) -> Result<PreviewOut, String> {
-    let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
+    let readers = state.readers.lock().map_err(|_| "reader lock poisoned")?;
+    // #201 stage 2: the path decides which library holds this file's stored
+    // body — a file under an in-place root is served from that library, not
+    // from the main one.
+    let reader = readers.reader_for(&path);
     let _ = reader.reload();
-    Ok(preview_of(&reader, &path, offset))
+    Ok(preview_of(reader, &path, offset))
 }
 
 /// Body of [`preview`], split out so the chunk/fallback contract is testable
@@ -627,9 +718,10 @@ pub fn preview_table(
     path: String,
     offset: Option<u64>,
 ) -> Result<TablePreviewOut, String> {
-    let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
+    let readers = state.readers.lock().map_err(|_| "reader lock poisoned")?;
+    let reader = readers.reader_for(&path);
     let _ = reader.reload();
-    Ok(table_preview_of(&reader, &path, offset))
+    Ok(table_preview_of(reader, &path, offset))
 }
 
 /// Body of [`preview_table`], split out like [`preview_of`] so the window /
@@ -762,9 +854,10 @@ pub fn snippet(
     query: String,
     mode: String,
 ) -> Result<SnippetOut, String> {
-    let reader = state.reader.lock().map_err(|_| "reader lock poisoned")?;
+    let readers = state.readers.lock().map_err(|_| "reader lock poisoned")?;
+    let reader = readers.reader_for(&path);
     let _ = reader.reload();
-    snippet_payload(&reader, &path, &query, &mode)
+    snippet_payload(reader, &path, &query, &mode)
 }
 
 /// Body of [`snippet`] split out so the hit/miss/mode contract is testable
@@ -1828,4 +1921,75 @@ fn snippet_payload_marks_stay_inside_the_preview_term_vocabulary() {
         );
     }
 }
+
+    // ---- #201 stage 2: ReaderSet routing + cross-library search DTO ----
+
+    fn reader_set(main: tantivy::IndexReader, locals: Vec<(&str, tantivy::IndexReader)>) -> ReaderSet {
+        ReaderSet {
+            main,
+            locals: locals
+                .into_iter()
+                .map(|(root, reader)| LocalReader {
+                    root: PathBuf::from(root),
+                    reader,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn reader_set_routes_preview_by_path_and_degrades_to_main() {
+        // The same path is in both libraries with a different body: whichever
+        // library `reader_for` picks is the one preview returns text from.
+        let shared = "/private/shared.txt";
+        let main = preview_reader("route-main", &[(shared, "正文来自主库"), ("/public/a.txt", "公共文本")]);
+        let local = preview_reader("route-local", &[(shared, "正文来自就地库")]);
+        let set = reader_set(main.clone(), vec![("/private", local.clone())]);
+
+        let chosen = set.reader_for(shared);
+        let out = preview_of(chosen, shared, None);
+        assert!(
+            out.text.as_deref().unwrap_or("").contains("正文来自就地库"),
+            "a path under the in-place root must resolve to the local reader"
+        );
+        let public = preview_of(set.reader_for("/public/a.txt"), "/public/a.txt", None);
+        assert_eq!(public.text.as_deref(), Some("公共文本"));
+
+        // No in-place libraries: every path falls back to the main reader and
+        // the fan-out set is exactly one reader (byte-identical behavior).
+        let single = reader_set(main.clone(), vec![]);
+        assert_eq!(single.all().len(), 1);
+        let out = preview_of(single.reader_for(shared), shared, None);
+        assert_eq!(out.text.as_deref(), Some("正文来自主库"));
+        assert_eq!(set.all().len(), 2, "search fans out to main + local");
+    }
+
+    #[test]
+    fn search_payload_multi_dedups_paths_and_summarizes_total() {
+        let shared = "/private/shared.txt";
+        let main = preview_reader("fan-main", &[(shared, "跨库命中"), ("/public/a.txt", "跨库命中")]);
+        let local = preview_reader("fan-local", &[(shared, "跨库命中"), ("/private/b.txt", "跨库命中")]);
+        let req = SearchReq {
+            query: "跨库命中".into(),
+            mode: "precise".into(),
+        };
+
+        let single = search_payload(&main, &req).unwrap();
+        assert_eq!(single.total, 2);
+
+        let merged = search_payload_multi(&[&main, &local], &req).unwrap();
+        assert_eq!(merged.total, 3, "main(2) + local(2) - shared(1) = 3");
+        assert_eq!(merged.hits.len(), 3);
+        let mut paths: Vec<String> = merged.hits.iter().map(|h| h.path.clone()).collect();
+        let before = paths.len();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), before, "the same path must not appear twice");
+
+        // A single-reader ReaderSet is identical to the pre-fan-out payload.
+        let degenerate = search_payload_multi(&[&main], &req).unwrap();
+        assert_eq!(degenerate.total, single.total);
+        assert_eq!(degenerate.hits.len(), single.hits.len());
+        assert!(!degenerate.truncated);
+    }
 }

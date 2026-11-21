@@ -420,3 +420,16 @@
   期望：三种配置下 `.rstxt-index/` 里的 `meta.json` / `meta.db` / segment 文件都不出现在搜索结果、不进任何库的 `files` 表；普通文本照常可搜。`skip_hidden=false` 也不因点前缀防护失效而漏掉这条单一事实源的剪枝。
 - [ ] **只读 / 无写权限 root 跳过并告警，不回退全局（触发词：只读 / 无权限 / 跳过 / 告警 / 不外泄）** — 把一个标记 root 设为只读（或把 `<root>/.rstxt-index` 路径占成一个普通文件），重启应用。
   期望：该 root 的就地库建不起来时应用仍正常启动、主库照常可用；启动日志有 `rstxt: cannot create local index at … (skipped)`（或 root 不存在时的 `does not exist (skipped)`）；该 root 的正文**绝不**被写进全局 `~/.rstxt/index`（隐私不外泄）。目录被移动 / 重命名后是重建索引，不做 path term 自修复。
+
+## W. 隐私就地索引 阶段2 查询与报告 fan-out（#211）
+
+> 承接阶段 1（#210）的 `<root>/.rstxt-index/{index,meta.db}`。本阶段把单一 `IndexReader` 改为主库 + N 就地库的 ReaderSet：搜索 fan-out 后按 path 归并去重、预览按 path 定位库、失败 / 覆盖率报告读主 + N 就地 meta.db 合并。无就地库时行为与改动前逐项一致。WSL 闸门（`cargo test` / `clippy`）只证明代码绿，不能证明 Windows 原生窗口的实际结果；下列观感 / 正确性须人工勾验。注意：阶段 1 仍把就地 root 的正文写进全局库，跨库同 path 不重复依赖本阶段的按 path 去重；「正文不进全局库」的最终边界由阶段 4（#213）收口。
+
+- [ ] **全局 + 就地混合搜索去重 / total / 分页 / 排序（触发词：就地索引 / fan-out / 跨库 / 同 path 不重复 / total；改动文件 `crates/app/src/ipc.rs`、`crates/core/src/search.rs`）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。配置 `local_index_roots` 含一个真实目录（其下放若干唯一文本），并让该目录同时也在 `include_roots` 中；编译进去后搜一个同时命中主库与就地库的查询词。
+  期望：命中列表来自两库之和，同一 path 只出现一行（不重复）；命中计数 `total` 与列表一致、翻页无跳动；排序口径与只有单库时一致（相关度优先、同分按 mtime）；把 `local_index_roots` 清空重启后，同一查询的结果与改动前逐项相同（ReaderSet 退化为单库）。
+- [ ] **预览 / 表格预览 / hover 摘要按 path 定位到正确库（触发词：预览 / 定位 / 就地库 / preview_table / 分片）** — 对上一步里只在就地库里有正文的文件点开文本预览、表格预览（csv/xlsx）及 hover 悬浮摘要。
+  期望：预览取到的正文来自该文件所属的库（就地 root 下的文件取就地库的分片，而不是主库同样 path 的旧副本或空内容）；`preview_table` 的窗口步进与行号语义不变；hover 摘要命中位置与主库文件一致；删掉某就地库目录后，其文件的预览不再返回残留正文。
+- [ ] **失败报告 / 未索引面板含就地库条目且按 path 去重（触发词：失败报告 / unindexed_summary / 覆盖率 / meta.db / 两本账）** — 在主库与就地库各造几条失败（如超大 / 坏容器）与「无提取器」文件（其中一条 path 同时写进两库以验去重），打开未索引文件面板与失败清单。
+  期望：状态栏 `failed_total` 与覆盖率 headline 覆盖主 + N 就地库；解析失败 / 加密 / 压缩包 / 图片 / 其它五组计数 = 各自下钻行数；下钻列表含就地库条目、同一 path 只出现一次；#98 的「不支持」账与失败账仍互不串账；扫描进行中面板不冻结、不显示半成品数字（沿用快照契约）。
+- [ ] **无就地库回归 + CLI/MCP 双轨不受影响（触发词：退化 / 单库 / agent / CLI / MCP / 零写）** — 清空 `local_index_roots` 重启，复跑一次常规搜索 / 预览 / 失败报告；再用 `rstxt-agent` 的 CLI 与 MCP 各查一次。
+  期望：无就地库时所有查询 / 报告行为与改动前逐字节一致；agent 双轨输出口径不变、不因本阶段改动产生任何写操作（agent 多库改造属阶段 3，本阶段不得提前引入写路径）。

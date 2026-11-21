@@ -2,14 +2,15 @@
 //! UI-agnostic — progress flows through a callback + status snapshots;
 //! Tauri IPC wiring arrives in Step 5.
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use rstxt_core::indexer::Indexer;
-use rstxt_core::registry::{self, FileRecord, Registry, UnsupportedExt, UnsupportedFile};
-use rstxt_core::unindexed::{self, UnindexedFile, UnindexedGroup};
+use rstxt_core::registry::{self, FileRecord, FileStatus, Registry, UnsupportedExt, UnsupportedFile};
+use rstxt_core::unindexed::{self, UnindexedFile, UnindexedGroup, UNINDEXED_GROUPS};
 use tantivy::Index;
 
 use crate::config::{self, Config};
@@ -392,22 +393,141 @@ impl Service {
         Ok(())
     }
 
-    /// Number of files whose extraction failed and is recorded in meta.db
-    /// (票 #41: the failure count belongs on the status bar).
-    ///
-    /// Never blocks (票 #55): a running scan holds the scanner mutex for its
-    /// entire duration and `service_status` runs on the UI thread, so locking
-    /// here froze the window for the length of the scan. While the mutex is
-    /// taken the last known count is served instead.
-    pub fn failed_count(&self) -> Result<usize, ServiceError> {
-        let Some(scanner) = self.scanner_try() else {
-            return Ok(self
-                .failed_cache
+    // ---- #201 stage 2: failure/coverage reports read main + N in-place registries ----
+    //
+    // The main registry sits behind the scanner mutex (held for a whole scan,
+    // 票 #55); the in-place registries are short-lived locks. Every report
+    // below merges both with **path as the identity**, first row wins (main is
+    // collected first), so a file mirrored into an in-place library is never
+    // counted twice. The two ledgers stay disjoint exactly as #98 left them.
+
+    /// Keep the first row per path. `rows` arrives main-first, so the global
+    /// library wins a path held in both places. Stable: input order survives.
+    fn dedup_by_path<T>(rows: Vec<T>, path: impl Fn(&T) -> &str) -> Vec<T> {
+        let mut seen = HashSet::new();
+        rows.into_iter()
+            .filter(|row| seen.insert(path(row).to_string()))
+            .collect()
+    }
+
+    /// All failed rows: main (live, or its last snapshot while a scan owns the
+    /// scanner) + every in-place registry, path-ordered and de-duplicated.
+    fn failed_rows_all(&self) -> Result<Vec<FileRecord>, ServiceError> {
+        let mut rows = if let Some(scanner) = self.scanner_try() {
+            let live = scanner.registry().list_failed()?;
+            self.failed_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .count);
+                .rows = live.clone();
+            live
+        } else {
+            self.failed_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .rows
+                .clone()
         };
-        let count = scanner.registry().count_failed()?;
+        for local in &self.local_indexes {
+            let registry = local.registry.lock().unwrap_or_else(PoisonError::into_inner);
+            rows.extend(registry.list_failed()?);
+        }
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Self::dedup_by_path(rows, |r| &r.path))
+    }
+
+    /// All unsupported (no-extractor) rows, same merge rule as failed rows.
+    fn unsupported_rows_all(&self) -> Result<Vec<UnsupportedFile>, ServiceError> {
+        let mut rows = if let Some(scanner) = self.scanner_try() {
+            let live = scanner.registry().list_unsupported_files()?;
+            self.failed_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unsupported_rows = live.clone();
+            live
+        } else {
+            self.failed_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unsupported_rows
+                .clone()
+        };
+        for local in &self.local_indexes {
+            let registry = local.registry.lock().unwrap_or_else(PoisonError::into_inner);
+            rows.extend(registry.list_unsupported_files()?);
+        }
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Self::dedup_by_path(rows, |f| &f.path))
+    }
+
+    /// The coverage rollup rebuilt from the merged file rows (not a sum of the
+    /// per-library rollups, which would double-count a mirrored path).
+    fn unsupported_rollup_all(&self) -> Result<Vec<UnsupportedExt>, ServiceError> {
+        let mut by_ext: BTreeMap<String, UnsupportedExt> = BTreeMap::new();
+        for f in self.unsupported_rows_all()? {
+            let entry = by_ext
+                .entry(f.ext.clone())
+                .or_insert_with(|| UnsupportedExt {
+                    ext: f.ext.clone(),
+                    count: 0,
+                    last_seen: 0,
+                });
+            entry.count += 1;
+            entry.last_seen = entry.last_seen.max(f.seen_at);
+        }
+        let mut rollup: Vec<UnsupportedExt> = by_ext.into_values().collect();
+        // Same order as `Registry::list_unsupported_exts`: biggest first.
+        rollup.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.ext.cmp(&b.ext)));
+        Ok(rollup)
+    }
+
+    /// Every 未索引 file across both ledgers and all libraries, path-ordered,
+    /// mapped with the exact group rules of `rstxt_core::unindexed` (so the
+    /// summary and the drilldown cannot drift), one row per path.
+    fn unindexed_rows_all(&self) -> Result<Vec<UnindexedFile>, ServiceError> {
+        let mut rows = Vec::new();
+        for r in self.failed_rows_all()? {
+            if let FileStatus::Failed(reason) = r.status {
+                rows.push(UnindexedFile {
+                    path: r.path,
+                    ext: r.ext,
+                    size: r.size,
+                    mtime: r.mtime_i64,
+                    group: UnindexedGroup::for_fail_reason(reason),
+                    reason: Some(reason.as_str()),
+                    detail: r.fail_detail,
+                    failed_at: r.failed_at,
+                    seen_at: None,
+                });
+            }
+        }
+        for f in self.unsupported_rows_all()? {
+            let group = UnindexedGroup::for_ext(&f.ext);
+            rows.push(UnindexedFile {
+                path: f.path,
+                ext: f.ext,
+                size: f.size,
+                mtime: f.mtime,
+                group,
+                reason: None,
+                detail: None,
+                failed_at: None,
+                seen_at: Some(f.seen_at),
+            });
+        }
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Self::dedup_by_path(rows, |r| &r.path))
+    }
+
+    /// Number of files whose extraction failed and is recorded in any meta.db
+    /// (票 #41: the failure count belongs on the status bar; #201 stage 2:
+    /// main + N in-place ledgers, distinct by path).
+    ///
+    /// Never blocks (票 #55): a running scan holds the scanner mutex for its
+    /// entire duration and `service_status` runs on the UI thread. The main
+    /// library then answers from the last cached rows; in-place ledgers are
+    /// always short-lived locks.
+    pub fn failed_count(&self) -> Result<usize, ServiceError> {
+        let count = self.failed_rows_all()?.len();
         self.failed_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -421,59 +541,36 @@ impl Service {
     /// Non-blocking for the same reason as [`Service::failed_count`]: while a
     /// scan owns the scanner mutex the panel shows the cached rows.
     pub fn failed_files(&self, limit: usize) -> Result<Vec<FileRecord>, ServiceError> {
-        let Some(scanner) = self.scanner_try() else {
-            let mut rows = self
-                .failed_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .rows
-                .clone();
-            rows.truncate(limit);
-            return Ok(rows);
-        };
-        let mut rows = scanner.registry().list_failed()?;
+        let mut rows = self.failed_rows_all()?;
         rows.truncate(limit);
-        self.failed_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .rows = rows.clone();
         Ok(rows)
     }
 
     /// How many files the scanner met that no extractor can read, and how many
-    /// extensions that covers (票 #98). Both exact, both non-blocking for the
-    /// same reason as [`Service::failed_count`].
+    /// extensions that covers (票 #98; #201 stage 2: main + N in-place ledgers,
+    /// distinct by path). Both exact, both non-blocking for the same reason as
+    /// [`Service::failed_count`].
     pub fn unsupported_totals(&self) -> Result<(usize, usize), ServiceError> {
-        let Some(scanner) = self.scanner_try() else {
-            let cache = self
-                .failed_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            return Ok((cache.unsupported_files, cache.unsupported_exts));
-        };
-        let files = scanner.registry().count_unsupported_files()?;
-        let exts = scanner.registry().list_unsupported_exts()?.len();
+        let files = self.unsupported_rows_all()?;
+        let exts = files
+            .iter()
+            .map(|f| f.ext.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        let totals = (files.len(), exts);
         let mut cache = self
             .failed_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        cache.unsupported_files = files;
-        cache.unsupported_exts = exts;
-        Ok((files, exts))
+        cache.unsupported_files = totals.0;
+        cache.unsupported_exts = totals.1;
+        Ok(totals)
     }
 
-    /// The per-extension coverage rollup, biggest first. Non-blocking; the
-    /// cached copy answers while a scan owns the scanner.
+    /// The per-extension coverage rollup across all libraries, biggest first.
+    /// Non-blocking; the cached rows answer while a scan owns the scanner.
     pub fn unsupported_rollup(&self) -> Result<Vec<UnsupportedExt>, ServiceError> {
-        let Some(scanner) = self.scanner_try() else {
-            return Ok(self
-                .failed_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .unsupported_rollup
-                .clone());
-        };
-        let rollup = scanner.registry().list_unsupported_exts()?;
+        let rollup = self.unsupported_rollup_all()?;
         self.failed_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -486,7 +583,7 @@ impl Service {
     /// of the list, so the caller needs the total to render page controls.
     ///
     /// Non-blocking like its siblings: a scan in flight answers from the last
-    /// known file list, which is the same "here is what we knew" contract the
+    /// known file rows, which is the same "here is what we knew" contract the
     /// failure panel already accepted (票 #55).
     pub fn unsupported_files(
         &self,
@@ -494,63 +591,62 @@ impl Service {
         offset: usize,
         limit: usize,
     ) -> Result<(Vec<UnsupportedFile>, usize), ServiceError> {
-        let window = |all: &[UnsupportedFile]| -> (Vec<UnsupportedFile>, usize) {
-            let matching: Vec<&UnsupportedFile> = all.iter().filter(|f| f.ext == ext).collect();
-            let total = matching.len();
-            let rows = matching
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .cloned()
-                .collect();
-            (rows, total)
-        };
-        let Some(scanner) = self.scanner_try() else {
-            let cache = self
-                .failed_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            return Ok(window(&cache.unsupported_rows));
-        };
-        let all = scanner.registry().list_unsupported_files()?;
-        let (rows, total) = window(&all);
-        let mut cache = self
-            .failed_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        cache.unsupported_rows = all;
+        let all = self.unsupported_rows_all()?;
+        let matching: Vec<UnsupportedFile> = all
+            .into_iter()
+            .filter(|f| f.ext == ext)
+            .collect();
+        let total = matching.len();
+        let rows = matching
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect();
         Ok((rows, total))
     }
 
     /// The 未索引文件 panel's five headline counts (#129), derived read-time
-    /// from the two ledgers — see `rstxt_core::unindexed::summary`. Non-blocking:
-    /// a scan in flight answers with empty groups rather than half-written
-    /// numbers; the panel refreshes when it is opened again.
+    /// from the two ledgers across all libraries — see `rstxt_core::unindexed`.
+    /// Non-blocking: the cached main rows answer while a scan owns the scanner;
+    /// in-place ledgers stay live.
     pub fn unindexed_summary(&self) -> Result<Vec<(UnindexedGroup, usize)>, ServiceError> {
-        let Some(scanner) = self.scanner_try() else {
+        // Keep the established non-blocking contract: a scan in flight answers
+        // with no groups rather than a half-written snapshot (the panel shows
+        // its own Busy line). With no in-place roots this is the old behavior
+        // byte-for-byte.
+        if self.scanner_try().is_none() {
             return Ok(Vec::new());
-        };
-        Ok(unindexed::summary(scanner.registry())?)
+        }
+        let mut counts: [(UnindexedGroup, usize); 5] = UNINDEXED_GROUPS.map(|g| (g, 0));
+        for row in self.unindexed_rows_all()? {
+            let idx = UNINDEXED_GROUPS
+                .iter()
+                .position(|g| *g == row.group)
+                .expect("group always one of the five");
+            counts[idx].1 += 1;
+        }
+        Ok(counts.into_iter().collect())
     }
 
     /// One window of the files behind a panel group (#129) — the drilldown
-    /// under a clicked group header. Non-blocking with the same empty answer
-    /// as [`Service::unindexed_summary`].
+    /// under a clicked group header — with the same cross-library merge as
+    /// [`Service::unindexed_summary`] so a count always equals its drilldown.
     pub fn unindexed_files(
         &self,
         group: UnindexedGroup,
         offset: usize,
         limit: usize,
     ) -> Result<Vec<UnindexedFile>, ServiceError> {
-        let Some(scanner) = self.scanner_try() else {
+        if self.scanner_try().is_none() {
             return Ok(Vec::new());
-        };
-        Ok(unindexed::files(
-            scanner.registry(),
-            group,
-            offset,
-            limit,
-        )?)
+        }
+        let rows = self.unindexed_rows_all()?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| r.group == group)
+            .skip(offset)
+            .take(limit)
+            .collect())
     }
 
     /// #130: unlock one encrypted file with a password and re-index it, a
@@ -913,5 +1009,101 @@ mod tests {
             "got {err:?}"
         );
         assert!(!data_dir.exists(), "no directory created on an invalid config");
+    }
+
+    /// #201 stage 2: failure / coverage reports read the main + N in-place
+    /// registries and de-duplicate by path — a mirrored path is one row, not
+    /// two, and the two ledgers (#98/#129) stay disjoint.
+    #[test]
+    fn failure_reports_merge_across_main_and_local_registries() {
+        use rstxt_core::registry::FailReason;
+
+        let base = std::env::temp_dir().join(format!("rstxt-svc-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "hello").unwrap();
+        let data_dir = base.join("global");
+
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            local_index_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let service = Service::start_in(cfg, vec![root], &data_dir, |_| {}).unwrap();
+        assert!(service.wait_idle(Duration::from_secs(10)), "initial scan ends");
+
+        let failed = |path: &str, reason: FailReason| FileRecord {
+            path: path.to_string(),
+            ext: "bin".into(),
+            category: "other".into(),
+            mtime_i64: 100,
+            size: 10,
+            indexed_at: None,
+            status: FileStatus::Failed(reason),
+            fail_detail: Some(format!("detail-{path}")),
+            failed_at: Some(200),
+        };
+        let unsupported = |path: &str, ext: &str| UnsupportedFile {
+            ext: ext.to_string(),
+            path: path.to_string(),
+            size: 10,
+            mtime: 100,
+            seen_at: 200,
+        };
+
+        // main: /shared (mirrored into local), /main-only ; local: /shared,
+        // /local-only. The mirrored path must be counted once in every report.
+        {
+            let scanner = service
+                .scanner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let reg = scanner.registry();
+            reg.upsert(&failed("/shared.bin", FailReason::Parse)).unwrap();
+            reg.upsert(&failed("/main-only.bin", FailReason::Timeout)).unwrap();
+            reg.record_unsupported(&unsupported("/main-only.zzz", "zzz")).unwrap();
+        }
+        {
+            let local = &service.local_indexes()[0];
+            let reg = local.registry.lock().unwrap_or_else(PoisonError::into_inner);
+            reg.upsert(&failed("/shared.bin", FailReason::Parse)).unwrap();
+            reg.upsert(&failed("/local-only.bin", FailReason::Encrypted)).unwrap();
+            reg.record_unsupported(&unsupported("/local-only.zzz", "zzz")).unwrap();
+        }
+
+        assert_eq!(service.failed_count().unwrap(), 3, "mirrored path counted once");
+        let rows = service.failed_files(100).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            vec!["/local-only.bin", "/main-only.bin", "/shared.bin"]
+        );
+
+        let summary = service.unindexed_summary().unwrap();
+        let count = |g: UnindexedGroup| summary.iter().find(|(k, _)| *k == g).unwrap().1;
+        // `Timeout` folds into the Parse group too (#129), and the mirrored
+        // `/shared.bin` is one row — so Parse = main-only(timeout) + shared.
+        assert_eq!(count(UnindexedGroup::Parse), 2);
+        assert_eq!(count(UnindexedGroup::Encrypted), 1);
+        assert_eq!(count(UnindexedGroup::OtherUnsupported), 2, "two distinct .zzz files");
+
+        let parse_rows = service.unindexed_files(UnindexedGroup::Parse, 0, 100).unwrap();
+        assert_eq!(
+            parse_rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            vec!["/main-only.bin", "/shared.bin"]
+        );
+
+        let (ext_rows, ext_total) = service.unsupported_files("zzz", 0, 100).unwrap();
+        assert_eq!(ext_total, 2);
+        assert_eq!(ext_rows.len(), 2);
+        assert_eq!(service.unsupported_totals().unwrap(), (2, 1));
+        let rollup = service.unsupported_rollup().unwrap();
+        assert_eq!(rollup.len(), 1);
+        assert_eq!(rollup[0].ext, "zzz");
+        assert_eq!(rollup[0].count, 2);
+
+        drop(service);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

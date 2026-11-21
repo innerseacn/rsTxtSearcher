@@ -673,6 +673,77 @@ pub fn search_with_total(
     Ok((hits, total, false))
 }
 
+/// Search across several libraries (the main library + N in-place libraries,
+/// #201 stage 2) and merge their results **by path** with the exact same
+/// semantics [`search_with_total`] uses inside one library. Each library runs
+/// the unchanged `search_with_total` — scoring, verification budget and the
+/// within-library shard grouping are untouched — so this is a fan-out, not a
+/// re-implementation of the aggregation rule.
+///
+/// The merge is one row per path: a path present in more than one library is
+/// counted once, keeping its best-ranked shard. Global order is
+/// `(score, mtime)` descending — the same tuple `TopDocs::tweak_score` ranks
+/// by inside a single library (#69) — so a one-reader call is byte-for-byte
+/// identical to [`search_with_total`]. `total` sums the per-library distinct
+/// file counts minus paths returned by more than one library (a file that
+/// lives in both the main and an in-place library is one hit, not two).
+/// The window (`opts.offset`/`opts.limit`) is applied *after* the merge.
+pub fn search_with_total_multi(
+    readers: &[&IndexReader],
+    query_str: &str,
+    opts: &SearchOptions,
+) -> Result<(Vec<Hit>, usize, bool), SearchError> {
+    if readers.is_empty() {
+        return Ok((Vec::new(), 0, false));
+    }
+    // Each library must yield its own window from the start: the global window
+    // is applied after the cross-library merge, so slicing per library first
+    // would drop rows that belong in the global top-N.
+    let per_opts = SearchOptions {
+        mode: opts.mode,
+        offset: 0,
+        limit: opts.offset.saturating_add(opts.limit.max(1)),
+    };
+    let mut merged: Vec<Hit> = Vec::new();
+    let mut sum_total = 0usize;
+    let mut total_is_lower_bound = false;
+    // path -> how many libraries returned it (one count per library, not per
+    // shard: each library has already grouped its shards by path).
+    let mut per_path: HashMap<String, usize> = HashMap::new();
+    for reader in readers {
+        let (hits, total, lower_bound) = search_with_total(reader, query_str, &per_opts)?;
+        sum_total = sum_total.saturating_add(total);
+        total_is_lower_bound |= lower_bound;
+        let in_this_library: HashSet<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        for path in in_this_library {
+            *per_path.entry(path.to_string()).or_insert(0) += 1;
+        }
+        merged.extend(hits);
+    }
+    // Same rank tuple as the single-library TopDocs collector (#69): relevance
+    // first, mtime as tie-break. `sort_by` is stable, so equal tuples keep the
+    // library/row order they arrived in.
+    merged.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.mtime_i64.cmp(&a.mtime_i64))
+    });
+    let mut seen: HashSet<String> = HashSet::new();
+    let distinct: Vec<Hit> = merged
+        .into_iter()
+        .filter(|h| seen.insert(h.path.clone()))
+        .collect();
+    let overlap: usize = per_path.values().map(|&n| n.saturating_sub(1)).sum();
+    let total = sum_total.saturating_sub(overlap);
+    let hits = distinct
+        .into_iter()
+        .skip(opts.offset)
+        .take(opts.limit.max(1))
+        .collect();
+    Ok((hits, total, total_is_lower_bound))
+}
+
 /// Turn a ranked shard list into windowed [`Hit`] rows, one per source file.
 /// Shared by [`search`] and [`search_with_total`] so both emit identical hits.
 fn hits_from_ranked(
@@ -2049,5 +2120,102 @@ mod tests {
         assert_eq!(hits.len(), 2);
         let a = hits.iter().find(|h| h.path == "/data/a.xlsx").unwrap();
         assert_eq!(a.matched_shards, 1);
+    }
+
+    // ---- #201 stage 2: cross-library fan-out merge ----
+
+    fn reader_with(docs: &[(&str, &str)]) -> IndexReader {
+        let index = Index::create_in_ram(build_schema());
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        for (i, (path, body)) in docs.iter().enumerate() {
+            indexer
+                .upsert(&record(path, "txt", 1_700_000_000 + i as i64), body)
+                .unwrap();
+        }
+        indexer.commit().unwrap();
+        reader.reload().unwrap();
+        reader
+    }
+
+    #[test]
+    fn multi_search_dedups_by_path_and_aggregates_total() {
+        let main = reader_with(&[
+            ("/m/1.txt", "跨库样本"),
+            ("/m/shared.txt", "跨库样本"),
+        ]);
+        let local = reader_with(&[
+            ("/m/shared.txt", "跨库样本"),
+            ("/l/2.txt", "跨库样本"),
+        ]);
+        let readers: Vec<&IndexReader> = vec![&main, &local];
+        let (hits, total, lower_bound) = search_with_total_multi(
+            &readers,
+            "跨库样本",
+            &SearchOptions {
+                mode: Mode::Precise,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(total, 3, "main(2) + local(2) - shared(1) = 3 distinct paths");
+        assert!(!lower_bound);
+        assert_eq!(paths(&hits), HashSet::from([
+            "/m/1.txt".to_string(),
+            "/m/shared.txt".to_string(),
+            "/l/2.txt".to_string(),
+        ]));
+        let mut hp: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();
+        let before = hp.len();
+        hp.sort();
+        hp.dedup();
+        assert_eq!(hp.len(), before, "one path must never appear twice");
+    }
+
+    #[test]
+    fn multi_search_with_one_reader_equals_the_single_library_path() {
+        let reader = reader_with(&[("/a.txt", "等价样本"), ("/b.txt", "等价样本")]);
+        let opts = SearchOptions {
+            mode: Mode::Precise,
+            limit: 20,
+            offset: 0,
+        };
+        let single = search_with_total(&reader, "等价样本", &opts).unwrap();
+        let multi = search_with_total_multi(&[&reader], "等价样本", &opts).unwrap();
+        assert_eq!(paths(&single.0), paths(&multi.0));
+        assert_eq!(single.1, multi.1, "degenerate ReaderSet keeps the exact total");
+        assert_eq!(single.2, multi.2);
+    }
+
+    #[test]
+    fn multi_search_applies_the_window_after_the_merge() {
+        let main = reader_with(&[("/m/a.txt", "窗口样本"), ("/m/b.txt", "窗口样本")]);
+        let local = reader_with(&[("/l/c.txt", "窗口样本")]);
+        let readers: Vec<&IndexReader> = vec![&main, &local];
+        let all = search_with_total_multi(
+            &readers,
+            "窗口样本",
+            &SearchOptions {
+                mode: Mode::Precise,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(all.1, 3);
+        let page = search_with_total_multi(
+            &readers,
+            "窗口样本",
+            &SearchOptions {
+                mode: Mode::Precise,
+                limit: 2,
+                offset: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.1, 3, "total is independent of the window");
+        assert_eq!(page.0.len(), 2);
     }
 }
