@@ -108,11 +108,15 @@ pub fn preview(paths: &DataPaths, params: &PreviewParams) -> Result<PreviewOut, 
     let mut fallback: Option<PreviewOut> = None;
     for reader in &readers {
         let out = preview_of(reader, &params.path, params.offset);
-        // A hit may live in any library. Disk text and container extracts are
-        // authoritative; only a no-hit snapshot is worth trying the next
-        // library for. With no in-place libraries this returns the one main
-        // library result, identical to the pre-stage-3 behaviour.
-        if out.source != PreviewSource::Snapshot {
+        // A hit may live in any library. Only a library that actually holds
+        // the body can serve the preview: container formats (pdf/docx/…) always
+        // report `source=Extract` even when their `text` is `None`, so the
+        // source alone cannot tell "found here" from "not indexed here".
+        // Return the first library with a body; keep the first result as the
+        // fallback so an all-miss preview stays the empty result the UI shows.
+        // With no in-place libraries this returns the one main-library result,
+        // identical to the pre-stage-3 behaviour.
+        if out.text.is_some() {
             return Ok(out);
         }
         if fallback.is_none() {
@@ -1000,6 +1004,67 @@ mod tests {
         let out = search(&paths, &fuzzy).unwrap();
         assert_eq!(out.total, 2, "fuzzy fan-out keeps the same union total");
         assert!(!out.hits.is_empty(), "fuzzy fan-out must actually match via TopDocs");
+        remove_dir_all_retry(&dir);
+    }
+
+    // ---- #212 review: preview path resolution across libraries ----
+
+    #[test]
+    fn preview_locates_a_container_body_only_indexed_in_an_in_place_library() {
+        // Container formats always report `source=Extract` even when the
+        // library holds no body for the path. A pdf that lives only in an
+        // in-place library must not be mistaken for a hit in the main library
+        // (the main library returns `Extract`/`text=None` and the old predicate
+        // returned it immediately, producing an empty preview).
+        let dir = unique_test_dir("preview-local-hit");
+        let main_dir = dir.join("main");
+        let local = dir.join("local").join(".rstxt-index");
+        let pdf = "/docs/only-in-local.pdf";
+        let local_body = "LOCAL 就地库抽取正文\n";
+        // The main library indexes an unrelated doc; it has no row for `pdf`.
+        index_dir_with(&main_dir, &[("/docs/unrelated.txt", "not the pdf")]);
+        index_dir_with(&local, &[(pdf, local_body)]);
+        let paths = DataPaths::at_with_local_dirs(&main_dir, [local]);
+        let params = PreviewParams {
+            path: pdf.into(),
+            offset: None,
+        };
+
+        let out = preview(&paths, &params).unwrap();
+        assert_eq!(out.source, PreviewSource::Extract);
+        assert_eq!(
+            out.text.as_deref(),
+            Some(local_body),
+            "main returns text=None; the first library holding a body must win"
+        );
+        assert!(out.eof);
+        remove_dir_all_retry(&dir);
+    }
+
+    #[test]
+    fn preview_keeps_the_main_body_when_both_libraries_hold_it() {
+        // Byte-for-byte regression: when the main library already holds the
+        // body, the first hit (main) is still returned unchanged.
+        let dir = unique_test_dir("preview-main-hit");
+        let main_dir = dir.join("main");
+        let local = dir.join("local").join(".rstxt-index");
+        let pdf = "/docs/shared.pdf";
+        let main_body = "MAIN 主库抽取正文\n";
+        index_dir_with(&main_dir, &[(pdf, main_body)]);
+        index_dir_with(&local, &[(pdf, "LOCAL 另一份正文\n")]);
+        let paths = DataPaths::at_with_local_dirs(&main_dir, [local]);
+        let params = PreviewParams {
+            path: pdf.into(),
+            offset: None,
+        };
+
+        let out = preview(&paths, &params).unwrap();
+        assert_eq!(out.source, PreviewSource::Extract);
+        assert_eq!(
+            out.text.as_deref(),
+            Some(main_body),
+            "main is the first library with a body"
+        );
         remove_dir_all_retry(&dir);
     }
 }

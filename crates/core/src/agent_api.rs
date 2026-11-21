@@ -221,6 +221,13 @@ fn parse_toml_string_array(text: &str, key: &str) -> Vec<String> {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            // Consume the newline itself. Without this, a bare `\n` between
+            // `=` and `[` (legal TOML, e.g. `roots =\n[...]`) leaves `i` on the
+            // newline and the outer loop never advances. The `#` branch needs
+            // the same step to step past its comment line.
+            if i < bytes.len() {
+                i += 1;
+            }
         } else {
             i += 1;
         }
@@ -451,6 +458,8 @@ mod tests {
     use crate::schema::build_schema;
     use rusqlite::Connection;
     use std::fs;
+    use std::sync::mpsc;
+    use std::time::Duration;
     use tantivy::Index;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -754,6 +763,60 @@ mod tests {
                 PathBuf::from("/b").join(LOCAL_INDEX_DIR_NAME),
             ]
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Run a config parse on a helper thread and fail in seconds if it spins.
+    /// A regression of the `=`-to-`[` newline loop used to hang the whole test
+    /// job until CI's timeout; bounding it here keeps the red cheap.
+    fn within_two_seconds<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("config array parsing must terminate, not loop forever")
+    }
+
+    #[test]
+    fn config_array_with_newline_after_equals_parses_without_hanging_and_stays_readonly() {
+        let dir = temp_dir("paths-newline");
+        // Legal TOML: a bare line break between `=` and `[`. The old reader
+        // left `i` on the newline and the skip loop never advanced.
+        fs::write(
+            dir.join("config.toml"),
+            "scan_interval = \"30s\"\nlocal_index_roots =\n[\n    \"/data/one\",\n    \"D:\\\\docs\\\\two\",\n]\n",
+        )
+        .unwrap();
+        let before = mtime_snapshot(&dir);
+        let roots_dir = dir.clone();
+        let roots = within_two_seconds(move || local_index_dirs_from_config(&roots_dir));
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/data/one").join(LOCAL_INDEX_DIR_NAME),
+                PathBuf::from("D:\\docs\\two").join(LOCAL_INDEX_DIR_NAME),
+            ]
+        );
+        let paths_dir = dir.clone();
+        let paths = within_two_seconds(move || DataPaths::from_data_dir(paths_dir));
+        assert_eq!(paths.local_index_dirs, roots, "both entry points agree");
+        assert_eq!(mtime_snapshot(&dir), before, "reading config must not write");
+        assert!(!dir.join("logs").exists(), "no data-dir.log may be created");
+
+        // The compact one-line form keeps its pre-fix result byte-for-byte.
+        fs::write(dir.join("config.toml"), "local_index_roots = [\"/a\", \"/b\"]\n").unwrap();
+        let before = mtime_snapshot(&dir);
+        let compact_dir = dir.clone();
+        let paths = within_two_seconds(move || DataPaths::from_data_dir(compact_dir));
+        assert_eq!(
+            paths.local_index_dirs,
+            vec![
+                PathBuf::from("/a").join(LOCAL_INDEX_DIR_NAME),
+                PathBuf::from("/b").join(LOCAL_INDEX_DIR_NAME),
+            ]
+        );
+        assert_eq!(mtime_snapshot(&dir), before, "compact form must not write either");
         fs::remove_dir_all(dir).unwrap();
     }
 
