@@ -11,7 +11,7 @@
 //! to take.
 //!
 //! Three gates keep a hostile or enormous workbook from taking the scan down:
-//! - file size > 128 MiB → declined unread ([`ExtractError::TooLarge`])
+//! - file size > 50 MiB → declined unread ([`ExtractError::TooLarge`])
 //! - wall-clock > 120 s  → abandoned ([`ExtractError::Timeout`])
 //! - extracted text > 20 M chars → declined ([`ExtractError::TooLarge`])
 //!
@@ -46,7 +46,7 @@ const SHEET_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Largest workbook read from disk at all. Oversized workbooks are declined
 /// rather than cut — a half-read xlsx/xls is corrupt.
-const SHEET_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const SHEET_MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Character ceiling on the *extracted* text of one workbook. Past it the file
 /// is declined, never shortened.
@@ -972,6 +972,55 @@ mod tests {
         let out = extract_xls_file(std::path::Path::new(&path)).expect("1M-row xls must extract");
         assert!(out.text.lines().count() >= 1_000_000, "expected >= 1M rows");
         assert!(!out.truncated);
+    }
+
+    // ---- file-size gate: 50 MiB, shared by xlsx / xls / et -----------------
+
+    #[test]
+    fn sheet_max_file_bytes_is_50_mib() {
+        assert_eq!(SHEET_MAX_FILE_BYTES, 50 * 1024 * 1024);
+        assert_eq!(SHEET_MAX_FILE_BYTES, 52_428_800);
+        // Only the byte gate moves: the char and time budgets stay put.
+        assert_eq!(SHEET_MAX_EXTRACTED_CHARS, 20_000_000);
+        assert_eq!(SHEET_TIMEOUT, Duration::from_secs(120));
+    }
+
+    /// `.et` is dispatched as `SheetFormat::Xls`, so all three extensions
+    /// reach the same gate in [`extract_sheet_file`] before `declared_kind`
+    /// picks a parser. Sparse files pin the exact byte boundary without
+    /// materializing 50 MiB of fixture bytes. The at-limit files are
+    /// deliberately all zeros — this proves the *size gate* admits exactly
+    /// 50 MiB and rejects 50 MiB + 1; indexing a real padded workbook is a
+    /// Windows manual-test item, not something a zero file can show.
+    #[test]
+    fn sheet_file_size_gate_boundary_is_shared_by_xlsx_xls_and_et() {
+        let dir = std::env::temp_dir().join(format!("rstxt-sheet-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the temp size-gate dir");
+
+        for name in ["boundary.xlsx", "boundary.xls", "boundary.et"] {
+            let path = dir.join(name);
+
+            let f = std::fs::File::create(&path).expect("create sparse file");
+            f.set_len(SHEET_MAX_FILE_BYTES + 1).expect("set sparse length");
+            drop(f);
+            assert_eq!(
+                extract_sheet_file(&path).unwrap_err(),
+                ExtractError::TooLarge,
+                "{name} at 50 MiB + 1 must be declined"
+            );
+
+            let f = std::fs::File::create(&path).expect("truncate sparse file");
+            f.set_len(SHEET_MAX_FILE_BYTES).expect("set sparse length");
+            drop(f);
+            let result = extract_sheet_file(&path);
+            assert!(
+                !matches!(result, Err(ExtractError::TooLarge)),
+                "{name} at exactly 50 MiB must pass the size gate, got {result:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

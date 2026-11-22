@@ -183,7 +183,9 @@ const zh = {
   groupImage: "图片",
   groupOther: "其它不支持",
   // #173: hints point at their own action, no longer promise a plain rescan.
-  hintParse: "损坏、过大或超时的文件；修好源文件后强制重抽取即可入库。",
+  // #217: 过大从本行拆出，交给逐行的 hintTooLarge（含 WPS 压缩建议）。
+  hintParse: "损坏或超时的文件；修好源文件后强制重抽取即可入库。文件过大请用 WPS 压缩后重新保存（见各行提示）。",
+  hintTooLarge: "文件过大，未入库（表格上限 50 MB）；建议用 WPS 重新保存压缩文件后再扫描。",
   hintEncrypted: "受密码保护；点「解锁并重试索引」输入密码即可重新抽取。",
   // ---- 解锁加密文件（票 #130）----
   unlockButton: "解锁并重试索引",
@@ -507,7 +509,9 @@ const en: Record<TKey, string> = {
   groupImage: "Images",
   groupOther: "Other unsupported",
   // #173: hints point at their own action, no longer promise a plain rescan.
-  hintParse: "Broken, oversized or timed-out files; after fixing the source, force a fresh extraction to index them.",
+  // #217: oversized files split out into the row-level hintTooLarge (WPS advice).
+  hintParse: "Broken or timed-out files; after fixing the source, force a fresh extraction to index them. Oversized files: re-save compressed with WPS (see each row's hint).",
+  hintTooLarge: "File too large to index (spreadsheet limit: 50 MB). Re-save it with WPS to compress the file, then rescan.",
   hintEncrypted: "Password-protected; click “Unlock & re-index” to enter the password and re-extract.",
   // ---- Unlock encrypted files (#130) ----
   unlockButton: "Unlock & re-index",

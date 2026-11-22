@@ -140,10 +140,14 @@ function unindexedRow(f: UnindexedFileRow, refresh: () => void): HTMLElement {
 
   main.append(name, badge, when, path, metaEl);
 
-  if (f.detail) {
+  // #217: 超限行的后端 detail 是英文诊断（"too large"，仍原样写进 meta.db
+  // 与 CSV 导出，两本账不串），界面改用本地化提示 + WPS 压缩建议，不把英文
+  // 裸词塞进 .fail-detail。其它原因维持后端诊断文本不变。
+  const detailText = f.reason === "too_large" ? t("hintTooLarge") : f.detail;
+  if (detailText) {
     const detail = document.createElement("span");
     detail.className = "fail-detail";
-    detail.textContent = f.detail;
+    detail.textContent = detailText;
     main.appendChild(detail);
   }
 

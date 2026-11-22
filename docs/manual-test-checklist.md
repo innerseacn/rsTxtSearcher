@@ -468,3 +468,16 @@
   期望：命中覆盖就地库、按 path 去重、`total` 一致；查询前后所有 `meta.db` / `index` 的 mtime 与清单逐项不变、不产生 `logs/data-dir.log` 或其它写文件（复用 #212 的只读 fan-out，本阶段不改变其零写契约）。
 - [ ] **⑦ `skip_hidden=false` 不自索引（触发词：skip_hidden=false / 自索引 / exclude_dirs / 单一事实源）** — 把 config 的 `skip_hidden` 设为 `false`（并把 `exclude_dirs` 改成不含 `.rstxt-index` 的自定义列表），就地 root 下放普通文本，重启后搜 `.rstxt-index` 里 `meta.json` / `meta.db` 的内容片段并查两库 `files` 表。
   期望：`.rstxt-index/` 里的索引文件在任何配置下都不进任何库的语料、不出现在搜索结果；普通文本照常可搜（阶段 1 的点前缀 + `exclude_dirs` pin 双重保证，阶段 4 在 scanner 准入链再确认一次）。
+
+## AB. Excel 大小上限 50 MiB + 超限本地化提示含 WPS 建议（#217）
+
+> 定案（#204，2026-11-20 用户选第 2 块）：xlsx / xls / WPS `.et` 表格文件的字节闸从 128 MiB 降到 50 MiB（= 52,428,800 bytes，`>` 判定，恰好 50 MiB 可入库），超限给出本地化提示并建议用 WPS 重新保存压缩。字符闸（20 M 字）、超时（120 s）、doc/ppt 的 `ole.rs` 128 MiB 闸都不动；后端 `fail_detail` 仍是英文诊断文本（进 meta.db 与 CSV 不变）。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。观感 / 文案与真实 50 MB 表格的入库行为属自动化难判定项，须人工勾验；WSL 闸门只证明代码绿。
+
+- [ ] **① 50 MiB 边界：xlsx / xls / et 三格式一致（触发词：50M / 边界 / xlsx / xls / et / 入库；改动文件 `crates/parsers/src/sheet.rs`）** — 造三份真实表格：恰好 52,428,800 bytes、52,428,801 bytes，以及一份明显小于 50 MB 的对照，分别放到扫描根目录等首扫结束，再看搜索结果与未索引面板。
+  期望：恰好 50 MiB 与小于 50 MiB 的三份都进索引、可搜到内容；50 MiB + 1 的三份都进「解析失败」组、`reason=too_large`、`detail` 仍是英文 `too large`，不入库；三格式口径一致，无「有的 50M 能进有的不能」。
+- [ ] **② 超限提示中英文本地化 + WPS 建议可见（触发词：too_large / hintTooLarge / WPS / 压缩 / 中英文；改动文件 `frontend/src/i18n.ts`、`frontend/src/failures.ts`）** — 打开未索引面板下钻「解析失败」，选中一条 50 MiB + 1 的表格行看 `.fail-detail`；在设置里切 English 再切回中文各看一遍，并展开「重新解析本组」行动条看 `hintParse`。
+  期望：中文显示「文件过大，未入库（表格上限 50 MB）；建议用 WPS 重新保存压缩文件后再扫描。」，英文显示对应的 WPS 压缩建议；**不再**出现裸英文 `too large`；解析组行动条不再把「过大」和「损坏 / 超时」混写，指向各行提示；CSV 导出 `detail` 列仍是后端英文诊断（两本账不串）。
+- [ ] **③ WPS 重新保存压缩后可入库（触发词：WPS / 重新保存 / 压缩 / 重扫 / 恢复）** — 取 ② 中那份超限的 xls/xlsx，用 WPS 打开后重新保存使体积降到 50 MiB 以内，等 watcher 事件或点「立即扫描」重扫，再搜原唯一词并重开未索引面板。
+  期望：压缩后的文件进入索引、可搜到原内容；未索引面板对应失败行消失、计数随之下降；不需要改配置或手动清库。
+- [ ] **④ 其它闸与其它组零回归（触发词：字符闸 / 超时 / doc / ppt / 128M / 其它失败原因）** — 复跑一份大字符表格、一份慢解析表格、一份 128 MiB 以内的 doc/ppt，以及 timeout / parse / encrypted 三种失败行。
+  期望：字符闸（20 M 字）与超时（120 s）行为与改动前一致；doc/ppt 仍按 128 MiB 闸；其它原因的徽标与 detail 文本不变，`#196` 深色主题可读性无回归。
