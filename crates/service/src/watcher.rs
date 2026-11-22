@@ -173,6 +173,51 @@ fn classify(kind: &EventKind) -> Option<Action> {
     }
 }
 
+/// Drain one bucket of due events into its owning scanner.
+///
+/// `scanner = None` means the owning local root was skipped at build time
+/// (read-only / failed-build, a permanent state). Its events are dropped:
+/// every path is removed from `pending` so it cannot be re-queued and retried
+/// on every later debounce tick (permanent retention + CPU spin), and is
+/// never redirected to the global scanner (privacy).
+///
+/// A held `try_lock`, by contrast, is a *transient* state: the events stay in
+/// `pending` and drain on a later tick once the full scan releases the lock.
+/// The two cases must not share the same early-return semantics.
+fn drain_bucket(
+    bucket: &[PathBuf],
+    scanner: Option<&Arc<Mutex<Scanner>>>,
+    pending: &mut HashMap<PathBuf, Pending>,
+) {
+    let Some(scanner) = scanner else {
+        // skipped (read-only / failed-build) local root: drop its events,
+        // never redirect to the global library (privacy) and never leave them
+        // in `pending` to be re-dequeued every tick.
+        for path in bucket {
+            pending.remove(path);
+        }
+        return;
+    };
+    // try_lock: never block behind a running full scan — pending stays queued
+    // and drains on a later tick (idempotent anyway)
+    let Ok(mut guard) = scanner.try_lock() else {
+        return;
+    };
+    for path in bucket {
+        if let Some(p) = pending.remove(path) {
+            match p.action {
+                Action::Update => {
+                    let _ = guard.update_if_changed(path);
+                }
+                Action::Remove => {
+                    let _ = guard.remove_file(path);
+                }
+            }
+        }
+    }
+    let _ = guard.commit();
+}
+
 fn run(
     rx: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
     scanner: Arc<Mutex<Scanner>>,
@@ -258,25 +303,7 @@ fn run(
                     // events instead of leaking them into the global library
                     local_targets[idx - 1].scanner.as_ref()
                 };
-                let Some(target) = target else { continue };
-                // try_lock: never block behind a running full scan — pending
-                // stays queued and drains on a later tick (idempotent anyway)
-                let Ok(mut guard) = target.try_lock() else {
-                    continue;
-                };
-                for path in bucket {
-                    if let Some(p) = pending.remove(path) {
-                        match p.action {
-                            Action::Update => {
-                                let _ = guard.update_if_changed(path);
-                            }
-                            Action::Remove => {
-                                let _ = guard.remove_file(path);
-                            }
-                        }
-                    }
-                }
-                let _ = guard.commit();
+                drain_bucket(bucket, target, &mut pending);
             }
         }
     }
@@ -335,5 +362,38 @@ mod tests {
         assert_eq!(target_index(Path::new("/data/docscape/a.txt"), &locals), None);
         // outside every local root => global
         assert_eq!(target_index(Path::new("/elsewhere/a.txt"), &locals), None);
+    }
+
+    /// #213 blocking: a skipped (read-only / failed-build) local root has no
+    /// scanner. Its due events must be removed from `pending`, otherwise the
+    /// 500ms debounce tick re-detects them as due and re-queues them forever
+    /// (permanent retention + CPU spin). No real notify thread: construct
+    /// `pending` + a `scanner=None` local bucket and assert it is drained.
+    #[test]
+    fn drain_bucket_drops_events_of_skipped_local_root() {
+        let now = Instant::now();
+        let paths: Vec<PathBuf> = ["/data/private/a.txt", "/data/private/b.txt", "/data/private/c.txt"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let mut pending: HashMap<PathBuf, Pending> = HashMap::new();
+        for path in &paths {
+            pending.insert(
+                path.clone(),
+                Pending {
+                    action: Action::Update,
+                    touched: now,
+                },
+            );
+        }
+        assert_eq!(pending.len(), paths.len());
+
+        // scanner = None: a skipped local root whose events must be dropped
+        drain_bucket(&paths, None, &mut pending);
+
+        assert!(
+            pending.is_empty(),
+            "skipped local root's events must be dequeued, not re-queued every tick"
+        );
     }
 }
