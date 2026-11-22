@@ -178,22 +178,33 @@ pub fn validate(accelerator: &str) -> Result<(), String> {
     Shortcut::from_str(s).map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// 把主窗口唤到前台并把光标放进搜索框（`#q`）。不清空输入、不选中文本。
+/// 把主窗口唤到前台并把光标放进搜索框（`#q`），聚焦并全选已有内容（#207）。
+/// 不清空输入，直接键入即替换选中内容。
 fn focus_search(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(MAIN_WINDOW) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
-        // 前端 `#q` 是搜索输入框（约定 id，见 AGENTS.md）；选不中就当无事发生。
-        let _ = win.eval("document.getElementById('q')?.focus();");
+        // 前端 `#q` 是搜索输入框（约定 id，见 AGENTS.md）；取不到就当无事发生。
+        let _ = win.eval("const q = document.getElementById('q'); q?.focus(); q?.select();");
     }
 }
 
-/// 在系统里注册 `accelerator` 并挂上「唤起并聚焦」处理器。
+/// 在系统里注册 `accelerator` 并挂上「唤起并聚焦 / 再次按下隐藏」处理器。
 fn register(app: &AppHandle, accelerator: &str) -> Result<(), String> {
     app.global_shortcut()
         .on_shortcut(accelerator, |app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
+                // #207：现场判定 toggle —— 窗口可见且聚焦时再按热键隐藏到托盘，
+                // 否则唤起并聚焦全选。不引入新状态位，复用 window.rs 的 hide 语义
+                // （不真退出、后台扫描不停、托盘图标在）。
+                if let Some(win) = app.get_webview_window(MAIN_WINDOW) {
+                    if matches!(win.is_visible(), Ok(true)) && matches!(win.is_focused(), Ok(true))
+                    {
+                        let _ = win.hide();
+                        return;
+                    }
+                }
                 focus_search(app);
             }
         })
