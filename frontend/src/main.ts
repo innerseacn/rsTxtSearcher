@@ -51,6 +51,7 @@ import {
   EXT_GROUP_KEYS,
   chipsOf,
   clearChip,
+  countActive,
   extCounts,
   groupLabel,
   timeLabel,
@@ -273,7 +274,7 @@ function renderAll(): void {
   renderSearchOverlay();
   renderFilterBar();
   renderFilterChips();
-  if (openCap !== null) renderFilterPanel();
+  if (filterOpen) renderFilterPanel();
 }
 
 function wireSearchBar(): void {
@@ -455,40 +456,40 @@ function wireHelp(): void {
 // ——筛选只作用在已经取回的全量结果集上（#68 §5）。
 
 let extSearchTerm = "";
-// ---- 三胶囊开合（票 #137 / #184）----
-// 名称/类型/时间三个胶囊，浮层容器一次只开一个；≤768px 时同一容器由 CSS
-// 切成底部抽屉（断点与 styles.css 的媒体查询保持一字不差）。
-// #184 定案 A：桌面且可 hover 的精确指针下改为「hover 打开 + 点击锁定」；手感参数
-// 全部集中在此，不散落魔数（交互原型 rstxt-183-hover-prototype.html 已自验 17/17）。
+// ---- 单一筛选入口开合（票 #137 → #199/#208 定案 A）----
+// 名称/类型/时间三套入口收敛为唯一「筛选」按钮 + 唯一 .fp-pop：桌面弹浮层、
+// ≤768px 同一容器切成底部抽屉（断点与 styles.css 媒体查询一字不差）。面板内三个
+// 标签移入即切（focus/click 为键盘与触屏 fallback），只切 pane 可见性不重建控件；
+// hover/pin/6px 桥接/移出宽限全挂到唯一入口；相邻胶囊即时切换分支已删除。
+// 手感参数集中在此，不散落魔数。
 const HOVER_INTENT_MS = 120;   // hover-intent 移入延迟：掠过不弹
 const CLOSE_GRACE_MS = 200;    // 移出宽限：兜底桥接之外的斜向移动
 const BRIDGE_PX = 6;           // 按钮与浮层间的几何缝隙，驱动 CSS 变量 --bridge-px
 const BREAKPOINT_PX = 768;     // 桌面/窄屏断点，与 styles.css @media 一字不差
-type FilterCapsule = "name" | "kind" | "time";
-const CAPS: readonly FilterCapsule[] = ["name", "kind", "time"];
-const CAP_BUTTON: Record<FilterCapsule, string> = {
-  name: "f-toggle",
-  kind: "f-cap-kind",
-  time: "f-cap-time",
+const EXIT_MS = 180;           // 退场动画兜底时长，与 fp-sheet-down 的 0.16s 对齐
+type FilterTab = "name" | "kind" | "time";
+const TABS: readonly FilterTab[] = ["name", "kind", "time"];
+const TAB_PANE: Record<FilterTab, string> = {
+  name: "f-pane-name",
+  kind: "f-pane-kind",
+  time: "f-pane-time",
 };
-const CAP_POPOVER: Record<FilterCapsule, string> = {
-  name: "filter-panel",
-  kind: "filter-panel-kind",
-  time: "filter-panel-time",
-};
-/** 当前展开的胶囊；null = 全关。展开时每次渲染都要刷新浮层内容（取值来自当前结果集）。 */
-let openCap: FilterCapsule | null = null;
+/** 唯一开合状态：false = 全关。 */
+let filterOpen = false;
+/** 当前显示的标签分区（会话内状态，不写 config）。 */
+let activeTab: FilterTab = "name";
 const drawerMq = window.matchMedia(`(max-width: ${BREAKPOINT_PX}px)`);
 const hoverMq = window.matchMedia("(hover: hover) and (pointer: fine)");
-/** 定案 A 启用门槛（一处集中）：仅桌面（>768px）且指针设备支持 hover；
- *  窄屏 / 触屏 / 键盘一律回退现有点击开抽屉与 toggle 路径。 */
+/** 仅桌面（>768px）且指针设备支持 hover 时启用 hover 打开；
+ *  窄屏 / 触屏 / 键盘一律回退点击开抽屉与 toggle 路径。 */
 function hoverMode(): boolean {
   return hoverMq.matches && !drawerMq.matches;
 }
-// hover 调度的全部状态；任何关闭路径都经 setCapsuleOpen(null) 统一清零，避免异步回弹。
+// 所有关闭路径都经 setFilterOpen(false) 统一清零这些状态，避免异步回弹。
 let hoverIntentTimer: number | undefined;
 let closeGraceTimer: number | undefined;
 let pinned = false;   // 点击锁定：移出不关，须点外部 / Esc 才关
+let closeSeq = 0;     // 退场动画代次：重开时作废旧回调，避免把刚打开的面板又藏掉
 let nameTimer: number | undefined;
 let pathTimer: number | undefined;
 
@@ -496,51 +497,19 @@ function el2<T extends HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null;
 }
 
-/** 名称胶囊摘要的计数口径（原型 filter-panel-c）：4 个开关各自计 1，镜像
- *  浮层里的勾选数（开关自身构成「已设置」，即使当前维度尚无条件）。 */
-function nameCapCount(f: FilterState): number {
-  return (f.nameCase ? 1 : 0) + (f.nameGlob ? 1 : 0) + (f.nameExclude ? 1 : 0) + (f.pathExclude ? 1 : 0);
-}
-
-/** 类型胶囊摘要的计数口径：极性开关 + 已选类别/扩展名个数。 */
-function kindCapCount(f: FilterState): number {
-  return (f.groupsExclude ? 1 : 0) + f.groups.length + (f.extsExclude ? 1 : 0) + f.exts.length;
-}
-
-/** 三胶囊的摘要 + 数字徽章（#137）。
- *  名称/类型：无筛选「全部」，有筛选「N 项」+ 徽章；时间：预设名 / 自定义 /
- *  「全部」，单条件维度不挂数字徽章。明细仍由 #filter-chips 承担，
- *  清空全部条件按钮（f-clear-chips）随 #filter-chips 一起显隐。 */
+/** 单一入口摘要 + 聚合徽章：口径 = countActive（数据面唯一事实源，六维生效条件数），
+ *  与 #filter-chips 明细行一一对应；不再做三路分区小计。无筛选显示「全部」，
+ *  有筛选显示「N 项」+ 数字徽章；清空全部条件的显隐仍随 #filter-chips。 */
 function renderFilterBar(): void {
-  const f = state.filters;
-
-  const counts: Record<"name" | "kind", number> = { name: nameCapCount(f), kind: kindCapCount(f) };
-  const sumIds = { name: "f-toggle-sum", kind: "f-cap-kind-sum" };
-  const badgeIds = { name: "f-badge", kind: "f-cap-kind-badge" };
-  for (const cap of ["name", "kind"] as const) {
-    const sum = el2(sumIds[cap]);
-    if (sum) sum.textContent = counts[cap] > 0 ? t("fcapN", { n: counts[cap] }) : t("fcapAll");
-    const badge = el2(badgeIds[cap]);
-    if (badge) {
-      badge.hidden = counts[cap] === 0;
-      badge.textContent = String(counts[cap]);
-    }
-    el2(CAP_BUTTON[cap])?.classList.toggle("on", counts[cap] > 0);
+  const n = countActive(state.filters);
+  const sum = el2("f-toggle-sum");
+  if (sum) sum.textContent = n > 0 ? t("fcapN", { n }) : t("fcapAll");
+  const badge = el2("f-badge");
+  if (badge) {
+    badge.hidden = n === 0;
+    badge.textContent = String(n);
   }
-  const timeSum = el2("f-cap-time-sum");
-  if (timeSum) {
-    // 与原型一致：自定义起止日期在场时优先显示「自定义」，否则显示预设名。
-    timeSum.textContent =
-      f.timeFrom.trim() || f.timeTo.trim()
-        ? t("filterCustom")
-        : f.timePreset
-          ? timeLabel(f.timePreset)
-          : t("fcapAll");
-  }
-  el2(CAP_BUTTON.time)?.classList.toggle(
-    "on",
-    f.timePreset !== "" || f.timeFrom.trim() !== "" || f.timeTo.trim() !== "",
-  );
+  el2("f-toggle")?.classList.toggle("on", n > 0);
 }
 
 /** 生效条件 chips：每枚可单独删除，行尾一个「清空全部条件」。 */
@@ -651,48 +620,96 @@ function renderFilterPanel(): void {
   fillSelect("f-time", ["", "today", "yesterday", "60d"], (v) => timeLabel(v as TimePreset), f.timePreset);
 }
 
-/** 锁定态视觉（软环）跟随 pinned / openCap；与浮层内容刷新解耦。 */
+/** 锁定态视觉（软环）跟随 pinned / filterOpen；与浮层内容刷新解耦。 */
 function renderPin(): void {
-  for (const c of CAPS) {
-    el2(CAP_BUTTON[c])?.classList.toggle("pinned", pinned && openCap === c);
-  }
+  el2("f-toggle")?.classList.toggle("pinned", pinned && filterOpen);
 }
 
-/** 开关三胶囊（#137 / #184）：一次只开一个；aria-expanded 跟随各自胶囊（#f-toggle
- *  的开合语义原样保留在「名称」胶囊上）；≤768px 时给遮罩置位。#184：关闭（cap=null）
- *  时统一清掉 hover 待打开 / 待关闭定时器与锁定态，避免异步回弹把浮层又打开。 */
-function setCapsuleOpen(cap: FilterCapsule | null): void {
-  openCap = cap;
-  for (const c of CAPS) {
-    const btn = el2<HTMLElement>(CAP_BUTTON[c]);
-    const pop = el2<HTMLElement>(CAP_POPOVER[c]);
-    if (btn) btn.setAttribute("aria-expanded", String(c === cap));
-    if (pop) pop.hidden = c !== cap;
+/** 统一关闭助手（对称退场）：给浮层加 .closing，动画结束后才真正置 hidden。
+ *  与「各抽屉收起无退场动画」票(#194)的统一助手同一契约——本票先落这一份最小实现，
+ *  #194 落地时把所有抽屉收口到同一个助手，不再各写一套关闭动画。
+ *  animate=false（桌面浮层本就无入场动画）时同步收起，不引入无谓延迟。 */
+function closeWithExit(pop: HTMLElement | null, animate: boolean, done: () => void): void {
+  if (!pop || !animate) {
+    done();
+    return;
   }
-  const mask = el2("fp-mask");
-  if (mask) mask.hidden = cap === null || !drawerMq.matches;
-  if (cap === null) {
-    cancelHoverIntent();
-    cancelCloseGrace();
-    pinned = false;
-  } else {
+  pop.classList.add("closing");
+  let finished = false;
+  const finish = (e?: AnimationEvent): void => {
+    if (finished || (e && e.target !== pop)) return;
+    finished = true;
+    pop.removeEventListener("animationend", finish);
+    window.clearTimeout(timer);
+    done();
+  };
+  pop.addEventListener("animationend", finish);
+  const timer = window.setTimeout(finish, EXIT_MS);
+}
+
+/** 唯一开合状态：aria-expanded 跟随「筛选」按钮；窄屏给遮罩置位；关闭时清掉 hover
+ *  待办与锁定态，并走 closeWithExit 做对称退场。打开时重放当前标签，保证 pane 可见性
+ *  与 activeTab 一致（只切 hidden/类，不重建控件）。 */
+function setFilterOpen(open: boolean): void {
+  const pop = el2<HTMLElement>("filter-panel");
+  if (open) {
+    closeSeq++;                       // 作废未完成的退场回调
+    filterOpen = true;
+    if (pop) {
+      pop.classList.remove("closing");
+      pop.hidden = false;
+    }
+    el2("f-toggle")?.setAttribute("aria-expanded", "true");
+    const mask = el2("fp-mask");
+    if (mask) mask.hidden = !drawerMq.matches;
     renderFilterPanel();
+    switchFilterTab(activeTab);
+    renderPin();
+    return;
   }
+  if (!filterOpen && (!pop || pop.hidden)) return;
+  filterOpen = false;
+  el2("f-toggle")?.setAttribute("aria-expanded", "false");
+  const mask = el2("fp-mask");
+  if (mask) mask.hidden = true;
+  cancelHoverIntent();
+  cancelCloseGrace();
+  pinned = false;
   renderPin();
+  const seq = ++closeSeq;
+  closeWithExit(pop, drawerMq.matches, () => {
+    if (seq === closeSeq && !filterOpen) {
+      if (pop) pop.hidden = true;
+      pop?.classList.remove("closing");
+    }
+  });
 }
 
-/** 桌面浮层右缘出视口时左移夹回（原型 filter-panel-c 的 place()）；
- *  窄屏抽屉整宽，不需要。 */
-function clampPopover(cap: FilterCapsule): void {
+/** 桌面浮层右缘出视口时左移夹回；窄屏抽屉整宽，不需要。 */
+function clampFilterPopover(): void {
   if (drawerMq.matches) return;
-  const pop = el2<HTMLElement>(CAP_POPOVER[cap]);
+  const pop = el2<HTMLElement>("filter-panel");
   if (!pop) return;
   pop.style.left = "0px";
   const overflow = pop.getBoundingClientRect().right - window.innerWidth + 8;
   if (overflow > 0) pop.style.left = `${-overflow}px`;
 }
 
-// ---- #184 定案 A 的 hover 调度（判定域挂在 .fcap-wrap：静态、不被 renderAll 重建）----
+/** 标签切换只切 pane 的 hidden 与 active/aria-selected，不重建任何控件——避免
+ *  「重渲染早于 change」导致勾选不粘。mouseenter（移入即切）/ focus（键盘 Tab 到达
+ *  即切）/ click（触屏与窄屏抽屉 fallback）三种入口都走这里。 */
+function switchFilterTab(tab: FilterTab): void {
+  activeTab = tab;
+  for (const t of TABS) {
+    const btn = el2(`f-tab-${t}`);
+    btn?.classList.toggle("active", t === tab);
+    btn?.setAttribute("aria-selected", String(t === tab));
+    const pane = el2(TAB_PANE[t]);
+    if (pane) pane.hidden = t !== tab;
+  }
+}
+
+// ---- hover 调度（判定域挂在唯一 .fcap-wrap：静态、不被 renderAll 重建）----
 function cancelHoverIntent(): void {
   if (hoverIntentTimer !== undefined) window.clearTimeout(hoverIntentTimer);
   hoverIntentTimer = undefined;
@@ -701,92 +718,89 @@ function cancelCloseGrace(): void {
   if (closeGraceTimer !== undefined) window.clearTimeout(closeGraceTimer);
   closeGraceTimer = undefined;
 }
-/** 打开 / 切换到 cap 的未锁定态。setCapsuleOpen 一次只开一个，故从相邻胶囊
- *  滑过来是即时替换，不出现双浮层同框 / 闪烁。 */
-function openHoverCap(cap: FilterCapsule): void {
+/** 未锁定态打开唯一面板。没有「相邻入口」可切——单一入口下只存在开 / 关两种状态。 */
+function openFilterHover(): void {
   pinned = false;
-  setCapsuleOpen(cap);
-  clampPopover(cap);
+  setFilterOpen(true);
+  clampFilterPopover();
 }
-function onWrapEnter(cap: FilterCapsule): void {
-  cancelCloseGrace();                            // 指针回到胶囊 / 浮层：撤销待关闭
-  if (!hoverMode() || openCap === cap) return;  // 门槛外 / 已开（含锁定）保持
-  cancelHoverIntent();                          // 滑到相邻胶囊：取消旧的待打开
-  if (openCap !== null) {
-    openHoverCap(cap);                          // 已有浮层 → 立即跟随切换
-    return;
-  }
+function onFilterWrapEnter(): void {
+  cancelCloseGrace();                            // 指针回到入口 / 浮层：撤销待关闭
+  if (!hoverMode() || filterOpen) return;        // 门槛外 / 已开（含锁定）保持
+  cancelHoverIntent();
   hoverIntentTimer = window.setTimeout(() => {
     hoverIntentTimer = undefined;
-    if (openCap === null && hoverMode()) openHoverCap(cap);
+    if (!filterOpen && hoverMode()) openFilterHover();
   }, HOVER_INTENT_MS);
 }
-function onWrapLeave(cap: FilterCapsule): void {
-  cancelHoverIntent();                          // intent 期间离开 → 不打开
-  if (!hoverMode() || openCap !== cap || pinned) return;   // 锁定态移出不关
+function onFilterWrapLeave(): void {
+  cancelHoverIntent();                           // intent 期间离开 → 不打开
+  if (!hoverMode() || !filterOpen || pinned || drawerMq.matches) return;  // 锁定态 / 抽屉移出不关
   cancelCloseGrace();
   closeGraceTimer = window.setTimeout(() => {
     closeGraceTimer = undefined;
-    if (openCap === cap && !pinned) setCapsuleOpen(null);
+    if (filterOpen && !pinned) setFilterOpen(false);
   }, CLOSE_GRACE_MS);
 }
 
-/** 三胶囊的开合事件（#137 / #184）。桌面 hover 模式：hover 打开 + 点击锁定（pin）；
- *  点外部 / Esc / 跨断点收起（锁定态同样收起）。窄屏 / 触屏 / 键盘（click 的
- *  detail===0）回退原点击开抽屉与 toggle 路径。勾选走 setFilters → renderAll，
- *  不开合——「勾选立即生效且浮层不关」。外部点击用 composedPath（#174/#175：
- *  浮层内自摘节点重建 DOM 时不误关）。 */
-function wireCapsules(): void {
+/** 唯一筛选入口的开合与标签事件。桌面 hover：hover 打开 + 点击锁定(pin)；点外部 /
+ *  Esc / 遮罩 / 跨断点收起（锁定态同样收起）。窄屏 / 触屏 / 键盘（click 的
+ *  detail===0）回退点击开抽屉与 toggle。勾选走 setFilters → renderAll，不开合——
+ *  「勾选立即生效且浮层不关」。外部点击用 composedPath（#174/#175：浮层内自摘节点
+ *  重建 DOM 时不误关）。相邻胶囊即时切换分支已随三入口一并删除。 */
+function wireFilterPanel(): void {
   // 具名常量 BRIDGE_PX 是唯一事实源：TS 侧经 CSS 变量驱动桥接高度与浮层缝隙。
   document.documentElement.style.setProperty("--bridge-px", `${BRIDGE_PX}px`);
-  const wrapOf = (cap: FilterCapsule): Element | null =>
-    el2(CAP_BUTTON[cap])?.closest(".fcap-wrap") ?? null;
-  for (const cap of CAPS) {
-    const btn = el2<HTMLButtonElement>(CAP_BUTTON[cap]);
-    const wrap = wrapOf(cap);
-    wrap?.addEventListener("mouseenter", () => onWrapEnter(cap));
-    wrap?.addEventListener("mouseleave", () => onWrapLeave(cap));
-    btn?.addEventListener("click", (e) => {
-      const keyboard = e.detail === 0;   // 键盘 Enter / Space 触发的 click
-      cancelHoverIntent();
-      cancelCloseGrace();
-      if (!hoverMode() || keyboard) {
-        // 回退路径：点击 toggle（一次只开一个），保留键盘与窄屏 / 触屏语义。
-        pinned = false;
-        const next = openCap === cap ? null : cap;
-        setCapsuleOpen(next);
-        if (next !== null) clampPopover(next);
-        return;
-      }
-      // hover 模式 + 指针点击 = 锁定 / 解锁（pin）：解锁只退视觉、保持打开。
-      if (openCap !== cap) {
-        pinned = true;
-        setCapsuleOpen(cap);           // 未开则打开 / 开着别的则立即切换
-        clampPopover(cap);
-      } else {
-        pinned = !pinned;
-        renderPin();
-      }
-    });
+  const wrap = el2("filter-anchor") ?? el2("f-toggle")?.closest(".fcap-wrap") ?? null;
+  const btn = el2<HTMLButtonElement>("f-toggle");
+
+  wrap?.addEventListener("mouseenter", onFilterWrapEnter);
+  wrap?.addEventListener("mouseleave", onFilterWrapLeave);
+
+  btn?.addEventListener("click", (e) => {
+    const keyboard = e.detail === 0;   // 键盘 Enter / Space 触发的 click
+    cancelHoverIntent();
+    cancelCloseGrace();
+    if (!hoverMode() || keyboard) {
+      // 回退路径：点击 toggle，保留键盘与窄屏 / 触屏语义。
+      pinned = false;
+      setFilterOpen(!filterOpen);
+      if (filterOpen) clampFilterPopover();
+      return;
+    }
+    // hover 模式 + 指针点击 = 锁定 / 解锁（pin）：解锁只退视觉、保持打开。
+    if (!filterOpen) {
+      pinned = true;
+      setFilterOpen(true);
+      clampFilterPopover();
+    } else {
+      pinned = !pinned;
+      renderPin();
+    }
+  });
+
+  // 标签移入即切、无需点击；focus 供键盘 Tab 到达即切；click 作触屏 / 窄屏 fallback。
+  for (const tab of TABS) {
+    const tabBtn = el2<HTMLButtonElement>(`f-tab-${tab}`);
+    tabBtn?.addEventListener("mouseenter", () => switchFilterTab(tab));
+    tabBtn?.addEventListener("focus", () => switchFilterTab(tab));
+    tabBtn?.addEventListener("click", () => switchFilterTab(tab));
   }
+
   document.addEventListener("click", (e) => {
-    if (openCap === null) return;
+    if (!filterOpen) return;
     // #174/#175：派发时捕获祖先链。浮层内控件若在 click 中重建并摘除自身节点，
     // 实时 contains(target) 会误判「外部」而收起；composedPath 不会。
     // .fp-pop 是 .fcap-wrap 的后代、桥接伪元素命中 wrap，故一次 wrap 判定即覆盖
-    // 胶囊按钮 + 6px 缝隙 + 浮层。
-    const path = e.composedPath();
-    for (const cap of CAPS) {
-      const wrap = wrapOf(cap);
-      if (wrap && path.includes(wrap)) return;
-    }
-    setCapsuleOpen(null);
+    // 按钮 + 6px 缝隙 + 浮层 + 三个标签 / 分区。
+    if (wrap && e.composedPath().includes(wrap)) return;
+    setFilterOpen(false);
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && openCap !== null) setCapsuleOpen(null);
+    if (e.key === "Escape" && filterOpen) setFilterOpen(false);
   });
-  el2("fp-mask")?.addEventListener("click", () => setCapsuleOpen(null));
-  drawerMq.addEventListener("change", () => setCapsuleOpen(null));
+  el2("fp-mask")?.addEventListener("click", () => setFilterOpen(false));
+  drawerMq.addEventListener("change", () => setFilterOpen(false));
 }
 
 function wireFilters(): void {
@@ -812,7 +826,7 @@ function wireFilters(): void {
     syncFilterInputs();
   });
 
-  wireCapsules();
+  wireFilterPanel();
 
   const bindCheck = (
     id: string,

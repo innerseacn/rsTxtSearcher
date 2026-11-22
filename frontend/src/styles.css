@@ -216,12 +216,12 @@ input:focus-visible,
    同时作为查询中遮罩的定位上下文（遮罩只盖表头 + 行区，#result-meta 留在外面）。 */
 #results-area { position: relative; flex: 1; display: flex; flex-direction: column; min-height: 0; }
 
-/* ---- 结果筛选器（票 #73；#137 重排为三胶囊工具条）----
-   #filter-bar 一行：名称/路径输入 + 三胶囊（名称/类型/时间）+ 清除筛选。
-   胶囊各自的浮层容器 .fp-pop 跟在按钮后面（.fcap-wrap 相对定位锚定），
-   一次只开一个（main.ts::setCapsuleOpen）；≤768px 同一容器切成底部抽屉。
-   生效条件明细仍由 #filter-chips 承担，全部在结果区上方，不影响 .row 的
-   32px 契约。 */
+/* ---- 结果筛选器（票 #73；#137 三胶囊 → #199/#208 单一入口面板）----
+   #filter-bar 一行：名称/路径输入 + 唯一「筛选」入口按钮 + 清除筛选。
+   唯一浮层容器 .fp-pop 跟在按钮后面（.fcap-wrap 相对定位锚定），内部三个标签
+   切名称/类型/时间分区（main.ts::switchFilterTab 只切 hidden、不重建控件）；
+   ≤768px 同一容器切成底部抽屉。生效条件明细仍由 #filter-chips 承担，
+   全部在结果区上方，不影响 .row 的 32px 契约。 */
 
 /* 直接子选择器：浮层容器现在挂在 #filter-bar 内部，浅层规则只管
    名称/路径输入与「清除筛选」按钮，不串进浮层里的控件 */
@@ -252,7 +252,7 @@ input:focus-visible,
 #filter-bar > button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 #filter-bar > button:disabled { opacity: 0.5; cursor: default; }
 
-/* ---- 三胶囊 + 浮层（票 #137，原型 filter-panel-c）---- */
+/* ---- 单一入口 + 浮层（票 #137 → #199/#208 定案 A）---- */
 .fcap-wrap { position: relative; flex: none; display: inline-flex; }
 /* #184 定案 A：透明伪元素吃掉按钮与浮层之间的 6px 缝隙，让 .fcap-wrap 的
    hover 命中域几何连续——否则指针穿过缝隙时 mouseleave 先触发、浮层在抵达前就关。
@@ -289,6 +289,26 @@ input:focus-visible,
   background: var(--accent); color: #fff;
   font-size: var(--fs-xs); line-height: 16px; text-align: center;
 }
+
+/* 单一面板内的三个标签（#199/#208）：移入即切、无需点击；复用现有 token，
+   不新增设计令牌。active 与 hover 都只改前景/底色，不改尺寸以免布局跳动。 */
+.ftabs {
+  display: flex; gap: var(--sp-1);
+  border-bottom: 1px solid var(--border);
+  margin: -4px 0 var(--sp-3); padding-bottom: var(--sp-2);
+}
+.ftab {
+  height: 26px; padding: 0 var(--sp-3);
+  font-size: var(--fs-sm); font-family: inherit;
+  border: 1px solid transparent; border-radius: var(--r-sm);
+  background: transparent; color: var(--muted); cursor: pointer;
+}
+.ftab:hover { color: var(--accent); }
+.ftab.active {
+  background: var(--accent-soft); border-color: var(--accent);
+  color: var(--accent); font-weight: 600;
+}
+.ftabpane { min-height: 120px; }
 
 .fp-pop {
   position: absolute; top: calc(100% + var(--bridge-px, 6px)); left: 0; z-index: 40;
@@ -329,10 +349,17 @@ input:focus-visible,
     width: 36px; height: 4px; border-radius: 2px;
     background: var(--border); margin: 0 auto var(--sp-3);
   }
+  /* 对称退场（#194 统一关闭助手契约）：与入场 fp-sheet-up 镜像；main.ts 的
+     closeWithExit 在动画结束后才置 hidden，不另写一套关闭动画。 */
+  .fp-pop.closing { animation: fp-sheet-down 0.16s ease-in forwards; }
 }
 @keyframes fp-sheet-up {
   from { transform: translateY(28px); opacity: 0.7; }
   to { transform: none; opacity: 1; }
+}
+@keyframes fp-sheet-down {
+  from { transform: none; opacity: 1; }
+  to { transform: translateY(28px); opacity: 0.7; }
 }
 .fgroup { min-width: 0; }
 .fgroup h3 {

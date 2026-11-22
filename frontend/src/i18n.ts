@@ -776,11 +776,12 @@ export function applyStaticText(): void {
     const el = document.getElementById(id) as HTMLInputElement | null;
     if (el) el.placeholder = t(key);
   };
-  // 三胶囊（票 #137）：标签挂在各自的 label span 上，摘要/徽章由
-  // main.ts::renderFilterBar 按当前筛选状态实时刷新。
-  fText("f-toggle-label", "fcapName");
-  fText("f-cap-kind-label", "fcapKind");
-  fText("f-cap-time-label", "fcapTime");
+  // 单一筛选入口（票 #137 → #199/#208）：按钮文案 = 「筛选」，摘要/聚合徽章由
+  // main.ts::renderFilterBar 按 countActive 实时刷新；面板内三个标签复用 fcap* 文案。
+  fText("f-toggle-label", "filterToggle");
+  fText("f-tab-name", "fcapName");
+  fText("f-tab-kind", "fcapKind");
+  fText("f-tab-time", "fcapTime");
   fText("f-clear-chips", "filterClearAll");
   fPlaceholder("f-name", "filterNamePlaceholder");
   fPlaceholder("f-path", "filterPathPlaceholder");

@@ -533,3 +533,18 @@
   期望：每 sheet 各自探查/覆盖、互不串号（当前后端每文件单 sheet 时，切「表格↔原文」视图各自独立）；左上角行号交叉单元格同时 pinned 到 left+top、z-index 更高不被相邻单元格盖住、底色不透明；表格模式 `pv-hit`/`pv-inner` 高亮、`n/m` 计数、⌃/⌄ 遍历与换行/文本模式预览均不回退。
 - [ ] **⑤ 零越界与关票条件（触发词：零 Rust / IPC / config / git diff / 关票 / CI）** — 对照 `git diff` 确认只改票面允许文件（`main.ts`/`preview-session.ts`/`preview-tools.ts`/`styles.css`/`i18n.ts` + 本节清单），不改 `crates/parsers/src/table.rs`、`RowsWindow`、任何后端/IPC/config 字段、搜索结果虚拟表 `table.ts`(`ROW_H`)、文本模式预览逻辑；确认落地提交 `git status --short` 为空、CI 绿。
   期望：`git diff` 无越界文件；以上 ①–④ 全 PASS 且构建 / CI 绿后方可由协调会话关票（构建绿 ≠ 手测通过，缺任一项保持 OPEN）。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
+
+## AF. 单一入口筛选面板（#208 / #199 定案 A）
+
+> 定案 A（#199，2026-11-20 原型已确认，第五子决策「标签移入即切」为用户明令锁定）。结构性 DOM 重排 + 筛选行为迁移，非 CSS 收紧、零 Rust / IPC / config.toml 改动：`frontend/index.html` 的 `#filter-bar` 把名称/类型/时间三套 `.fcap-wrap` 收敛为唯一「筛选」按钮 + 唯一 `.fp-pop`，内部三个标签（名称/类型/时间）切三个 pane，`#filter-chips` 明细行不动；`main.ts` 三路 CAP 映射收敛为单开合状态、`renderFilterBar` 改聚合徽章（`countActive` 口径）、新增标签 mouseenter/focus/click 切换（只切 pane 可见性、不重建控件）、删除相邻胶囊即时切换分支；`styles.css` 单一浮层 + ≤768px 底部抽屉 + 对称退场（经统一关闭助手）；`i18n.ts` 复用 `filterToggle`/`fcap*` zh/en 同步。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。单一面板开合观感、标签 hover 手感、hover-intent/pin/6px 桥接/宽限、勾选联动与计数、对称退场均属自动化不可判定项，须在 Windows 原生窗口逐项人工勾验；WSL 闸门（`npm run build` / `npm run test:csv` / `cargo test` / `cargo clippy`）只证明代码绿，**不声称已验证**。本节 checkbox 未逐项 PASS 前不得关票。
+
+- [ ] **① 单一入口与面板/抽屉开合（触发词：单一入口 / 筛选按钮 / 浮层 / 抽屉 / 遮罩 / 抓手；改动文件 `frontend/index.html` 的 `#filter-bar`、`frontend/src/styles.css` 的 `.fp-pop`）** — 在宽屏 (>768px) 与窄屏 (≤768px) 分别点/移入「筛选」按钮，看常驻入口数量与浮层数量。
+  期望：常驻入口只有 1 个「筛选」按钮、面板 DOM 只有 1 个（原来 3 个胶囊 / 3 个浮层已消失）；宽屏弹浮层、窄屏出整宽底部抽屉 + `#fp-mask` 遮罩 + 顶部抓手；重开不残留第二个面板；Esc / 点外部 / 点遮罩 / 跨断点都能收起且无半开。
+- [ ] **② 标签移入即切、键盘/窄屏 fallback、切标签不丢勾选（触发词：标签 / hover 即切 / focus / click fallback / 不重建控件；改动文件 `frontend/src/main.ts` 的 `switchFilterTab`、`wireFilterPanel`）** — 打开面板后，鼠标依次移过「名称/类型/时间」三个标签（**不点击**），再用键盘 Tab 到达标签，最后在窄屏抽屉里点击标签；在「名称」勾一个开关后切到「类型」再切回。
+  期望：移入即切分区、无需点击；键盘 Tab 到达即切；触屏/窄屏点击仍可切；一次只显示一组控件；切标签不重建控件、勾选项仍保持（无「重渲染早于 change 导致勾选不粘」）；`aria-selected` / `aria-expanded` 随状态正确。
+- [ ] **③ hover/pin/桥接/宽限与勾选不关、关闭路径无残留（触发词：hover-intent / pin / 6px 桥接 / 移出宽限 / 勾选不关 / composedPath；改动文件 `frontend/src/main.ts` 的 `onFilterWrapEnter`/`onFilterWrapLeave`/`wireFilterPanel`）** — 桌面精确指针下：掠过按钮不弹、停留约 120ms 才弹；点按钮锁定(pin)后移出不关；指针经按钮与浮层之间 6px 缝隙时不掉；勾选任一控件后浮层不关；点浮层内会自摘节点的控件（如「全选」/类别重渲染）不误关；再依次用点外部 / Esc / 遮罩 / 跨断点 / 锁定态收起。
+  期望：各手感与 #184 一致、无回退；任一关闭路径都经统一收口、无半开/异步回弹重开；相邻胶囊即时切换分支已删除、无悬空引用。
+- [ ] **④ 三维度控件可达与 chips 联动、聚合徽章计数（触发词：三维度 / chips 联动 / countActive / 聚合徽章 / 清空全部；改动文件 `frontend/src/main.ts` 的 `renderFilterBar`、`renderFilterChips` 保持语义）** — 分别设名称开关+输入、类型类别+扩展名、时间预设+起止日期，看聚合徽章与 `#filter-chips` 明细；点 chip 单条删除与「清空全部条件」。
+  期望：三组控件在单一面板里全部可达、语义不变；`FilterState` 六维与 chips 逐条删除/清空全部不回退；「筛选」入口聚合徽章口径 = `countActive`（六维生效条件数），有 N 项显示「N 项」+ 数字 N、无则「全部」；某维有条件时常驻界面必有提示（明细行兜底），不出现「有条件但无提示」；不做分区小计。
+- [ ] **⑤ 对称退场、零越界与关票条件（触发词：对称退场 / 统一关闭助手 / 零 Rust / 关票 / CI；改动文件 `frontend/src/styles.css` 的 `fp-sheet-down`、`frontend/src/main.ts` 的 `closeWithExit`）** — 窄屏抽屉收起时观察退场，对照 `git diff` 确认只改票面允许文件（`index.html`/`main.ts`/`styles.css`/`i18n.ts` + 本节清单），不改 `filters.ts` 的 `FilterState`/`countActive`/`chipsOf` 语义、不改 `#filter-chips` 逐条删除与清空行为、不改任何 Rust / IPC / config.toml。
+  期望：窄屏退场与入场镜像（下滑淡出，无突兀消失）、与「各抽屉收起无退场动画」票(#194)的统一助手同一契约、不各写一套动画；`git diff` 无越界文件；以上 ①–④ 全 PASS 且构建 / CI 绿后方可由协调会话关票（构建绿 ≠ 手测通过，缺任一项保持 OPEN）。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
