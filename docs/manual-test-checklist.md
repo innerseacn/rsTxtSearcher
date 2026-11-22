@@ -505,3 +505,16 @@
   期望：最小化状态按热键 → 走 `unminimize/show/set_focus` 并全选、不隐藏；可见但失焦时按热键 → 按定案副作用重新聚焦并全选（**不**隐藏）；已有内容 / 改输入后按热键 → 全选当前整段内容、直接键入即替换。各状态无卡死、无重复注册、无多窗口。
 - [ ] **⑤ 关票条件：手测逐项 PASS + git/CI 绿（触发词：关票 / 手测 PASS / git status / CI）** — 确认 ①–④ 在 Windows 原生窗口逐项实测 PASS，且落地提交 `git status --short` 为空、CI 在主分支落地提交上绿。
   期望：以上 ①–④ 全 PASS 且构建 / CI 绿后方可由协调会话关票；构建绿 ≠ 手测通过，缺任一项即保持 OPEN。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
+
+## AC. 行内原因详情 `.fail-detail` 放宽两行裁切（#214 / #202 定案 B）
+
+> 定案 B（#202，2026-11-20 用户在原型里指认被裁元素=②行内文件原因详情）。`frontend/src/styles.css` 的 `.fail-detail` 原 `max-height:32px; overflow:hidden`（≈两行 `--fs-xs`）会裁掉长 `fail_detail`（解析错误详情 / 加密诊断）；本次去掉该上限并在该规则内加 `line-height:1.5`、`overflow-wrap:anywhere`，让长文案整段换行可读、超长 token 不横向溢出。`.fail-hint` / `.fail-action-bar` / 按钮 / 抽屉宽度 / 其它 `.fail-*`、`failures.ts` DOM、i18n 文案均未改。现有 `fail_detail`（`too large` / `parse: …`）太短不触发，需造长测试数据复现。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。折行观感 / 窄窗口不裁 / 按钮不遮挡属自动化难判定项，须人工勾验；WSL 闸门（`npm run build` / `npm run test:csv`）只证明代码绿，**不声称已验证**。本节 checkbox 未逐项 PASS 前不得关票。
+
+- [ ] **① 解析失败组长 `fail_detail` 完整显示（触发词：fail-detail / 两行裁切 / 解析失败 / 长文案；改动文件 `frontend/src/styles.css` 的 `.fail-detail` 一处）** — 造一条 `fail_detail` 为超长解析错误（中英文各一条，含长路径 / 长 token），放扫描根等首扫结束，打开未索引面板下钻「解析失败」，看该行 `.fail-detail`。
+  期望：中英文长文案都整段显示、不再只露两行即被截；无 ellipsis、无 `…` 截断、无底部切平；长路径 / 长 token 按 `overflow-wrap:anywhere` 换行而不横向溢出抽屉；`--mono` 字体 / 底色 / padding / 圆角不变。
+- [ ] **② 加密组等其它原因长 `fail_detail` 同样完整显示（触发词：加密 / encrypted / 其它原因 / 长文案）** — 造一条 `fail_detail` 为超长加密诊断（如长 `encrypted: password required …` 说明），下钻「加密」组看该行 `.fail-detail`。
+  期望：与 ① 一致——整段可读不被裁；原因徽标（`.fail-reason-*` 深/浅两套）、时间、路径、meta 仍同行列内正常显示，深色主题（`data-theme="dark"` 与跟随系统两条路径）下仍清晰。
+- [ ] **③ 窄窗口（≤520px）不裁切、`.fail-row` 布局不错位、按钮不遮挡（触发词：窄窗口 / 520px / 布局 / 按钮遮挡 / flex）** — 把窗口缩到 ≤520px，重复 ①② 看长文案行；观察 `.fail-row` 与右侧 `.fail-btns`（打开 / 打开目录 / 解锁）。
+  期望：长文案随 `.fail-main` 列换行、不撑破 `.fail-row` 的 flex 布局、不横向溢出抽屉；右侧按钮不被详情盖住、不换行错位、仍可点击；抽屉 `overflow:auto` 可正常上下滚动看完整行；本轮放宽不回退 #129/#188/#197 的行布局口径。
+- [ ] **④ 其它 `.fail-*` 与关票条件零回归（触发词：零回归 / 其它 fail 规则 / 关票 / CI）** — 对照复查 `.fail-hint`、`.fail-action-bar` 行动条、原因分组 chip、按钮样式与 CSV 导出 detail 列；确认 `git diff` 只含 `.fail-detail` 一处 + 本节清单，且落地提交 `git status --short` 为空、CI 绿。
+  期望：分组说明区 / 行动条 / 按钮 / CSV detail（后端英文诊断）均无变化；改动局限在 `.fail-detail` 规则与本节清单；以上 ①–③ 全 PASS 且构建 / CI 绿后方可由协调会话关票（构建绿 ≠ 手测通过，缺任一项保持 OPEN）。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
