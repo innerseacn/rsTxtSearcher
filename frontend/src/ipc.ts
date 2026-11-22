@@ -35,6 +35,9 @@ export interface SearchReq {
 
 export interface Progress {
   files_seen: number;
+  /** 候选文件总数（#209）：null = 并行预扫描未定/已取消（保持跑马灯），
+   *  数字 = 候选数（含 unchanged，可能高估）；0 = 空目录（按 100% 完成处理）。 */
+  files_total: number | null;
   files_indexed: number;
   files_skipped: number;
   files_removed: number;

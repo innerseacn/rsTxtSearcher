@@ -548,3 +548,20 @@
   期望：三组控件在单一面板里全部可达、语义不变；`FilterState` 六维与 chips 逐条删除/清空全部不回退；「筛选」入口聚合徽章口径 = `countActive`（六维生效条件数），有 N 项显示「N 项」+ 数字 N、无则「全部」；某维有条件时常驻界面必有提示（明细行兜底），不出现「有条件但无提示」；不做分区小计。
 - [ ] **⑤ 对称退场、零越界与关票条件（触发词：对称退场 / 统一关闭助手 / 零 Rust / 关票 / CI；改动文件 `frontend/src/styles.css` 的 `fp-sheet-down`、`frontend/src/main.ts` 的 `closeWithExit`）** — 窄屏抽屉收起时观察退场，对照 `git diff` 确认只改票面允许文件（`index.html`/`main.ts`/`styles.css`/`i18n.ts` + 本节清单），不改 `filters.ts` 的 `FilterState`/`countActive`/`chipsOf` 语义、不改 `#filter-chips` 逐条删除与清空行为、不改任何 Rust / IPC / config.toml。
   期望：窄屏退场与入场镜像（下滑淡出，无突兀消失）、与「各抽屉收起无退场动画」票(#194)的统一助手同一契约、不各写一套动画；`git diff` 无越界文件；以上 ①–④ 全 PASS 且构建 / CI 绿后方可由协调会话关票（构建绿 ≠ 手测通过，缺任一项保持 OPEN）。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
+
+## AE. 入库确定进度条（#209 / #200 定案 A）
+
+> 定案 A（#200，2026-11-20 原型已确认，调度为用户覆盖的「并行预扫描」）：扫描启动时并行开一趟轻量 walk 统计**候选文件数**（复用 `should_descend` / `should_skip_file` 同一套排除规则，只读目录项、不读内容、不调 `update_if_changed`），主扫描照旧从 t=0 边遍历边累加 `files_seen` 并每 200ms emit。`files_total: Option<u64>` 三层 DTO（`ScanProgress` / `ProgressOut` / `Progress`）同名同型：`None`/`null` = 预扫描未定/已取消 → 进度条保持 indeterminate 跑马灯 + 原计数文字；`Some(n)` = 候选数（含 unchanged，**可能高估本次真正入库数**，文案不写「待入库 N 个」）→ 切确定式填充（`seen/total` clamp 0–100%）+ `N/M` + 百分比 + ETA（改用候选数分母，首扫也给 ETA）。空目录是 `Some(0)` → 直接 100%。不变量：不倒退、不冲过 100%、`done=true` 无条件隐藏（主扫描先完成场景）、预扫描取消/失败退回 indeterminate 不卡死。`files_failed` / `files_unsupported` / `files_errors` 分账、`AdmitMode::Idempotent`、`watcher.rs` 单文件路径、`#55` 停止语义均未改。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。两形态切换观感、填充比例是否正确、ETA 观感、取消手感均属自动化不可判定项，须在 Windows 原生窗口逐项人工勾验；WSL 闸门（`cargo test` / `cargo clippy` / `npm run build` / `npm run test:csv`）只证明代码绿，**不声称已验证**。本节 checkbox 未逐项 PASS 前不得关票。
+
+- [ ] **① 首扫：预扫描未定保持跑马灯、完成后切确定式（触发词：首扫 / 未定 / 跑马灯 / 延迟切换 / files_total；改动文件 `crates/service/src/scanner.rs`、`crates/app/src/ipc.rs`、`frontend/src/ipc.ts`、`frontend/src/main.ts`、`frontend/src/styles.css`）** — 用一个此前从未扫描过的目录做首扫，从点「开始扫描」起紧盯顶部进度条与计数文字，直到扫描结束。
+  期望：预扫描完成前进度条是左右滑动的 indeterminate 跑马灯、计数文字保持原样（无 `N/M`、无百分比）；预扫描一旦完成，条子**中途**切成按真实比例填充的确定式、文字变成「已见 N/M · P% · …」（zh）/「Seen N/M · P% · …」（en）；不出现先跑完主扫描才突然出现分母的「首扫无分母」；切换瞬间无闪烁/跳变，填充色与动画平滑。
+- [ ] **② 增量扫与口径一致、比例不倒退不冲过（触发词：增量扫 / 候选数 / 高估 / clamp / 倒退 / 100%；改动文件 `crates/service/src/scanner.rs` 的 `count_candidates`/`should_skip_file_with`）** — 首扫后再扫一次（多数文件 unchanged），并在扫描期间对目录做小幅增删（新建或删除几个文件），观察 `N/M` 与填充比例随 `files_seen` 增长。
+  期望：增量扫同样有分母（候选数含 unchanged，可能大于本次真正入库数，但文字不表述为「待入库 N 个」）；比例随 `files_seen` 单调不倒退、始终 clamp 在 0–100%、不冲过 100%；中途增删导致候选数与实际略有出入时不出现 >100% 或负宽度；扫描结束时的比例与最终 `files_seen` / `files_total` 吻合（手工核对末帧文字与 `M`）。
+- [ ] **③ 两种完成顺序都优雅（触发词：主扫描先完成 / 预扫描先完成 / done 隐藏 / 空目录 Some(0)）** — 分别构造：(a) 大目录让预扫描先出分母、主扫描后结束；(b) 极小/空目录让主扫描先结束而预扫描尚未定；(c) 真正的空目录。
+  期望：(a) 跑马灯→确定式的中途切换清晰、不回退；(b) 主扫描先完成时 `done=true` 无条件隐藏整条进度条，不残留半截确定式或卡在未定跑马灯；(c) 空目录 `files_total = Some(0)` 直接按 100% 处理、随后隐藏，不出现 0/0、NaN、`Infinity%` 或除零异常；三种顺序下控制台无报错。
+- [ ] **④ 大目录取消：预扫描途中中断、不留半成品（触发词：取消 / stop / 中断 / 半成品 / #55；改动文件 `crates/service/src/scanner.rs` 的 `count_candidates` stop 取消点）** — 选一个足够大的目录，在预扫描尚未给出分母时（进度条仍是跑马灯）点取消/关停；重复一次在预扫描已完成、主扫描进行中点取消。
+  期望：两种时机的 stop 都能在约一个文件内中断**两趟** walk，不出现扫描线程卡死或长时间不返回；预扫描途中取消时 `files_total` 保持未定（`null`）、进度条退回 indeterminate 后随服务停止而收起，不卡在一个虚假的确定比例；不留下半写的 meta.db / 索引行，已索引内容按 #55 既有语义提交、不做删除 sweep；随后重新扫描可正常再起一趟预扫描。
+- [ ] **⑤ ETA 首扫非零、两本账不串、零越界（触发词：ETA / 首扫 / files_failed / files_unsupported / files_errors / 零 Rust 越界 / git diff / CI）** — 首扫进行中看 `etaSuffix` 是否在预扫描定下分母后出现且非零；对照未索引面板的「失败 / 不支持 / 内部错误」三本账与扫描期间计数。
+  期望：首扫在 `files_total` 已定时给出非零 ETA（`预计 Ns` / `~Ns left`），未定前显示 `—`；`processed >= total` 或空目录时 ETA 为 `—` 不崩；`files_failed` / `files_unsupported` / `files_errors` 三本账语义与显示不变、互不相加；`git diff` 只含票面允许文件（`scanner.rs`/`service.rs`(如需)/`ipc.rs`/`ipc.ts`/`main.ts`/`styles.css`/`i18n.ts` + 本节清单），未改 `files_failed`/`files_unsupported`/`files_errors` 分账、`AdmitMode::Idempotent`、`watcher.rs` 单文件路径或 `#55` 停止语义。
+- [ ] **⑥ 关票条件：手测逐项 PASS + git/CI 绿（触发词：关票 / 手测 PASS / git status / CI）** — 确认 ①–⑤ 在 Windows 原生窗口逐项实测 PASS，且落地提交 `git status --short` 为空、CI 在落地提交上绿。
+  期望：①–⑤ 全 PASS 且构建 / CI 绿后方可由协调会话关票；构建 / 单测绿 ≠ 观感与比例正确性已验证，缺任一项即保持 OPEN。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**

@@ -198,6 +198,14 @@ input:focus-visible,
   background: var(--accent); opacity: 0.35;
   animation: indeterminate 1.4s ease-in-out infinite;
 }
+/* #209: 候选总数已定时由 JS 设 width —— 去掉滑动动画、平滑过渡填充宽度。
+   未定态仍用上面的 indeterminate 跑马灯 + CSS 写死 30% 宽度。 */
+#progress-fill.determinate {
+  animation: none;
+  transform: none;
+  opacity: 0.55;
+  transition: width 180ms linear;
+}
 @keyframes indeterminate {
   0% { transform: translateX(-100%); }
   100% { transform: translateX(400%); }

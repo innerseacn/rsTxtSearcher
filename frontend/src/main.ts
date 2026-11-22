@@ -2170,6 +2170,7 @@ function wireProgress(): void {
     const fill = el("progress-fill");
     const text = el("progress-text");
     if (p.done) {
+      // 票 #209: 主扫描先完成时预扫描可能仍未定 —— done 无条件隐藏进度条。
       bar.hidden = true;
       fill.style.width = "0%";
       return;
@@ -2178,13 +2179,30 @@ function wireProgress(): void {
     const eta = p.eta_secs != null ? t("etaSuffix", { s: Math.ceil(p.eta_secs) }) : "—";
     // 票 #98: the two verdicts are visible while the scan runs, in the same
     // line as the counters — 不支持 must never look like a failure.
-    text.textContent = t("scanLine", {
+    const base = {
       seen: p.files_seen,
       indexed: p.files_indexed,
       failed: p.files_failed,
       unsupported: p.files_unsupported,
       eta,
-    });
+    };
+    // 票 #209: files_total == null 表示预扫描未定/已取消 —— 保留原样的
+    // indeterminate 跑马灯与原计数文字，不设宽度（== null 也兼容空值）。
+    if (p.files_total == null) {
+      fill.classList.remove("determinate");
+      fill.classList.add("indeterminate");
+      fill.style.width = "";
+      text.textContent = t("scanLine", base);
+      return;
+    }
+    // 已定：比例 clamp 0–100%（候选数因扫描期间文件增删可能与实际
+    // files_seen 略有出入，不倒退、不冲过 100%）；空目录 Some(0) 视为 100%。
+    const total = p.files_total;
+    const ratio = total > 0 ? Math.min(1, Math.max(0, p.files_seen / total)) : 1;
+    fill.classList.remove("indeterminate");
+    fill.classList.add("determinate");
+    fill.style.width = `${(ratio * 100).toFixed(1)}%`;
+    text.textContent = t("scanLineTotal", { ...base, total, pct: Math.round(ratio * 100) });
   });
 }
 

@@ -157,6 +157,9 @@ const UNSUPPORTED_PAGE_LIMIT: usize = 50;
 #[derive(Debug, Clone, Serialize)]
 pub struct ProgressOut {
     pub files_seen: u64,
+    /// 候选文件总数（票 #209）：`None` 序列化为 `null`，前端据此保持
+    /// indeterminate 跑马灯；`Some(n)` 切确定式填充。空目录是 `Some(0)`。
+    pub files_total: Option<u64>,
     pub files_indexed: u64,
     pub files_skipped: u64,
     pub files_removed: u64,
@@ -175,6 +178,7 @@ impl From<&ScanProgress> for ProgressOut {
     fn from(p: &ScanProgress) -> Self {
         ProgressOut {
             files_seen: p.files_seen,
+            files_total: p.files_total,
             files_indexed: p.files_indexed,
             files_skipped: p.files_skipped,
             files_removed: p.files_removed,

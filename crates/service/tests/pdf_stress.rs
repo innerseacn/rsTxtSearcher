@@ -75,6 +75,7 @@ impl World {
         let roots = vec![self.root.clone()];
         let mut last = ScanProgress {
             files_seen: 0,
+            files_total: None, // #209: candidate total pending in this test harness
             files_indexed: 0,
             files_skipped: 0,
             files_removed: 0,
