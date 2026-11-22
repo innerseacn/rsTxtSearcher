@@ -481,3 +481,12 @@
   期望：压缩后的文件进入索引、可搜到原内容；未索引面板对应失败行消失、计数随之下降；不需要改配置或手动清库。
 - [ ] **④ 其它闸与其它组零回归（触发词：字符闸 / 超时 / doc / ppt / 128M / 其它失败原因）** — 复跑一份大字符表格、一份慢解析表格、一份 128 MiB 以内的 doc/ppt，以及 timeout / parse / encrypted 三种失败行。
   期望：字符闸（20 M 字）与超时（120 s）行为与改动前一致；doc/ppt 仍按 128 MiB 闸；其它原因的徽标与 detail 文本不变，`#196` 深色主题可读性无回归。
+
+## AA. 探查判定层 阶段 1/4：无扩展名 Office 容器判定（#215 / #203 阶段 1）
+
+> 定案 A 的首张执行票。本阶段只做**判定能力**：新增集中「裸 CFB stream→format」映射（`Workbook`/`Book`→xls、`WordDocument`→doc、`PowerPoint Document`→ppt）+ 无扩展名文件的受限探查入口 `rstxt_parsers::probe::detect(path)`；ZIP 需带 OPC `[Content_Types].xml` 与具体 main part 才判 xlsx/docx/pptx。**不改** scanner 入库路由（阶段 2）、agent（阶段 3）、`category_for_path`/`is_extractable`/`admit` 纯路径语义。判定能力由 parsers 单测完全覆盖（银行无扩展名 xls/doc/ppt/xlsx 命中 + MSI CFB / ZIP 非 OOXML / 截断 / ELF 全 None），CLI 侧阶段 3 才接。**本阶段无 hands-on 手测项**；真实语料下的边界确认留到阶段 4。
+
+- [ ] **本阶段无手测项：判定能力以单测为准（触发词：无扩展名 / 探查 / 判定 / 阶段1）** — 跑 `cargo test --offline -p rstxt-parsers probe`，核对无扩展名 xls/doc/ppt/xlsx 四类命中与 MSI CFB / 普通 ZIP / 截断 magic / ELF / 跨族冲突五类 guard 全 None；有扩展名路径不走探查入口、纯路径函数不变。
+  期望：判定与已确认原型样本表一致；此节勾验以单测输出为准，不声称 Windows 原生窗口已验证。
+- [ ] **边界手测留待阶段 4（触发词：阶段4 / 真实语料 / 边界手测 / 待补）** — 银行真实无扩展名 Office 文件、MSI、非 OOXML ZIP、截断/损坏样本的端到端入库行为，由后续阶段票在原生窗口勾验。
+  期望：本节不作为阶段 4 手测的替代；待补项在阶段 4 票中显式列出后再勾。

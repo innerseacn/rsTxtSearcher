@@ -28,6 +28,9 @@ pub mod ocr;
 mod office;
 mod ole;
 mod pdf;
+/// #203 阶段 1：无扩展名文件的受限 Office 容器探查（裸 CFB stream→format +
+/// OOXML main part），只做判定、不入库、不改纯路径契约。
+pub mod probe;
 mod sheet;
 mod sniff;
 pub mod table;
