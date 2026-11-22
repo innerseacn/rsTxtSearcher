@@ -5,6 +5,7 @@ import {
   bucketCounts,
   bucketOf,
   classifyLine,
+  detectHeaderRow,
   escapeRegExp,
   highlightHtml,
   phraseLines,
@@ -87,4 +88,66 @@ test("snippet windows around the match with ellipses", () => {
   const text = "0123456789abcdefghij";
   assert.equal(snippet(text, 4, 6, 2), "…234567…");
   assert.equal(snippet("abcXYZdef", 3, 6, 20), "abcXYZdef");
+});
+
+test("detectHeaderRow finds a text header followed by numeric data", () => {
+  assert.equal(
+    detectHeaderRow([
+      ["姓名", "年龄"],
+      ["张三", "30"],
+      ["李四", "25"],
+    ]),
+    0,
+  );
+  // text / numeric mixed in the header row still counts as text
+  assert.equal(
+    detectHeaderRow([
+      ["报告", "2026"],
+      ["", "12"],
+    ]),
+    0,
+  );
+  // thousands separators / percent / sign are numeric
+  assert.equal(
+    detectHeaderRow([
+      ["Item", "Qty"],
+      ["a", "1,234"],
+      ["b", "+12%"],
+    ]),
+    0,
+  );
+});
+
+test("detectHeaderRow skips leading title/blank rows", () => {
+  assert.equal(
+    detectHeaderRow([
+      ["季度报表"],
+      ["", ""],
+      ["名称", "数量"],
+      ["甲", "3"],
+    ]),
+    2,
+  );
+});
+
+test("detectHeaderRow falls back to row 0 without numeric evidence", () => {
+  assert.equal(detectHeaderRow([]), 0);
+  assert.equal(detectHeaderRow([[]]), 0);
+  assert.equal(detectHeaderRow([["", ""]]), 0);
+  // all numeric: no label to treat as a header
+  assert.equal(
+    detectHeaderRow([
+      ["1", "2"],
+      ["3", "4"],
+    ]),
+    0,
+  );
+  // all text: no data row to confirm a header
+  assert.equal(
+    detectHeaderRow([
+      ["a", "b"],
+      ["c", "d"],
+    ]),
+    0,
+  );
 });

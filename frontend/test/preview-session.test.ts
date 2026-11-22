@@ -6,13 +6,17 @@ import {
   applyTableWindow,
   beginLoad,
   canLoad,
+  detectHeaderOnce,
   endLoad,
   fail,
+  headerRowManual,
+  headerRowOf,
   nextMatchTarget,
   openPreview,
   planLoad,
   prevMatchTarget,
   previewLines,
+  setHeaderRow,
   supersede,
   wrapMatch,
 } from "../src/preview-session.ts";
@@ -136,6 +140,67 @@ test("table windows advance by row and report the widest row", () => {
   assert.equal(s.eof, true);
   assert.equal(s.nextRow, null);
   assert.deepEqual(planLoad(s), { kind: "idle" });
+});
+
+test("the header row is detected once from the first table window", () => {
+  const s = openPreview("/x.xlsx", "table");
+  assert.equal(headerRowOf(s), 0);
+  applyTableWindow(s, {
+    rows: [
+      ["季度报表"],
+      ["名称", "数量"],
+      ["甲", "3"],
+    ],
+    next_offset: 3,
+    eof: false,
+    source: "disk",
+  });
+  assert.equal(headerRowOf(s), 1);
+  assert.equal(headerRowManual(s), false);
+  // later windows never re-detect, so the sticky row cannot jump mid-scroll
+  applyTableWindow(s, { rows: [["乙", "4"]], next_offset: 4, eof: true, source: "disk" });
+  assert.equal(headerRowOf(s), 1);
+});
+
+test("a manual header override is clamped and kept per sheet", () => {
+  const s = openPreview("/x.xlsx", "table");
+  applyTableWindow(s, {
+    rows: [
+      ["名称", "数量"],
+      ["甲", "3"],
+      ["乙", "4"],
+    ],
+    next_offset: 3,
+    eof: false,
+    source: "disk",
+  });
+  assert.equal(headerRowOf(s), 0);
+  setHeaderRow(s, 2); // 1-based row 3 via the tool control stores index 2
+  assert.equal(headerRowOf(s), 2);
+  assert.equal(headerRowManual(s), true);
+  setHeaderRow(s, 99); // clamped to the last loaded row
+  assert.equal(headerRowOf(s), 2);
+  setHeaderRow(s, -5); // clamped to row 0
+  assert.equal(headerRowOf(s), 0);
+
+  // another sheet (multi-sheet forward path) keeps its own state
+  s.sheet = "Sheet2";
+  assert.equal(headerRowOf(s), 0);
+  setHeaderRow(s, 1);
+  assert.equal(headerRowOf(s), 1);
+  s.sheet = "";
+  assert.equal(headerRowOf(s), 0); // sheet 1's override still 0
+});
+
+test("detectHeaderOnce is idempotent and session-scoped", () => {
+  const s = openPreview("/x.xlsx", "table");
+  s.rows.push(["a", "b"], ["1", "2"]);
+  detectHeaderOnce(s);
+  assert.equal(headerRowOf(s), 0);
+  s.rows.length = 0;
+  s.rows.push(["标题"], ["名称", "数量"], ["x", "9"]);
+  detectHeaderOnce(s);
+  assert.equal(headerRowOf(s), 0); // first detection stands
 });
 
 test("a snapshot table window keeps advancing like a disk one", () => {

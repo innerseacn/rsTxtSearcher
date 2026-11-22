@@ -595,6 +595,13 @@ input:focus-visible,
   color: var(--muted); user-select: none; opacity: 0.7;
   background: var(--panel);
 }
+/* 表头行固定（#216）：第 N 行的每个单元格 sticky 到顶，横滚时仍随整行左右
+   移动；左上角交叉单元格同时保留 left:0 并叠高一层，不被普通单元格盖住。 */
+.pv-table tr.pv-header td {
+  position: sticky; top: 0; z-index: 2;
+  background: var(--panel); font-weight: 600;
+}
+.pv-table tr.pv-header td.pv-rowno { z-index: 3; opacity: 1; }
 .pv-table mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 2px; }
 .pv-table mark.pv-current { outline: 2px solid var(--accent); outline-offset: -1px; }
 
@@ -632,6 +639,20 @@ input:focus-visible,
 .preview-tool-tabs button.active {
   background: var(--accent-soft); border-color: var(--accent); color: var(--accent);
 }
+/* 表头行手动覆盖（#216）：仅表格模式出现的第 N 行输入；label 的 display
+   会被 [hidden] 覆盖，需显式关掉，文本模式不露出此控件。 */
+.preview-header-row {
+  display: flex; align-items: center; gap: var(--sp-1);
+  font-size: var(--fs-xs); color: var(--muted);
+}
+.preview-header-row[hidden] { display: none; }
+#preview-header-row {
+  width: 56px; padding: 3px var(--sp-2);
+  font-size: var(--fs-sm); font-family: inherit;
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--input); color: inherit;
+}
+#preview-header-row:focus { outline: none; border-color: var(--accent); }
 #preview-tool-panel {
   flex: none; max-height: 40%; overflow: auto;
   border-bottom: 1px solid var(--border); background: var(--panel);

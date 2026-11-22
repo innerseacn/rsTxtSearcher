@@ -136,6 +136,40 @@ export function phrasePairs(rows: PhraseLine[]): Array<{ pair: string; n: number
     .sort((a, b) => b.n - a.n || a.pair.localeCompare(b.pair));
 }
 
+/** Whether a cell reads as a number (票 #216): trimmed, with an optional sign,
+ *  thousands separators and a trailing percent. Used only by the header probe —
+ *  the grid renders every cell verbatim and never reformats it. */
+function isNumericCell(cell: string): boolean {
+  const s = cell.trim();
+  return s !== "" && /^[+-]?\d[\d,]*(?:\.\d+)?%?$/.test(s);
+}
+
+/** First row from `from` holding any non-empty cell, or null. */
+function nextNonEmptyRow(rows: string[][], from: number): string[] | null {
+  for (let i = from; i < rows.length; i++) {
+    if (rows[i].some((cell) => cell.trim() !== "")) return rows[i];
+  }
+  return null;
+}
+
+/** 0-based index of the row most likely to be the table header (票 #216).
+ *  A header carries at least one non-numeric label and is followed (past any
+ *  blank rows) by a data row holding numbers; the first such row wins. Fully
+ *  numeric grids, blank-only tables and grids with no numeric evidence fall
+ *  back to row 0 — deterministic, never a guess. The preview tool row may
+ *  override the result for the rest of the session. */
+export function detectHeaderRow(rows: string[][]): number {
+  if (rows.length === 0) return 0;
+  for (let i = 0; i < rows.length; i++) {
+    const filled = rows[i].filter((cell) => cell.trim() !== "");
+    if (filled.length === 0) continue; // skip leading blank rows
+    if (!filled.some((cell) => !isNumericCell(cell))) continue; // no text label
+    const next = nextNonEmptyRow(rows, i + 1);
+    if (next && next.some(isNumericCell)) return i;
+  }
+  return 0;
+}
+
 /** A window of `text` around `[start, end)`, trimmed and ellipsized. */
 export function snippet(text: string, start: number, end: number, window = 40): string {
   const from = Math.max(0, start - window);

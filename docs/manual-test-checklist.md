@@ -518,3 +518,18 @@
   期望：长文案随 `.fail-main` 列换行、不撑破 `.fail-row` 的 flex 布局、不横向溢出抽屉；右侧按钮不被详情盖住、不换行错位、仍可点击；抽屉 `overflow:auto` 可正常上下滚动看完整行；本轮放宽不回退 #129/#188/#197 的行布局口径。
 - [ ] **④ 其它 `.fail-*` 与关票条件零回归（触发词：零回归 / 其它 fail 规则 / 关票 / CI）** — 对照复查 `.fail-hint`、`.fail-action-bar` 行动条、原因分组 chip、按钮样式与 CSV 导出 detail 列；确认 `git diff` 只含 `.fail-detail` 一处 + 本节清单，且落地提交 `git status --short` 为空、CI 绿。
   期望：分组说明区 / 行动条 / 按钮 / CSV detail（后端英文诊断）均无变化；改动局限在 `.fail-detail` 规则与本节清单；以上 ①–③ 全 PASS 且构建 / CI 绿后方可由协调会话关票（构建绿 ≠ 手测通过，缺任一项保持 OPEN）。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
+
+## AD. 表格预览表头固定 + 前端探查/手动覆盖（#216 / #205 定案 A）
+
+> 定案 A（#205，2026-11-20，四子决策全取推荐）。纯前端零 Rust / IPC / config 改动：`detectHeaderRow(rows)` 前端纯函数从 `session.rows` 启发式探查表头（有文本标签且紧随数值数据行，空表/全数值/无数值证据回退第 1 行，可在工具行手动覆盖）；`PreviewSession` 按 (path, sheet) 在会话内记表头行号（不写 config、不做 sidecar、不在设置页露出）；工具行 `#preview-header-row` 第 N 行输入覆盖自动结果、即时重渲染保滚动；表头 `<tr class="pv-header">` 的 td `sticky top` + 左上角 `.pv-rowno` 交叉单元格 `sticky left+top` 更高 z-index，增量 append 表头不闪跳。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。sticky 观感 / 探查准确度 / 左右横滚交叉单元格遮挡 / 滚动位置保持属自动化不可判定项，须在 Windows 原生窗口人工勾验；WSL 闸门（`npm run build` / `npm run test:csv`）只证明代码绿，**不声称已验证**。本节 checkbox 未逐项 PASS 前不得关票。
+
+- [ ] **① 竖向滚动表头持续可见、不被数据行盖住（触发词：sticky / 竖向滚动 / 表头固定 / 遮挡；改动文件 `frontend/src/styles.css` 的 `tr.pv-header td` 与交叉单元格规则）** — 用 xlsx/xls/et/csv 打开一个行数远超预览窗高的表格（先滚动触发多窗 append），在表格视图里竖向向下滚动若干屏。
+  期望：探出的表头行始终贴在预览区顶部，数据行从表头下方穿过、不覆盖表头；滚到底继续 append 新行时表头不闪跳、不消失、不换到别的行；窗口缩小/最大化后仍固定。
+- [ ] **② 表头不在首行时的自动探查准确度（触发词：探查 / 表头不在首行 / 标题行 / 空行 / 回退；改动文件 `frontend/src/preview-tools.ts` 的 `detectHeaderRow`）** — 准备三种表格：① 首行就是表头（Name/Age + 数值行）；② 首行是大标题、第 2 行空行、第 3 行才是真表头 + 数值行；③ 全数值 / 全文本 / 空表。
+  期望：① 表头=第 1 行；② 自动探出第 3 行、标题与空行不作为表头；③ 回退第 1 行且无异常、无空白崩溃；探查结果确定性（重复打开同一文件每次一致），控制台无报错。
+- [ ] **③ 手动覆盖即时生效且滚动位置不丢（触发词：手动覆盖 / 表头=第N行 / 即时重渲染 / 滚动位置 / 会话内；改动文件 `frontend/src/main.ts` 的工具行控件与 `applyHeaderRow`）** — 在表格视图把 `#preview-header-row` 输入一个与自动探查不同的行号（含按 Enter 与失焦 change 两条路径），覆盖后观察表格与滚动条；再切回原文视图、再切回表格。
+  期望：输入后表头立即变成指定行、无需刷新页面；滚动位置（top/left）保持、视图不跳回顶部；越界值被夹到已加载行范围内、无报错；覆盖仅本次预览有效（切文件/重开后回到自动探查），设置页不出现该字段、config.toml 不写回任何表头行字段。
+- [ ] **④ 多 sheet 独立、交叉单元格不遮挡、方向键遍历不回退（触发词：多 sheet / 交叉单元格 / left+top / z-index / 高亮 / 计数 / 遍历）** — 用多 sheet 的 xlsx 逐 sheet 打开并各自覆盖不同表头行，左右 + 竖向同时滚动看左上角交叉单元格，再对表头行内的命中词跑 ⌃ n/m ⌄ 遍历与预览内查找。
+  期望：每 sheet 各自探查/覆盖、互不串号（当前后端每文件单 sheet 时，切「表格↔原文」视图各自独立）；左上角行号交叉单元格同时 pinned 到 left+top、z-index 更高不被相邻单元格盖住、底色不透明；表格模式 `pv-hit`/`pv-inner` 高亮、`n/m` 计数、⌃/⌄ 遍历与换行/文本模式预览均不回退。
+- [ ] **⑤ 零越界与关票条件（触发词：零 Rust / IPC / config / git diff / 关票 / CI）** — 对照 `git diff` 确认只改票面允许文件（`main.ts`/`preview-session.ts`/`preview-tools.ts`/`styles.css`/`i18n.ts` + 本节清单），不改 `crates/parsers/src/table.rs`、`RowsWindow`、任何后端/IPC/config 字段、搜索结果虚拟表 `table.ts`(`ROW_H`)、文本模式预览逻辑；确认落地提交 `git status --short` 为空、CI 绿。
+  期望：`git diff` 无越界文件；以上 ①–④ 全 PASS 且构建 / CI 绿后方可由协调会话关票（构建绿 ≠ 手测通过，缺任一项保持 OPEN）。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**

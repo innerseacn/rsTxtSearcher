@@ -1,4 +1,5 @@
 import type { PreviewOut, PreviewReason, PreviewSource, TablePreviewOut } from "./ipc";
+import { detectHeaderRow } from "./preview-tools.ts";
 
 /** Text stream or sheet grid (票 #90). */
 export type PreviewMode = "text" | "table";
@@ -22,6 +23,14 @@ export interface PreviewSession {
   nextRow: number | null;
   /** Widest row loaded so far; pad cells keep every column visible (#87/#90). */
   cols: number;
+  /** Active sheet id for the header-row state (票 #216). The preview IPC has
+   *  one sheet per file today (key ""), but keying by sheet keeps overrides
+   *  independent when multi-sheet preview lands. */
+  sheet: string;
+  /** Header-row state per sheet (票 #216): 0-based index + whether the user
+   *  set it from the tool row. Auto-detected once from the first table window;
+   *  session-only — never written to config or a sidecar. */
+  headerState: Map<string, { row: number; manual: boolean }>;
   eof: boolean;
   source: PreviewSource;
   reason: PreviewReason | null;
@@ -50,6 +59,8 @@ export function openPreview(path: string, mode: PreviewMode): PreviewSession {
     rows: [],
     nextRow: 0,
     cols: 0,
+    sheet: "",
+    headerState: new Map(),
     eof: false,
     source: "disk",
     reason: null,
@@ -58,6 +69,31 @@ export function openPreview(path: string, mode: PreviewMode): PreviewSession {
     error: null,
     superseded: false,
   };
+}
+
+/** Effective 0-based header row for the session's active sheet (票 #216). */
+export function headerRowOf(session: PreviewSession): number {
+  return session.headerState.get(session.sheet)?.row ?? 0;
+}
+
+/** Whether the active sheet's header row came from the user's override. */
+export function headerRowManual(session: PreviewSession): boolean {
+  return session.headerState.get(session.sheet)?.manual ?? false;
+}
+
+/** Detects the header once, on the first table window (票 #216). Later windows
+ *  never re-detect, so the sticky row cannot jump while rows append. */
+export function detectHeaderOnce(session: PreviewSession): void {
+  if (session.headerState.has(session.sheet)) return;
+  session.headerState.set(session.sheet, { row: detectHeaderRow(session.rows), manual: false });
+}
+
+/** User override from the preview tool row (票 #216), clamped to the rows
+ *  loaded so far. Stays with this sheet and this session only. */
+export function setHeaderRow(session: PreviewSession, row: number): void {
+  const max = Math.max(0, session.rows.length - 1);
+  const clamped = Math.max(0, Math.min(max, Math.floor(row)));
+  session.headerState.set(session.sheet, { row: clamped, manual: true });
 }
 
 /** Marks `session` as replaced. Called by the pane owner before it drops the
@@ -173,6 +209,7 @@ export function applyTableWindow(
     session.rows.push(cells);
     session.cols = Math.max(session.cols, cells.length);
   }
+  detectHeaderOnce(session);
   return { session, render: { kind: "append-table", rows: res.rows, from, widened } };
 }
 

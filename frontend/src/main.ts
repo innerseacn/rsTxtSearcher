@@ -20,11 +20,13 @@ import {
   canLoad,
   endLoad,
   fail,
+  headerRowOf,
   nextMatchTarget,
   openPreview,
   planLoad,
   prevMatchTarget,
   previewLines,
+  setHeaderRow,
   supersede,
   wrapMatch,
   type PreviewRender,
@@ -1182,12 +1184,23 @@ function tableCellHtml(cell: string): string {
 }
 
 /** One table row: sticky row number + cells, padded to `cols` with real
- *  (empty) cells so missing values never collapse the grid (#87/#90). */
-function tableRowHtml(no: number, cells: string[], cols: number): string {
-  let html = `<tr><td class="pv-rowno">${no}</td>`;
+ *  (empty) cells so missing values never collapse the grid (#87/#90). The
+ *  detected/overridden header row carries `pv-header` so its cells stick to
+ *  the top while scrolling (票 #216). */
+function tableRowHtml(no: number, cells: string[], cols: number, isHeader: boolean): string {
+  let html = `<tr${isHeader ? ' class="pv-header"' : ""}><td class="pv-rowno">${no}</td>`;
   for (const cell of cells) html += tableCellHtml(cell);
   for (let i = cells.length; i < cols; i++) html += `<td class="pv-pad"></td>`;
   return html + "</tr>";
+}
+
+/** Keeps the "表头=第 N 行" control in step with the active sheet's effective
+ *  row (票 #216); don't overwrite the field while the user is typing in it. */
+function syncHeaderRowControl(session: PreviewSession, force = false): void {
+  const input = document.getElementById("preview-header-row");
+  if (!(input instanceof HTMLInputElement)) return;
+  input.max = String(Math.max(1, session.rows.length));
+  if (force || document.activeElement !== input) input.value = String(headerRowOf(session) + 1);
 }
 
 /** Re-renders every table row from `session.rows`; keeps the scroll position. */
@@ -1196,12 +1209,16 @@ function renderTableRows(session: PreviewSession): void {
   if (!body) return;
   const scrollTop = body.scrollTop;
   const scrollLeft = body.scrollLeft;
-  const html = session.rows.map((cells, i) => tableRowHtml(i + 1, cells, session.cols)).join("");
+  const header = headerRowOf(session);
+  const html = session.rows
+    .map((cells, i) => tableRowHtml(i + 1, cells, session.cols, i === header))
+    .join("");
   body.innerHTML = `<table class="pv-table"><tbody>${html}</tbody></table>`;
   renderedTerms = state.terms;
   body.scrollTop = scrollTop;
   body.scrollLeft = scrollLeft;
   markCurrentMatch();
+  syncHeaderRowControl(session);
 }
 
 /** Appends a window of rows; widens earlier rows when this window is wider.
@@ -1222,8 +1239,9 @@ function extendTableRows(
   }
   if (!tbody) return;
   let html = "";
+  const header = headerRowOf(session);
   fresh.forEach((cells, i) => {
-    html += tableRowHtml(from + i + 1, cells, session.cols);
+    html += tableRowHtml(from + i + 1, cells, session.cols, from + i === header);
   });
   tbody.insertAdjacentHTML("beforeend", html);
   if (widened) {
@@ -1238,6 +1256,20 @@ function extendTableRows(
   }
   renderedTerms = state.terms;
   markCurrentMatch();
+  syncHeaderRowControl(session);
+}
+
+/** Applies the tool-row header override (票 #216): value is the 1-based row
+ *  number, the session stores a 0-based index. A full re-render keeps the
+ *  scroll offset, so setting the header never jumps the view. */
+function applyHeaderRow(value: number): void {
+  const session = pv;
+  if (!session || session.mode !== "table") return;
+  setHeaderRow(session, value - 1);
+  if (session.rows.length > 0) renderTableRows(session);
+  // the typed value may have been clamped — show the effective row even while
+  // the field is still focused (Enter path).
+  syncHeaderRowControl(session, true);
 }
 
 /** Re-applies the current-match class after rows were (re)rendered. */
@@ -1504,8 +1536,9 @@ function renderPhrasePanel(panel: HTMLElement): void {
   if (!session.eof) panel.appendChild(toolNote(t("previewToolsPartial")));
 }
 
-/** Installs the second toolbar row: in-preview find + the three tool tabs. */
-function buildPreviewTools(): HTMLElement {
+/** Installs the second toolbar row: in-preview find + the three tool tabs,
+ *  plus the table-only "表头=第 N 行" override (票 #216). */
+function buildPreviewTools(view: "text" | "table"): HTMLElement {
   const tools = document.createElement("div");
   tools.className = "preview-tools";
 
@@ -1584,7 +1617,33 @@ function buildPreviewTools(): HTMLElement {
   mkTab("dist", "previewToolDist");
   mkTab("phrase", "previewToolPhrase");
 
-  tools.append(find, prev, count, next, clear, tabs);
+  // 表头行覆盖（票 #216）：只在表格模式出现，会话内有效（不写 config）。
+  const headerWrap = document.createElement("label");
+  headerWrap.id = "preview-header-row-wrap";
+  headerWrap.className = "preview-header-row";
+  headerWrap.hidden = view !== "table";
+  headerWrap.title = t("previewHeaderRowTitle");
+  const headerLabel = document.createElement("span");
+  headerLabel.id = "preview-header-row-label";
+  headerLabel.textContent = t("previewHeaderRow");
+  const headerInput = document.createElement("input");
+  headerInput.id = "preview-header-row";
+  headerInput.type = "number";
+  headerInput.min = "1";
+  headerInput.max = "1";
+  headerInput.step = "1";
+  headerInput.value = "1";
+  headerInput.setAttribute("aria-label", t("previewHeaderRowTitle"));
+  headerInput.addEventListener("change", () => applyHeaderRow(Number(headerInput.value)));
+  headerInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      applyHeaderRow(Number(headerInput.value));
+    }
+  });
+  headerWrap.append(headerLabel, headerInput);
+
+  tools.append(find, prev, count, next, clear, headerWrap, tabs);
   return tools;
 }
 
@@ -1651,6 +1710,9 @@ function applyPreviewI18n(): void {
   setTitle("preview-find-prev", "previewFindPrev");
   setTitle("preview-find-next", "previewFindNext");
   setTitle("preview-find-clear", "previewFindClear");
+  setTitle("preview-header-row", "previewHeaderRowTitle");
+  const headerLabel = document.getElementById("preview-header-row-label");
+  if (headerLabel) headerLabel.textContent = t("previewHeaderRow");
   const find = document.getElementById("preview-find");
   if (find instanceof HTMLInputElement) {
     find.placeholder = t("previewFindPlaceholder");
@@ -1924,7 +1986,7 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
     mkBtn("text", "previewModeText");
   }
   top.append(meta, ...(viewToggle ? [viewToggle] : []), nav, btns);
-  actions.append(top, buildPreviewTools(), report);
+  actions.append(top, buildPreviewTools(view), report);
   pane.appendChild(actions);
 
   const toolPanel = document.createElement("div");
