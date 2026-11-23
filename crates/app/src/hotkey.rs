@@ -237,9 +237,18 @@ const Q_STATE_JS: &str = r#"(() => {
 })()"#;
 
 fn parse_q_state(json: &str) -> (bool, bool) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+    // Tauri `eval_with_callback` 把 JS 结果再序列化成 JSON 字符串：Q_STATE_JS 已经
+    // `JSON.stringify(...)`，回调收到的是带转义的「JSON 字符串套 JSON」。先按 Value
+    // 解析；若结果是 String（双编码），再解一层，否则直接在对象上取字段。
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json) else {
         return (false, false); // 解析失败 → 安全默认：聚焦并全选
     };
+    if let Some(inner) = value.as_str() {
+        match serde_json::from_str::<serde_json::Value>(inner) {
+            Ok(parsed) => value = parsed,
+            Err(_) => return (false, false),
+        }
+    }
     let q_focused = value.get("qFocused").and_then(|v| v.as_bool()).unwrap_or(false);
     let all_selected = value.get("allSelected").and_then(|v| v.as_bool()).unwrap_or(false);
     (q_focused, all_selected)
@@ -384,6 +393,23 @@ mod tests {
         assert_eq!(parse_q_state(""), (false, false));
         assert_eq!(parse_q_state("not json"), (false, false));
         assert_eq!(parse_q_state(r#"{"qFocused":true}"#), (true, false));
+    }
+
+    #[test]
+    fn parse_q_state_unwraps_tauri_double_encoding() {
+        // Tauri eval_with_callback 把 JS 的 JSON.stringify 结果再包一层 JSON 字符串
+        assert_eq!(
+            parse_q_state(r#""{\"qFocused\":true,\"allSelected\":true}""#),
+            (true, true)
+        );
+        assert_eq!(
+            parse_q_state(r#""{\"qFocused\":true,\"allSelected\":false}""#),
+            (true, false)
+        );
+        // 未双编码（直接对象）也要能解析
+        assert_eq!(parse_q_state(r#"{"qFocused":true,"allSelected":true}"#), (true, true));
+        // 无法解析 → 安全默认
+        assert_eq!(parse_q_state("garbage"), (false, false));
     }
 
     #[test]
