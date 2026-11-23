@@ -193,10 +193,11 @@ fn focus_search(app: &AppHandle) {
         // （窗口已聚焦的状态②③立即生效），再用短延时重做一次，覆盖焦点切换
         // 晚于 eval 的状态①，确保刚唤起时也能全选。
         let _ = win.eval(
-            "const q = document.getElementById('q'); if (q) { \
-             const apply = () => { q.focus(); q.select(); }; apply(); \
-             setTimeout(apply, 60); \
-             }",
+            "q = document.getElementById('q'); \
+            if (q) { \
+              q.focus(); \
+              q.select(); \
+            }",
         );
     }
 }
