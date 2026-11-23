@@ -1,7 +1,9 @@
 //! 全局热键 —— 注册 / 注销 / 重注册（票 #115，ADR-0005 决策 6）。
 //!
 //! 语义：accelerator 串用 Tauri `global-shortcut` 的语法；空串 = 不注册
-//! （用户禁用）；命中时唤起主窗口并把光标放进搜索框，**不清空已有输入**。
+//! （用户禁用）。命中时按四态裁决：窗口关闭/失焦、搜索框未聚焦、或内容未全选
+//! 时唤起主窗口并把光标放进搜索框并全选（不清空已有输入）；仅当搜索框已聚焦
+//! 且内容已全选时才再次隐藏到托盘。
 //! 配置变更后立即重绑定（不用重启）：[`apply`] 是唯一的绑定入口，启动路径
 //! 与设置页保存路径都走它。注册被系统拒绝（组合已被占用）时，报告原因，
 //! 并尽力恢复上一个绑定 —— 绝不静默失败，也不把用户丢在「没有热键」的状态。
@@ -186,27 +188,95 @@ fn focus_search(app: &AppHandle) {
         let _ = win.show();
         let _ = win.set_focus();
         // 前端 `#q` 是搜索输入框（约定 id，见 AGENTS.md）；取不到就当无事发生。
-        let _ = win.eval("const q = document.getElementById('q'); q?.focus(); q?.select();");
+        // 从托盘唤回（状态①）时 show()/set_focus() 是异步的：紧跟其后的 eval 里
+        // select() 会被稍后完成的原生焦点切换折叠成光标。先同步 apply() 一次
+        // （窗口已聚焦的状态②③立即生效），再用短延时重做一次，覆盖焦点切换
+        // 晚于 eval 的状态①，确保刚唤起时也能全选。
+        let _ = win.eval(
+            "const q = document.getElementById('q'); if (q) { \
+             const apply = () => { q.focus(); q.select(); }; apply(); \
+             setTimeout(apply, 60); \
+             }",
+        );
     }
+}
+
+/// 热键按下后的动作裁决结果（#207 四态规格）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyAction {
+    /// 唤起 / 聚焦搜索框并全选已有内容。
+    FocusSelect,
+    /// 隐藏主窗口到托盘（应用常驻）。
+    Hide,
+}
+
+/// 四态裁决的纯函数，便于单测钉住状态→动作映射，生产路径在
+/// [`register`] 的 `eval_with_callback` 回调里调用它。
+fn decide_action(
+    visible: bool,
+    focused: bool,
+    q_focused: bool,
+    all_selected: bool,
+) -> HotkeyAction {
+    // 四态：只有「窗口可见 + 窗口聚焦 + #q 聚焦 + #q 内容已全选」才隐藏；
+    // 其余一切状态都走「唤起 / 聚焦 #q 并全选」。
+    if visible && focused && q_focused && all_selected {
+        HotkeyAction::Hide
+    } else {
+        HotkeyAction::FocusSelect
+    }
+}
+
+/// 查询 `#q` 的 DOM 状态：是否聚焦、内容是否已全部选中。
+const Q_STATE_JS: &str = r#"(() => {
+  const q = document.getElementById('q');
+  const qFocused = !!q && document.activeElement === q;
+  const allSelected = !!q && q.value.length > 0 &&
+    q.selectionStart === 0 && q.selectionEnd === q.value.length;
+  return JSON.stringify({ qFocused, allSelected });
+})()"#;
+
+fn parse_q_state(json: &str) -> (bool, bool) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return (false, false); // 解析失败 → 安全默认：聚焦并全选
+    };
+    let q_focused = value.get("qFocused").and_then(|v| v.as_bool()).unwrap_or(false);
+    let all_selected = value.get("allSelected").and_then(|v| v.as_bool()).unwrap_or(false);
+    (q_focused, all_selected)
 }
 
 /// 在系统里注册 `accelerator` 并挂上「唤起并聚焦 / 再次按下隐藏」处理器。
 fn register(app: &AppHandle, accelerator: &str) -> Result<(), String> {
     app.global_shortcut()
         .on_shortcut(accelerator, |app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                // #207：现场判定 toggle —— 窗口可见且聚焦时再按热键隐藏到托盘，
-                // 否则唤起并聚焦全选。不引入新状态位，复用 window.rs 的 hide 语义
-                // （不真退出、后台扫描不停、托盘图标在）。
-                if let Some(win) = app.get_webview_window(MAIN_WINDOW) {
-                    if matches!(win.is_visible(), Ok(true)) && matches!(win.is_focused(), Ok(true))
-                    {
-                        let _ = win.hide();
-                        return;
-                    }
-                }
-                focus_search(app);
+            if event.state != ShortcutState::Pressed {
+                return;
             }
+            let Some(win) = app.get_webview_window(MAIN_WINDOW) else {
+                return;
+            };
+            // ① 窗口关闭 / 失焦：无需问 DOM，直接唤起并聚焦全选。
+            let visible = matches!(win.is_visible(), Ok(true));
+            let focused = matches!(win.is_focused(), Ok(true));
+            if !visible || !focused {
+                focus_search(app);
+                return;
+            }
+            // ②③ 窗口聚焦：再问 DOM 搜索框是否聚焦、内容是否已全选，
+            // 只有两项皆真（④）才隐藏，否则聚焦并全选。eval_with_callback 是
+            // Tauri 自带的只读求值通道，不新增 IPC 命令、不改前端文件。
+            let app_for_cb = app.clone();
+            let _ = win.eval_with_callback(Q_STATE_JS, move |json| {
+                let (q_focused, all_selected) = parse_q_state(&json);
+                match decide_action(true, true, q_focused, all_selected) {
+                    HotkeyAction::Hide => {
+                        if let Some(win) = app_for_cb.get_webview_window(MAIN_WINDOW) {
+                            let _ = win.hide();
+                        }
+                    }
+                    HotkeyAction::FocusSelect => focus_search(&app_for_cb),
+                }
+            });
         })
         .map_err(|e| e.to_string())
 }
@@ -291,6 +361,30 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
 mod tests {
     use super::*;
     use rstxt_service::config::Config;
+
+    #[test]
+    fn hotkey_four_state_decision() {
+        // ① 窗口关闭 / 失焦 → 唤起并聚焦全选
+        assert_eq!(decide_action(false, false, false, false), HotkeyAction::FocusSelect);
+        assert_eq!(decide_action(true, false, false, false), HotkeyAction::FocusSelect);
+        // ② 窗口有焦点但搜索框未聚焦 → 聚焦并全选
+        assert_eq!(decide_action(true, true, false, false), HotkeyAction::FocusSelect);
+        // ③ 搜索框聚焦但未全选内容 → 全选
+        assert_eq!(decide_action(true, true, true, false), HotkeyAction::FocusSelect);
+        // ④ 搜索框聚焦且已全选 → 隐藏到托盘
+        assert_eq!(decide_action(true, true, true, true), HotkeyAction::Hide);
+    }
+
+    #[test]
+    fn parse_q_state_reads_both_flags_and_defaults_to_focus() {
+        assert_eq!(parse_q_state(r#"{"qFocused":true,"allSelected":true}"#), (true, true));
+        assert_eq!(parse_q_state(r#"{"qFocused":true,"allSelected":false}"#), (true, false));
+        assert_eq!(parse_q_state(r#"{"qFocused":false,"allSelected":false}"#), (false, false));
+        // 解析失败 / 字段缺失 → 安全默认聚焦全选
+        assert_eq!(parse_q_state(""), (false, false));
+        assert_eq!(parse_q_state("not json"), (false, false));
+        assert_eq!(parse_q_state(r#"{"qFocused":true}"#), (true, false));
+    }
 
     #[test]
     fn default_hotkey_is_the_adr_accelerator() {
