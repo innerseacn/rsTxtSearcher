@@ -750,6 +750,17 @@ input:focus-visible,
   from { transform: translateX(16px); opacity: 0; }
   to { transform: none; opacity: 1; }
 }
+/* #194/#218 对称退场：与入场镜像（右移淡出），main.ts 的 closeWithExit 在
+   animationend / EXIT_MS 兜底后才置 hidden；forwards 保持末态，避免收尾前闪回。
+   与窄屏浮层 .fp-pop.closing 同一助手契约，不另写一套关闭逻辑。 */
+#settings-view.closing,
+#failures-view.closing {
+  animation: drawer-out 0.16s ease-in forwards;
+}
+@keyframes drawer-out {
+  from { transform: none; opacity: 1; }
+  to { transform: translateX(16px); opacity: 0; }
+}
 .set-head {
   flex: none;
   position: sticky; top: 0; z-index: 1;

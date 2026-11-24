@@ -490,6 +490,10 @@ let hoverIntentTimer: number | undefined;
 let closeGraceTimer: number | undefined;
 let pinned = false;   // 点击锁定：移出不关，须点外部 / Esc 才关
 let closeSeq = 0;     // 退场动画代次：重开时作废旧回调，避免把刚打开的面板又藏掉
+// #218: 设置 / 失败抽屉各自的退场代次（与 closeSeq 同构，但彼此独立——共用一个
+// 会让一个抽屉的关闭作废另一个抽屉的收尾回调，留下半开卡住的抽屉）。
+let settingsCloseSeq = 0;
+let failuresCloseSeq = 0;
 let nameTimer: number | undefined;
 let pathTimer: number | undefined;
 
@@ -939,25 +943,47 @@ function isDrawerOutside(
 
 function wireNav(): void {
   const gear = el("nav-settings");
+  const settings = el("settings-view");
+
+  // 退场期间 hidden / .active / aria-expanded 一律保持「展开」，动画结束才收尾。
+  const finalizeClose = (): void => {
+    settings.hidden = true;
+    settings.classList.remove("closing");
+    gear.classList.remove("active");
+    gear.setAttribute("aria-expanded", "false");
+    patch({ view: "search" });
+  };
+  const openDrawer = (): void => {
+    settingsCloseSeq++;                    // 作废未完成的退场回调
+    settings.classList.remove("closing");  // 退场途中反向：清末态、重放入场
+    settings.hidden = false;
+    gear.classList.add("active");
+    gear.setAttribute("aria-expanded", "true");
+    patch({ view: "settings" });
+    void openSettings(() => {
+      renderAll();
+      void renderStatus();
+    });
+  };
+  const closeDrawer = (): void => {
+    if (settings.hidden || settings.classList.contains("closing")) return;
+    settings.classList.add("closing");
+    const seq = ++settingsCloseSeq;
+    closeWithExit(settings, true, () => {
+      if (seq === settingsCloseSeq) finalizeClose();
+    });
+  };
+  // hidden 要到动画结束才翻转，退场期间靠 .closing 判断同一开关的下一次点击是「反向重开」。
   const toggle = (): void => {
-    const settings = el("settings-view");
-    const goingSettings = settings.hidden === true;
-    settings.hidden = !goingSettings;
-    gear.classList.toggle("active", goingSettings);
-    gear.setAttribute("aria-expanded", String(goingSettings));
-    patch({ view: goingSettings ? "settings" : "search" });
-    if (goingSettings)
-      void openSettings(() => {
-        renderAll();
-        void renderStatus();
-      });
+    if (settings.hidden || settings.classList.contains("closing")) openDrawer();
+    else closeDrawer();
   };
   gear.addEventListener("click", toggle);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !el("settings-view").hidden) toggle();
+    if (e.key === "Escape" && !settings.hidden) closeDrawer();
   });
   document.addEventListener("click", (e) => {
-    if (el("settings-view").hidden) return;
+    if (settings.hidden) return;
     const target = e.target as Node | null;
     if (!target) return;
     if (
@@ -966,25 +992,41 @@ function wireNav(): void {
         el2("failed-badge"),
       ])
     )
-      toggle();
+      closeDrawer();
   });
 }
 
 function wireFailures(): void {
   const badge = el("failed-badge");
   const view = el("failures-view");
-  const close = (): void => {
+
+  // 与设置抽屉同构：退场期间保留 hidden / .active / aria-expanded，动画结束才收尾。
+  const finalizeClose = (): void => {
     view.hidden = true;
+    view.classList.remove("closing");
     badge.classList.remove("active");
     badge.setAttribute("aria-expanded", "false");
   };
+  const close = (): void => {
+    if (view.hidden || view.classList.contains("closing")) return;
+    view.classList.add("closing");
+    const seq = ++failuresCloseSeq;
+    closeWithExit(view, true, () => {
+      if (seq === failuresCloseSeq) finalizeClose();
+    });
+  };
   const open = (): void => {
+    failuresCloseSeq++;                    // 作废未完成的退场回调
+    view.classList.remove("closing");      // 退场途中反向：清末态、重放入场
     view.hidden = false;
     badge.classList.add("active");
     badge.setAttribute("aria-expanded", "true");
     void renderFailures(close);
   };
-  badge.addEventListener("click", () => (view.hidden ? open() : close()));
+  badge.addEventListener("click", () => {
+    if (view.hidden || view.classList.contains("closing")) open();
+    else close();
+  });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !view.hidden) close();
   });

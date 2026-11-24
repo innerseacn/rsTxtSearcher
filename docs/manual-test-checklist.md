@@ -569,3 +569,18 @@
   期望：首扫在 `files_total` 已定时给出非零 ETA（`预计 Ns` / `~Ns left`），未定前显示 `—`；`processed >= total` 或空目录时 ETA 为 `—` 不崩；`files_failed` / `files_unsupported` / `files_errors` 三本账语义与显示不变、互不相加；`git diff` 只含票面允许文件（`scanner.rs`/`service.rs`(如需)/`ipc.rs`/`ipc.ts`/`main.ts`/`styles.css`/`i18n.ts` + 本节清单），未改 `files_failed`/`files_unsupported`/`files_errors` 分账、`AdmitMode::Idempotent`、`watcher.rs` 单文件路径或 `#55` 停止语义。
 - [ ] **⑥ 关票条件：手测逐项 PASS + git/CI 绿（触发词：关票 / 手测 PASS / git status / CI）** — 确认 ①–⑤ 在 Windows 原生窗口逐项实测 PASS，且落地提交 `git status --short` 为空、CI 在落地提交上绿。
   期望：①–⑤ 全 PASS 且构建 / CI 绿后方可由协调会话关票；构建 / 单测绿 ≠ 观感与比例正确性已验证，缺任一项即保持 OPEN。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
+
+## AG. 抽屉对称退场动画（#218 / #194 定案 A）
+
+> 定案 A（#194，2026-11-18）为三类抽屉补对称退场：关闭先加 `.closing` 播退场，`animationend`（`EXIT_MS=180ms` 定时器兜底）后才 `hidden=true` / `aria-expanded=false`，退场途中再点同一开关立即反向重开；统一复用 `frontend/src/main.ts` 的 `closeWithExit`，不写第二套助手。本票只把已由 #208 落地在窄屏浮层的契约扩展到设置 / 失败抽屉：`frontend/src/styles.css` 补 `drawer-out` + `#settings-view.closing` / `#failures-view.closing`，`frontend/src/main.ts` 的 `wireNav` / `wireFailures` 两条关闭路径接入助手并各有 `settingsCloseSeq` / `failuresCloseSeq` 作废代次；#208 的 `.fp-pop.closing` / `fp-sheet-down` 与 `setFilterOpen` 窄屏退场/竞态逻辑不动，`isDrawerOutside` 判定、齿轮 / badge 的 hover/pin（#183/#190 领地）、i18n、任何 Rust / IPC / config / 测试基线均不动。**证据缺口（如实注明）**：定案第 3 条要求「先做 standalone 静态交互原型、原型确认后再出执行票」，原型从未制作；本票由用户知情直接下令开出，未履行原型 gate，实现者自行以静态原型或等价方式确认退场方向 / 时长 / 缓动与竞态手感，不声称原型已由用户确认。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。退场方向 / 时长 / 缓动对称、快速再开竞态手感、`.active` / `aria-expanded` 退场期不误报属自动化不可判定项，须在 Windows 原生窗口人工勾验；WSL 闸门（`npm run build` / `npm run test:csv` / `cargo test` / `cargo clippy`）只证明代码绿，**不声称已验证**。本节 checkbox 未逐项 PASS 前不得关票。
+
+- [ ] **① 设置抽屉三类关闭都退场、状态不误报（触发词：设置抽屉 / 齿轮 / 退场 / aria-expanded / active；本票改动 `frontend/src/styles.css` 的 `#settings-view.closing`、`frontend/src/main.ts` 的 `wireNav`）** — 在 Windows 原生窗口点齿轮打开设置抽屉，分别用「再点齿轮」「按 Esc」「点抽屉外部」三种方式收起，盯住收起瞬间。
+  期望：三种关闭都先向右平移淡出约 0.16s（与入场 `drawer-in` 方向相反、时长 / 缓动镜像），不是瞬间消失；退场期间抽屉仍可见、齿轮 `.active` 仍亮、`aria-expanded` 仍为 `true`，动画结束才一起翻成隐藏 / 灭 / `false`；`hidden` 最终为 `true`、无半开残留。
+- [ ] **② 失败/未索引抽屉同样三类关闭对称（触发词：失败抽屉 / badge / 退场 / 对称；本票改动 `frontend/src/styles.css` 的 `#failures-view.closing`、`frontend/src/main.ts` 的 `wireFailures`）** — 让 `failed-badge` 出现（造失败或未索引文件），打开失败抽屉，同样用「再点 badge」「Esc」「点外部」三种方式收起。
+  期望：与 ① 同构的右移淡出约 0.16s、方向 / 时长 / 缓动与入场对称；退场期间 badge `.active` 与 `aria-expanded=true` 保持、结束才收尾；不残留半开、不卡 hidden；与设置抽屉可同开时各自独立退场、互不串扰。
+- [ ] **③ 窄屏筛选浮层退场与跨断点无残留（触发词：窄屏 / 浮层 / 底部抽屉 / 断点 / 768px / #208；本票未改此路径，复用 #208 已落地的 `.fp-pop.closing` / `setFilterOpen`）** — 缩到 ≤768px 打开「筛选」底部抽屉，点遮罩 / 再点胶囊 / Esc 收起；再在宽屏与窄屏之间来回切换（跨 768px），并在浮层 / 设置 / 失败抽屉开合途中切断点。
+  期望：窄屏浮层仍按 #208 的 `fp-sheet-down` 下滑淡出约 0.16s（本票未重复造、未回退）；跨断点与 Esc / 外部 / 遮罩关闭后不残留半开、不卡 hidden；筛选 hover/pin/6px 桥接/移出宽限（#183/#208 领地）零回退。
+- [ ] **④ 退场未播完反向重开与兜底（触发词：竞态 / 反向重开 / animationend / EXIT_MS / 兜底 / 不闪烁）** — 在退场动画未播完（约 0.16s 内）再次点同一开关：设置齿轮、失败 badge、窄屏筛选胶囊各试一轮；另在动画被系统跳过 / 掉帧时观察收尾。
+  期望：立即反向重播入场、无闪烁、无「先藏一下再弹回」、不卡 hidden；旧退场回调被作废，不会在重开后又把面板藏掉；`aria-expanded` / `.active` 全程与「可见」一致；到 `EXIT_MS` 兜底仍可靠收尾为隐藏。
+- [ ] **⑤ 零越界与关票条件（触发词：零 Rust / 零 i18n / git diff / 关票 / CI；本票改动文件仅限 `frontend/src/styles.css` / `frontend/src/main.ts` / 本节清单）** — 对照 `git diff` 确认只改票面允许文件，未碰 `isDrawerOutside` 判定、`setFilterOpen` 窄屏助手、`hoverMode` / `renderPin` / 胶囊 hover 与 pin、i18n 文案、任何 Rust / IPC / config / 测试基线；确认落地提交 `git status --short` 为空、CI 绿。
+  期望：`git diff` 无越界文件；以上 ①–④ 全 PASS 且构建 / CI 绿后方可由协调会话关票（构建绿 ≠ 手测通过，缺任一项保持 OPEN）。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
