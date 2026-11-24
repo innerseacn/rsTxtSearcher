@@ -630,8 +630,8 @@ function renderPin(): void {
 }
 
 /** 统一关闭助手（对称退场）：给浮层加 .closing，动画结束后才真正置 hidden。
- *  与「各抽屉收起无退场动画」票(#194)的统一助手同一契约——本票先落这一份最小实现，
- *  #194 落地时把所有抽屉收口到同一个助手，不再各写一套关闭动画。
+ *  沿用「各抽屉收起无退场动画」票(#194)的统一助手契约——本票(#218)已把设置抽屉与失败抽屉
+ *  收口到这个助手，连同窄屏筛选抽屉(#208)在内，三类抽屉共用同一套退场关闭逻辑。
  *  animate=false（桌面浮层本就无入场动画）时同步收起，不引入无谓延迟。 */
 function closeWithExit(pop: HTMLElement | null, animate: boolean, done: () => void): void {
   if (!pop || !animate) {
