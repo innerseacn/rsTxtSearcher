@@ -491,25 +491,6 @@
 - [ ] **边界手测留待阶段 4（触发词：阶段4 / 真实语料 / 边界手测 / 待补）** — 银行真实无扩展名 Office 文件、MSI、非 OOXML ZIP、截断/损坏样本的端到端入库行为，由后续阶段票在原生窗口勾验。
   期望：本节不作为阶段 4 手测的替代；待补项在阶段 4 票中显式列出后再勾。
 
-## Z. 呼出热键增强：全选 + 再次按下隐藏到托盘（#207）
-
-> 四态规格（用户 2026-11-23 实测反馈修订；原定案 A 的「窗口 `is_visible() && is_focused()` 现场 toggle」无法区分搜索框焦点与全选状态，状态 ②③ 会误隐藏，故改为读取 `#q` 的 DOM 状态裁决）。仍只改 `crates/app/src/hotkey.rs`：窗口关闭/失焦直接 `focus_search()`（唤起 + `q.focus(); q.select();`，不清空已有输入）；窗口聚焦时用 Tauri 自带 `eval_with_callback` 只读查询 `document.activeElement === #q` 与 `selectionStart/End` 是否覆盖整段，只有两项皆真才 `win.hide()` 隐藏到托盘（复用 window.rs 的隐藏语义，不真退出、后台扫描不停、托盘图标在），否则一律聚焦并全选。不新增 IPC 命令 / 前端文件 / 依赖 / 持久状态位；托盘「打开」与 URL scheme / 单实例 `window::focus` 保持只聚焦、不全选、不隐藏（不回退 #116）。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。全局热键与焦点手感属自动化不可判定项，须在 Windows 原生窗口逐项人工勾验；WSL 闸门（`cargo test` / `clippy`）只证明代码绿，**不声称已验证**。本节手测 checkbox 未逐项 PASS 前不得关票。
-
-- [ ] **① 窗口关闭 / 失焦 → 呼出 + `#q` 聚焦全选（触发词：热键 / 呼出 / 失焦 / 全选 / focus / select / 替换；改动文件 `crates/app/src/hotkey.rs`）** — 窗口隐藏到托盘或点别的程序使其失焦，`#q` 内先留一段文字，按全局热键（默认 `Ctrl+Shift+Space`）。
-  期望：窗口唤起、`#q` 获得焦点且既有文字整段高亮选中；此时直接键入新词，整段内容被替换而非追加；`#q` 为空时按热键仍只聚焦、无副作用（不清空行为保持）。
-- [ ] **② 窗口聚焦但 `#q` 未聚焦 → 聚焦 + 全选、不隐藏（触发词：窗口聚焦 / 搜索框未聚焦 / 焦点 / 不隐藏；改动文件 `crates/app/src/hotkey.rs`）** — 窗口可见且处于焦点，但点过筛选面板 / 表格 / 别的输入框使 `#q` 失焦，再按热键。
-  期望：`#q` 获得焦点并全选整段内容，窗口**保持可见**（不再误隐藏）；直接键入即替换。
-- [ ] **③ `#q` 聚焦但未全选 → 全选、不隐藏（触发词：部分选中 / 光标在末尾 / 全选 / 不隐藏；改动文件 `crates/app/src/hotkey.rs`）** — 点进 `#q`，只选中一部分文字或把光标留在末尾，再按热键。
-  期望：`#q` 内容整段高亮选中，窗口**保持可见**；再按一次热键（此时已全选）才隐藏。
-- [ ] **④ `#q` 聚焦且已全选 → 隐藏到托盘、应用常驻（触发词：再次按下 / hide / 托盘 / 常驻 / 后台扫描；改动文件 `crates/app/src/hotkey.rs`）** — 在 `#q` 聚焦且内容已整段选中时再按热键，观察窗口与托盘；期间让一次扫描正在进行。
-  期望：窗口隐藏（消失于桌面、非关闭），托盘图标仍在、双击托盘可重新打开；应用进程不退、后台扫描不中断、索引/配置无写入异常；**不**触发真退出、**不**走 `CloseRequested` 退出路径。
-- [ ] **⑤ 托盘 / URL scheme 唤回后 `#q` 未聚焦，首次热键 → 聚焦全选（触发词：托盘打开 / URL scheme / 单实例 / 唤回 / focus 不全选；关联 window.rs/tray.rs 保持现状）** — 用托盘「打开」、以及 `rstxt://` / 单实例二次启动两条路径分别唤回窗口（此时 `#q` 保留上次内容但未聚焦），再按一次热键。
-  期望：托盘 / URL scheme 唤回只聚焦窗口、**不**全选、**不**隐藏（不回退 #116）；因 `#q` 未聚焦，第一次按热键应聚焦并全选（**不**隐藏），再按一次才隐藏；三条唤回路径行为一致。
-- [ ] **⑥ 边界：最小化 / 空内容 / 改输入后再按（触发词：边界 / 最小化 / 空内容 / 全选副作用）** — 覆盖：窗口最小化；`#q` 为空且聚焦；在 `#q` 改了输入后按热键。
-  期望：最小化状态按热键 → `unminimize/show/set_focus` 并全选、不隐藏；空内容聚焦时按热键 → 只聚焦、不隐藏（空串不构成「已全选」）；改输入后再按 → 全选当前整段。各状态无卡死、无重复注册、无多窗口。
-- [ ] **⑦ 关票条件：手测逐项 PASS + git/CI 绿（触发词：关票 / 手测 PASS / git status / CI）** — 确认 ①–⑥ 在 Windows 原生窗口逐项实测 PASS，且落地提交 `git status --short` 为空、CI 在主分支落地提交上绿。
-  期望：以上 ①–⑥ 全 PASS 且构建 / CI 绿后方可由协调会话关票；构建绿 ≠ 手测通过，缺任一项即保持 OPEN。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
-
 ## AC. 行内原因详情 `.fail-detail` 放宽两行裁切（#214 / #202 定案 B）
 
 > 定案 B（#202，2026-11-20 用户在原型里指认被裁元素=②行内文件原因详情）。`frontend/src/styles.css` 的 `.fail-detail` 原 `max-height:32px; overflow:hidden`（≈两行 `--fs-xs`）会裁掉长 `fail_detail`（解析错误详情 / 加密诊断）；本次去掉该上限并在该规则内加 `line-height:1.5`、`overflow-wrap:anywhere`，让长文案整段换行可读、超长 token 不横向溢出。`.fail-hint` / `.fail-action-bar` / 按钮 / 抽屉宽度 / 其它 `.fail-*`、`failures.ts` DOM、i18n 文案均未改。现有 `fail_detail`（`too large` / `parse: …`）太短不触发，需造长测试数据复现。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。折行观感 / 窄窗口不裁 / 按钮不遮挡属自动化难判定项，须人工勾验；WSL 闸门（`npm run build` / `npm run test:csv`）只证明代码绿，**不声称已验证**。本节 checkbox 未逐项 PASS 前不得关票。
@@ -537,21 +518,6 @@
   期望：每 sheet 各自探查/覆盖、互不串号（当前后端每文件单 sheet 时，切「表格↔原文」视图各自独立）；左上角行号交叉单元格同时 pinned 到 left+top、z-index 更高不被相邻单元格盖住、底色不透明；表格模式 `pv-hit`/`pv-inner` 高亮、`n/m` 计数、⌃/⌄ 遍历与换行/文本模式预览均不回退。
 - [ ] **⑤ 零越界与关票条件（触发词：零 Rust / IPC / config / git diff / 关票 / CI）** — 对照 `git diff` 确认只改票面允许文件（`main.ts`/`preview-session.ts`/`preview-tools.ts`/`styles.css`/`i18n.ts` + 本节清单），不改 `crates/parsers/src/table.rs`、`RowsWindow`、任何后端/IPC/config 字段、搜索结果虚拟表 `table.ts`(`ROW_H`)、文本模式预览逻辑；确认落地提交 `git status --short` 为空、CI 绿。
   期望：`git diff` 无越界文件；以上 ①–④ 全 PASS 且构建 / CI 绿后方可由协调会话关票（构建绿 ≠ 手测通过，缺任一项保持 OPEN）。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
-
-## AF. 单一入口筛选面板（#208 / #199 定案 A）
-
-> 定案 A（#199，2026-11-20 原型已确认，第五子决策「标签移入即切」为用户明令锁定）。结构性 DOM 重排 + 筛选行为迁移，非 CSS 收紧、零 Rust / IPC / config.toml 改动：`frontend/index.html` 的 `#filter-bar` 把名称/类型/时间三套 `.fcap-wrap` 收敛为唯一「筛选」按钮 + 唯一 `.fp-pop`，内部三个标签（名称/类型/时间）切三个 pane，`#filter-chips` 明细行不动；`main.ts` 三路 CAP 映射收敛为单开合状态、`renderFilterBar` 改聚合徽章（`countActive` 口径）、新增标签 mouseenter/focus/click 切换（只切 pane 可见性、不重建控件）、删除相邻胶囊即时切换分支；`styles.css` 单一浮层 + ≤768px 底部抽屉 + 对称退场（经统一关闭助手）；`i18n.ts` 复用 `filterToggle`/`fcap*` zh/en 同步。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。单一面板开合观感、标签 hover 手感、hover-intent/pin/6px 桥接/宽限、勾选联动与计数、对称退场均属自动化不可判定项，须在 Windows 原生窗口逐项人工勾验；WSL 闸门（`npm run build` / `npm run test:csv` / `cargo test` / `cargo clippy`）只证明代码绿，**不声称已验证**。本节 checkbox 未逐项 PASS 前不得关票。
-
-- [ ] **① 单一入口与面板/抽屉开合（触发词：单一入口 / 筛选按钮 / 浮层 / 抽屉 / 遮罩 / 抓手；改动文件 `frontend/index.html` 的 `#filter-bar`、`frontend/src/styles.css` 的 `.fp-pop`）** — 在宽屏 (>768px) 与窄屏 (≤768px) 分别点/移入「筛选」按钮，看常驻入口数量与浮层数量。
-  期望：常驻入口只有 1 个「筛选」按钮、面板 DOM 只有 1 个（原来 3 个胶囊 / 3 个浮层已消失）；宽屏弹浮层、窄屏出整宽底部抽屉 + `#fp-mask` 遮罩 + 顶部抓手；重开不残留第二个面板；Esc / 点外部 / 点遮罩 / 跨断点都能收起且无半开。
-- [ ] **② 标签移入即切、键盘/窄屏 fallback、切标签不丢勾选（触发词：标签 / hover 即切 / focus / click fallback / 不重建控件；改动文件 `frontend/src/main.ts` 的 `switchFilterTab`、`wireFilterPanel`）** — 打开面板后，鼠标依次移过「名称/类型/时间」三个标签（**不点击**），再用键盘 Tab 到达标签，最后在窄屏抽屉里点击标签；在「名称」勾一个开关后切到「类型」再切回。
-  期望：移入即切分区、无需点击；键盘 Tab 到达即切；触屏/窄屏点击仍可切；一次只显示一组控件；切标签不重建控件、勾选项仍保持（无「重渲染早于 change 导致勾选不粘」）；`aria-selected` / `aria-expanded` 随状态正确。
-- [ ] **③ hover/pin/桥接/宽限与勾选不关、关闭路径无残留（触发词：hover-intent / pin / 6px 桥接 / 移出宽限 / 勾选不关 / composedPath；改动文件 `frontend/src/main.ts` 的 `onFilterWrapEnter`/`onFilterWrapLeave`/`wireFilterPanel`）** — 桌面精确指针下：掠过按钮不弹、停留约 120ms 才弹；点按钮锁定(pin)后移出不关；指针经按钮与浮层之间 6px 缝隙时不掉；勾选任一控件后浮层不关；点浮层内会自摘节点的控件（如「全选」/类别重渲染）不误关；再依次用点外部 / Esc / 遮罩 / 跨断点 / 锁定态收起。
-  期望：各手感与 #184 一致、无回退；任一关闭路径都经统一收口、无半开/异步回弹重开；相邻胶囊即时切换分支已删除、无悬空引用。
-- [ ] **④ 三维度控件可达与 chips 联动、聚合徽章计数（触发词：三维度 / chips 联动 / countActive / 聚合徽章 / 清空全部；改动文件 `frontend/src/main.ts` 的 `renderFilterBar`、`renderFilterChips` 保持语义）** — 分别设名称开关+输入、类型类别+扩展名、时间预设+起止日期，看聚合徽章与 `#filter-chips` 明细；点 chip 单条删除与「清空全部条件」。
-  期望：三组控件在单一面板里全部可达、语义不变；`FilterState` 六维与 chips 逐条删除/清空全部不回退；「筛选」入口聚合徽章口径 = `countActive`（六维生效条件数），有 N 项显示「N 项」+ 数字 N、无则「全部」；某维有条件时常驻界面必有提示（明细行兜底），不出现「有条件但无提示」；不做分区小计。
-- [ ] **⑤ 对称退场、零越界与关票条件（触发词：对称退场 / 统一关闭助手 / 零 Rust / 关票 / CI；改动文件 `frontend/src/styles.css` 的 `fp-sheet-down`、`frontend/src/main.ts` 的 `closeWithExit`）** — 窄屏抽屉收起时观察退场，对照 `git diff` 确认只改票面允许文件（`index.html`/`main.ts`/`styles.css`/`i18n.ts` + 本节清单），不改 `filters.ts` 的 `FilterState`/`countActive`/`chipsOf` 语义、不改 `#filter-chips` 逐条删除与清空行为、不改任何 Rust / IPC / config.toml。
-  期望：窄屏退场与入场镜像（下滑淡出，无突兀消失）、与「各抽屉收起无退场动画」票(#194)的统一助手同一契约、不各写一套动画；`git diff` 无越界文件；以上 ①–④ 全 PASS 且构建 / CI 绿后方可由协调会话关票（构建绿 ≠ 手测通过，缺任一项保持 OPEN）。**本执行会话不 push / 不关票 / 不合并 / 不 rebase。**
 
 ## AE. 入库确定进度条（#209 / #200 定案 A）
 
