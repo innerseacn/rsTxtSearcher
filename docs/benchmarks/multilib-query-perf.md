@@ -84,13 +84,42 @@ cargo run --offline --release -p rstxt-core --example multilib_bench -- \
 
 - **宽命中随库数近线性增长**：precise 从 26ms（1 reader）到 147ms（5 readers），fuzzy 从 49ms 到 266ms，护栏压力场景从 344ms 到 1742ms。现状是逐库串行 fan-out + 全量读回 + 跨库 `HashMap`/`HashSet` 去重 + 全量排序，库越多越慢。
 - **窄命中固定开销 ≈ 0ms**（<1ms 分辨率下测不到）：单库命中少时合并路径不构成瓶颈。
-- 优化后同条件重跑的对比表（留给 #222 / #223 填写）：
+- 优化后同条件重跑的对比表（#222 已填；#223 行待填）：
 
 | 场景 | 优化前 median_ms | 优化后 median_ms | 备注 |
 |---|---:|---:|---|
-| precise, locals=0, wide | 26 |  | #222 单库快路应消除合并开销 |
+| precise, locals=0, wide | 26 | **23** | #222 单库快路已消除合并开销 |
+| fuzzy, locals=0, wide | 49 | **44** | #222 单库快路（同条件新增行） |
+| fuzzy, docs=25000, locals=0, wide | 344 | **296** | #222 护栏压力单库（同条件新增行） |
 | precise, locals=4, wide | 147 |  | #223 不相交合并 |
 | fuzzy, docs=25000, locals=4, wide | 1742 |  | #223 每库 top-20k 边界 |
 
 - 对比时必须保持 `--docs`、`--runs`、`--mode`、`--query`、`--locals` 一致；工具输出标签是中性的（`#220 multilib_bench`），「优化前」标记只在本文件里，避免优化后重跑仍误标。
+
+### #222 单库快路实测（优化后）
+
+- 测量代码：**`6239078409539d73dba41cf1c5256f9d9de2a333`**（`perf(core): add single-reader fast path to multi search (#222)`）；工作区只新增本节对比数字与手测清单 AI 节，查询实现即该提交内容。
+- 平台 / 条件：与上文「优化前」基线完全相同（WSL2 / Ubuntu `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`，Rust 1.95 release，`cargo run --offline --release`，docs=5000 / runs=7 或 docs=25000 / runs=3，warmup=1）；重跑前 `--self-check` 通过。
+- 复现命令（与基线文档逐字一致，仅 `--locals 0`）：
+
+```sh
+cargo run --offline --release -p rstxt-core --example multilib_bench -- --self-check
+cargo run --offline --release -p rstxt-core --example multilib_bench -- \
+  --locals 0 --query both --mode precise --docs 5000 --runs 7
+cargo run --offline --release -p rstxt-core --example multilib_bench -- \
+  --locals 0 --query both --mode fuzzy  --docs 5000 --runs 7
+cargo run --offline --release -p rstxt-core --example multilib_bench -- \
+  --locals 0 --query wide --mode fuzzy --docs 25000 --runs 3
+```
+
+| 场景 | 优化前 min / median | 优化后 min / median | 优化后 per_run_ms | hits / total / lower_bound |
+|---|---:|---:|---|---|
+| precise, docs=5000, wide | 26 / 26 | **23 / 23** | 23, 23, 25, 25, 23, 23, 24 | 20 / 5,000 / false |
+| precise, docs=5000, narrow | 0 / 0 | 0 / 0 | 0 × 7 | 1 / 1 / false |
+| fuzzy, docs=5000, wide | 48 / 49 | **44 / 44** | 44 × 7 | 20 / 5,000 / false |
+| fuzzy, docs=5000, narrow | 0 / 0 | 0 / 0 | 0 × 7 | 1 / 1 / false |
+| fuzzy, docs=25000, wide | 334 / 344 | **294 / 296** | 297, 294, 296 | 20 / 25,000 / false |
+
+- 读数：单库宽命中 precise 中位数 26→23ms（≈12%）、fuzzy 49→44ms（≈10%）、护栏压力 344→296ms（≈14%）；窄命中仍在 <1ms 分辨率下测不到，符合预期。全部场景的 `hits` / `total` / `lower_bound` 与优化前逐项一致，证明快路只削开销、不改语义。
+- min / median 口径与基线一致（同机并发负载，不取均值）；本次三组测量无离群值，未剔除任何采样。
 - 本基准是**人工可复现验收**，不进 CI（时序易抖，CI 上会 flaky）；不设性能百分比门槛。
