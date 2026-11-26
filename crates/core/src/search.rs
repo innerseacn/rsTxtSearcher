@@ -688,6 +688,17 @@ pub fn search_with_total(
 /// file counts minus paths returned by more than one library (a file that
 /// lives in both the main and an in-place library is one hit, not two).
 /// The window (`opts.offset`/`opts.limit`) is applied *after* the merge.
+///
+/// #222 fast path: with exactly one reader there is nothing to merge, so the
+/// call delegates straight to [`search_with_total`] with the caller's own
+/// `opts`. This skips the fan-out read, the per-path `HashMap`/`HashSet`, the
+/// full-row sort and the dedup pass entirely — the default setup (no in-place
+/// library configured) therefore costs exactly the same as a single-library
+/// query. The observable result is byte-for-byte unchanged.
+///
+/// Caller precondition (from #219): the readers describe pairwise-disjoint
+/// libraries. The app enforces this at config time (#221); a one-reader call
+/// trivially satisfies it.
 pub fn search_with_total_multi(
     readers: &[&IndexReader],
     query_str: &str,
@@ -695,6 +706,9 @@ pub fn search_with_total_multi(
 ) -> Result<(Vec<Hit>, usize, bool), SearchError> {
     if readers.is_empty() {
         return Ok((Vec::new(), 0, false));
+    }
+    if readers.len() == 1 {
+        return search_with_total(readers[0], query_str, opts);
     }
     // Fetch every distinct hit from each library, not just the caller's page.
     // Both `total` and the overlap (paths mirrored across libraries) describe
@@ -2198,6 +2212,69 @@ mod tests {
         assert_eq!(paths(&single.0), paths(&multi.0));
         assert_eq!(single.1, multi.1, "degenerate ReaderSet keeps the exact total");
         assert_eq!(single.2, multi.2);
+    }
+
+    /// #222 regression guard: a single-reader call must be byte-for-byte
+    /// identical to `search_with_total` in **both** modes — hit order, every
+    /// Hit field (incl. score), `total` and `total_is_lower_bound`. The
+    /// non-default window (limit=2, offset=1) also catches a fast path that
+    /// forgets to forward the caller's `opts` and reads the whole library.
+    ///
+    /// Note on red→green: the pre-#222 merge path was itself written to be
+    /// identical for one reader (`sort_by` on an already (score, mtime)-sorted
+    /// list is a no-op; overlap is 0), so this equivalence guard PASSES on the
+    /// old code too — its red phase is not observable. It is kept as a
+    /// regression guard against a wrong fast path; the performance gain is
+    /// evidenced by docs/benchmarks/multilib-query-perf.md, not by this test.
+    #[test]
+    fn multi_single_reader_fast_path_is_identical_to_single_search_in_both_modes() {
+        let reader = reader_with(&[
+            ("/lib/alpha.txt", "样本 样本 北京"),
+            ("/lib/beta.txt", "样本"),
+            ("/lib/gamma.txt", "样本 样本"),
+            ("/lib/delta.txt", "无关内容"),
+        ]);
+
+        for mode in [Mode::Precise, Mode::Fuzzy] {
+            for opts in [
+                SearchOptions {
+                    mode,
+                    limit: 20,
+                    offset: 0,
+                },
+                SearchOptions {
+                    mode,
+                    limit: 2,
+                    offset: 1,
+                },
+            ] {
+                let single = search_with_total(&reader, "样本", &opts).expect("single-library");
+                let multi =
+                    search_with_total_multi(&[&reader], "样本", &opts).expect("single-reader multi");
+
+                assert_eq!(single.1, multi.1, "{mode:?} {opts:?}: total");
+                assert_eq!(single.2, multi.2, "{mode:?} {opts:?}: lower-bound flag");
+                assert_eq!(
+                    single.0.len(),
+                    multi.0.len(),
+                    "{mode:?} {opts:?}: hit count / window"
+                );
+                for (i, (a, b)) in single.0.iter().zip(multi.0.iter()).enumerate() {
+                    assert_eq!(a.path, b.path, "{mode:?} {opts:?} hit {i}: path/order");
+                    assert_eq!(a.score, b.score, "{mode:?} {opts:?} hit {i}: score");
+                    assert_eq!(a.name, b.name, "{mode:?} {opts:?} hit {i}: name");
+                    assert_eq!(a.ext, b.ext, "{mode:?} {opts:?} hit {i}: ext");
+                    assert_eq!(a.category, b.category, "{mode:?} {opts:?} hit {i}: category");
+                    assert_eq!(a.mtime_i64, b.mtime_i64, "{mode:?} {opts:?} hit {i}: mtime");
+                    assert_eq!(a.size, b.size, "{mode:?} {opts:?} hit {i}: size");
+                    assert_eq!(
+                        a.matched_shards, b.matched_shards,
+                        "{mode:?} {opts:?} hit {i}: matched_shards"
+                    );
+                    assert_eq!(a.verified, b.verified, "{mode:?} {opts:?} hit {i}: verified");
+                }
+            }
+        }
     }
 
     #[test]
