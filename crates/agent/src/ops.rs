@@ -49,8 +49,9 @@ pub fn search(paths: &DataPaths, params: &SearchParams) -> Result<SearchOut, Err
         let reader = open_index_reader(&paths.index_dir()).map_err(Error::from_core)?;
         search_with_total(&reader, &params.query, &options).map_err(search_error)?
     } else {
-        // Main + N in-place libraries: stage 2's merge does the path dedup and
-        // union total; only the reader set is new here (stage 3).
+        // Main + N in-place libraries: #221's disjoint-root invariant means
+        // the merge sums per-library totals and no path can appear in two
+        // libraries; only the reader set is new here (stage 3).
         let readers = open_all_index_readers(paths).map_err(Error::from_core)?;
         let refs: Vec<_> = readers.iter().collect();
         search_with_total_multi(&refs, &params.query, &options).map_err(search_error)?
