@@ -166,8 +166,10 @@ fn stale_schema_is_rebuilt_on_start() {
 fn unwatchable_scan_root_does_not_block_service_start() {
     let w = world("bad-root");
     // A configured root that no longer resolves — this is what made the whole
-    // app refuse to open.
-    let gone = w.root.join("gone");
+    // app refuse to open. #221: keep it a *sibling* of the healthy root, since
+    // a nested pair is now rejected by the config-time invariant before any
+    // watcher is installed.
+    let gone = w.root.parent().unwrap().join("gone");
     fs::write(w.root.join("hello.txt"), "坏根启动回归词").unwrap();
 
     let cfg = Config {

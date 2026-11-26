@@ -98,6 +98,32 @@ fn same_root(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// #221: if two roots name directories where one is a **strict ancestor** of
+/// the other (the spec's 「相交」), return the pair ordered (ancestor, descendant).
+/// Reuses the scanner's component-wise, case-folded-on-Windows path identity and
+/// every accepted spelling of a root (configured + symlink/junction-resolved), so
+/// an alias cannot hide a nesting. Identical spellings are disjoint by construction.
+fn overlapping_roots(a: &Path, b: &Path) -> Option<(PathBuf, PathBuf)> {
+    let a_spellings = crate::scanner::root_spellings_of(a);
+    let b_spellings = crate::scanner::root_spellings_of(b);
+    for sa in &a_spellings {
+        for sb in &b_spellings {
+            let a_under_b = crate::scanner::path_under_root(sa, sb);
+            let b_under_a = crate::scanner::path_under_root(sb, sa);
+            // `path_under_root` is true for equality too; XOR keeps equal
+            // spellings legal while flagging a strict ancestor in either direction.
+            if a_under_b != b_under_a {
+                return Some(if a_under_b {
+                    (b.to_path_buf(), a.to_path_buf())
+                } else {
+                    (a.to_path_buf(), b.to_path_buf())
+                });
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -159,16 +185,40 @@ impl Config {
     /// 受益）与服务启动（[`crate::service::Service::start_in`]）。`load` 保持
     /// 宽松，让热键 / 托盘 / 右键菜单等旁路读取旧配置的行为完全不变。
     pub fn validate(&self) -> Result<(), ConfigError> {
+        // #201: every local-index root must also be a scan root (the documented
+        // opt-in contract). Equal spellings are legal here.
         let invalid: Vec<PathBuf> = self
             .local_index_roots
             .iter()
             .filter(|r| !self.include_roots.iter().any(|inc| same_root(inc, r)))
             .cloned()
             .collect();
-        if invalid.is_empty() {
+        if !invalid.is_empty() {
+            return Err(ConfigError::InvalidLocalIndexRoots(invalid));
+        }
+
+        // #221: all index roots (scan ∪ local, deduplicated) must be pairwise
+        // disjoint — no two may be strict ancestors. This is a configuration-time
+        // invariant, not a runtime fallback: a violation is rejected at save and
+        // startup with the offending pairs, never auto-fixed or silently slowed.
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for root in self.include_roots.iter().chain(self.local_index_roots.iter()) {
+            if !roots.iter().any(|known| same_root(known, root)) {
+                roots.push(root.clone());
+            }
+        }
+        let mut overlapping: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for i in 0..roots.len() {
+            for j in (i + 1)..roots.len() {
+                if let Some(pair) = overlapping_roots(&roots[i], &roots[j]) {
+                    overlapping.push(pair);
+                }
+            }
+        }
+        if overlapping.is_empty() {
             Ok(())
         } else {
-            Err(ConfigError::InvalidLocalIndexRoots(invalid))
+            Err(ConfigError::OverlappingIndexRoots(overlapping))
         }
     }
 }
@@ -232,6 +282,9 @@ pub enum ConfigError {
     Serialize(toml::ser::Error),
     /// #201: a local-index root is configured but not also an include root.
     InvalidLocalIndexRoots(Vec<PathBuf>),
+    /// #221: two index roots are strict ancestors of each other; each pair is
+    /// (ancestor, descendant) and must be fixed by the user.
+    OverlappingIndexRoots(Vec<(PathBuf, PathBuf)>),
 }
 
 impl fmt::Display for ConfigError {
@@ -249,6 +302,16 @@ impl fmt::Display for ConfigError {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            ConfigError::OverlappingIndexRoots(pairs) => {
+                let list = pairs
+                    .iter()
+                    .map(|(outer, inner)| {
+                        format!("{} < {}", outer.display(), inner.display())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "index roots must be disjoint (nested roots): {list}")
+            }
         }
     }
 }
@@ -585,6 +648,103 @@ preview_wrap = false
             Path::new(r"d:\docs")
         ));
         assert!(!same_root(Path::new(r"D:\Docs"), Path::new(r"D:\Other")));
+    }
+
+    // #221 red→green: nested roots must be rejected at validation time.
+    #[test]
+    fn validate_rejects_nested_roots() {
+        let cfg = Config {
+            include_roots: vec![PathBuf::from("/data"), PathBuf::from("/data/sub")],
+            ..Default::default()
+        };
+        let err = cfg.validate().expect_err("nested roots must be rejected");
+        assert!(
+            matches!(&err, ConfigError::OverlappingIndexRoots(pairs) if pairs == &[(PathBuf::from("/data"), PathBuf::from("/data/sub"))]),
+            "got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("/data"), "error must name the outer root: {msg}");
+        assert!(
+            msg.contains("/data/sub"),
+            "error must name the inner root: {msg}"
+        );
+    }
+
+    #[test]
+    fn validate_names_ancestor_first_regardless_of_config_order() {
+        let cfg = Config {
+            include_roots: vec![PathBuf::from("/data/sub"), PathBuf::from("/data")],
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::OverlappingIndexRoots(pairs) if pairs == &[(PathBuf::from("/data"), PathBuf::from("/data/sub"))]),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_disjoint_roots() {
+        let cfg = Config {
+            include_roots: vec![PathBuf::from("/data/a"), PathBuf::from("/data/b")],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok(), "sibling roots are disjoint");
+    }
+
+    #[test]
+    fn validate_accepts_equal_local_and_include_root() {
+        // #221: identical spelling in both lists is the documented opt-in, not
+        // an "intersection" — it stays valid.
+        let cfg = Config {
+            include_roots: vec![PathBuf::from("/data/docs")],
+            local_index_roots: vec![PathBuf::from("/data/docs")],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok(), "equal roots must remain legal");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validate_accepts_case_different_equal_roots() {
+        // #221: Windows folds case, so these are the same root, not two
+        // libraries — and certainly not a nesting.
+        let cfg = Config {
+            include_roots: vec![PathBuf::from(r"D:\Docs")],
+            local_index_roots: vec![PathBuf::from(r"d:\docs")],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok(), "case-folded equal roots are legal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_rejects_symlink_alias_nesting() {
+        // #221: the resolved spelling of the symlink is `/base/real`, which is
+        // a strict ancestor of `/base/real/sub` — two different configured
+        // spellings pointing at nested directories must still be caught.
+        let base = std::env::temp_dir().join(format!(
+            "rstxt-cfg-symlink-{}-{}",
+            std::process::id(),
+            "nesting"
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let sub = real.join("sub");
+        let link = base.join("link");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let cfg = Config {
+            include_roots: vec![link.clone(), sub.clone()],
+            ..Default::default()
+        };
+        let err = cfg.validate().expect_err("resolved spelling must reveal nesting");
+        assert!(
+            matches!(&err, ConfigError::OverlappingIndexRoots(pairs) if pairs.len() == 1),
+            "got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
