@@ -2033,10 +2033,19 @@ fn snippet_payload_marks_stay_inside_the_preview_term_vocabulary() {
     }
 
     #[test]
-    fn search_payload_multi_dedups_paths_and_summarizes_total() {
-        let shared = "/private/shared.txt";
-        let main = preview_reader("fan-main", &[(shared, "跨库命中"), ("/public/a.txt", "跨库命中")]);
-        let local = preview_reader("fan-local", &[(shared, "跨库命中"), ("/private/b.txt", "跨库命中")]);
+    fn search_payload_multi_sums_totals_across_disjoint_libraries() {
+        // #219/#221 disjoint roots are a config-time invariant: the merge no
+        // longer de-duplicates a path mirrored across libraries. The old
+        // "shared path" fixture modelled an illegal configuration; use
+        // isolated paths and assert the direct sum instead.
+        let main = preview_reader(
+            "fan-main",
+            &[("/public/a.txt", "跨库命中"), ("/public/c.txt", "跨库命中")],
+        );
+        let local = preview_reader(
+            "fan-local",
+            &[("/private/b.txt", "跨库命中"), ("/private/d.txt", "跨库命中")],
+        );
         let req = SearchReq {
             query: "跨库命中".into(),
             mode: "precise".into(),
@@ -2046,8 +2055,8 @@ fn snippet_payload_marks_stay_inside_the_preview_term_vocabulary() {
         assert_eq!(single.total, 2);
 
         let merged = search_payload_multi(&[&main, &local], &req).unwrap();
-        assert_eq!(merged.total, 3, "main(2) + local(2) - shared(1) = 3");
-        assert_eq!(merged.hits.len(), 3);
+        assert_eq!(merged.total, 4, "disjoint libraries: main(2) + local(2) = 4");
+        assert_eq!(merged.hits.len(), 4);
         let mut paths: Vec<String> = merged.hits.iter().map(|h| h.path.clone()).collect();
         let before = paths.len();
         paths.sort();

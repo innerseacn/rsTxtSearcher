@@ -962,7 +962,12 @@ mod tests {
     }
 
     #[test]
-    fn search_fans_out_to_in_place_libraries_and_dedups_by_path() {
+    fn search_fans_out_to_in_place_libraries_and_sums_totals() {
+        // #219/#221 make disjoint index roots a config-time invariant, so the
+        // fast merge in `search_with_total_multi` no longer de-duplicates by
+        // path across libraries — the libraries cannot share a path. The old
+        // "mirrored path counted once" fixture used an illegal (overlapping)
+        // configuration; use isolated paths and assert the direct sum instead.
         let dir = unique_test_dir("fanout");
         let main_dir = dir.join("main");
         let local = dir.join("local").join(".rstxt-index");
@@ -970,7 +975,7 @@ mod tests {
         index_dir_with(
             &local,
             &[
-                ("/m/main.txt", "agentfanouttoken"), // mirrored path
+                ("/l/main-copy.txt", "agentfanouttoken"),
                 ("/l/only.txt", "agentfanouttoken"),
             ],
         );
@@ -985,11 +990,11 @@ mod tests {
         };
 
         let out = search(&paths, &params).unwrap();
-        assert_eq!(out.total, 2, "mirrored path is counted once across libraries");
+        assert_eq!(out.total, 3, "disjoint libraries: main(1) + local(2) = 3");
         let mut got: Vec<&str> = out.hits.iter().map(|hit| hit.path.as_str()).collect();
         got.sort();
-        assert_eq!(got, vec!["/l/only.txt", "/m/main.txt"]);
-        assert_eq!(out.filtered_total, 2);
+        assert_eq!(got, vec!["/l/main-copy.txt", "/l/only.txt", "/m/main.txt"]);
+        assert_eq!(out.filtered_total, 3);
 
         // The fan-out path must work in both query modes; a precise-only
         // regression test would leave the TopDocs collector unproven.
@@ -1002,7 +1007,7 @@ mod tests {
             filters: None,
         };
         let out = search(&paths, &fuzzy).unwrap();
-        assert_eq!(out.total, 2, "fuzzy fan-out keeps the same union total");
+        assert_eq!(out.total, 3, "fuzzy fan-out keeps the same sum total");
         assert!(!out.hits.is_empty(), "fuzzy fan-out must actually match via TopDocs");
         remove_dir_all_retry(&dir);
     }
