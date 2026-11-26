@@ -91,8 +91,15 @@ cargo run --offline --release -p rstxt-core --example multilib_bench -- \
 | precise, locals=0, wide | 26 | **23** | #222 单库快路已消除合并开销 |
 | fuzzy, locals=0, wide | 49 | **44** | #222 单库快路（同条件新增行） |
 | fuzzy, docs=25000, locals=0, wide | 344 | **296** | #222 护栏压力单库（同条件新增行） |
-| precise, locals=4, wide | 147 |  | #223 不相交合并 |
-| fuzzy, docs=25000, locals=4, wide | 1742 |  | #223 每库 top-20k 边界 |
+| precise, locals=1, wide | 56 | **47** | #223 不相交合并（同条件新增行） |
+| precise, locals=2, wide | 87 | **74** | #223 不相交合并（同条件新增行） |
+| precise, locals=4, wide | 147 | **121** | #223 不相交合并 |
+| fuzzy, locals=1, wide | 99 | **94** | #223 不相交合并（同条件新增行） |
+| fuzzy, locals=2, wide | 157 | **149** | #223 不相交合并（同条件新增行） |
+| fuzzy, locals=4, wide | 266 | **234** | #223 不相交合并（同条件新增行） |
+| fuzzy, docs=25000, locals=1, wide | 684 | **617** | #223 每库 top-20k（同条件新增行） |
+| fuzzy, docs=25000, locals=2, wide | 1005 | **926** | #223 每库 top-20k（同条件新增行） |
+| fuzzy, docs=25000, locals=4, wide | 1742 | **1575** | #223 每库 top-20k 边界 |
 
 - 对比时必须保持 `--docs`、`--runs`、`--mode`、`--query`、`--locals` 一致；工具输出标签是中性的（`#220 multilib_bench`），「优化前」标记只在本文件里，避免优化后重跑仍误标。
 
@@ -123,3 +130,58 @@ cargo run --offline --release -p rstxt-core --example multilib_bench -- \
 - 读数：单库宽命中 precise 中位数 26→23ms（≈12%）、fuzzy 49→44ms（≈10%）、护栏压力 344→296ms（≈14%）；窄命中仍在 <1ms 分辨率下测不到，符合预期。全部场景的 `hits` / `total` / `lower_bound` 与优化前逐项一致，证明快路只削开销、不改语义。
 - min / median 口径与基线一致（同机并发负载，不取均值）；本次三组测量无离群值，未剔除任何采样。
 - 本基准是**人工可复现验收**，不进 CI（时序易抖，CI 上会 flaky）；不设性能百分比门槛。
+
+### #223 隔离库多库合并快路实测（优化后）
+
+- 测量代码：**`803c67a44d917a418775227d8c8c668fee5aa9ab`**（`perf(core): disjoint multi-library merge fast path (#223)`；随后一个文档提交只新增本节数字、对比表与手测清单 AJ 节，查询实现即该提交内容）。
+- 平台 / 条件：与「优化前」基线完全相同（WSL2 / Ubuntu `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`，Rust 1.95 release，`cargo run --offline --release`，docs=5000 / runs=7 或 docs=25000 / runs=3，warmup=1）；重跑前 `--self-check` 通过（`self-check OK: docs/lib=8, wide_total=docs x readers, narrow_total=readers, hit window <= limit, paths distinct`）。
+- 复现命令（与基线文档逐字一致，仅把 `--locals` 扩到 0,1,2,4）：
+
+```sh
+cargo run --offline --release -p rstxt-core --example multilib_bench -- --self-check
+cargo run --offline --release -p rstxt-core --example multilib_bench -- \
+  --locals 0,1,2,4 --query both --mode precise --docs 5000 --runs 7
+cargo run --offline --release -p rstxt-core --example multilib_bench -- \
+  --locals 0,1,2,4 --query both --mode fuzzy  --docs 5000 --runs 7
+cargo run --offline --release -p rstxt-core --example multilib_bench -- \
+  --locals 0,1,2,4 --query wide --mode fuzzy --docs 25000 --runs 3
+```
+
+**A. precise 模式，docs=5000，runs=7（wide / narrow）**
+
+| locals | readers | query | 优化前 min / median | 优化后 min / median | 优化后 per_run_ms | hits / total / lower_bound |
+|---:|---:|---|---:|---:|---|---|
+| 0 | 1 | wide   | 26 / 26  | 22 / 23   | 22, 23, 23, 24, 23, 23, 24     | 20 / 5,000   / false |
+| 0 | 1 | narrow | 0 / 0    | 0 / 0     | 0 × 7                            | 1  / 1       / false |
+| 1 | 2 | wide   | 55 / 56  | 46 / 47   | 48, 47, 47, 47, 46, 48, 49     | 20 / 10,000  / false |
+| 1 | 2 | narrow | 0 / 0    | 0 / 0     | 0 × 7                            | 2  / 2       / false |
+| 2 | 3 | wide   | 83 / 87  | 73 / 74   | 74, 77, 76, 74, 73, 73, 73     | 20 / 15,000  / false |
+| 2 | 3 | narrow | 0 / 0    | 0 / 0     | 0 × 7                            | 3  / 3       / false |
+| 4 | 5 | wide   | 139 / 147| 120 / 121 | 121, 122, 120, 121, 120, 124, 121 | 20 / 25,000 / false |
+| 4 | 5 | narrow | 0 / 0    | 0 / 0     | 0 × 7                            | 5  / 5       / false |
+
+**B. fuzzy 模式，docs=5000，runs=7（wide / narrow）**
+
+| locals | readers | query | 优化前 min / median | 优化后 min / median | 优化后 per_run_ms | hits / total / lower_bound |
+|---:|---:|---|---:|---:|---|---|
+| 0 | 1 | wide   | 48 / 49  | 42 / 42   | 42, 43, 42, 42, 43, 42, 43     | 20 / 5,000   / false |
+| 0 | 1 | narrow | 0 / 0    | 0 / 0     | 0 × 7                            | 1  / 1       / false |
+| 1 | 2 | wide   | 97 / 99  | 91 / 94   | 94, 94, 94, 93, 95, 91, 92     | 20 / 10,000  / false |
+| 1 | 2 | narrow | 0 / 0    | 0 / 0     | 0 × 7                            | 2  / 2       / false |
+| 2 | 3 | wide   | 153 / 157| 140 / 149 | 140, 141, 148, 157, 161, 154, 149 | 20 / 15,000 / false |
+| 2 | 3 | narrow | 0 / 0    | 0 / 0     | 0 × 7                            | 3  / 3       / false |
+| 4 | 5 | wide   | 256 / 266| 232 / 234 | 240, 238, 233, 232, 234, 234, 233 | 20 / 25,000 / false |
+| 4 | 5 | narrow | 0 / 0    | 0 / 0     | 0 × 7                            | 5  / 5       / false |
+
+**C. 护栏压力：fuzzy 宽命中，docs=25000，runs=3**
+
+| locals | readers | 优化前 min / median | 优化后 min / median | 优化后 per_run_ms | hits / total / lower_bound |
+|---:|---:|---:|---:|---|---|
+| 0 | 1 | 334 / 344  | 285 / 286  | 285, 286, 289     | 20 / 25,000  / false |
+| 1 | 2 | 682 / 684  | 615 / 617  | 617, 617, 615     | 20 / 50,000  / false |
+| 2 | 3 | 1003 / 1005| 913 / 926  | 930, 926, 913     | 20 / 75,000  / false |
+| 4 | 5 | 1709 / 1742| 1575 / 1575| 1575, 1602, 1575 | 20 / 125,000 / false |
+
+- 读数：precise 宽命中 locals=4 中位数 147→121ms（≈18%），fuzzy 宽命中 locals=4 266→234ms（≈12%），护栏压力 locals=4 1742→1575ms（≈10%）；locals=1/2 同向改善（precise 56→47 / 87→74，fuzzy 99→94 / 157→149，护栏 684→617 / 1005→926）。窄命中仍 <1ms，符合预期。
+- 全部场景 `hits` / `total` / `lower_bound` 与优化前逐项一致；`--self-check` 先通过，无离群值、未剔除任何采样。
+- 同机并发负载仍会抖：fuzzy docs=5000 locals=2 的单次采样散布 140–161ms，故仍以 min / median 为准，不取均值。对比必须保持 `--docs` / `--runs` / `--mode` / `--query` / `--locals` 一致。
