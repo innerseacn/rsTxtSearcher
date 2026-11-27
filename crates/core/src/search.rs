@@ -10,6 +10,7 @@ use tantivy::snippet::SnippetGenerator;
 use tantivy::{DocAddress, DocId, IndexReader, Score, SegmentReader, Term};
 
 use crate::indexer::fields;
+use crate::preview::SEARCH_GUARD;
 use crate::query::{self, Node, ParseError};
 use crate::schema::{FIELD_MTIME, FIELD_PATH};
 use std::collections::{HashMap, HashSet};
@@ -674,20 +675,47 @@ pub fn search_with_total(
 }
 
 /// Search across several libraries (the main library + N in-place libraries,
-/// #201 stage 2) and merge their results **by path** with the exact same
-/// semantics [`search_with_total`] uses inside one library. Each library runs
-/// the unchanged `search_with_total` — scoring, verification budget and the
+/// #201 stage 2) and merge their results with the exact same semantics
+/// [`search_with_total`] uses inside one library. Each library runs the
+/// unchanged `search_with_total` — scoring, verification budget and the
 /// within-library shard grouping are untouched — so this is a fan-out, not a
 /// re-implementation of the aggregation rule.
 ///
-/// The merge is one row per path: a path present in more than one library is
-/// counted once, keeping its best-ranked shard. Global order is
-/// `(score, mtime)` descending — the same tuple `TopDocs::tweak_score` ranks
-/// by inside a single library (#69) — so a one-reader call is byte-for-byte
-/// identical to [`search_with_total`]. `total` sums the per-library distinct
-/// file counts minus paths returned by more than one library (a file that
-/// lives in both the main and an in-place library is one hit, not two).
-/// The window (`opts.offset`/`opts.limit`) is applied *after* the merge.
+/// Global order is `(score, mtime)` descending — the same tuple
+/// `TopDocs::tweak_score` ranks by inside a single library (#69) — so a
+/// one-reader call is byte-for-byte identical to [`search_with_total`].
+/// `total` is the saturating sum of the per-library distinct file counts and
+/// `total_is_lower_bound` is the bitwise OR of the per-library flags (#92 item
+/// 6). The window (`opts.offset`/`opts.limit`) is applied *after* the merge.
+///
+/// #222 fast path: with exactly one reader there is nothing to merge, so the
+/// call delegates straight to [`search_with_total`] with the caller's own
+/// `opts`. The default setup (no in-place library configured) therefore costs
+/// exactly the same as a single-library query.
+///
+/// #223 fast path: for multiple readers, every library is read with a bounded
+/// `limit = SEARCH_GUARD`, `offset = 0` window. Because the libraries are
+/// pairwise disjoint (see precondition below), a path can never appear in two
+/// libraries, so there is no cross-library `per_path` count, no dedup
+/// `HashSet`, and no overlap subtraction: `total` is the direct sum. Each
+/// library contributes at most `SEARCH_GUARD` rows to the global top
+/// `SEARCH_GUARD`, and its own top-`SEARCH_GUARD` already contains them, so the
+/// merged-and-windowed result is byte-for-byte identical to reading every
+/// match and merging in full — while the fan-out stays bounded at
+/// `(N + 1) * SEARCH_GUARD` rows regardless of library size. This is why the
+/// `docs = 25000 > SEARCH_GUARD` guard-pressure case improves. Never use
+/// `usize::MAX` as the per-library limit: on the fuzzy path it overflows
+/// Tantivy `TopNComputer`'s `vec_cap = top_n * 2` (#211).
+///
+/// # Precondition / caller contract (spec #219, enforced by #221)
+///
+/// Every reader must describe a library whose index root is pairwise
+/// disjoint from all the others (no root is a strict ancestor of another).
+/// The app enforces this at config time on both `save` and `start_in`; the
+/// read-only agent reuses the same validated config. A debug-only assertion
+/// catches a violated invariant in test/debug builds. There is **no runtime
+/// fallback / slow path for illegal (intersecting) configurations** — callers
+/// must reject such configurations before reaching this function.
 pub fn search_with_total_multi(
     readers: &[&IndexReader],
     query_str: &str,
@@ -696,40 +724,43 @@ pub fn search_with_total_multi(
     if readers.is_empty() {
         return Ok((Vec::new(), 0, false));
     }
-    // Fetch every distinct hit from each library, not just the caller's page.
-    // Both `total` and the overlap (paths mirrored across libraries) describe
-    // the cross-library union and must not depend on the window: a mirrored
-    // path outside one library's page would otherwise not cancel out and
-    // inflate `total`. The global window is applied after the merge below.
-    // This leaves scoring, VERIFY_BUDGET and the single-library functions
-    // untouched — it only widens the fan-out read (see `rank_limit`, whose
-    // `legacy_cap` value is unchanged).
+    if readers.len() == 1 {
+        return search_with_total(readers[0], query_str, opts);
+    }
+    // Each library only needs its own guarded top-SEARCH_GUARD: any library's
+    // contribution to the global top-SEARCH_GUARD is at most SEARCH_GUARD rows,
+    // all already present in that top-SEARCH_GUARD. The caller's (small) window
+    // is applied after the global sort, so forwarding `opts.limit` here would
+    // be wrong; the per-library read deliberately uses SEARCH_GUARD/offset=0.
+    let per_opts = SearchOptions {
+        mode: opts.mode,
+        offset: 0,
+        limit: SEARCH_GUARD,
+    };
     let mut merged: Vec<Hit> = Vec::new();
-    let mut sum_total = 0usize;
+    let mut total = 0usize;
     let mut total_is_lower_bound = false;
-    // path -> how many libraries returned it (one count per library, not per
-    // shard: each library has already grouped its shards by path).
-    let mut per_path: HashMap<String, usize> = HashMap::new();
     for reader in readers {
-        // Bounded full read: distinct files per library ≤ num_docs, so a limit
-        // of `num_docs` returns every distinct hit needed for the union/overlap
-        // while keeping `rank_limit` and TopDocs' collector bounded. Never use
-        // `usize::MAX` here — on the fuzzy path it overflows TopNComputer's
-        // `vec_cap` (top_n * 2). num_docs == 0 is absorbed by downstream
-        // `.max(1)`.
-        let per_opts = SearchOptions {
-            mode: opts.mode,
-            offset: 0,
-            limit: reader.searcher().num_docs() as usize,
-        };
-        let (hits, total, lower_bound) = search_with_total(reader, query_str, &per_opts)?;
-        sum_total = sum_total.saturating_add(total);
+        let (hits, lib_total, lower_bound) = search_with_total(reader, query_str, &per_opts)?;
+        total = total.saturating_add(lib_total);
         total_is_lower_bound |= lower_bound;
-        let in_this_library: HashSet<&str> = hits.iter().map(|h| h.path.as_str()).collect();
-        for path in in_this_library {
-            *per_path.entry(path.to_string()).or_insert(0) += 1;
-        }
         merged.extend(hits);
+    }
+    // Debug-only guard for the disjointness precondition: in debug builds a
+    // caller that violates the invariant fails loudly instead of silently
+    // returning a double-counted `total`. Release builds skip the check, so
+    // the hot path stays free of per-path bookkeeping.
+    #[cfg(debug_assertions)]
+    {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for hit in &merged {
+            debug_assert!(
+                seen.insert(hit.path.as_str()),
+                "search_with_total_multi requires pairwise-disjoint libraries \
+                 (#219/#221); duplicate path: {}",
+                hit.path
+            );
+        }
     }
     // Same rank tuple as the single-library TopDocs collector (#69): relevance
     // first, mtime as tie-break. `sort_by` is stable, so equal tuples keep the
@@ -740,14 +771,7 @@ pub fn search_with_total_multi(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.mtime_i64.cmp(&a.mtime_i64))
     });
-    let mut seen: HashSet<String> = HashSet::new();
-    let distinct: Vec<Hit> = merged
-        .into_iter()
-        .filter(|h| seen.insert(h.path.clone()))
-        .collect();
-    let overlap: usize = per_path.values().map(|&n| n.saturating_sub(1)).sum();
-    let total = sum_total.saturating_sub(overlap);
-    let hits = distinct
+    let hits = merged
         .into_iter()
         .skip(opts.offset)
         .take(opts.limit.max(1))
@@ -2150,15 +2174,17 @@ mod tests {
         reader
     }
 
+    // #223: the invariant makes libraries disjoint, so there is no shared path
+    // to dedup and no overlap to subtract — `total` is the direct sum.
     #[test]
-    fn multi_search_dedups_by_path_and_aggregates_total() {
+    fn multi_search_disjoint_libraries_sum_totals_and_keep_paths_unique() {
         let main = reader_with(&[
             ("/m/1.txt", "跨库样本"),
-            ("/m/shared.txt", "跨库样本"),
+            ("/m/2.txt", "跨库样本"),
         ]);
         let local = reader_with(&[
-            ("/m/shared.txt", "跨库样本"),
-            ("/l/2.txt", "跨库样本"),
+            ("/l/3.txt", "跨库样本"),
+            ("/l/4.txt", "跨库样本"),
         ]);
         let readers: Vec<&IndexReader> = vec![&main, &local];
         let (hits, total, lower_bound) = search_with_total_multi(
@@ -2171,12 +2197,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(total, 3, "main(2) + local(2) - shared(1) = 3 distinct paths");
+        assert_eq!(total, 4, "disjoint libraries: main(2) + local(2) = 4");
         assert!(!lower_bound);
         assert_eq!(paths(&hits), HashSet::from([
             "/m/1.txt".to_string(),
-            "/m/shared.txt".to_string(),
-            "/l/2.txt".to_string(),
+            "/m/2.txt".to_string(),
+            "/l/3.txt".to_string(),
+            "/l/4.txt".to_string(),
         ]));
         let mut hp: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();
         let before = hp.len();
@@ -2198,6 +2225,69 @@ mod tests {
         assert_eq!(paths(&single.0), paths(&multi.0));
         assert_eq!(single.1, multi.1, "degenerate ReaderSet keeps the exact total");
         assert_eq!(single.2, multi.2);
+    }
+
+    /// #222 regression guard: a single-reader call must be byte-for-byte
+    /// identical to `search_with_total` in **both** modes — hit order, every
+    /// Hit field (incl. score), `total` and `total_is_lower_bound`. The
+    /// non-default window (limit=2, offset=1) also catches a fast path that
+    /// forgets to forward the caller's `opts` and reads the whole library.
+    ///
+    /// Note on red→green: the pre-#222 merge path was itself written to be
+    /// identical for one reader (`sort_by` on an already (score, mtime)-sorted
+    /// list is a no-op; overlap is 0), so this equivalence guard PASSES on the
+    /// old code too — its red phase is not observable. It is kept as a
+    /// regression guard against a wrong fast path; the performance gain is
+    /// evidenced by docs/benchmarks/multilib-query-perf.md, not by this test.
+    #[test]
+    fn multi_single_reader_fast_path_is_identical_to_single_search_in_both_modes() {
+        let reader = reader_with(&[
+            ("/lib/alpha.txt", "样本 样本 北京"),
+            ("/lib/beta.txt", "样本"),
+            ("/lib/gamma.txt", "样本 样本"),
+            ("/lib/delta.txt", "无关内容"),
+        ]);
+
+        for mode in [Mode::Precise, Mode::Fuzzy] {
+            for opts in [
+                SearchOptions {
+                    mode,
+                    limit: 20,
+                    offset: 0,
+                },
+                SearchOptions {
+                    mode,
+                    limit: 2,
+                    offset: 1,
+                },
+            ] {
+                let single = search_with_total(&reader, "样本", &opts).expect("single-library");
+                let multi =
+                    search_with_total_multi(&[&reader], "样本", &opts).expect("single-reader multi");
+
+                assert_eq!(single.1, multi.1, "{mode:?} {opts:?}: total");
+                assert_eq!(single.2, multi.2, "{mode:?} {opts:?}: lower-bound flag");
+                assert_eq!(
+                    single.0.len(),
+                    multi.0.len(),
+                    "{mode:?} {opts:?}: hit count / window"
+                );
+                for (i, (a, b)) in single.0.iter().zip(multi.0.iter()).enumerate() {
+                    assert_eq!(a.path, b.path, "{mode:?} {opts:?} hit {i}: path/order");
+                    assert_eq!(a.score, b.score, "{mode:?} {opts:?} hit {i}: score");
+                    assert_eq!(a.name, b.name, "{mode:?} {opts:?} hit {i}: name");
+                    assert_eq!(a.ext, b.ext, "{mode:?} {opts:?} hit {i}: ext");
+                    assert_eq!(a.category, b.category, "{mode:?} {opts:?} hit {i}: category");
+                    assert_eq!(a.mtime_i64, b.mtime_i64, "{mode:?} {opts:?} hit {i}: mtime");
+                    assert_eq!(a.size, b.size, "{mode:?} {opts:?} hit {i}: size");
+                    assert_eq!(
+                        a.matched_shards, b.matched_shards,
+                        "{mode:?} {opts:?} hit {i}: matched_shards"
+                    );
+                    assert_eq!(a.verified, b.verified, "{mode:?} {opts:?} hit {i}: verified");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2231,20 +2321,26 @@ mod tests {
     }
 
     #[test]
-    fn multi_search_total_is_the_full_union_not_a_windowed_overlap() {
-        // Two libraries holding the exact same five paths. With limit=2 the
-        // old code only saw the two windowed paths in each library, so the
-        // three mirrored paths outside the window were never subtracted:
-        // total came back 8 (= 10 - 2) instead of the real union, 5.
-        let docs = [
+    fn multi_search_total_is_a_window_independent_sum_of_disjoint_libraries() {
+        // #223: with disjoint libraries `total` is the sum of the per-library
+        // distinct counts and must not depend on the caller's window. The old
+        // windowed-overlap case (two libraries holding the same paths) is no
+        // longer legal under the #221 invariant, so it is replaced by the
+        // disjoint sum. Both libraries hold five matching files each.
+        let main = reader_with(&[
             ("/s/1.txt", "全量样本"),
             ("/s/2.txt", "全量样本"),
             ("/s/3.txt", "全量样本"),
             ("/s/4.txt", "全量样本"),
             ("/s/5.txt", "全量样本"),
-        ];
-        let main = reader_with(&docs);
-        let local = reader_with(&docs);
+        ]);
+        let local = reader_with(&[
+            ("/t/1.txt", "全量样本"),
+            ("/t/2.txt", "全量样本"),
+            ("/t/3.txt", "全量样本"),
+            ("/t/4.txt", "全量样本"),
+            ("/t/5.txt", "全量样本"),
+        ]);
         let readers: Vec<&IndexReader> = vec![&main, &local];
         let (hits, total, lower_bound) = search_with_total_multi(
             &readers,
@@ -2256,29 +2352,27 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            total, 5,
-            "total is the cross-library union of distinct paths, not a windowed overlap"
-        );
+        assert_eq!(total, 10, "disjoint total is the direct sum, window-independent");
         assert!(!lower_bound);
         assert_eq!(hits.len(), 2, "the caller's window still applies after the merge");
         assert_eq!(paths(&hits).len(), 2, "windowed hits stay distinct");
     }
 
     #[test]
-    fn multi_search_fuzzy_mode_uses_bounded_topdocs_and_keeps_union_total() {
+    fn multi_search_fuzzy_mode_uses_bounded_topdocs_and_keeps_sum_total() {
         // #211 regression: the fan-out must read each library with a bounded
-        // full limit. `usize::MAX` overflows TopNComputer's `vec_cap` (top_n *
-        // 2) on the fuzzy path once it reaches TopDocs — every test above is
+        // limit. `usize::MAX` overflows TopNComputer's `vec_cap` (top_n * 2) on
+        // the fuzzy path once it reaches TopDocs — every test above is
         // Mode::Precise and bypasses that collector, so only a real fuzzy run
-        // catches it. Simply finishing this test proves there is no panic/OOM.
+        // catches it. #223 keeps the read bounded at SEARCH_GUARD. Simply
+        // finishing this test proves there is no panic/OOM.
         let main = reader_with(&[
             ("/f/1.txt", "模糊跨库样本"),
-            ("/f/shared.txt", "模糊跨库样本"),
+            ("/f/2.txt", "模糊跨库样本"),
         ]);
         let local = reader_with(&[
-            ("/f/shared.txt", "模糊跨库样本"),
-            ("/l/2.txt", "模糊跨库样本"),
+            ("/l/3.txt", "模糊跨库样本"),
+            ("/l/4.txt", "模糊跨库样本"),
         ]);
         let readers: Vec<&IndexReader> = vec![&main, &local];
         let (hits, total, lower_bound) = search_with_total_multi(
@@ -2291,11 +2385,291 @@ mod tests {
             },
         )
         .unwrap();
-        // main(2) + local(2) - shared(1) = 3 distinct paths.
-        assert_eq!(total, 3, "fuzzy total is the cross-library distinct union");
+        assert_eq!(total, 4, "fuzzy total is the disjoint sum of per-library counts");
         assert!(!lower_bound, "fuzzy never reports a lower bound");
         assert!(!hits.is_empty(), "the fuzzy query must actually match via TopDocs");
         assert!(hits.len() <= 2, "the caller's window still applies after the merge");
         assert_eq!(paths(&hits).len(), hits.len(), "windowed hits stay distinct");
+    }
+
+    /// Independent reference for the new fast path: a byte-for-byte copy of
+    /// the pre-#223 `search_with_total_multi` fan-out merge body (full read per
+    /// library + per-path HashMap + dedup HashSet + overlap subtraction). Test
+    /// only. On disjoint libraries the two implementations must agree exactly.
+    fn legacy_full_merge_multi(
+        readers: &[&IndexReader],
+        query_str: &str,
+        opts: &SearchOptions,
+    ) -> (Vec<Hit>, usize, bool) {
+        let mut merged: Vec<Hit> = Vec::new();
+        let mut sum_total = 0usize;
+        let mut total_is_lower_bound = false;
+        let mut per_path: HashMap<String, usize> = HashMap::new();
+        for reader in readers {
+            let per_opts = SearchOptions {
+                mode: opts.mode,
+                offset: 0,
+                limit: reader.searcher().num_docs() as usize,
+            };
+            let (hits, total, lower_bound) =
+                search_with_total(reader, query_str, &per_opts).expect("legacy fan-out read");
+            sum_total = sum_total.saturating_add(total);
+            total_is_lower_bound |= lower_bound;
+            let in_this_library: HashSet<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+            for path in in_this_library {
+                *per_path.entry(path.to_string()).or_insert(0) += 1;
+            }
+            merged.extend(hits);
+        }
+        merged.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.mtime_i64.cmp(&a.mtime_i64))
+        });
+        let mut seen: HashSet<String> = HashSet::new();
+        let distinct: Vec<Hit> = merged
+            .into_iter()
+            .filter(|h| seen.insert(h.path.clone()))
+            .collect();
+        let overlap: usize = per_path.values().map(|&n| n.saturating_sub(1)).sum();
+        let total = sum_total.saturating_sub(overlap);
+        let hits = distinct
+            .into_iter()
+            .skip(opts.offset)
+            .take(opts.limit.max(1))
+            .collect();
+        (hits, total, total_is_lower_bound)
+    }
+
+    /// N disjoint in-memory libraries under `/bench/lib{lib}/f{ordinal}.txt`
+    /// (mirrors the benchmark harness). `wide = true` → every doc matches the
+    /// needle; `false` → exactly one doc per library matches.
+    fn disjoint_bench_readers(count: usize, wide: bool) -> Vec<IndexReader> {
+        (0..count)
+            .map(|lib| {
+                let docs: Vec<(String, String)> = (0..12)
+                    .map(|ordinal| {
+                        let path = format!("/bench/lib{lib}/f{ordinal:02}.txt");
+                        let body = if wide {
+                            format!("全局匹配样本 文档 {ordinal} 样本")
+                        } else if ordinal == 0 {
+                            format!("稀有命中标识 文档 {ordinal}")
+                        } else {
+                            format!("无关内容 文档 {ordinal}")
+                        };
+                        (path, body)
+                    })
+                    .collect();
+                let refs: Vec<(&str, &str)> = docs
+                    .iter()
+                    .map(|(p, b)| (p.as_str(), b.as_str()))
+                    .collect();
+                reader_with(&refs)
+            })
+            .collect()
+    }
+
+    fn assert_same_hits(label: &str, fast: &[Hit], legacy: &[Hit]) {
+        assert_eq!(fast.len(), legacy.len(), "{label}: hit count");
+        for (i, (a, b)) in fast.iter().zip(legacy.iter()).enumerate() {
+            assert_eq!(a.path, b.path, "{label} hit {i}: path/order");
+            assert_eq!(a.name, b.name, "{label} hit {i}: name");
+            assert_eq!(a.ext, b.ext, "{label} hit {i}: ext");
+            assert_eq!(a.category, b.category, "{label} hit {i}: category");
+            assert_eq!(a.mtime_i64, b.mtime_i64, "{label} hit {i}: mtime");
+            assert_eq!(a.size, b.size, "{label} hit {i}: size");
+            assert_eq!(a.score, b.score, "{label} hit {i}: score");
+            assert_eq!(
+                a.matched_shards, b.matched_shards,
+                "{label} hit {i}: matched_shards"
+            );
+            assert_eq!(a.verified, b.verified, "{label} hit {i}: verified");
+        }
+    }
+
+    /// #223 equivalence guard. The new disjoint fast path must be byte-for-
+    /// byte identical to the pre-#223 full merge, for 1/2/3/4/5 readers
+    /// (covering the benchmark's locals=0/1/2/3/4), both modes, wide/narrow
+    /// hit shapes, and both a default and a non-default window. The non-default
+    /// window catches a fast path that forgets to forward the caller's opts.
+    ///
+    /// Red→green note: on pairwise-disjoint libraries the old full merge reads
+    /// every hit and its overlap/dedup passes are no-ops, so this equivalence
+    /// guard PASSES on the pre-#223 code too — the red phase is structurally
+    /// unobservable. It is kept as a regression guard; the performance gain is
+    /// evidenced by docs/benchmarks/multilib-query-perf.md, not by this test.
+    #[test]
+    fn multi_disjoint_fast_path_matches_legacy_full_merge_in_both_modes() {
+        for reader_count in [1usize, 2, 3, 4, 5] {
+            for (wide, needle) in [(true, "全局匹配样本"), (false, "稀有命中标识")] {
+                let owned = disjoint_bench_readers(reader_count, wide);
+                let readers: Vec<&IndexReader> = owned.iter().collect();
+                for mode in [Mode::Precise, Mode::Fuzzy] {
+                    for opts in [
+                        SearchOptions { mode, limit: 20, offset: 0 },
+                        SearchOptions { mode, limit: 3, offset: 1 },
+                    ] {
+                        let label = format!(
+                            "readers={reader_count} mode={mode:?} wide={wide} opts={opts:?}"
+                        );
+                        let fast = search_with_total_multi(&readers, needle, &opts)
+                            .unwrap_or_else(|e| panic!("{label}: fast path: {e}"));
+                        let legacy = legacy_full_merge_multi(&readers, needle, &opts);
+                        assert_eq!(fast.1, legacy.1, "{label}: total");
+                        assert_eq!(fast.2, legacy.2, "{label}: lower_bound");
+                        assert_same_hits(&label, &fast.0, &legacy.0);
+
+                        // Independently: total is the sum of per-library
+                        // distinct-file counts, and the merged rows are unique.
+                        let expected_total: usize = readers
+                            .iter()
+                            .map(|r| {
+                                search_with_total(
+                                    r,
+                                    needle,
+                                    &SearchOptions { mode, offset: 0, limit: SEARCH_GUARD },
+                                )
+                                .unwrap()
+                                .1
+                            })
+                            .sum();
+                        assert_eq!(fast.1, expected_total, "{label}: total == sum of libraries");
+                        let mut paths: Vec<&str> = fast.0.iter().map(|h| h.path.as_str()).collect();
+                        let before = paths.len();
+                        paths.sort_unstable();
+                        paths.dedup();
+                        assert_eq!(paths.len(), before, "{label}: no duplicate paths");
+                    }
+                }
+            }
+        }
+    }
+
+    /// #223: explicitly verify the sum on libraries of *different* sizes
+    /// (the equivalence test above uses equal sizes).
+    #[test]
+    fn multi_disjoint_total_is_sum_of_distinct_counts_for_unequal_libraries() {
+        let counts = [2usize, 3, 4, 5];
+        let owned: Vec<IndexReader> = counts
+            .iter()
+            .enumerate()
+            .map(|(lib, &n)| {
+                let docs: Vec<(String, String)> = (0..n)
+                    .map(|i| {
+                        (
+                            format!("/unequal/lib{lib}/f{i}.txt"),
+                            "不等库样本".to_string(),
+                        )
+                    })
+                    .collect();
+                let refs: Vec<(&str, &str)> = docs
+                    .iter()
+                    .map(|(p, b)| (p.as_str(), b.as_str()))
+                    .collect();
+                reader_with(&refs)
+            })
+            .collect();
+        let readers: Vec<&IndexReader> = owned.iter().collect();
+        let (hits, total, lower_bound) = search_with_total_multi(
+            &readers,
+            "不等库样本",
+            &SearchOptions { mode: Mode::Precise, limit: 20, offset: 0 },
+        )
+        .unwrap();
+        let expected: usize = counts.iter().sum();
+        assert_eq!(total, expected, "total is the direct sum: 2+3+4+5 = 14");
+        assert!(!lower_bound);
+        assert_eq!(hits.len(), expected, "all distinct files appear in the window");
+        let mut paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        let before = paths.len();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!(paths.len(), before, "no duplicate path across libraries");
+    }
+
+    /// #219 code-review guard: pin the guard-truncation caliber at the pure
+    /// function seam. The `docs = 25000 > SEARCH_GUARD` baseline scenario had
+    /// only benchmark coverage; here a library holds more matches than the
+    /// 20k guard, so the fast path's per-library read is deliberately bounded
+    /// while the global window must still match the pre-#223 full merge
+    /// byte-for-byte.
+    ///
+    /// Red→green note: on pairwise-disjoint libraries the old full merge is
+    /// itself byte-for-byte equivalent, so this equivalence guard PASSES on
+    /// the pre-#223 code too — the red phase against the old implementation is
+    /// structurally unobservable. It is kept as a regression guard; the
+    /// performance gain is evidenced by the benchmark doc, not by this test.
+    #[test]
+    fn multi_guard_truncated_read_matches_legacy_full_merge_in_both_modes() {
+        const BIG_DOCS: usize = SEARCH_GUARD + 50;
+        const SMALL_DOCS: usize = 8;
+        const NEEDLE: &str = "护栏截断样本";
+
+        // One library above the guard + one small disjoint library. Built once
+        // and shared by both modes to keep the corpus-build cost to one pass.
+        let big_docs: Vec<(String, String)> = (0..BIG_DOCS)
+            .map(|i| {
+                (
+                    format!("/guard/big/f{i:05}.txt"),
+                    format!("{NEEDLE} 文档 {i:05} 填充内容"),
+                )
+            })
+            .collect();
+        let big_refs: Vec<(&str, &str)> = big_docs
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        let big = reader_with(&big_refs);
+
+        let small_docs: Vec<(String, String)> = (0..SMALL_DOCS)
+            .map(|i| {
+                (
+                    format!("/guard/small/f{i:02}.txt"),
+                    format!("{NEEDLE} 文档 {i:02} 填充内容"),
+                )
+            })
+            .collect();
+        let small_refs: Vec<(&str, &str)> = small_docs
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        let small = reader_with(&small_refs);
+
+        assert!(
+            big.searcher().num_docs() as usize > SEARCH_GUARD,
+            "the synthetic library must exceed the 20k guard"
+        );
+        let readers: Vec<&IndexReader> = vec![&big, &small];
+
+        for mode in [Mode::Precise, Mode::Fuzzy] {
+            for opts in [
+                SearchOptions { mode, limit: 20, offset: 0 },
+                SearchOptions { mode, limit: 3, offset: 1 },
+            ] {
+                let label = format!("guard mode={mode:?} opts={opts:?}");
+                let fast = search_with_total_multi(&readers, NEEDLE, &opts)
+                    .unwrap_or_else(|e| panic!("{label}: fast path: {e}"));
+                let legacy = legacy_full_merge_multi(&readers, NEEDLE, &opts);
+                assert_eq!(fast.1, legacy.1, "{label}: total");
+                assert_eq!(fast.2, legacy.2, "{label}: lower_bound");
+                assert_same_hits(&label, &fast.0, &legacy.0);
+
+                assert!(
+                    fast.1 > SEARCH_GUARD,
+                    "{label}: disjoint total must exceed the 20k guard, got {}",
+                    fast.1
+                );
+                assert!(
+                    fast.0.len() <= opts.limit,
+                    "{label}: the caller's hit window must be respected"
+                );
+                let mut paths: Vec<&str> = fast.0.iter().map(|h| h.path.as_str()).collect();
+                let before = paths.len();
+                paths.sort_unstable();
+                paths.dedup();
+                assert_eq!(paths.len(), before, "{label}: no duplicate path");
+            }
+        }
     }
 }
