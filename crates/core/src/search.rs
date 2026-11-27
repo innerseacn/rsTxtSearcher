@@ -2587,4 +2587,89 @@ mod tests {
         paths.dedup();
         assert_eq!(paths.len(), before, "no duplicate path across libraries");
     }
+
+    /// #219 code-review guard: pin the guard-truncation caliber at the pure
+    /// function seam. The `docs = 25000 > SEARCH_GUARD` baseline scenario had
+    /// only benchmark coverage; here a library holds more matches than the
+    /// 20k guard, so the fast path's per-library read is deliberately bounded
+    /// while the global window must still match the pre-#223 full merge
+    /// byte-for-byte.
+    ///
+    /// Red→green note: on pairwise-disjoint libraries the old full merge is
+    /// itself byte-for-byte equivalent, so this equivalence guard PASSES on
+    /// the pre-#223 code too — the red phase against the old implementation is
+    /// structurally unobservable. It is kept as a regression guard; the
+    /// performance gain is evidenced by the benchmark doc, not by this test.
+    #[test]
+    fn multi_guard_truncated_read_matches_legacy_full_merge_in_both_modes() {
+        const BIG_DOCS: usize = SEARCH_GUARD + 50;
+        const SMALL_DOCS: usize = 8;
+        const NEEDLE: &str = "护栏截断样本";
+
+        // One library above the guard + one small disjoint library. Built once
+        // and shared by both modes to keep the corpus-build cost to one pass.
+        let big_docs: Vec<(String, String)> = (0..BIG_DOCS)
+            .map(|i| {
+                (
+                    format!("/guard/big/f{i:05}.txt"),
+                    format!("{NEEDLE} 文档 {i:05} 填充内容"),
+                )
+            })
+            .collect();
+        let big_refs: Vec<(&str, &str)> = big_docs
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        let big = reader_with(&big_refs);
+
+        let small_docs: Vec<(String, String)> = (0..SMALL_DOCS)
+            .map(|i| {
+                (
+                    format!("/guard/small/f{i:02}.txt"),
+                    format!("{NEEDLE} 文档 {i:02} 填充内容"),
+                )
+            })
+            .collect();
+        let small_refs: Vec<(&str, &str)> = small_docs
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        let small = reader_with(&small_refs);
+
+        assert!(
+            big.searcher().num_docs() as usize > SEARCH_GUARD,
+            "the synthetic library must exceed the 20k guard"
+        );
+        let readers: Vec<&IndexReader> = vec![&big, &small];
+
+        for mode in [Mode::Precise, Mode::Fuzzy] {
+            for opts in [
+                SearchOptions { mode, limit: 20, offset: 0 },
+                SearchOptions { mode, limit: 3, offset: 1 },
+            ] {
+                let label = format!("guard mode={mode:?} opts={opts:?}");
+                let fast = search_with_total_multi(&readers, NEEDLE, &opts)
+                    .unwrap_or_else(|e| panic!("{label}: fast path: {e}"));
+                let legacy = legacy_full_merge_multi(&readers, NEEDLE, &opts);
+                assert_eq!(fast.1, legacy.1, "{label}: total");
+                assert_eq!(fast.2, legacy.2, "{label}: lower_bound");
+                assert_same_hits(&label, &fast.0, &legacy.0);
+
+                assert!(
+                    fast.1 > SEARCH_GUARD,
+                    "{label}: disjoint total must exceed the 20k guard, got {}",
+                    fast.1
+                );
+                assert!(
+                    fast.0.len() <= opts.limit,
+                    "{label}: the caller's hit window must be respected"
+                );
+                let mut paths: Vec<&str> = fast.0.iter().map(|h| h.path.as_str()).collect();
+                let before = paths.len();
+                paths.sort_unstable();
+                paths.dedup();
+                assert_eq!(paths.len(), before, "{label}: no duplicate path");
+            }
+        }
+    }
 }

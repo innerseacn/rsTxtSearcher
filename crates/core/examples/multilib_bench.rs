@@ -9,8 +9,10 @@
 //! point the desktop app and the read-only agent use.
 //!
 //! Two query shapes:
-//! - `wide`: a needle carried by **every** document (stresses fan-out merge,
-//!   per-library read-back, cross-library dedup and the final sort).
+//! - `wide`: a needle carried by **every** document (stresses fan-out, the
+//!   per-library bounded read-back at `SEARCH_GUARD`, the global (score, mtime)
+//!   sort and the caller's result window). The libraries are disjoint, so
+//!   there is no cross-library dedup step after #223.
 //! - `narrow`: a needle carried by exactly **one** document per library.
 //!
 //! Run the full sweep recorded in `docs/benchmarks/multilib-query-perf.md`:

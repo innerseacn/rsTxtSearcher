@@ -21,7 +21,7 @@
   - `wide`：`基准样本`，**每个文档**都含该词，压满整个 fan-out、库内读回、跨库去重与最终排序。
   - `narrow`：`稀有标识`，**每库仅 1 个文档**含该词，测量快路的固定开销。
 - 每次计时前做 **1 次未计入的 warm-up**（预热 mmap 页与 rayon 池）；每个采样都断言 `(hits.len(), total, total_is_lower_bound)` 与 warm-up 完全一致，否则基准直接失败。
-- 查询选项固定：`SearchOptions { mode, limit: 20, offset: 0 }`。`limit` 是调用方窗口；合并函数内部按现状以 `num_docs` 读回每库全量命中，再在合并后取窗口。
+- 查询选项固定：`SearchOptions { mode, limit: 20, offset: 0 }`。`limit` 是调用方窗口；合并函数内部按现状以 `num_docs` 读回每库全量命中，再在合并后取窗口。**该句只描述「优化前基线」路径**：#223 起多库合并改为每库以 `limit = SEARCH_GUARD = 20000`、`offset = 0` 有界读回，`total` 直接求和，全局排序后再应用调用方窗口（见下文 #223 实测节）。
 - `--self-check` 在小语料上于同一公开接缝断言可观察结果（库文档数、`total`、窗口长度、路径唯一性），通过后才信任计时。已实测红→绿：把 `wide total` 期望从 `docs × readers` 改成 `+1` 时该检查以 rc=101 失败，恢复后通过。
 
 ## 复现命令
