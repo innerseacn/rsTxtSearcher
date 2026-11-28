@@ -12,6 +12,7 @@ use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{
     FailReason, FileRecord, FileStatus, Registry, UnsupportedFile,
 };
+use rstxt_core::rootset;
 use rstxt_core::shards::FileShard;
 use walkdir::{DirEntry, WalkDir};
 
@@ -305,13 +306,13 @@ pub struct Scanner {
     registry: Registry,
     indexer: Indexer,
     config: Config,
-    /// Scan roots with every spelling we accept for them, computed once — see
-    /// [`RootSpelling`]. The walk hands back paths built from the root exactly
-    /// as configured, but notify (FSEvents) resolves it first (`/var/…` →
-    /// `/private/var/…`), so one root has more than one spelling and both the
-    /// exclusion rules (#81) and the registry keys (#84) have to speak all of
-    /// them.
-    roots: Vec<RootSpelling>,
+    /// Scan roots, as configured. The walk hands back paths built from the root
+    /// exactly as configured, but notify (FSEvents) resolves it first (`/var/…`
+    /// → `/private/var/…`), so one root has more than one spelling: every
+    /// spelling is derived through [`rootset`] and cached in `root_spellings`,
+    /// which the per-row sweep consults without repeating `canonicalize`.
+    roots: Vec<PathBuf>,
+    root_spellings: Vec<PathBuf>,
     pending_ops: u64,
     /// Where a declined file is written down: `<data dir>/logs/scan-failures.log`
     /// in production, a temp path in tests. Required rather than optional — a
@@ -371,16 +372,14 @@ impl Scanner {
         config: Config,
         failures_log: PathBuf,
     ) -> Self {
-        let roots = config
-            .include_roots
-            .iter()
-            .map(|r| RootSpelling::new(r))
-            .collect();
+        let roots = config.include_roots.clone();
+        let root_spellings = roots.iter().flat_map(|r| rootset::spellings(r)).collect();
         Scanner {
             registry,
             indexer,
             config,
             roots,
+            root_spellings,
             pending_ops: 0,
             failures_log,
             local_roots: Vec::new(),
@@ -411,11 +410,12 @@ impl Scanner {
     ///
     /// Deliberately *not* `std::fs::canonicalize` on the file: on a delete event
     /// the file is already gone, canonicalize fails, and the key would flip
-    /// spelling exactly when it must not. Root rewriting is pure path algebra.
+    /// spelling exactly when it must not. Root rewriting is pure path algebra
+    /// (the shared fold lives in [`rootset::configured_path`]).
     fn key_for(&self, path: &Path) -> PathBuf {
         self.roots
             .iter()
-            .find_map(|root| root.configured_path(path))
+            .find_map(|root| rootset::configured_path(path, root))
             .unwrap_or_else(|| path.to_path_buf())
     }
 
@@ -428,22 +428,25 @@ impl Scanner {
     /// the same roots is a no-op.
     fn note_scan_roots(&mut self, roots: &[PathBuf]) {
         for root in roots {
-            if self.roots.iter().any(|r| r.configured == *root) {
+            if self.roots.iter().any(|r| r == root) {
                 continue;
             }
-            self.roots.push(RootSpelling::new(root));
+            self.root_spellings.extend(rootset::spellings(root));
+            self.roots.push(root.clone());
         }
     }
 
     /// Every spelling of every known scan root — what the exclusion rules match
     /// against, so a path spelled differently than its root is still judged.
     fn root_spellings(&self) -> Vec<PathBuf> {
-        self.roots.iter().flat_map(|r| r.all_spellings()).collect()
+        self.root_spellings.clone()
     }
 
     /// Whether `path` sits under any known scan root, in any spelling.
     fn under_any_root(&self, path: &Path) -> bool {
-        self.roots.iter().any(|r| r.owns(path))
+        self.root_spellings
+            .iter()
+            .any(|s| rootset::under(path, s))
     }
 
     /// The one admission chain shared by both single-file entry points (#144).
@@ -465,7 +468,7 @@ impl Scanner {
         // never this one. The watcher normally routes its events to that
         // library; this guard is the backstop for any event that reaches the
         // global scanner by another path (and sweeps a pre-stage-4 stale row).
-        if self.local_roots.iter().any(|r| strip_prefix_ci(path, r).is_some()) {
+        if self.local_roots.iter().any(|r| rootset::under(path, r)) {
             if self.registry.get(&path_str)?.is_some() {
                 self.remove_file(path)?;
             }
@@ -852,7 +855,7 @@ impl Scanner {
                     if e.file_type().is_dir()
                         && local_roots
                             .iter()
-                            .any(|r| path_under_root(e.path(), r))
+                            .any(|r| rootset::under(e.path(), r))
                     {
                         return false;
                     }
@@ -922,7 +925,7 @@ impl Scanner {
                 || self
                     .local_roots
                     .iter()
-                    .any(|r| path_under_root(Path::new(&rec.path), r));
+                    .any(|r| rootset::under(Path::new(&rec.path), r));
             if owned {
                 self.registry.remove(&rec.path)?;
                 self.indexer.remove(&rec.path)?;
@@ -944,7 +947,7 @@ impl Scanner {
                 || self
                     .local_roots
                     .iter()
-                    .any(|r| path_under_root(Path::new(&f.path), r));
+                    .any(|r| rootset::under(Path::new(&f.path), r));
             if owned {
                 self.registry.remove_unsupported(&f.path)?;
                 self.pending_ops += 1;
@@ -1054,134 +1057,17 @@ impl Scanner {
     }
 }
 
-/// One scan root together with every spelling it is known by.
-///
-/// A scan root is a *configured* path, but the operating system reports paths
-/// under it in whatever spelling the root resolves to: on macOS a `/var/…`
-/// root (and every `$TMPDIR`) comes back from FSEvents as `/private/var/…`, on
-/// Linux `/home/u` and a bind mount may differ the same way, and a Windows
-/// junction resolves on every event. The configured spelling is the one the
-/// user wrote in `config.toml` and the one results display, so it is also the
-/// one we key the registry and the index by — see [`Scanner::key_for`].
-#[derive(Debug, Clone)]
-struct RootSpelling {
-    /// The root as configured: the spelling all keys are written in.
-    configured: PathBuf,
-    /// The symlink-resolved spelling, when it differs (`None` if the root is
-    /// already fully resolved, or does not exist).
-    resolved: Option<PathBuf>,
-}
-
-/// `path.strip_prefix(base)`, case-insensitively on Windows.
-///
-/// Windows paths are case-insensitive at the filesystem level, but Rust's
-/// `Path::strip_prefix` compares components byte-for-byte. A watcher event may
-/// report `C:\Users\...` while `config.toml` says `c:\users\...`; without
-/// this helper the event would miss the root and create a second registry row.
-/// The remainder keeps the reported spelling; only the prefix comparison is
-/// case-folded, and the result is joined onto the configured spelling.
-/// #201 stage 4: whether `path` sits at or below `root`, using the same
-/// component-wise, case-folded-on-Windows comparison as the scanner's own path
-/// identity ([`strip_prefix_ci`]). Used by the watcher to route a file event to
-/// the library that owns it instead of guessing from a raw string prefix.
-pub(crate) fn path_under_root(path: &Path, root: &Path) -> bool {
-    strip_prefix_ci(path, root).is_some()
-}
-
-/// #201 stage 4: whether two roots name the same directory. Reuses
-/// [`strip_prefix_ci`] in both directions so the case-folding rule stays in one
-/// place (no duplicate of `config::same_root`).
-pub(crate) fn same_root(a: &Path, b: &Path) -> bool {
-    path_under_root(a, b) && path_under_root(b, a)
-}
-
-/// #201 stage 4: every accepted spelling of `root` — the configured path plus
-/// its canonicalized form, exactly the set [`RootSpelling`] keys paths with.
-/// The watcher routes an event by all of these so a symlink-resolved path
-/// (`/var/…` → `/private/var/…`) still lands in the library that owns the root
-/// instead of falling through to the global scanner.
-pub(crate) fn root_spellings_of(root: &Path) -> Vec<PathBuf> {
-    RootSpelling::new(root).all_spellings()
-}
-
-fn strip_prefix_ci(path: &Path, base: &Path) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let path_components: Vec<_> = path.components().collect();
-        let base_components: Vec<_> = base.components().collect();
-        if path_components.len() < base_components.len() {
-            return None;
-        }
-        for (path_component, base_component) in path_components.iter().zip(&base_components) {
-            let path_part = path_component.as_os_str().to_string_lossy().to_lowercase();
-            let base_part = base_component.as_os_str().to_string_lossy().to_lowercase();
-            if path_part != base_part {
-                return None;
-            }
-        }
-        let mut rest = PathBuf::new();
-        for component in &path_components[base_components.len()..] {
-            rest.push(component.as_os_str());
-        }
-        Some(rest)
-    }
-    #[cfg(not(windows))]
-    {
-        path.strip_prefix(base).ok().map(Path::to_path_buf)
-    }
-}
-
-impl RootSpelling {
-    fn new(configured: &Path) -> Self {
-        let resolved = std::fs::canonicalize(configured)
-            .ok()
-            .filter(|c| c != configured);
-        RootSpelling {
-            configured: configured.to_path_buf(),
-            resolved,
-        }
-    }
-
-    /// `path` rewritten onto the configured spelling, or `None` when `path` is
-    /// not under this root at all.
-    fn configured_path(&self, path: &Path) -> Option<PathBuf> {
-        if let Some(rel) = strip_prefix_ci(path, &self.configured) {
-            return Some(self.configured.join(rel));
-        }
-        let resolved = self.resolved.as_ref()?;
-        let rel = strip_prefix_ci(path, resolved)?;
-        Some(self.configured.join(rel))
-    }
-
-    /// Both spellings, for the exclusion rules to match against.
-    fn all_spellings(&self) -> Vec<PathBuf> {
-        let mut out = vec![self.configured.clone()];
-        if let Some(resolved) = &self.resolved {
-            out.push(resolved.clone());
-        }
-        out
-    }
-
-    /// Whether `path` is under this root in any spelling.
-    fn owns(&self, path: &Path) -> bool {
-        strip_prefix_ci(path, &self.configured).is_some()
-            || self
-                .resolved
-                .as_ref()
-                .is_some_and(|resolved| strip_prefix_ci(path, resolved).is_some())
-    }
-}
-
 /// `skip_hidden` (票 #81): true when `path` carries a `.`-prefixed component
 /// *below* one of `roots`. Roots themselves are exempt — a hidden directory you
 /// asked to scan keeps indexing its plain files — and the same root-relative
 /// rule feeds both the walk (`should_skip_file`) and the notify funnel
 /// (`update_if_changed`) so they can never disagree. Callers pass every
-/// spelling of the root they have ([`Scanner::rule_roots`]); a path outside all
-/// of them is not ours to judge → `false`.
+/// spelling of the root they have ([`Scanner::root_spellings`], derived from
+/// [`rootset::spellings`]); a path outside all of them is not ours to judge →
+/// `false`.
 fn hidden_below<T: AsRef<Path>>(path: &Path, roots: &[T]) -> bool {
     roots.iter().any(|root| {
-        strip_prefix_ci(path, root.as_ref()).is_some_and(|rel| {
+        rootset::relative(path, root.as_ref()).is_some_and(|rel| {
             rel.components()
                 .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
         })
@@ -1196,7 +1082,7 @@ fn hidden_below<T: AsRef<Path>>(path: &Path, roots: &[T]) -> bool {
 /// so the single-file admission chain guards it too.
 fn local_index_below<T: AsRef<Path>>(path: &Path, roots: &[T]) -> bool {
     roots.iter().any(|root| {
-        strip_prefix_ci(path, root.as_ref()).is_some_and(|rel| {
+        rootset::relative(path, root.as_ref()).is_some_and(|rel| {
             rel.components().any(|c| {
                 c.as_os_str()
                     .to_string_lossy()
@@ -1228,7 +1114,7 @@ fn should_skip_file_with(path: &Path, rules: &ScanRules<'_>) -> bool {
     if rules
         .local_roots
         .iter()
-        .any(|r| strip_prefix_ci(path, r).is_some())
+        .any(|r| rootset::under(path, r))
     {
         return true;
     }
@@ -1306,7 +1192,7 @@ fn count_candidates(
             if e.file_type().is_dir()
                 && walker_locals
                     .iter()
-                    .any(|r| path_under_root(e.path(), r))
+                    .any(|r| rootset::under(e.path(), r))
             {
                 return false;
             }
@@ -1388,15 +1274,19 @@ mod tests {
     #[test]
     fn windows_root_matching_is_case_insensitive() {
         let configured = Path::new(r"c:\Users\Inner\Docs");
-        let root = RootSpelling::new(configured);
         let event_path = Path::new(r"C:\users\inner\docs\a.txt");
 
         assert_eq!(
-            root.configured_path(event_path),
+            rootset::configured_path(event_path, configured),
             Some(PathBuf::from(r"c:\Users\Inner\Docs\a.txt")),
             "a differently-cased event path must key back to the configured spelling"
         );
-        assert!(root.owns(event_path));
+        assert!(
+            rootset::spellings(configured)
+                .iter()
+                .any(|s| rootset::under(event_path, s)),
+            "the event is owned by this root in at least one spelling"
+        );
     }
 
     #[test]

@@ -10,13 +10,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{self, FileRecord, FileStatus, Registry, UnsupportedExt, UnsupportedFile};
+use rstxt_core::rootset;
 use rstxt_core::unindexed::{self, UnindexedFile, UnindexedGroup, UNINDEXED_GROUPS};
 use tantivy::Index;
 
 use crate::config::{self, Config};
 use crate::scheduler::Scheduler;
 use crate::scanner::{
-    same_root, ReextractError, ReparseCounts, ScanError, ScanProgress, Scanner, UpdateOutcome,
+    ReextractError, ReparseCounts, ScanError, ScanProgress, Scanner, UpdateOutcome,
 };
 use crate::watcher::{WatchTarget, Watcher};
 
@@ -252,11 +253,11 @@ impl Service {
         // Invariant 1/6: the global scanner scans only `include_roots −
         // local_index_roots`, and its config/spelling table must NOT own any
         // local root — otherwise a resolved-spelling watcher event could be
-        // misrouted into the global library. Case-folding via `same_root`
+        // misrouted into the global library. Case-folding via `rootset::same`
         // (Windows) as required by AGENTS.md:60.
         let global_roots: Vec<PathBuf> = roots
             .iter()
-            .filter(|r| !local_roots.iter().any(|l| same_root(l, r)))
+            .filter(|r| !local_roots.iter().any(|l| rootset::same(l, r)))
             .cloned()
             .collect();
         let mut global_cfg = cfg.clone();
@@ -941,7 +942,7 @@ fn watch_targets_for(local_roots: &[PathBuf], local_indexes: &[LocalIndex]) -> V
             root: root.clone(),
             scanner: local_indexes
                 .iter()
-                .find(|l| same_root(&l.root, root))
+                .find(|l| rootset::same(&l.root, root))
                 .map(|l| Arc::clone(&l.scanner)),
         })
         .collect()
@@ -1249,7 +1250,7 @@ mod tests {
         {
             let g = old.scanner.lock().unwrap_or_else(PoisonError::into_inner);
             assert!(g.registry().list().unwrap().iter().any(|r| {
-                crate::scanner::path_under_root(Path::new(&r.path), &root)
+                rootset::under(Path::new(&r.path), &root)
             }), "pre-stage-4 build really left a global row");
         }
         drop(old);
@@ -1265,7 +1266,7 @@ mod tests {
         {
             let g = upgraded.scanner.lock().unwrap_or_else(PoisonError::into_inner);
             let leaked: Vec<_> = g.registry().list().unwrap().into_iter()
-                .filter(|r| crate::scanner::path_under_root(Path::new(&r.path), &root))
+                .filter(|r| rootset::under(Path::new(&r.path), &root))
                 .map(|r| r.path).collect();
             assert!(leaked.is_empty(), "stale global rows must be swept: {leaked:?}");
         }
@@ -1305,13 +1306,13 @@ mod tests {
             let g = svc.scanner.lock().unwrap_or_else(PoisonError::into_inner);
             let rows = g.registry().list().unwrap();
             assert!(
-                rows.iter().all(|r| !crate::scanner::path_under_root(Path::new(&r.path), &root)),
+                rows.iter().all(|r| !rootset::under(Path::new(&r.path), &root)),
                 "global files leaked: {:?}",
                 rows.iter().map(|r| &r.path).collect::<Vec<_>>()
             );
             let uns = g.registry().list_unsupported_files().unwrap();
             assert!(
-                uns.iter().all(|f| !crate::scanner::path_under_root(Path::new(&f.path), &root)),
+                uns.iter().all(|f| !rootset::under(Path::new(&f.path), &root)),
                 "global unsupported ledger leaked"
             );
         };
@@ -1370,7 +1371,7 @@ mod tests {
         let g = service.scanner.lock().unwrap_or_else(PoisonError::into_inner);
         let rows = g.registry().list().unwrap();
         assert!(
-            rows.iter().all(|r| !crate::scanner::path_under_root(Path::new(&r.path), &root)),
+            rows.iter().all(|r| !rootset::under(Path::new(&r.path), &root)),
             "skipped read-only root must not leak into global: {:?}",
             rows.iter().map(|r| &r.path).collect::<Vec<_>>()
         );
@@ -1410,7 +1411,7 @@ mod tests {
             let g = svc.scanner.lock().unwrap_or_else(PoisonError::into_inner);
             assert!(
                 g.registry().list().unwrap().iter().all(|r| {
-                    !crate::scanner::path_under_root(Path::new(&r.path), &root)
+                    !rootset::under(Path::new(&r.path), &root)
                 }),
                 "global must have no row for the in-place root"
             );

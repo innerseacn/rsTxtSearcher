@@ -4,6 +4,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use rstxt_core::rootset;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,45 +86,6 @@ pub fn local_index_dir(root: &Path) -> PathBuf {
     root.join(LOCAL_INDEX_DIR_NAME)
 }
 
-/// 同一个 root 的两种拼写是否相等。Windows 路径大小写不敏感（与
-/// `scanner::strip_prefix_ci` 的路线一致），别处则按字节比较。
-fn same_root(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
-}
-
-/// #221: if two roots name directories where one is a **strict ancestor** of
-/// the other (the spec's 「相交」), return the pair ordered (ancestor, descendant).
-/// Reuses the scanner's component-wise, case-folded-on-Windows path identity and
-/// every accepted spelling of a root (configured + symlink/junction-resolved), so
-/// an alias cannot hide a nesting. Identical spellings are disjoint by construction.
-fn overlapping_roots(a: &Path, b: &Path) -> Option<(PathBuf, PathBuf)> {
-    let a_spellings = crate::scanner::root_spellings_of(a);
-    let b_spellings = crate::scanner::root_spellings_of(b);
-    for sa in &a_spellings {
-        for sb in &b_spellings {
-            let a_under_b = crate::scanner::path_under_root(sa, sb);
-            let b_under_a = crate::scanner::path_under_root(sb, sa);
-            // `path_under_root` is true for equality too; XOR keeps equal
-            // spellings legal while flagging a strict ancestor in either direction.
-            if a_under_b != b_under_a {
-                return Some(if a_under_b {
-                    (b.to_path_buf(), a.to_path_buf())
-                } else {
-                    (a.to_path_buf(), b.to_path_buf())
-                });
-            }
-        }
-    }
-    None
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -190,7 +152,7 @@ impl Config {
         let invalid: Vec<PathBuf> = self
             .local_index_roots
             .iter()
-            .filter(|r| !self.include_roots.iter().any(|inc| same_root(inc, r)))
+            .filter(|r| !self.include_roots.iter().any(|inc| rootset::same(inc, r)))
             .cloned()
             .collect();
         if !invalid.is_empty() {
@@ -203,22 +165,13 @@ impl Config {
         // startup with the offending pairs, never auto-fixed or silently slowed.
         let mut roots: Vec<PathBuf> = Vec::new();
         for root in self.include_roots.iter().chain(self.local_index_roots.iter()) {
-            if !roots.iter().any(|known| same_root(known, root)) {
+            if !roots.iter().any(|known| rootset::same(known, root)) {
                 roots.push(root.clone());
             }
         }
-        let mut overlapping: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for i in 0..roots.len() {
-            for j in (i + 1)..roots.len() {
-                if let Some(pair) = overlapping_roots(&roots[i], &roots[j]) {
-                    overlapping.push(pair);
-                }
-            }
-        }
-        if overlapping.is_empty() {
-            Ok(())
-        } else {
-            Err(ConfigError::OverlappingIndexRoots(overlapping))
+        match rootset::disjoint(&roots) {
+            Ok(()) => Ok(()),
+            Err(overlapping) => Err(ConfigError::OverlappingIndexRoots(overlapping)),
         }
     }
 }
@@ -638,16 +591,6 @@ preview_wrap = false
             "got {err:?}"
         );
         assert!(err.to_string().contains("/elsewhere"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn same_root_is_case_insensitive_on_windows() {
-        assert!(same_root(
-            Path::new(r"D:\Docs"),
-            Path::new(r"d:\docs")
-        ));
-        assert!(!same_root(Path::new(r"D:\Docs"), Path::new(r"D:\Other")));
     }
 
     // #221 red→green: nested roots must be rejected at validation time.
