@@ -595,3 +595,39 @@
   期望：宽命中 `min_ms` / `median_ms` 不高于「优化前」基线，`docs=25000` 护栏压力场景改善应最明显；若某次采样无改善或更慢，如实记录离群值并以 min / median 为准，不得删除不利采样；`--self-check` 必须先通过。
 - [ ] **⑥ 前置不变量不可绕过（触发词：嵌套 / 相交 / 闸门 / 回退 / 慢路）** — 故意配置一对嵌套根（依 AH 节），确认保存 / 启动被拒；再确认没有任何「悄悄变慢但能跑」的兼容路径。
   期望：相交配置一律被 AH 闸门拒绝，不存在运行时检测后回退的慢路；修正为互不相交后才进入本快路。
+
+## AK. 根身份原语收敛 rootset（#230 / #225 定案 A）
+
+> #230 把三份路径身份谓词（`config::same_root` / `scanner::same_root` / `ipc::root_contains`）收敛到 core `rootset` 深模块，统一逐分量折叠；不相交校验仍在保存 / 启动两闸门，配置期拒绝、零运行时回退。GS 闸门只证明代码绿，**不声称已真机验证**；本节 checkbox 未逐项 PASS 前不得关票。
+
+- [ ] **① Windows junction 双拼写下 preview / snippet 仍归就地库（触发词：junction / 解析前拼写 / 解析后拼写 / preview / snippet / 就地库；改动文件 `crates/core/src/rootset.rs`、`crates/app/src/ipc.rs`）** — 在 Windows 原生机配置根写解析前拼写、命中路径为解析后拼写（junction 别名），对该路径取预览与 snippet。
+  期望：两条路径都落到就地库，不回退主库；结果主键仍显示配置拼写；桌面与 agent 路由一致。
+- [ ] **② 盘符大小写漂移下主键仍为配置拼写（触发词：盘符 / 大小写 / 配置拼写 / 主键 / Windows；改动文件 `crates/core/src/rootset.rs`、`crates/service/src/scanner.rs`）** — 配置根写 `D:\Private`，用 `d:\private\a.txt` 拼写命中同一文件。
+  期望：命中 / 预览 / snippet 正常，显示主键为配置拼写、无重复行；ADR-0006 决策 6 不破坏。
+
+## AL. 配置/就地库派生收敛 LibraryLayout（#231 / #226 定案 A）
+
+> #231 把 `<root>/.rstxt-index` 派生与最小 TOML 读取收进 core `LibraryLayout`，core 手写 parser 删除；service `load` 仍把坏配置冒泡为 `Err`，agent 显式降级为空就地库。GS 闸门只证明代码绿，**不声称已真机验证**；本节 checkbox 未逐项 PASS 前不得关票。
+
+- [ ] **① 改扫描根保存再启动就地库仍在（触发词：设置页 / 保存 / 启动 / 就地库 / 配置丢失；改动文件 `crates/service/src/config.rs`、`crates/core/src/library_layout.rs`）** — 在设置页改扫描根并保存，然后重启应用；再在 Windows 原生机用同一份 `config.toml` 启动一次。
+  期望：就地库仍在、无「配置丢失」；主库与就地库的根列表与保存前逐项一致。
+- [ ] **② 坏 config.toml 下 CLI/MCP 只读降级为单库（触发词：坏配置 / CLI / MCP / 只读 / 降级 / 零写；改动文件 `crates/core/src/agent_api.rs`）** — 手工写入 malformed `config.toml`，分别用桌面 UI 与只读 agent（CLI / MCP）搜索。
+  期望：service 报明确 `Err`；agent 继续只读降级为单库，config.toml mtime 不变、不创建 `logs/data-dir.log`；桌面与 agent 都不写盘。
+
+## AM. 预览命中投影纯函数（#234 / #229 定案 A）
+
+> #234 把命中投影抽成 `preview-tools.ts` 的纯函数 `previewHits`，n/m 计数、直方图、命中列表三处消费同一结果，DOM 只保留滚动定位。node 测试与构建全绿只证明投影与基线一致，**不声称已真机验证**；本节 checkbox 未逐项 PASS 前不得关票。
+
+- [ ] **① 预览命中三处同源、DOM 不变（触发词：预览命中 / n/m / 命中导航 / 直方图 / 命中列表 / CRLF / 跨分块；改动文件 `frontend/src/main.ts` 的 `collectPreviewHits`/`renderPreviewNav`、`frontend/src/preview-tools.ts` 的 `previewHits`）** — 打开含 CRLF 的多命中文本预览（含跨分块续读的大文件），对照迁移前后：n/m 计数、⌃/⌄ 命中导航顺序、直方图分桶、命中列表行号与 snippet 逐项一致。
+  期望：三处完全同源、无漂移；F3 / Shift+F3 顺序与 n/m 对得上；CRLF 与跨分块续读下命中位置不偏移。
+- [ ] **② 表格逐单元格与内层高亮独立（触发词：表格单元格 / snippet / 预览内再搜索 / pv-hit / pv-both / Windows 原生；改动文件 `frontend/src/main.ts` 的 `collectPreviewHits`、`frontend/src/preview-tools.ts` 的 `previewHits`）** — 打开 CSV/XLSX 预览确认命中 snippet 只含当前单元格、不跨列合并；在「预览内再搜索」输入与外层词重叠的词（outer=报告 / inner=告）；Windows 原生 `npm run tauri dev` 同样逐项确认。
+  期望：snippet 不出现 `join(" ")` 合并痕迹；重叠词按 pv-hit + pv-both 计为两条；两层扫描互不污染。
+
+## AN. LibrarySet 统一库归属与预览策略（#232 / #227 定案 A）
+
+> #232 把 reader 归属与预览路由收进 core `LibrarySet`，显式归属、不回退；agent 从「遍历取第一个有正文」改为按路径路由。GS 闸门只证明代码绿，**不声称已真机验证**；本节 checkbox 未逐项 PASS 前不得关票。
+
+- [ ] **① 就地库 PDF 预览归属（触发词：就地库 / 预览 / local_index_roots / source: extract；改动文件 `crates/core/src/library_set.rs`、`crates/app/src/ipc.rs`、`crates/agent/src/ops.rs`）** — 配置 `local_index_roots` 并把同一 PDF 放进主库扫描根与该就地库；搜该 PDF 独有词点开预览。
+  期望：显示 `source: extract`、正文来自就地库；就地库那份无正文抽取时保持空预览，**绝不显示主库内容**。
+- [ ] **② root 下路径 snippet 不落主库（触发词：snippet / root / 就地库；改动文件 `crates/core/src/library_set.rs`、`crates/agent/src/ops.rs`）** — 在上述配置下对位于 root 下的命中路径取 snippet，再对 root 外路径取 snippet。
+  期望：root 下片段来自就地库或为空，不出现主库正文；root 外路径仍由主库返回，预览 / 表格 / snippet 与改动前一致。
