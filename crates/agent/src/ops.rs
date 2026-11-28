@@ -9,14 +9,17 @@ use std::path::Path;
 use std::time::Instant;
 
 use chrono::Local;
-use rstxt_core::agent_api::{open_all_index_readers, open_index_reader, DataPaths, ReadOnlyRegistry};
+use rstxt_core::agent_api::{DataPaths, ReadOnlyRegistry};
 use rstxt_core::ext_group::ext_group_for_path;
+use rstxt_core::library_set::LibrarySet;
 use rstxt_core::preview::{
-    self as core_preview, PreviewReason as CorePreviewReason, PreviewSource as CorePreviewSource,
-    SEARCH_GUARD,
+    Preview as CorePreview, PreviewReason as CorePreviewReason,
+    PreviewSource as CorePreviewSource, SEARCH_GUARD,
 };
+#[cfg(test)]
+use rstxt_core::preview as core_preview;
 use rstxt_core::search::{
-    export_terms, search_with_total, search_with_total_multi, Mode as CoreMode, SearchOptions,
+    export_terms, search_with_total_multi, Mode as CoreMode, SearchOptions,
 };
 use rstxt_core::unindexed::{self, UnindexedFile, UnindexedGroup};
 
@@ -41,19 +44,15 @@ pub fn search(paths: &DataPaths, params: &SearchParams) -> Result<SearchOut, Err
         offset: 0,
     };
     let started = Instant::now();
-    let (hits, total, total_is_lower_bound) = if paths.local_index_dirs.is_empty() {
-        // No in-place libraries: keep the exact single-library path so the
-        // CLI/MCP output stays byte-identical to the pre-stage-3 behaviour.
-        let reader = open_index_reader(&paths.index_dir()).map_err(Error::from_core)?;
-        search_with_total(&reader, &params.query, &options).map_err(search_error)?
-    } else {
-        // Main + N in-place libraries: #221's disjoint-root invariant means
-        // the merge sums per-library totals and no path can appear in two
-        // libraries; only the reader set is new here (stage 3).
-        let readers = open_all_index_readers(paths).map_err(Error::from_core)?;
-        let refs: Vec<_> = readers.iter().collect();
-        search_with_total_multi(&refs, &params.query, &options).map_err(search_error)?
-    };
+    // #232: one assembly for every read surface. With no locals `all()` is
+    // exactly one reader and `search_with_total_multi` delegates to
+    // `search_with_total`, so the CLI/MCP output stays byte-identical to the
+    // pre-stage-3 single-library path. The disjoint-root merge and its `total`
+    // sum are unchanged; only the reader set knows its roots now.
+    let set = LibrarySet::from_data_paths(paths, false).map_err(Error::from_core)?;
+    let refs = set.all();
+    let (hits, total, total_is_lower_bound) =
+        search_with_total_multi(&refs, &params.query, &options).map_err(search_error)?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let terms = export_terms(&params.query, to_core_mode(mode));
     let truncated =
@@ -103,26 +102,17 @@ pub fn search(paths: &DataPaths, params: &SearchParams) -> Result<SearchOut, Err
 }
 
 pub fn preview(paths: &DataPaths, params: &PreviewParams) -> Result<PreviewOut, Error> {
-    let readers = open_all_index_readers(paths).map_err(Error::from_core)?;
-    let mut fallback: Option<PreviewOut> = None;
-    for reader in &readers {
-        let out = preview_of(reader, &params.path, params.offset);
-        // A hit may live in any library. Only a library that actually holds
-        // the body can serve the preview: container formats (pdf/docx/…) always
-        // report `source=Extract` even when their `text` is `None`, so the
-        // source alone cannot tell "found here" from "not indexed here".
-        // Return the first library with a body; keep the first result as the
-        // fallback so an all-miss preview stays the empty result the UI shows.
-        // With no in-place libraries this returns the one main-library result,
-        // identical to the pre-stage-3 behaviour.
-        if out.text.is_some() {
-            return Ok(out);
-        }
-        if fallback.is_none() {
-            fallback = Some(out);
-        }
-    }
-    Ok(fallback.expect("open_all_index_readers always returns the main reader"))
+    // #232: route by path, never probe readers for a body. The old loop had to
+    // guess ownership from `text` because container formats report
+    // `source=Extract` even with `text=None` — the same path could fall through
+    // to the main library and leak its body. `LibrarySet::preview_of` consults
+    // exactly the owning reader; strict=false skips an unbuilt local while
+    // still refusing schema drift.
+    let set = LibrarySet::from_data_paths(paths, false).map_err(Error::from_core)?;
+    Ok(preview_out(
+        &params.path,
+        set.preview_of(&params.path, params.offset),
+    ))
 }
 
 pub fn stats(paths: &DataPaths) -> Result<StatsOut, Error> {
@@ -305,12 +295,19 @@ fn sort_hits(hits: &mut [HitOut], key: SortKey, asc: bool) {
     });
 }
 
+#[cfg(test)]
 fn preview_of(
     reader: &tantivy::IndexReader,
     path: &str,
     offset: Option<u64>,
 ) -> PreviewOut {
-    let core = core_preview::preview_of(reader, path, offset);
+    preview_out(path, core_preview::preview_of(reader, path, offset))
+}
+
+/// Core preview → CLI/MCP DTO: the `path` field is the only difference from the
+/// UI wire shape (票 #151). Used by both the routed command and the single-
+/// reader unit tests, so the two serialize identically.
+fn preview_out(path: &str, core: CorePreview) -> PreviewOut {
     PreviewOut {
         path: path.to_string(),
         text: core.text,
@@ -345,6 +342,7 @@ mod tests {
     use super::*;
     use crate::filters::hit;
     use rstxt_core::preview::PREVIEW_CHUNK;
+    use std::path::PathBuf;
 
     /// Process-unique scratch dir for tests (#140): `pid` + a monotonic
     /// counter (nanos alone can still be read as "may collide" under parallel
@@ -542,7 +540,7 @@ mod tests {
                 ("/l/only.txt", "agentfanouttoken"),
             ],
         );
-        let paths = DataPaths::at_with_local_dirs(&main_dir, [local]);
+        let paths = DataPaths::at_with_local_pairs(&main_dir, [(PathBuf::from("/l"), local)]);
         let params = SearchParams {
             query: "agentfanouttoken".into(),
             mode: None,
@@ -575,15 +573,12 @@ mod tests {
         remove_dir_all_retry(&dir);
     }
 
-    // ---- #212 review: preview path resolution across libraries ----
+    // ---- #212 review / #232: preview path ownership across libraries ----
 
     #[test]
     fn preview_locates_a_container_body_only_indexed_in_an_in_place_library() {
-        // Container formats always report `source=Extract` even when the
-        // library holds no body for the path. A pdf that lives only in an
-        // in-place library must not be mistaken for a hit in the main library
-        // (the main library returns `Extract`/`text=None` and the old predicate
-        // returned it immediately, producing an empty preview).
+        // The path sits under the configured local root, so the in-place
+        // library owns it. No probing: the local body is served directly.
         let dir = unique_test_dir("preview-local-hit");
         let main_dir = dir.join("main");
         let local = dir.join("local").join(".rstxt-index");
@@ -592,7 +587,10 @@ mod tests {
         // The main library indexes an unrelated doc; it has no row for `pdf`.
         index_dir_with(&main_dir, &[("/docs/unrelated.txt", "not the pdf")]);
         index_dir_with(&local, &[(pdf, local_body)]);
-        let paths = DataPaths::at_with_local_dirs(&main_dir, [local]);
+        let paths = DataPaths::at_with_local_pairs(
+            &main_dir,
+            [(PathBuf::from("/docs"), local)],
+        );
         let params = PreviewParams {
             path: pdf.into(),
             offset: None,
@@ -603,24 +601,28 @@ mod tests {
         assert_eq!(
             out.text.as_deref(),
             Some(local_body),
-            "main returns text=None; the first library holding a body must win"
+            "the owning in-place library serves its own body"
         );
         assert!(out.eof);
         remove_dir_all_retry(&dir);
     }
 
     #[test]
-    fn preview_keeps_the_main_body_when_both_libraries_hold_it() {
-        // Byte-for-byte regression: when the main library already holds the
-        // body, the first hit (main) is still returned unchanged.
-        let dir = unique_test_dir("preview-main-hit");
+    fn preview_routes_a_shared_path_to_the_owning_in_place_library() {
+        // #232 decision 2: explicit ownership, no fallback. The old probe-all
+        // loop returned the main body; routing by root now returns the local
+        // body for any path below the configured root.
+        let dir = unique_test_dir("preview-routed-hit");
         let main_dir = dir.join("main");
         let local = dir.join("local").join(".rstxt-index");
         let pdf = "/docs/shared.pdf";
-        let main_body = "MAIN 主库抽取正文\n";
-        index_dir_with(&main_dir, &[(pdf, main_body)]);
-        index_dir_with(&local, &[(pdf, "LOCAL 另一份正文\n")]);
-        let paths = DataPaths::at_with_local_dirs(&main_dir, [local]);
+        let local_body = "LOCAL 另一份正文\n";
+        index_dir_with(&main_dir, &[(pdf, "MAIN 主库抽取正文\n")]);
+        index_dir_with(&local, &[(pdf, local_body)]);
+        let paths = DataPaths::at_with_local_pairs(
+            &main_dir,
+            [(PathBuf::from("/docs"), local)],
+        );
         let params = PreviewParams {
             path: pdf.into(),
             offset: None,
@@ -630,9 +632,58 @@ mod tests {
         assert_eq!(out.source, PreviewSource::Extract);
         assert_eq!(
             out.text.as_deref(),
-            Some(main_body),
-            "main is the first library with a body"
+            Some(local_body),
+            "the local root owns the path — the main body must not win"
         );
+        remove_dir_all_retry(&dir);
+    }
+
+    #[test]
+    fn preview_returns_empty_when_the_owning_library_has_no_body() {
+        // The shared contract on the agent side: main holds a body, the
+        // in-place library owns the path but has no row for it. Container
+        // formats report `source=Extract` even with `text=None`; the old
+        // probe-all loop could still leak the main body. Now it must not.
+        let dir = unique_test_dir("preview-empty-owner");
+        let main_dir = dir.join("main");
+        let local = dir.join("local").join(".rstxt-index");
+        let pdf = "/docs/secret.pdf";
+        index_dir_with(&main_dir, &[(pdf, "MAIN 不应泄露\n")]);
+        index_dir_with(&local, &[("/docs/unrelated.txt", "not the pdf")]);
+        let paths = DataPaths::at_with_local_pairs(
+            &main_dir,
+            [(PathBuf::from("/docs"), local)],
+        );
+        let params = PreviewParams {
+            path: pdf.into(),
+            offset: None,
+        };
+
+        let out = preview(&paths, &params).unwrap();
+        assert_eq!(out.source, PreviewSource::Extract);
+        assert!(out.text.is_none(), "owning library has no body — never fall back");
+        assert!(out.eof && out.next_offset.is_none());
+        remove_dir_all_retry(&dir);
+    }
+
+    #[test]
+    fn preview_without_local_libraries_keeps_the_single_library_contract() {
+        // Fast-path degradation: no locals → one reader, same body/source as
+        // the pre-stage-3 single-library agent.
+        let dir = unique_test_dir("preview-single");
+        let main_dir = dir.join("main");
+        let pdf = "/docs/main-only.pdf";
+        index_dir_with(&main_dir, &[(pdf, "MAIN 唯一正文\n")]);
+        let paths = DataPaths::at(&main_dir);
+        let params = PreviewParams {
+            path: pdf.into(),
+            offset: None,
+        };
+
+        let out = preview(&paths, &params).unwrap();
+        assert_eq!(out.source, PreviewSource::Extract);
+        assert_eq!(out.text.as_deref(), Some("MAIN 唯一正文\n"));
+        assert!(out.eof && out.next_offset.is_none());
         remove_dir_all_retry(&dir);
     }
 }

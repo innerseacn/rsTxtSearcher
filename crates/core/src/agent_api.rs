@@ -110,6 +110,10 @@ impl From<tantivy::TantivyError> for AgentError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataPaths {
     pub data_dir: PathBuf,
+    /// Configured in-place roots from `config.toml`'s `local_index_roots`,
+    /// paired by index with [`DataPaths::local_index_dirs`]. These are the
+    /// ownership prefixes [`crate::library_set::LibrarySet`] routes on.
+    pub local_roots: Vec<PathBuf>,
     /// In-place index data dirs derived from `config.toml`'s
     /// `local_index_roots` — each `<root>/.rstxt-index`. Empty means the
     /// read-only surface behaves exactly like the single-library app.
@@ -127,13 +131,14 @@ impl DataPaths {
         Self::from_data_dir(readonly_data_dir())
     }
 
-    /// Derive both data dir and local index dirs from an explicit data dir.
+    /// Derive the data dir plus both local vectors from an explicit data dir.
     /// Kept private so tests can prove the zero-write contract without
     /// mutating the process-wide `RSTXT_HOME`.
     fn from_data_dir(data_dir: PathBuf) -> Self {
-        let local_index_dirs = local_index_dirs_from_config(&data_dir);
+        let (local_roots, local_index_dirs) = local_layout_from_config(&data_dir);
         DataPaths {
             data_dir,
+            local_roots,
             local_index_dirs,
         }
     }
@@ -143,18 +148,39 @@ impl DataPaths {
     pub fn at(data_dir: impl Into<PathBuf>) -> Self {
         DataPaths {
             data_dir: data_dir.into(),
+            local_roots: Vec::new(),
             local_index_dirs: Vec::new(),
         }
     }
 
-    /// Pin explicit local index data dirs (tests) without reading config.
-    pub fn at_with_local_dirs(
+    /// Pin explicit local roots (tests) and derive each index dir forward from
+    /// its root — the same derivation the config adapter uses. No config I/O.
+    pub fn at_with_local_roots(
         data_dir: impl Into<PathBuf>,
-        local_index_dirs: impl IntoIterator<Item = PathBuf>,
+        local_roots: impl IntoIterator<Item = PathBuf>,
     ) -> Self {
+        let local_roots: Vec<PathBuf> = local_roots.into_iter().collect();
+        let local_index_dirs = local_roots.iter().map(|r| library_layout::local_index_dir(r)).collect();
         DataPaths {
             data_dir: data_dir.into(),
-            local_index_dirs: local_index_dirs.into_iter().collect(),
+            local_roots,
+            local_index_dirs,
+        }
+    }
+
+    /// Pin explicit `(root, index_dir)` pairs (tests) without reading config.
+    /// The pair is the seam [`crate::library_set::LibrarySet::from_data_paths`]
+    /// uses; keeping them paired here is what removes the old "derive a root
+    /// from an index dir" guesswork.
+    pub fn at_with_local_pairs(
+        data_dir: impl Into<PathBuf>,
+        pairs: impl IntoIterator<Item = (PathBuf, PathBuf)>,
+    ) -> Self {
+        let pairs: Vec<(PathBuf, PathBuf)> = pairs.into_iter().collect();
+        DataPaths {
+            data_dir: data_dir.into(),
+            local_roots: pairs.iter().map(|(root, _)| root.clone()).collect(),
+            local_index_dirs: pairs.into_iter().map(|(_, dir)| dir).collect(),
         }
     }
 
@@ -168,22 +194,30 @@ impl DataPaths {
 }
 
 /// Read `local_index_roots` from `<data_dir>/config.toml` without writing
-/// anything. The I/O lives here (the adapter); the text goes to the pure
-/// [`library_layout::parse`] seam shared with the service.
+/// anything, and return the roots paired with their index dirs. The I/O lives
+/// here (the adapter); the text goes to the pure [`library_layout::parse`]
+/// seam shared with the service.
 ///
 /// Recorded policy (#226 A): a missing, unreadable or malformed config
 /// degrades to "no local indexes" — the read-only default, never a write, a
 /// created file, or a changed mtime. The service instead surfaces malformed
 /// input as `Err`; the two policies are deliberate, not a drift.
-fn local_index_dirs_from_config(data_dir: &Path) -> Vec<PathBuf> {
+fn local_layout_from_config(data_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let text = match std::fs::read_to_string(data_dir.join("config.toml")) {
         Ok(text) => text,
-        Err(_) => return Vec::new(),
+        Err(_) => return (Vec::new(), Vec::new()),
     };
     match library_layout::parse(&text) {
-        Ok(layout) => layout.local_index_dirs(),
-        Err(_) => Vec::new(),
+        Ok(layout) => (layout.local_index_roots.clone(), layout.local_index_dirs()),
+        Err(_) => (Vec::new(), Vec::new()),
     }
+}
+
+/// Index-dir-only view of [`local_layout_from_config`], kept for the config
+/// adapter tests; production carries both vectors through `DataPaths`.
+#[cfg(test)]
+fn local_index_dirs_from_config(data_dir: &Path) -> Vec<PathBuf> {
+    local_layout_from_config(data_dir).1
 }
 
 /// Side-effect-free twin of [`crate::paths::data_dir`]: same precedence chain,
@@ -233,33 +267,6 @@ pub fn open_index_reader(index_dir: &Path) -> Result<tantivy::IndexReader, Agent
     }
     crate::schema::register_tokenizers(&index);
     Ok(index.reader()?)
-}
-
-/// Open the main library plus every configured in-place library, read-only
-/// (`#201` stage 3). The main library is mandatory: its error propagates
-/// unchanged, so a caller with no in-place libraries resolves to exactly the
-/// single-reader path used before this stage.
-///
-/// An in-place directory that is configured but has no `index/meta.json` yet
-/// (root removed, index not built, `#210` skipped a read-only root) is simply
-/// absent from the returned set — no directory is created. A directory that
-/// *exists* but fails for any other reason (schema drift, I/O, Tantivy error)
-/// is refused, never silently skipped: reading a drifted index would be the
-/// crash GLOSSARY.md warns about. Every open goes through `open_index_reader`,
-/// so the zero-write / no-migration contract is shared by all libraries.
-pub fn open_all_index_readers(
-    paths: &DataPaths,
-) -> Result<Vec<tantivy::IndexReader>, AgentError> {
-    let mut readers = Vec::with_capacity(1 + paths.local_index_dirs.len());
-    readers.push(open_index_reader(&paths.index_dir())?);
-    for local in &paths.local_index_dirs {
-        match open_index_reader(&local.join("index")) {
-            Ok(reader) => readers.push(reader),
-            Err(AgentError::MissingIndex(_)) => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(readers)
 }
 
 /// Totals the `stats` op reports. `by_category` / `failed_by_reason` are
@@ -359,16 +366,6 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    /// Build an empty on-disk index with the compiled schema (no writer left
-    /// alive) so `open_index_reader` can exercise the real directory layout.
-    fn built_index_dir(index_dir: &Path) {
-        fs::create_dir_all(index_dir).unwrap();
-        let index = Index::create_in_dir(index_dir, build_schema()).unwrap();
-        crate::schema::register_tokenizers(&index);
-        let mut writer: tantivy::IndexWriter = index.writer(20_000_000).unwrap();
-        writer.commit().unwrap();
     }
 
     /// Recursive `(path, mtime)` snapshot used to prove a read-only operation
@@ -601,6 +598,14 @@ mod tests {
         let before = mtime_snapshot(&dir);
         let paths = DataPaths::from_data_dir(dir.clone());
         assert_eq!(
+            paths.local_roots,
+            vec![
+                PathBuf::from("/data/private"),
+                PathBuf::from("C:\\Users\\me\\docs"),
+            ],
+            "roots are kept for LibrarySet ownership routing"
+        );
+        assert_eq!(
             paths.local_index_dirs,
             vec![
                 PathBuf::from("/data/private").join(LOCAL_INDEX_DIR_NAME),
@@ -608,14 +613,23 @@ mod tests {
             ],
             "each local root maps to its <root>/.rstxt-index data dir"
         );
+        assert_eq!(paths.local_roots.len(), paths.local_index_dirs.len());
         assert_eq!(mtime_snapshot(&dir), before, "deriving paths must not write");
         assert!(!dir.join("logs").exists(), "no data-dir.log may be created");
 
         // Test injection stays available and does not read the config.
+        assert!(DataPaths::at(&dir).local_roots.is_empty());
         assert!(DataPaths::at(&dir).local_index_dirs.is_empty());
         assert_eq!(
-            DataPaths::at_with_local_dirs(&dir, [PathBuf::from("/x")]).local_index_dirs,
-            vec![PathBuf::from("/x")]
+            DataPaths::at_with_local_roots(&dir, [PathBuf::from("/x")]).local_index_dirs,
+            vec![PathBuf::from("/x").join(LOCAL_INDEX_DIR_NAME)]
+        );
+        assert_eq!(
+            DataPaths::at_with_local_pairs(
+                &dir,
+                [(PathBuf::from("/root-x"), PathBuf::from("/x"))]
+            ).local_roots,
+            vec![PathBuf::from("/root-x")]
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -724,58 +738,4 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn open_all_index_readers_includes_locals_and_never_writes() {
-        let dir = temp_dir("readers-multi");
-        let main_dir = dir.join("data");
-        let local_a = dir.join("a").join(LOCAL_INDEX_DIR_NAME);
-        let local_b = dir.join("b").join(LOCAL_INDEX_DIR_NAME);
-        let missing = dir.join("gone").join(LOCAL_INDEX_DIR_NAME);
-        built_index_dir(&main_dir.join("index"));
-        built_index_dir(&local_a.join("index"));
-        built_index_dir(&local_b.join("index"));
-
-        let paths = DataPaths::at_with_local_dirs(
-            &main_dir,
-            [local_a.clone(), local_b.clone(), missing.clone()],
-        );
-        let before = mtime_snapshot(&dir);
-        let readers = open_all_index_readers(&paths).unwrap();
-        assert_eq!(
-            readers.len(),
-            3,
-            "main + two built locals; the unbuilt one is skipped"
-        );
-        assert!(readers.iter().all(|r| r.searcher().num_docs() == 0));
-        assert_eq!(mtime_snapshot(&dir), before, "opening readers must not write");
-        assert!(!missing.exists(), "a configured local must never be created");
-        drop(readers);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn open_all_index_readers_refuses_a_drifted_local_index() {
-        let dir = temp_dir("readers-drift");
-        let main_dir = dir.join("data");
-        let local = dir.join("local").join(LOCAL_INDEX_DIR_NAME);
-        built_index_dir(&main_dir.join("index"));
-        let drifted = local.join("index");
-        fs::create_dir_all(&drifted).unwrap();
-        let mut builder = tantivy::schema::Schema::builder();
-        builder.add_text_field("only", tantivy::schema::STRING);
-        let index = Index::create_in_dir(&drifted, builder.build()).unwrap();
-        let mut writer: tantivy::IndexWriter = index.writer(20_000_000).unwrap();
-        writer.commit().unwrap();
-
-        let paths = DataPaths::at_with_local_dirs(&main_dir, [local]);
-        let err = match open_all_index_readers(&paths) {
-            Err(err) => err,
-            Ok(_) => panic!("drifted local index unexpectedly opened"),
-        };
-        assert!(
-            matches!(err, AgentError::SchemaMismatch { .. }),
-            "schema drift must be refused, never silently skipped: {err}"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
 }

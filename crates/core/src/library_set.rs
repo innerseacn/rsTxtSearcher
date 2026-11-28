@@ -1,0 +1,394 @@
+//! Unified library ownership — one `(root, reader)` set, one path→library
+//! decision (decision #227 A, exec #232).
+//!
+//! Before this module the two read surfaces answered "which library owns this
+//! path" differently: IPC carried its own `ReaderSet` with a `root`/`reader`
+//! pair per in-place library, while the agent opened a bare `Vec<IndexReader>`
+//! (roots already lost) and probed every reader for a body. The probe was not
+//! just slower — for container formats `source=Extract` is reported even when
+//! `text=None`, so "no body here" was indistinguishable from "not indexed
+//! here" and a private library's path could be served from the main library.
+//!
+//! One set now owns both decisions:
+//!
+//! - [`LibrarySet::reader_for`] is the only path→library routing rule. It
+//!   reuses [`crate::rootset`] for the prefix test (no second spelling logic)
+//!   and picks the longest matching root; a path under no in-place root
+//!   belongs to the main library.
+//! - Ownership is **explicit, never a fallback**. A container whose owning
+//!   library has no body returns that library's empty result, even when the
+//!   main library happens to hold a body for the same path. This is the
+//!   privacy constraint, enforced in one place.
+//! - [`LibrarySet::all`] feeds `search_with_total_multi` as `&[&IndexReader]`;
+//!   ownership data never crosses that seam, so the disjoint-root merge,
+//!   `total` sum and debug-only duplicate assertion stay untouched.
+//!
+//! Strictness is an explicit input, not a second implementation: the app
+//! assembles a just-built set with `strict=true` (an unreadable local is a
+//! real startup error), the read-only agent with `strict=false` (a local whose
+//! index was never built is skipped). Schema drift / I/O failures are refused
+//! in both modes — reading a drifted index is the crash GLOSSARY.md warns
+//! about.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::agent_api::{open_index_reader, AgentError, DataPaths};
+use crate::preview::{preview_of as core_preview_of, Preview};
+use crate::rootset;
+
+/// Why one local library could not be opened. Only `Missing` is severity-by-
+/// `strict`; every `Failed` is fatal in both modes. The error value is carried
+/// so each caller keeps its own error type (`String` for IPC, `AgentError` for
+/// the agent) without a conversion layer here.
+#[derive(Debug)]
+pub enum LocalOpenError<E> {
+    /// No index has been built for a configured root yet.
+    Missing(E),
+    /// Schema drift, I/O, or a Tantivy error — always refused.
+    Failed(E),
+}
+
+/// All libraries a read surface sees: the mandatory main library plus zero or
+/// more in-place libraries, each paired with the root that owns its paths.
+pub struct LibrarySet {
+    main: tantivy::IndexReader,
+    locals: Vec<(PathBuf, tantivy::IndexReader)>,
+}
+
+impl fmt::Debug for LibrarySet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Tantivy's `IndexReader` is not `Debug`; the roots are the only
+        // interesting part of the shape when a test needs `unwrap_err()`.
+        f.debug_struct("LibrarySet")
+            .field("locals", &self.locals.iter().map(|(root, _)| root).collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LibrarySet {
+    /// Shared assembly fold for both read surfaces. `strict` decides what a
+    /// *missing* local library does; every other failure propagates unchanged.
+    /// The main reader is supplied by the caller (always mandatory).
+    pub fn from_parts<E>(
+        main: tantivy::IndexReader,
+        locals: impl IntoIterator<Item = (PathBuf, Result<tantivy::IndexReader, LocalOpenError<E>>)>,
+        strict: bool,
+    ) -> Result<Self, E> {
+        let mut out = Vec::new();
+        for (root, opened) in locals {
+            match opened {
+                Ok(reader) => out.push((root, reader)),
+                Err(LocalOpenError::Missing(_)) if !strict => {}
+                Err(LocalOpenError::Missing(err)) => return Err(err),
+                Err(LocalOpenError::Failed(err)) => return Err(err),
+            }
+        }
+        Ok(Self { main, locals: out })
+    }
+
+    /// Agent entry point: open every reader from `DataPaths`, read-only.
+    ///
+    /// `local_roots` and `local_index_dirs` are paired by index. The roots are
+    /// taken from config at `DataPaths` construction time — there is no config
+    /// re-read and no reverse derivation from an index directory here.
+    pub fn from_data_paths(paths: &DataPaths, strict: bool) -> Result<Self, AgentError> {
+        let main = open_index_reader(&paths.index_dir())?;
+        debug_assert_eq!(
+            paths.local_roots.len(),
+            paths.local_index_dirs.len(),
+            "DataPaths keeps local roots and index dirs paired by index"
+        );
+        let locals = paths
+            .local_roots
+            .iter()
+            .zip(&paths.local_index_dirs)
+            .map(|(root, index_dir)| {
+                let opened = match open_index_reader(&index_dir.join("index")) {
+                    Ok(reader) => Ok(reader),
+                    Err(err @ AgentError::MissingIndex(_)) => Err(LocalOpenError::Missing(err)),
+                    Err(err) => Err(LocalOpenError::Failed(err)),
+                };
+                (root.clone(), opened)
+            });
+        Self::from_parts(main, locals, strict)
+    }
+
+    /// Resolve which library owns `path`. Longest matching root wins; a path
+    /// under no in-place root belongs to the main library. Ownership is
+    /// explicit — there is deliberately no "try another reader for a body"
+    /// step, so a private library's path cannot leak to the main library.
+    pub fn reader_for(&self, path: &str) -> &tantivy::IndexReader {
+        let path = Path::new(path);
+        let mut best: Option<&tantivy::IndexReader> = None;
+        let mut best_len = 0usize;
+        for (root, reader) in &self.locals {
+            if rootset::under(path, root) {
+                let len = root.as_os_str().as_encoded_bytes().len();
+                if len > best_len {
+                    best = Some(reader);
+                    best_len = len;
+                }
+            }
+        }
+        best.unwrap_or(&self.main)
+    }
+
+    /// All readers, main first — the fan-out input for `search_with_total_multi`.
+    /// With no in-place libraries this is exactly one reader, the old fast path.
+    pub fn all(&self) -> Vec<&tantivy::IndexReader> {
+        let mut readers = Vec::with_capacity(self.locals.len() + 1);
+        readers.push(&self.main);
+        readers.extend(self.locals.iter().map(|(_, reader)| reader));
+        readers
+    }
+
+    /// Refresh every reader so a commit made since the last command is visible.
+    pub fn reload_all(&self) {
+        let _ = self.main.reload();
+        for (_, reader) in &self.locals {
+            let _ = reader.reload();
+        }
+    }
+
+    /// The whole preview ownership decision in one place: route by path, then
+    /// run the shared core pipeline on the owning reader *only*. A container
+    /// format whose owning library holds no body returns `text: None` from
+    /// that library — never another library's body. `Disk / Extract /
+    /// Snapshot`, `next_offset` and empty-text-on-miss are unchanged because
+    /// this delegates to [`crate::preview::preview_of`].
+    pub fn preview_of(&self, path: &str, offset: Option<u64>) -> Preview {
+        core_preview_of(self.reader_for(path), path, offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indexer::Indexer;
+    use crate::preview::PreviewSource;
+    use crate::registry::{FileRecord, FileStatus};
+    use crate::schema::{build_schema, register_tokenizers};
+    use tantivy::Index;
+
+    /// In-ram reader with the given container docs (`.pdf` so preview serves
+    /// the indexed body as `Extract` without touching disk).
+    fn reader_with(docs: &[(&str, &str)]) -> tantivy::IndexReader {
+        let index = Index::create_in_ram(build_schema());
+        register_tokenizers(&index);
+        let reader = index.reader().unwrap();
+        let mut writer = Indexer::new(index, 1, 15_000_000).unwrap();
+        for (i, (path, body)) in docs.iter().enumerate() {
+            writer
+                .upsert(
+                    &FileRecord {
+                        path: (*path).into(),
+                        ext: "pdf".into(),
+                        category: "pdf".into(),
+                        mtime_i64: 1_700_000_000 + i as i64,
+                        size: body.len() as i64,
+                        indexed_at: Some(1_700_000_000),
+                        status: FileStatus::Indexed,
+                        fail_detail: None,
+                        failed_at: None,
+                    },
+                    body,
+                )
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        reader.reload().unwrap();
+        reader
+    }
+
+    fn set(
+        main: tantivy::IndexReader,
+        locals: Vec<(&str, tantivy::IndexReader)>,
+    ) -> LibrarySet {
+        let parts = locals.into_iter().map(|(root, reader)| {
+            (PathBuf::from(root), Ok::<_, LocalOpenError<String>>(reader))
+        });
+        LibrarySet::from_parts(main, parts, false).unwrap()
+    }
+
+    #[test]
+    fn reader_for_routes_by_root_and_the_longest_root_wins() {
+        let main = reader_with(&[("/public/a.pdf", "MAIN")]);
+        let local = reader_with(&[("/private/b.pdf", "LOCAL")]);
+        let deep = reader_with(&[("/private/deep/c.pdf", "DEEP")]);
+        let set = set(
+            main,
+            vec![("/private", local), ("/private/deep", deep)],
+        );
+
+        assert_eq!(
+            set.preview_of("/private/b.pdf", None).text.as_deref(),
+            Some("LOCAL"),
+            "the longest matching root owns the path"
+        );
+        assert_eq!(
+            set.preview_of("/private/deep/c.pdf", None).text.as_deref(),
+            Some("DEEP"),
+            "a nested root wins over its parent"
+        );
+        assert_eq!(
+            set.preview_of("/public/a.pdf", None).text.as_deref(),
+            Some("MAIN"),
+            "a path under no local root belongs to the main library"
+        );
+        let all = set.all();
+        assert_eq!(all.len(), 3, "main first, then locals — fan-out unchanged");
+    }
+
+    /// The shared contract of #232: explicit ownership, no fallback. The
+    /// owning in-place library has no body for the path; the main library has
+    /// one; preview must still return the owning library's empty result.
+    #[test]
+    fn missing_body_in_the_owning_library_never_falls_back_to_main() {
+        let shared = "/private/secret.pdf";
+        let main = reader_with(&[(shared, "MAIN 不能泄露")]);
+        let local = reader_with(&[]);
+        let set = set(main, vec![("/private", local)]);
+
+        let out = set.preview_of(shared, None);
+        assert_eq!(out.source, PreviewSource::Extract);
+        assert!(out.text.is_none(), "the owning library has no body — stay empty");
+        assert!(out.eof && out.next_offset.is_none(), "one-shot contract unchanged");
+    }
+
+    #[test]
+    fn no_local_libraries_degrades_to_one_reader_and_the_single_body() {
+        let main = reader_with(&[("/a.pdf", "ONLY")]);
+        let set = set(main, vec![]);
+        assert_eq!(set.all().len(), 1);
+        let out = set.preview_of("/a.pdf", None);
+        assert_eq!(out.text.as_deref(), Some("ONLY"));
+        assert_eq!(out.source, PreviewSource::Extract);
+        assert!(out.eof && out.next_offset.is_none());
+    }
+
+    #[test]
+    fn strict_controls_only_missing_and_drift_is_always_refused() {
+        let main = reader_with(&[]);
+        let missing = || LocalOpenError::Missing(AgentError::MissingIndex(PathBuf::from("/gone")));
+        let drift = || {
+            LocalOpenError::Failed(AgentError::SchemaMismatch {
+                on_disk: 1,
+                expected: build_schema().fields().count(),
+            })
+        };
+
+        let strict = LibrarySet::from_parts(
+            reader_with(&[]),
+            vec![(PathBuf::from("/private"), Err(missing()))],
+            true,
+        );
+        assert!(strict.is_err(), "strict=true: a just-built local must open or fail");
+
+        let lenient = LibrarySet::from_parts(
+            main.clone(),
+            vec![(PathBuf::from("/private"), Err(missing()))],
+            false,
+        )
+        .unwrap();
+        assert_eq!(lenient.all().len(), 1, "strict=false: missing local is skipped");
+
+        for strict in [true, false] {
+            let err = LibrarySet::from_parts(
+                main.clone(),
+                vec![(PathBuf::from("/private"), Err(drift()))],
+                strict,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AgentError::SchemaMismatch { .. }),
+                "schema drift is refused in both modes (strict={strict})"
+            );
+        }
+    }
+
+    fn built_index_dir(index_dir: &Path) {
+        std::fs::create_dir_all(index_dir).unwrap();
+        let index = Index::create_in_dir(index_dir, build_schema()).unwrap();
+        register_tokenizers(&index);
+        let mut writer: tantivy::IndexWriter = index.writer(20_000_000).unwrap();
+        writer.commit().unwrap();
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rstxt-library-set-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn from_data_paths_uses_paired_roots_and_never_creates_a_missing_local() {
+        let dir = temp_dir("paths");
+        let main_data = dir.join("data");
+        let built_root = dir.join("built");
+        let missing_root = dir.join("gone");
+        built_index_dir(&main_data.join("index"));
+        built_index_dir(&built_root.join(".rstxt-index").join("index"));
+
+        let paths = DataPaths::at_with_local_roots(
+            &main_data,
+            [built_root.clone(), missing_root.clone()],
+        );
+        assert_eq!(paths.local_roots.len(), paths.local_index_dirs.len());
+        assert_eq!(
+            paths.local_index_dirs[0],
+            built_root.join(".rstxt-index"),
+            "the index dir is derived forward from the configured root"
+        );
+
+        let before: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let lenient = LibrarySet::from_data_paths(&paths, false).unwrap();
+        assert_eq!(lenient.all().len(), 2, "main + the one built local");
+        assert!(!missing_root.exists(), "a configured local must never be created");
+        let after: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(before, after, "opening readers must not write");
+
+        let strict = LibrarySet::from_data_paths(&paths, true).unwrap_err();
+        assert!(matches!(strict, AgentError::MissingIndex(_)));
+        drop(lenient);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn from_data_paths_refuses_a_drifted_local_index_in_both_modes() {
+        let dir = temp_dir("drift");
+        let main_data = dir.join("data");
+        let local_root = dir.join("local");
+        built_index_dir(&main_data.join("index"));
+        let drifted = local_root.join(".rstxt-index").join("index");
+        std::fs::create_dir_all(&drifted).unwrap();
+        let mut builder = tantivy::schema::Schema::builder();
+        builder.add_text_field("only", tantivy::schema::STRING);
+        let index = Index::create_in_dir(&drifted, builder.build()).unwrap();
+        let mut writer: tantivy::IndexWriter = index.writer(20_000_000).unwrap();
+        writer.commit().unwrap();
+
+        let paths = DataPaths::at_with_local_roots(&main_data, [local_root]);
+        for strict in [true, false] {
+            let err = LibrarySet::from_data_paths(&paths, strict).unwrap_err();
+            assert!(
+                matches!(err, AgentError::SchemaMismatch { .. }),
+                "drift is refused, never skipped (strict={strict})"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
