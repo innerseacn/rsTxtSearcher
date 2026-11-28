@@ -13,6 +13,7 @@ import {
   phrasePairs,
   snippet,
 } from "../src/preview-tools.ts";
+import { previewLines } from "../src/preview-session.ts";
 
 test("matchRanges is literal and case-folded", () => {
   const segs = classifyLine("Hello hello HELLO", ["hello"], "");
@@ -159,16 +160,14 @@ test("detectHeaderRow falls back to row 0 without numeric evidence", () => {
 // formulas as collectPreviewHits. These literals are the migration contract.
 
 test("previewHits reproduces the CRLF text-line DOM baseline", () => {
-  // "报告 A\r\nB 报告 报告\r\nend" → 3 rows rowCount=3.
+  // The raw CRLF body goes through the real previewLines — the exact seam
+  // main.ts uses for text-mode units — so a CRLF split regression fails here.
+  const lines = previewLines("报告 A\r\nB 报告 报告\r\nend");
   const hits = previewHits(
-    [
-      { line: 1, text: "报告 A" },
-      { line: 2, text: "B 报告 报告" },
-      { line: 3, text: "end" },
-    ],
+    lines.map((text, i) => ({ line: i + 1, text })),
     ["报告"],
     "",
-    3,
+    lines.length,
   );
   assert.deepEqual(hits, [
     { index: 0, line: 1, ratio: 0.16666666666666666, snippet: "报告 A" },
@@ -201,17 +200,15 @@ test("previewHits pins table hits per cell, not per joined row", () => {
 });
 
 test("previewHits keeps line numbers across continued chunks", () => {
-  // "one\r\ntwo 报" + "告 three\r\nfour" assembles to 3 rows (rowCount=3);
-  // the hit straddles the chunk boundary inside row 2.
+  // Assemble the raw two-chunk string exactly as session.text does, then
+  // split it with the real previewLines: the hit straddles the chunk boundary
+  // inside row 2, and rowCount tracks previewLines' length (3).
+  const lines = previewLines("one\r\ntwo 报" + "告 three\r\nfour");
   const hits = previewHits(
-    [
-      { line: 1, text: "one" },
-      { line: 2, text: "two 报告 three" },
-      { line: 3, text: "four" },
-    ],
+    lines.map((text, i) => ({ line: i + 1, text })),
     ["报告"],
     "",
-    3,
+    lines.length,
   );
   assert.deepEqual(hits, [{ index: 0, line: 2, ratio: 0.5, snippet: "two 报告 three" }]);
 });

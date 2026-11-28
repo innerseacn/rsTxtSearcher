@@ -1350,7 +1350,7 @@ function renderPreviewNav(): void {
     count.textContent = `${cur}/${total}`;
   }
   renderPreviewFindNav();
-  refreshPreviewTool(hits.length);
+  refreshPreviewTool(hits);
 }
 
 function renderPreviewFindNav(): void {
@@ -1423,9 +1423,10 @@ function toolNote(text: string): HTMLElement {
 /** Rebuilds (or, when nothing changed, just re-rings) the open tool panel. The
  *  signature folds in the hit count and terms, so chunk loads and language
  *  switches rebuild while plain ⌃/⌄ navigation only moves the ring. */
-function refreshPreviewTool(hitCount = collectPreviewHits().length): void {
+function refreshPreviewTool(hits: PreviewHit[]): void {
   const panel = document.getElementById("preview-tool-panel");
   if (!panel) return;
+  const hitCount = hits.length;
   const tabs = document.querySelector(".preview-tool-tabs");
   if (tabs) {
     tabs.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((b) => {
@@ -1458,8 +1459,8 @@ function refreshPreviewTool(hitCount = collectPreviewHits().length): void {
   previewToolSig = sig;
   panel.hidden = false;
   panel.textContent = "";
-  if (previewTool === "hits") renderHitsPanel(panel);
-  else if (previewTool === "dist") renderDistPanel(panel);
+  if (previewTool === "hits") renderHitsPanel(panel, hits);
+  else if (previewTool === "dist") renderDistPanel(panel, hits);
   else renderPhrasePanel(panel);
   syncPreviewHitRing();
 }
@@ -1468,8 +1469,7 @@ function syncPreviewHitRing(): void {
   previewHitButtons.forEach((btn, i) => btn.classList.toggle("current", i === pvMatch));
 }
 
-function renderHitsPanel(panel: HTMLElement): void {
-  const hits = collectPreviewHits();
+function renderHitsPanel(panel: HTMLElement, hits: PreviewHit[]): void {
   previewHitButtons = [];
   if (hits.length === 0) {
     panel.appendChild(toolNote(t("previewToolsNoHits")));
@@ -1499,8 +1499,7 @@ function renderHitsPanel(panel: HTMLElement): void {
   if (pv && !pv.eof) panel.appendChild(toolNote(t("previewToolsPartial")));
 }
 
-function renderDistPanel(panel: HTMLElement): void {
-  const hits = collectPreviewHits();
+function renderDistPanel(panel: HTMLElement, hits: PreviewHit[]): void {
   if (hits.length === 0) {
     panel.appendChild(toolNote(t("previewToolsNoHits")));
     return;
@@ -1654,7 +1653,7 @@ function buildPreviewTools(view: "text" | "table"): HTMLElement {
     btn.addEventListener("click", () => {
       previewTool = previewTool === tool ? null : tool;
       previewToolSig = "";
-      refreshPreviewTool();
+      refreshPreviewTool(collectPreviewHits());
     });
     tabs.appendChild(btn);
   };
@@ -1778,7 +1777,7 @@ function applyPreviewI18n(): void {
     previewLang = lang;
     previewToolSig = "";
   }
-  refreshPreviewTool();
+  refreshPreviewTool(collectPreviewHits());
 }
 
 /** Source label on top of the pane (#89 A): disk needs none; extract carries
