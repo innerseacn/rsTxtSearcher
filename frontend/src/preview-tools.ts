@@ -178,3 +178,53 @@ export function snippet(text: string, start: number, end: number, window = 40): 
   const tail = to < text.length ? "…" : "";
   return `${head}${text.slice(from, to)}${tail}`;
 }
+
+/** One rendered unit of the preview body — a text line or a single table
+ *  cell. A plain shape on purpose: this module must not import PreviewSession
+ *  (preview-session.ts already depends on detectHeaderRow here). */
+export interface PreviewHitUnit {
+  /** 1-based gutter / row number shown in the pane. */
+  line: number;
+  /** Plain text of the unit, exactly as rendered — never joined across cells. */
+  text: string;
+}
+
+/** A projected outer hit — the pure counterpart of a `mark.pv-hit`. */
+export interface PreviewHit {
+  /** Order among projected hits; the DOM navigation uses it to scroll. */
+  index: number;
+  line: number;
+  /** 0..1 position in the loaded content — drives the histogram buckets. */
+  ratio: number;
+  snippet: string;
+}
+
+/** Projects `classifyLine`'s outer runs into hit records: the same set, order,
+ *  line numbers and snippets the DOM `mark.pv-hit` walk produced. `innerTerm`
+ *  is an explicit, independent literal scan — when it overlaps an outer run,
+ *  `classifyLine` splits that run into `pv-hit` + `pv-both`, so two marks (and
+ *  two records) appear exactly as `highlightHtml` renders them. */
+export function previewHits(
+  units: PreviewHitUnit[],
+  terms: string[],
+  innerTerm: string,
+  total: number,
+): PreviewHit[] {
+  const out: PreviewHit[] = [];
+  for (const unit of units) {
+    let pos = 0;
+    for (const seg of classifyLine(unit.text, terms, innerTerm)) {
+      if (seg.hit) {
+        const raw = total > 0 ? (unit.line - 0.5) / total : 0;
+        out.push({
+          index: out.length,
+          line: unit.line,
+          ratio: Math.max(0, Math.min(1, raw)),
+          snippet: snippet(unit.text, pos, pos + seg.text.length),
+        });
+      }
+      pos += seg.text.length;
+    }
+  }
+  return out;
+}

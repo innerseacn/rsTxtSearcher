@@ -8,6 +8,7 @@ import {
   detectHeaderRow,
   escapeRegExp,
   highlightHtml,
+  previewHits,
   phraseLines,
   phrasePairs,
   snippet,
@@ -150,4 +151,87 @@ test("detectHeaderRow falls back to row 0 without numeric evidence", () => {
     ]),
     0,
   );
+});
+
+// DOM baselines for #234. Captured from the pre-migration DOM path
+// (`mark.pv-hit` + `document.createRange` offsets) by a throwaway oracle that
+// renders with the real highlightHtml and derives ratio/snippet with the same
+// formulas as collectPreviewHits. These literals are the migration contract.
+
+test("previewHits reproduces the CRLF text-line DOM baseline", () => {
+  // "报告 A\r\nB 报告 报告\r\nend" → 3 rows rowCount=3.
+  const hits = previewHits(
+    [
+      { line: 1, text: "报告 A" },
+      { line: 2, text: "B 报告 报告" },
+      { line: 3, text: "end" },
+    ],
+    ["报告"],
+    "",
+    3,
+  );
+  assert.deepEqual(hits, [
+    { index: 0, line: 1, ratio: 0.16666666666666666, snippet: "报告 A" },
+    { index: 1, line: 2, ratio: 0.5, snippet: "B 报告 报告" },
+    { index: 2, line: 2, ratio: 0.5, snippet: "B 报告 报告" },
+  ]);
+});
+
+test("previewHits pins table hits per cell, not per joined row", () => {
+  const hits = previewHits(
+    [
+      { line: 1, text: "alpha 报告 beta" },
+      { line: 1, text: "gamma 报告" },
+      { line: 2, text: "报告" },
+      { line: 2, text: "x 报告 y" },
+    ],
+    ["报告"],
+    "",
+    2,
+  );
+  assert.deepEqual(hits, [
+    { index: 0, line: 1, ratio: 0.25, snippet: "alpha 报告 beta" },
+    { index: 1, line: 1, ratio: 0.25, snippet: "gamma 报告" },
+    { index: 2, line: 2, ratio: 0.75, snippet: "报告" },
+    { index: 3, line: 2, ratio: 0.75, snippet: "x 报告 y" },
+  ]);
+  // A previewToolLines-style join(" ") would widen the first snippet — the
+  // per-cell seam must never do that.
+  assert.ok(!hits.some((h) => h.snippet.includes("alpha 报告 beta gamma")));
+});
+
+test("previewHits keeps line numbers across continued chunks", () => {
+  // "one\r\ntwo 报" + "告 three\r\nfour" assembles to 3 rows (rowCount=3);
+  // the hit straddles the chunk boundary inside row 2.
+  const hits = previewHits(
+    [
+      { line: 1, text: "one" },
+      { line: 2, text: "two 报告 three" },
+      { line: 3, text: "four" },
+    ],
+    ["报告"],
+    "",
+    3,
+  );
+  assert.deepEqual(hits, [{ index: 0, line: 2, ratio: 0.5, snippet: "two 报告 three" }]);
+});
+
+test("previewHits passes innerTerm explicitly: find splits outer marks", () => {
+  // inner "告" overlaps the outer "报告": classifyLine splits the run into
+  // pv-hit + pv-both, so the DOM has two pv-hit marks (not one).
+  const withInner = previewHits([{ line: 1, text: "报告 A" }], ["报告"], "告", 1);
+  assert.deepEqual(withInner, [
+    { index: 0, line: 1, ratio: 0.5, snippet: "报告 A" },
+    { index: 1, line: 1, ratio: 0.5, snippet: "报告 A" },
+  ]);
+  // find off → one mark; the two layers never share state.
+  assert.equal(previewHits([{ line: 1, text: "报告 A" }], ["报告"], "", 1).length, 1);
+});
+
+test("previewHits clamps with an empty term set or zero total", () => {
+  assert.deepEqual(previewHits([{ line: 1, text: "报告" }], [], "", 1), []);
+  assert.deepEqual(previewHits([], ["报告"], "", 0), []);
+  const zero = previewHits([{ line: 1, text: "报告" }], ["报告"], "", 0);
+  assert.equal(zero.length, 1);
+  assert.equal(zero[0].ratio, 0);
 });

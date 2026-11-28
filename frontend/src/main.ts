@@ -66,9 +66,11 @@ import {
   bucketCounts,
   bucketOf,
   highlightHtml,
+  previewHits,
   phraseLines,
   phrasePairs,
-  snippet,
+  type PreviewHit,
+  type PreviewHitUnit,
 } from "./preview-tools";
 
 let table: VirtualTable | null = null;
@@ -1140,33 +1142,19 @@ function markTextContext(
   };
 }
 
-interface PreviewHit {
-  /** Index in `pvMarks()` order — what `pvShowMatch` takes. */
-  index: number;
-  line: number;
-  /** 0..1 position in the loaded content — drives the histogram buckets. */
-  ratio: number;
-  snippet: string;
-}
-
-/** The hit set the `n/m` counter also uses (`pvMarks`), enriched with position.
- *  Single source of truth: hit list, histogram and nav all read this. */
+/** The hit projection, shared by the `n/m` counter, the hit list and the
+ *  histogram. Pure: `preview-tools.ts` classifies the rendered units and
+ *  projects their outer runs; the DOM here only scrolls / rings the matches
+ *  (F3, `markCurrentMatch`). Table units stay per cell — never join(" "). */
 function collectPreviewHits(): PreviewHit[] {
-  const marks = pvMarks();
-  const total = pv?.mode === "table" ? pv.rows.length : (pv?.rowCount ?? 0);
-  const out: PreviewHit[] = [];
-  marks.forEach((mark, index) => {
-    const ctx = markTextContext(mark);
-    if (!ctx) return;
-    const ratio = total > 0 ? (ctx.line - 0.5) / total : 0;
-    out.push({
-      index,
-      line: ctx.line,
-      ratio: Math.max(0, Math.min(1, ratio)),
-      snippet: snippet(ctx.text, ctx.start, ctx.end),
-    });
-  });
-  return out;
+  const session = pv;
+  if (!session) return [];
+  const units: PreviewHitUnit[] =
+    session.mode === "table"
+      ? session.rows.flatMap((cells, i) => cells.map((text) => ({ line: i + 1, text })))
+      : previewLines(session.text).map((text, i) => ({ line: i + 1, text }));
+  const total = session.mode === "table" ? session.rows.length : session.rowCount;
+  return previewHits(units, state.terms, pvInnerTerm, total);
 }
 
 /** Jumps to the first outer hit on `line` (co-occurrence rows are line-based). */
@@ -1354,14 +1342,15 @@ function pvShowMatch(idx: number): void {
 }
 
 function renderPreviewNav(): void {
+  const hits = collectPreviewHits();
   const count = document.getElementById("preview-nav-count");
   if (count) {
-    const total = pvMarks().length;
+    const total = hits.length;
     const cur = pvMatch >= 0 && pvMatch < total ? pvMatch + 1 : 0;
     count.textContent = `${cur}/${total}`;
   }
   renderPreviewFindNav();
-  refreshPreviewTool();
+  refreshPreviewTool(hits.length);
 }
 
 function renderPreviewFindNav(): void {
@@ -1434,7 +1423,7 @@ function toolNote(text: string): HTMLElement {
 /** Rebuilds (or, when nothing changed, just re-rings) the open tool panel. The
  *  signature folds in the hit count and terms, so chunk loads and language
  *  switches rebuild while plain ⌃/⌄ navigation only moves the ring. */
-function refreshPreviewTool(): void {
+function refreshPreviewTool(hitCount = collectPreviewHits().length): void {
   const panel = document.getElementById("preview-tool-panel");
   if (!panel) return;
   const tabs = document.querySelector(".preview-tool-tabs");
@@ -1442,7 +1431,7 @@ function refreshPreviewTool(): void {
     tabs.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((b) => {
       const tool = b.dataset.tool as PreviewTool;
       b.classList.toggle("active", previewTool === tool);
-      if (tool === "hits") b.textContent = t("previewToolHits", { n: pvMarks().length });
+      if (tool === "hits") b.textContent = t("previewToolHits", { n: hitCount });
       else b.textContent = t(tool === "dist" ? "previewToolDist" : "previewToolPhrase");
     });
   }
@@ -1455,7 +1444,7 @@ function refreshPreviewTool(): void {
   }
   const sig = [
     pv?.path ?? "",
-    pvMarks().length,
+    hitCount,
     previewTool,
     pvInnerTerm,
     state.terms.join("\u0001"),
