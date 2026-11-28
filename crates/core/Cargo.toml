@@ -8,7 +8,9 @@ edition.workspace = true
 jieba-rs = "0.11.0"
 rayon = "1.12.0"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
 tantivy = "0.26.2"
+toml = "1.1.6"
 
 [dev-dependencies]
 jiff = "0.2.37"

@@ -75,16 +75,12 @@ pub enum Language {
     En,
 }
 
-/// #201 阶段 1：就地（隐私）索引目录名。这是**单一事实源** —— 默认
-/// `exclude_dirs`、`local_index_dir()` 以及 scanner 的目录/文件剪枝都引用它，
-/// 避免各处硬编码漂移。
-pub const LOCAL_INDEX_DIR_NAME: &str = ".rstxt-index";
-
-/// 由 root 推导就地索引的数据目录（`<root>/.rstxt-index`）。不写指针文件，
-/// 也不进全局 `data_dir()` 解析链：复制目录即带走索引，删除目录即索引消失。
-pub fn local_index_dir(root: &Path) -> PathBuf {
-    root.join(LOCAL_INDEX_DIR_NAME)
-}
+/// #201 阶段 1：就地（隐私）索引目录名与 `<root>/.rstxt-index` 派生。
+///
+/// 两者现由 `rstxt-core::library_layout` 独占（#226 定案 A / #231）；这里只
+/// 重新导出，让默认 `exclude_dirs`、`local_index_dir()` 以及 scanner 的目录/
+/// 文件剪枝继续走 `config::*` 而不出现第二份硬编码定义。
+pub use rstxt_core::library_layout::{local_index_dir, LOCAL_INDEX_DIR_NAME};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -700,5 +696,70 @@ preview_wrap = false
         };
         assert!(matches!(save(&cfg, &path), Err(ConfigError::InvalidLocalIndexRoots(_))));
         assert!(!path.exists(), "an invalid config must never reach disk");
+    }
+
+    // #231: the golden config fixture is read by both the full service Config
+    // and the core LibraryLayout projection. They must derive byte-identical
+    // local index dirs — this is the seam that keeps the agent and the app in
+    // agreement without either crate depending on the other's parser.
+    fn golden_fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/config/library-layout.toml")
+    }
+
+    #[test]
+    fn golden_fixture_derives_identical_local_dirs_on_both_sides() {
+        let path = golden_fixture();
+        let text = std::fs::read_to_string(&path).unwrap();
+
+        // Service: full Config via the normal load path.
+        let cfg = load(&path).unwrap();
+        let service_dirs: Vec<PathBuf> = cfg
+            .local_index_roots
+            .iter()
+            .map(|root| local_index_dir(root))
+            .collect();
+
+        // Core: the minimal pure projection used by the agent's DataPaths.
+        let core_dirs = rstxt_core::library_layout::parse(&text)
+            .unwrap()
+            .local_index_dirs();
+
+        assert_eq!(service_dirs, core_dirs, "both sides must agree");
+        assert_eq!(core_dirs.len(), 3);
+        assert_eq!(core_dirs[0], PathBuf::from("/data/private").join(LOCAL_INDEX_DIR_NAME));
+        assert_eq!(
+            core_dirs[1],
+            PathBuf::from("/data/single-quoted").join(LOCAL_INDEX_DIR_NAME),
+            "single-quoted TOML literals round-trip"
+        );
+        assert!(
+            core_dirs[2].ends_with(LOCAL_INDEX_DIR_NAME),
+            "Windows \\\\-escaped path is unescaped before derivation"
+        );
+    }
+
+    #[test]
+    fn malformed_config_is_an_error_on_both_sides() {
+        let path = tmp_path("malformed-both");
+        std::fs::write(&path, "local_index_roots = [\"/unterminated\"\n").unwrap();
+        // Service load bubbles the malformed document up as Err.
+        assert!(matches!(load(&path), Err(ConfigError::Toml(_))));
+        // Core parse also refuses it (the agent catches this and degrades, a
+        // policy asserted in agent_api tests).
+        assert!(rstxt_core::library_layout::parse(
+            &std::fs::read_to_string(&path).unwrap()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn missing_config_is_default_on_service_and_empty_on_core() {
+        let path = Path::new("/nonexistent/rstxt/config.toml");
+        assert_eq!(load(path).unwrap(), Config::default());
+        assert_eq!(
+            rstxt_core::library_layout::parse("").unwrap().local_index_dirs(),
+            Vec::<PathBuf>::new()
+        );
     }
 }

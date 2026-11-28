@@ -20,6 +20,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
+use crate::library_layout;
 use crate::registry::ReadHalf;
 
 /// Schema version this read-only API understands (`unsupported_ext` /
@@ -104,12 +105,6 @@ impl From<tantivy::TantivyError> for AgentError {
     }
 }
 
-/// Name of the in-place index directory under a local root (`#201` 阶段 1).
-/// Mirrors `rstxt_service::config::LOCAL_INDEX_DIR_NAME`; `rstxt-core` cannot
-/// depend on `rstxt-service` (that would invert the crate graph), so both
-/// spellings are pinned by tests in each crate.
-const LOCAL_INDEX_DIR_NAME: &str = ".rstxt-index";
-
 /// Paths the agent reads. Resolution goes through the same chain as the app
 /// (`RSTXT_HOME` > pointer file > `~/.rstxt`, see [`crate::paths`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,132 +168,22 @@ impl DataPaths {
 }
 
 /// Read `local_index_roots` from `<data_dir>/config.toml` without writing
-/// anything. The agent cannot depend on `rstxt-service` (that would invert the
-/// crate dependency graph), so this recognises the TOML string array the app
-/// writes — both the pretty multi-line form from `toml::to_string_pretty` and
-/// a compact one-line form. A missing, unreadable or malformed config degrades
-/// to "no local indexes": the read-only default, never a write, a created
-/// file, or a changed mtime.
+/// anything. The I/O lives here (the adapter); the text goes to the pure
+/// [`library_layout::parse`] seam shared with the service.
+///
+/// Recorded policy (#226 A): a missing, unreadable or malformed config
+/// degrades to "no local indexes" — the read-only default, never a write, a
+/// created file, or a changed mtime. The service instead surfaces malformed
+/// input as `Err`; the two policies are deliberate, not a drift.
 fn local_index_dirs_from_config(data_dir: &Path) -> Vec<PathBuf> {
     let text = match std::fs::read_to_string(data_dir.join("config.toml")) {
         Ok(text) => text,
         Err(_) => return Vec::new(),
     };
-    parse_toml_string_array(&text, "local_index_roots")
-        .into_iter()
-        .map(PathBuf::from)
-        .map(|root| root.join(LOCAL_INDEX_DIR_NAME))
-        .collect()
-}
-
-/// Minimal TOML reader for one top-level `key = ["str", ...]` array. Only the
-/// value slice after `=` is interpreted; the key must start a line so a key
-/// inside a comment or another string is not mistaken for the real one.
-/// Quotes and the common backslash escapes are handled so Windows paths
-/// written by `toml` (with escaped `\\`) round-trip to the right path.
-fn parse_toml_string_array(text: &str, key: &str) -> Vec<String> {
-    let mut tail = text;
-    let after_eq = loop {
-        let Some(pos) = tail.find(key) else {
-            return Vec::new();
-        };
-        let at_line_start = tail[..pos]
-            .rsplit('\n')
-            .next()
-            .is_some_and(|line| line.trim().is_empty());
-        let rest = &tail[pos + key.len()..];
-        if at_line_start && rest.trim_start().starts_with('=') {
-            break rest.trim_start();
-        }
-        tail = rest;
-    };
-
-    let bytes = after_eq.as_bytes();
-    // Skip '=' then whitespace/comments until the opening bracket.
-    let mut i = 1usize;
-    while i < bytes.len() && bytes[i] != b'[' {
-        if matches!(bytes[i], b'\n' | b'#') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            // Consume the newline itself. Without this, a bare `\n` between
-            // `=` and `[` (legal TOML, e.g. `roots =\n[...]`) leaves `i` on the
-            // newline and the outer loop never advances. The `#` branch needs
-            // the same step to step past its comment line.
-            if i < bytes.len() {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
+    match library_layout::parse(&text) {
+        Ok(layout) => layout.local_index_dirs(),
+        Err(_) => Vec::new(),
     }
-    if i >= bytes.len() {
-        return Vec::new();
-    }
-    i += 1; // past '['
-
-    let mut values = Vec::new();
-    while i < bytes.len() {
-        match bytes[i] {
-            b']' => break,
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'"' | b'\'' => {
-                let quote = bytes[i];
-                i += 1;
-                let mut value = String::new();
-                while i < bytes.len() {
-                    let byte = bytes[i];
-                    if byte == quote {
-                        i += 1;
-                        break;
-                    }
-                    if quote == b'"' && byte == b'\\' && i + 1 < bytes.len() {
-                        let escaped = bytes[i + 1];
-                        match escaped {
-                            b'"' => value.push('"'),
-                            b'\\' => value.push('\\'),
-                            b'n' => value.push('\n'),
-                            b't' => value.push('\t'),
-                            b'r' => value.push('\r'),
-                            b'u' | b'U' => {
-                                let digits = if escaped == b'u' { 4 } else { 8 };
-                                if i + 2 + digits <= bytes.len() {
-                                    if let Ok(code) = u32::from_str_radix(
-                                        &after_eq[i + 2..i + 2 + digits],
-                                        16,
-                                    ) {
-                                        if let Some(ch) = char::from_u32(code) {
-                                            value.push(ch);
-                                        }
-                                    }
-                                    i += 2 + digits;
-                                    continue;
-                                }
-                                value.push(escaped as char);
-                            }
-                            other => value.push(other as char),
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    if !after_eq.is_char_boundary(i) {
-                        i += 1;
-                        continue;
-                    }
-                    let ch = after_eq[i..].chars().next().unwrap_or('\u{fffd}');
-                    value.push(ch);
-                    i += ch.len_utf8();
-                }
-                values.push(value);
-            }
-            _ => i += 1,
-        }
-    }
-    values
 }
 
 /// Side-effect-free twin of [`crate::paths::data_dir`]: same precedence chain,
@@ -454,6 +339,7 @@ impl Deref for ReadOnlyRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library_layout::LOCAL_INDEX_DIR_NAME;
     use crate::registry::{FailReason, FileRecord, FileStatus, Registry, UnsupportedFile};
     use crate::schema::build_schema;
     use rusqlite::Connection;
@@ -766,6 +652,23 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn malformed_config_degrades_to_no_local_indexes_without_writing() {
+        let dir = temp_dir("paths-malformed");
+        fs::write(
+            dir.join("config.toml"),
+            "local_index_roots = [\"/unterminated\"\n",
+        )
+        .unwrap();
+        let before = mtime_snapshot(&dir);
+        // Recorded agent policy (#226 A): unlike the service (which errors),
+        // the read-only surface degrades to the single-library default.
+        assert!(DataPaths::from_data_dir(dir.clone()).local_index_dirs.is_empty());
+        assert_eq!(mtime_snapshot(&dir), before, "degrading must not write");
+        assert!(!dir.join("logs").exists(), "no data-dir.log may be created");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Run a config parse on a helper thread and fail in seconds if it spins.
     /// A regression of the `=`-to-`[` newline loop used to hang the whole test
     /// job until CI's timeout; bounding it here keeps the red cheap.
@@ -779,13 +682,14 @@ mod tests {
     }
 
     #[test]
-    fn config_array_with_newline_after_equals_parses_without_hanging_and_stays_readonly() {
+    fn config_array_with_comment_break_parses_without_hanging_and_stays_readonly() {
         let dir = temp_dir("paths-newline");
-        // Legal TOML: a bare line break between `=` and `[`. The old reader
-        // left `i` on the newline and the skip loop never advanced.
+        // TOML-native equivalent of the old `=`-then-newline case: a comment
+        // and a line break right after `[`. The old hand-rolled skip loop
+        // could spin forever here; the real parser is bounded by its grammar.
         fs::write(
             dir.join("config.toml"),
-            "scan_interval = \"30s\"\nlocal_index_roots =\n[\n    \"/data/one\",\n    \"D:\\\\docs\\\\two\",\n]\n",
+            "scan_interval = \"30s\"\nlocal_index_roots = [ # roots follow\n    \"/data/one\",\n    \"D:\\\\docs\\\\two\",\n]\n",
         )
         .unwrap();
         let before = mtime_snapshot(&dir);
