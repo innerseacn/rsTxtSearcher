@@ -2,6 +2,7 @@ pub mod agent_api;
 pub mod category;
 pub mod ext_group;
 pub mod indexer;
+pub mod library_layout;
 pub mod paths;
 pub mod preview;
 pub mod query;

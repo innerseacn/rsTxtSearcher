@@ -3806,8 +3806,10 @@ dependencies = [
  "jiff",
  "rayon",
  "rusqlite",
+ "serde",
  "tantivy",
  "tempfile",
+ "toml 1.1.6+spec-1.1.0",
  "windows-sys 0.59.0",
 ]
 
