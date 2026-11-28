@@ -6,6 +6,7 @@ pub mod paths;
 pub mod preview;
 pub mod query;
 pub mod registry;
+pub mod rootset;
 pub mod schema;
 pub mod search;
 pub mod shards;

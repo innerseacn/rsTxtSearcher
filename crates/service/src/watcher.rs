@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode};
 use notify::Watcher as _;
+use rstxt_core::rootset;
 
 use crate::scanner::Scanner;
 
@@ -44,8 +45,8 @@ pub struct WatchTarget {
 
 /// Which configured in-place root owns `path` (longest matching root wins, the
 /// same rule the IPC `ReaderSet::reader_for` uses). `None` means the global
-/// library. Uses the scanner's path-identity rule so Windows case drift cannot
-/// misroute an event.
+/// library. Uses the shared `core::rootset` path-identity rule so Windows case
+/// drift cannot misroute an event.
 fn target_index(path: &Path, locals: &[WatchTarget]) -> Option<usize> {
     let mut best: Option<usize> = None;
     let mut best_len = 0usize;
@@ -53,9 +54,9 @@ fn target_index(path: &Path, locals: &[WatchTarget]) -> Option<usize> {
         // check every spelling of the root, not just the configured one: a
         // notify event may arrive symlink-resolved and must still be owned by
         // this library (never fall through to the global scanner).
-        if crate::scanner::root_spellings_of(&target.root)
+        if rootset::spellings(&target.root)
             .iter()
-            .any(|s| crate::scanner::path_under_root(path, s))
+            .any(|s| rootset::under(path, s))
         {
             let len = target.root.as_os_str().as_encoded_bytes().len();
             if len > best_len {

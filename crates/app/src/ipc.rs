@@ -7,6 +7,7 @@ use rstxt_core::preview::{
     self, PreviewReason as CorePreviewReason, PreviewSource as CorePreviewSource,
 };
 use rstxt_core::query::{explain as explain_query, Clause, ClauseKind};
+use rstxt_core::rootset;
 use rstxt_core::search::{
     export_terms, search_with_total_multi as core_search_with_total_multi, Hit, Mode, SearchError,
     SearchOptions,
@@ -91,7 +92,7 @@ impl ReaderSet {
         let mut best: Option<&tantivy::IndexReader> = None;
         let mut best_len = 0usize;
         for local in &self.locals {
-            if root_contains(&local.root, Path::new(path)) {
+            if rootset::under(Path::new(path), &local.root) {
                 let len = local.root.as_os_str().as_encoded_bytes().len();
                 if len > best_len {
                     best = Some(&local.reader);
@@ -100,33 +101,6 @@ impl ReaderSet {
             }
         }
         best.unwrap_or(&self.main)
-    }
-}
-
-/// Whether `path` sits below `root` (a component-wise prefix, not equality).
-/// On Windows the two spellings come from independent sources — the IPC path
-/// is the indexed `Hit.path`, the root from `config.local_index_roots` — so a
-/// case drift (`D:\Private` vs `d:\private\a.txt`) must still route to the
-/// in-place library. The comparison follows `scanner::strip_prefix_ci` /
-/// `config::same_root` (case-folded on Windows, byte-exact elsewhere); it is
-/// local to the app crate because `strip_prefix_ci` is private to `service`.
-fn root_contains(root: &Path, path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        let root_components: Vec<_> = root.components().collect();
-        let path_components: Vec<_> = path.components().collect();
-        if path_components.len() < root_components.len() {
-            return false;
-        }
-        root_components.iter().zip(&path_components).all(|(r, p)| {
-            r.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&p.as_os_str().to_string_lossy())
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        path.starts_with(root)
     }
 }
 
@@ -1993,16 +1967,6 @@ fn snippet_payload_marks_stay_inside_the_preview_term_vocabulary() {
         let out = preview_of(single.reader_for(shared), shared, None);
         assert_eq!(out.text.as_deref(), Some("正文来自主库"));
         assert_eq!(set.all().len(), 2, "search fans out to main + local");
-    }
-
-    #[test]
-    fn root_contains_is_a_component_prefix_not_equality() {
-        let root = Path::new("/private");
-        assert!(root_contains(root, Path::new("/private")));
-        assert!(root_contains(root, Path::new("/private/a.txt")));
-        assert!(root_contains(root, Path::new("/private/nested/a.txt")));
-        assert!(!root_contains(root, Path::new("/privates/a.txt")));
-        assert!(!root_contains(root, Path::new("/public/a.txt")));
     }
 
     #[cfg(windows)]
