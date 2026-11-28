@@ -43,6 +43,9 @@ jobs:
           npm ci
           npm run build
 
+      - name: Frontend tests (filter vectors, node --test)
+        run: npm run test:csv
+
       - name: Cargo build (vendored, offline)
         run: cargo build --offline
 
@@ -79,6 +82,9 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - name: Frontend tests (filter vectors, node --test)
+        run: npm run test:csv
 
       - name: Cargo build (vendored, offline)
         run: cargo build --offline

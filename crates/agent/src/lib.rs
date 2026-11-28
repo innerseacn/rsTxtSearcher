@@ -8,6 +8,7 @@
 
 pub mod cli;
 pub mod error;
+pub mod filters;
 pub mod mcp;
 pub mod model;
 pub mod ops;
