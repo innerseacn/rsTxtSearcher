@@ -183,6 +183,9 @@
 - [ ] **菜单栏托盘不显示状态文字，状态走悬停 tooltip（#198，触发词：菜单栏图标旁文字 / 托盘标题 / 悬停 tooltip / set_title）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（macOS）。怎么测：① 看 Mac 顶部菜单栏 → 只有应用图标，**图标旁没有任何状态文字**（空闲 / 索引中 / 已完成 / 待处理 N 都不再出现在菜单栏）；② 鼠标悬停在该图标上 → tooltip 显示当前状态短词（空闲 / 索引中 / 已完成 / 待处理 N），切 English 后为 Idle / Indexing / Done / Pending N；③ 触发一轮扫描并等它结束 → tooltip 在下一个 1s 周期内跟着变，菜单栏始终不冒出文字；④ 点图标 → 托盘菜单（打开窗口 / 暂停·恢复扫描 / 立即扫描 / 退出应用）照常可点。
   期望：①–④ 全部符合；菜单栏只剩图标、状态只在悬停 tooltip；`cargo test --offline --workspace` / `cargo clippy --offline --workspace --all-targets -- -D warnings` / `npm run build` 三闸全绿。
 
+- [ ] **清单网页首次使用（触发词：checklist / 网页 / PASS / FAIL / stale / 回写；脚本 `scripts/suite/checklist_web.py`）** — 先在 Windows 原生检出起好 `rstxt-app`（`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`）；另开终端跑 `python3 scripts/suite/coverage.py`，从输出里取该票对应的节与票号及其手测页命令（形如 `python3 scripts/suite/checklist_web.py --section S --ticket 184`，可加 `--evidence` 指向 `run.py a11y_seam` 的 JSON），浏览器打开它打印的回环地址。① **渲染**：页面一次解析清单、只显示该节条目，每条带稳定身份（如 `S.1`）、步骤、期望与 Orca 证据（没有证据显示「未运行」，不得显示为通过）；② **PASS 精确回写**：对一条真做过的项点 PASS → 清单里且仅那一行由 `- [ ]` 变 `- [x]`，其余字节不变；③ **FAIL 不写**：对另一条点 FAIL → 卡片标红、清单文件不动；④ **stale 拒绝**：页面开着时用编辑器改掉某条未勾项的文字，再对该条点 PASS → 页面给出 stale 提示（HTTP 409）、清单不被覆盖、复选框保持未勾，且不算 FAIL；⑤ **回环边界**：页面只监听 `127.0.0.1`（从另一台机器访问应连不上），关掉服务后页面立即不可用；⑥ **无审计文件**：操作前后 `git status --short` 除被勾的那一行外没有新文件。
+  期望：①–⑥ 全部符合；套件自身从不代替人勾选（没点 PASS 的行永远不变）；本条只验网页链路，不要求把 S 节其余条目一并 PASS。
+
 ## C. 待办（暂缓，等条件）
 
 - [ ] UI 截图审计轮（等本清单 A/B 全绿后再排）
