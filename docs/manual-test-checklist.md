@@ -61,6 +61,9 @@
 - [x] **空查询不发搜索（类型下拉不再「凭空出结果」）** — 清空搜索框（或从未输入）：切 类型/时间 下拉、输入目录前缀、点表头排序、切 模糊/精准。
   期望：① 表格保持空态「输入关键词开始搜索…」，**不出现任何结果行**（此前过滤被当成正向查询：空查询 + 过滤 → 后端返回整类文件）；② 输入关键词后过滤正常收窄（类目只列该类）；③ 清空关键词的瞬间旧结果立即消失、反馈行无残留。
 
+- [ ] **清单网页首次使用（#240，触发词：checklist / 网页 / PASS / FAIL / stale / 回写；脚本 `scripts/suite/checklist_web.py`）** — 先在 Windows 原生检出起好 `rstxt-app`（`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`）；另开终端跑 `python3 scripts/suite/coverage.py`，从输出里取该票对应的节与票号及其手测页命令（形如 `python3 scripts/suite/checklist_web.py --section S --ticket 184`，可加 `--evidence` 指向 `run.py a11y_seam` 的 JSON），浏览器打开它打印的回环地址。① **渲染**：页面一次解析清单、只显示该节条目，每条带稳定身份（如 `S.1`）、步骤、期望与 Orca 证据（没有证据显示「未运行」，不得显示为通过）；② **PASS 精确回写**：对一条真做过的项点 PASS → 清单里且仅那一行由 `- [ ]` 变 `- [x]`，其余字节不变；③ **FAIL 不写**：对另一条点 FAIL → 卡片标红、清单文件不动；④ **stale 拒绝**：页面开着时用编辑器改掉某条未勾项的文字，再对该条点 PASS → 页面给出 stale 提示（HTTP 409）、清单不被覆盖、复选框保持未勾，且不算 FAIL；⑤ **回环边界**：页面只监听 `127.0.0.1`（从另一台机器访问应连不上），关掉服务后页面立即不可用；⑥ **无审计文件**：操作前后 `git status --short` 除被勾的那一行外没有新文件。
+  期望：①–⑥ 全部符合；套件自身从不代替人勾选（没点 PASS 的行永远不变）；本条只验网页链路，不要求把 S 节其余条目一并 PASS。
+
 ## B. 正在开发，合并后按此复测
 
 - [ ] **托盘常驻 + 状态文字（#114）① 托盘常驻、关窗不退出** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`，看 macOS 菜单栏右侧出现 rsTxtSearcher 托盘图标（图标右侧带状态短词）；点窗口红色关闭按钮。
@@ -183,8 +186,8 @@
 - [ ] **菜单栏托盘不显示状态文字，状态走悬停 tooltip（#198，触发词：菜单栏图标旁文字 / 托盘标题 / 悬停 tooltip / set_title）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（macOS）。怎么测：① 看 Mac 顶部菜单栏 → 只有应用图标，**图标旁没有任何状态文字**（空闲 / 索引中 / 已完成 / 待处理 N 都不再出现在菜单栏）；② 鼠标悬停在该图标上 → tooltip 显示当前状态短词（空闲 / 索引中 / 已完成 / 待处理 N），切 English 后为 Idle / Indexing / Done / Pending N；③ 触发一轮扫描并等它结束 → tooltip 在下一个 1s 周期内跟着变，菜单栏始终不冒出文字；④ 点图标 → 托盘菜单（打开窗口 / 暂停·恢复扫描 / 立即扫描 / 退出应用）照常可点。
   期望：①–④ 全部符合；菜单栏只剩图标、状态只在悬停 tooltip；`cargo test --offline --workspace` / `cargo clippy --offline --workspace --all-targets -- -D warnings` / `npm run build` 三闸全绿。
 
-- [ ] **清单网页首次使用（触发词：checklist / 网页 / PASS / FAIL / stale / 回写；脚本 `scripts/suite/checklist_web.py`）** — 先在 Windows 原生检出起好 `rstxt-app`（`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`）；另开终端跑 `python3 scripts/suite/coverage.py`，从输出里取该票对应的节与票号及其手测页命令（形如 `python3 scripts/suite/checklist_web.py --section S --ticket 184`，可加 `--evidence` 指向 `run.py a11y_seam` 的 JSON），浏览器打开它打印的回环地址。① **渲染**：页面一次解析清单、只显示该节条目，每条带稳定身份（如 `S.1`）、步骤、期望与 Orca 证据（没有证据显示「未运行」，不得显示为通过）；② **PASS 精确回写**：对一条真做过的项点 PASS → 清单里且仅那一行由 `- [ ]` 变 `- [x]`，其余字节不变；③ **FAIL 不写**：对另一条点 FAIL → 卡片标红、清单文件不动；④ **stale 拒绝**：页面开着时用编辑器改掉某条未勾项的文字，再对该条点 PASS → 页面给出 stale 提示（HTTP 409）、清单不被覆盖、复选框保持未勾，且不算 FAIL；⑤ **回环边界**：页面只监听 `127.0.0.1`（从另一台机器访问应连不上），关掉服务后页面立即不可用；⑥ **无审计文件**：操作前后 `git status --short` 除被勾的那一行外没有新文件。
-  期望：①–⑥ 全部符合；套件自身从不代替人勾选（没点 PASS 的行永远不变）；本条只验网页链路，不要求把 S 节其余条目一并 PASS。
+- [ ] **覆盖率报告首次运行（#241，触发词：coverage / 覆盖率 / OPEN 票 / 已落地 / 矩阵漂移；脚本 `scripts/suite/coverage.py`）** — 仓库根直接跑 `python3 scripts/suite/coverage.py`（联网读 gh；离线复核先 `gh issue list --state open --json number,title,labels > /tmp/open.json`，再加 `--issues /tmp/open.json --no-git`）。怎么测：① **只认执行票**：「OPEN 执行票」只含标题以「执行：」/「测试套件 」开头的票，`Spec:` / `Wayfinder Map:` / 「手测 …」与带 `wayfinder:*` 标签的票落在「已排除的非执行票」并带原因；② **落地分类**：每张执行票标「已落地未关」（提交信息里以票号边界命中的票，附 commit 短 sha）或「未落地」（`git log main` 无边界命中）；`--no-git` 或 rev 不存在时全部「无法判定」并写明原因，**不猜**；③ **覆盖率与剩余**：打印条目覆盖率（已勾 / 总）与仍 OPEN 条目的完整清单（`A.1` 这类身份 + 票号）；④ **矩阵漂移**：矩阵写的节里没有该票条目时列进「矩阵期望的节未标注该票」，矩阵票已关时列进「矩阵中不再 OPEN」；⑤ **盲区**：末尾总是打印 blind spots，含 tracker 截断与「标题缺执行前缀会被丢弃」；跑完 `git status --short` 除本次改动外无新文件、无审计产物。
+  期望：①–⑤ 全部符合，退出码 0；报告里的每个票号都来自真实 tracker / git 观测，`unknown` 一律写明原因、不冒充已落地或未落地；套件只读清单与 git，不改清单、不开票、不关票。
 
 ## C. 待办（暂缓，等条件）
 

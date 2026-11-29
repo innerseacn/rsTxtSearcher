@@ -285,14 +285,46 @@ class LandedProbe(unittest.TestCase):
             calls.append(command)
             return SimpleNamespace(
                 returncode=0,
-                stdout="aaaa111\ttest: bump baselines (#121 and #122)\nbbbb222\tfeat: real landing (#209)\n",
+                stdout=(
+                    "\x1eaaaa111\ttest: bump baselines (#121 and #122)\n"
+                    "\x1ebbbb222\tfeat: real landing (#209)\n\nbody of the landing\n"
+                ),
                 stderr="",
             )
 
         probe = coverage.git_landed_probe("main", runner=runner)
         evidence = probe(209)
         self.assertEqual(evidence.commit, "bbbb222")
+        self.assertEqual(evidence.subject, "feat: real landing (#209)")
         self.assertIn("#209", calls[0][3])
+        self.assertTrue(
+            any(arg.startswith("--format=") and arg.endswith("%h%x09%B") for arg in calls[0]),
+            "the probe must ask for the full message so a body reference counts",
+        )
+
+    def test_longer_ticket_number_is_not_a_landing(self):
+        """#grep is a substring probe; #2410 must not answer for #241."""
+
+        def runner(command, **kwargs):
+            return SimpleNamespace(
+                returncode=0,
+                stdout="\x1efff2410\tchore: bump baselines (#2410)\n",
+                stderr="",
+            )
+
+        self.assertIsNone(coverage.git_landed_probe("main", runner=runner)(241))
+
+    def test_body_reference_on_a_boundary_still_counts_as_landed(self):
+        def runner(command, **kwargs):
+            return SimpleNamespace(
+                returncode=0,
+                stdout="\x1eccc333\trefactor: split the suite runner\n\nRefs #241, nothing else.\n",
+                stderr="",
+            )
+
+        evidence = coverage.git_landed_probe("main", runner=runner)(241)
+        self.assertEqual(evidence.commit, "ccc333")
+        self.assertEqual(evidence.subject, "refactor: split the suite runner")
 
     def test_no_match_is_none(self):
         def runner(command, **kwargs):
@@ -341,6 +373,50 @@ class MatrixConsistency(unittest.TestCase):
         checklist = coverage.load_checklist(ROOT / "docs" / "manual-test-checklist.md")
         self.assertIsNotNone(checklist.section("S"))
         self.assertIsNotNone(checklist.section("AE"))
+
+
+class TrackerTruncation(Harness):
+    def report(self, issues, tracker_limit):
+        return coverage.build_report(
+            self.checklist,
+            coverage.parse_issues(json.dumps(issues)),
+            matrix=(),
+            probe=lambda number: None,
+            rev="main",
+            now=NOW,
+            checklist_path=self.checklist_path,
+            tracker_limit=tracker_limit,
+        )
+
+    def test_hitting_the_page_size_warns_about_truncation(self):
+        issues = [
+            {"number": 900 + index, "title": f"执行：占位 #{900 + index}", "labels": []}
+            for index in range(4)
+        ]
+        report = self.report(issues, tracker_limit=4)
+        self.assertTrue(report["tracker"]["truncated"])
+        self.assertEqual(report["tracker"]["returned"], 4)
+        text = coverage.render_text(report)
+        self.assertIn("tracker 截断", text)
+        self.assertIn("已达上限 4 条", text)
+        self.assertTrue(
+            any("截断" in spot for spot in report["blind_spots"]),
+            "tracker 截断 must be a declared blind spot",
+        )
+
+    def test_a_short_page_is_not_reported_as_truncated(self):
+        issues = [{"number": 901, "title": "执行：占位 #901", "labels": []}]
+        report = self.report(issues, tracker_limit=200)
+        self.assertFalse(report["tracker"]["truncated"])
+        self.assertNotIn("⚠ tracker 截断", coverage.render_text(report))
+
+    def test_prefix_drop_is_a_declared_blind_spot(self):
+        report = self.report([{"number": 198, "title": "菜单栏托盘不显示状态文字", "labels": []}], None)
+        self.assertEqual([row["number"] for row in report["excluded_issues"]], [198])
+        self.assertTrue(
+            any("执行前缀" in spot for spot in report["blind_spots"]),
+            "dropping a real ticket on title prefix must be declared",
+        )
 
 
 class Cli(Harness):

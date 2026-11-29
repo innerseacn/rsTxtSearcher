@@ -24,10 +24,13 @@ non-exec    everything else: «Spec:» / «Wayfinder Map:» / grilling titles
 
 Landed vs not landed
 --------------------
-`landed_but_open` when `git log <rev> --grep=#<n> -F` finds at least one
-commit; `not_landed` when it finds none; `unknown` when git cannot answer
+`landed_but_open` when at least one commit on `<rev>` carries `#<n>` on a
+ticket boundary — the digits may not touch it, so `#2410` never answers for
+`#241`; `not_landed` when no commit does; `unknown` when git cannot answer
 (`--no-git`, missing rev, git unavailable) — never guessed. The rev defaults
-to `main`.
+to `main`. The git query (`--grep=#<n> -F`) is a deliberate superset: every
+hit is re-checked against `(?<!\\d)#<n>(?!\\d)` over its full message, and only
+a boundary hit counts as landed.
 
 Blind spots — printed with every report, not hidden in a docstring
 ------------------------------------------------------------------
@@ -72,6 +75,9 @@ EXCLUDED_LABELS = frozenset({"wayfinder:map", "wayfinder:grilling", "wayfinder:s
 TICKET_REF_RE = re.compile(r"#(\d{1,6})")
 HEADLINE_LIMIT = 96
 GH_ISSUE_LIMIT = "200"
+# git log records are separated by an ASCII record separator (%x1e) so a
+# multi-line commit message stays one record.
+GIT_RECORD = "\x1e"
 
 STATE_LANDED = "landed_but_open"
 STATE_NOT_LANDED = "not_landed"
@@ -158,6 +164,8 @@ BLIND_SPOTS: tuple[str, ...] = (
     "条目关联只看节标题与条目首行；正文深处的票号不计入。",
     "只有仍 OPEN 的执行票会被标注；已关票即使被条目引用也不再出现在矩阵里。",
     "套件切片这类只有自动测试、没有清单条目的票，会出现在「无任何已登记测试项」列表——那是登记面不同，不是覆盖缺口。",
+    "tracker 截断：gh issue list 只读前 200 条（--limit）；返回条数打满上限时 OPEN 票会少算——报告会给出截断警告，但不会自动翻页。",
+    "标题缺执行前缀的真实执行票会被整体丢弃——既不进关联矩阵，也不计入 OPEN 执行票。",
     "浅克隆的 CI 检出若没有本地 main，所有票都会记为无法判定；改用 --rev origin/main 或先 fetch main。",
     "默认矩阵抄自 #235 规格表，仅作期望对照；item 标注以清单文字为准，漂移会以 matrix_mismatches / matrix_not_open 暴露。",
 )
@@ -358,6 +366,11 @@ def load_matrix_file(path: Path) -> tuple[MatrixEntry, ...]:
 # ---------------------------------------------------------------------------
 
 
+def ticket_boundary(number: int) -> re.Pattern[str]:
+    """`#<n>` standing on its own — `#2410` must never answer for #241."""
+    return re.compile(rf"(?<!\d)#{number}(?!\d)")
+
+
 def git_landed_probe(
     rev: str = DEFAULT_REV, runner: RUNNER | None = None, timeout: int = 30
 ) -> Probe:
@@ -383,7 +396,7 @@ def git_landed_probe(
             f"--grep=#{number}",
             "-F",
             "--max-count=20",
-            "--format=%h%x09%s",
+            f"--format={GIT_RECORD}%h%x09%B",
         ]
         try:
             proc = runner(
@@ -396,17 +409,26 @@ def git_landed_probe(
             tail = "\n".join((proc.stderr or proc.stdout).splitlines()[-3:])
             failure = ProbeUnavailable(f"git log {rev} 退出 {proc.returncode}：{tail}")
             raise failure
-        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        # --grep -F is a substring probe: it also matches #2410 for #241, so
+        # every hit is re-checked on a ticket boundary before it can mean
+        # landed. The probe reads the full message (%B) so a body-only
+        # reference still counts as a landing.
+        boundary = ticket_boundary(number)
         evidence: LandedEvidence | None = None
-        if lines:
+        for record in proc.stdout.split(GIT_RECORD):
+            if not record.strip() or not boundary.search(record):
+                continue
+            head, _, _ = record.partition("\n")
+            commit, _, subject = head.partition("\t")
             # --grep matches the whole message, so a baseline-bump commit that
             # merely lists a dozen ticket numbers can come first. Prefer a
             # commit whose subject itself names the ticket; fall back to the
-            # first message match when none does.
-            token = re.compile(rf"#{number}(?!\d)")
-            chosen = next((line for line in lines if token.search(line.partition("\t")[2])), lines[0])
-            commit, _, subject = chosen.partition("\t")
-            evidence = LandedEvidence(commit=commit.strip(), subject=subject.strip())
+            # first boundary hit when none does.
+            if boundary.search(subject):
+                evidence = LandedEvidence(commit=commit.strip(), subject=subject.strip())
+                break
+            if evidence is None:
+                evidence = LandedEvidence(commit=commit.strip(), subject=subject.strip())
         memo[number] = evidence
         return evidence
 
@@ -487,8 +509,15 @@ def build_report(
     rev: str = DEFAULT_REV,
     now: datetime | None = None,
     checklist_path: Path | None = None,
+    tracker_limit: int | None = None,
 ) -> dict[str, Any]:
-    """Build the coverage report from already-loaded inputs (no I/O)."""
+    """Build the coverage report from already-loaded inputs (no I/O).
+
+    `tracker_limit` is the gh page size; pass it only when the issues came from
+    the tracker, so hitting the page size can be flagged as a truncation
+    instead of silently under-counting OPEN tickets.
+    """
+    issues = tuple(issues)
     exec_issues, excluded = split_issues(issues)
     by_number: dict[int, Issue] = {}
     for issue in exec_issues:
@@ -611,11 +640,18 @@ def build_report(
         "excluded_issues": len(excluded),
     }
 
+    tracker = {
+        "limit": tracker_limit,
+        "returned": len(issues),
+        "truncated": tracker_limit is not None and len(issues) >= tracker_limit,
+    }
+
     return {
         "schema": SCHEMA,
         "generated_at": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds"),
         "checklist": str(checklist_path or getattr(checklist, "path", DEFAULT_CHECKLIST)),
         "rev": rev,
+        "tracker": tracker,
         "summary": summary,
         "sections": sections_out,
         "tickets": tickets,
@@ -683,8 +719,15 @@ def render_text(report: dict[str, Any]) -> str:
     )
     lines.append(
         f"关联到 OPEN 票的条目：{summary['items_with_open_ticket']} 条"
-        f"（未关联 {summary['items_without_open_ticket']} 条，属历史项或已关票项）"
+        f"（未关联 {summary['items_without_open_ticket']} 条，属历史项或已关票项，"
+        f"或标题不含执行前缀）"
     )
+    tracker = report["tracker"]
+    if tracker["truncated"]:
+        lines.append(
+            f"⚠ tracker 截断：gh issue list 返回 {tracker['returned']} 条，已达上限 "
+            f"{tracker['limit']} 条——OPEN 票可能少算，请分页读取或调大上限。"
+        )
     lines.append("")
 
     lines.append("按节：")
@@ -788,10 +831,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         checklist = load_checklist(Path(args.checklist))
+        tracker_limit: int | None = None
         if args.issues:
             issues = load_issues_file(Path(args.issues))
         else:
             issues = gh_issues()
+            tracker_limit = int(GH_ISSUE_LIMIT)
         matrix = load_matrix_file(Path(args.matrix)) if args.matrix else MATRIX
         if args.no_git:
             probe: Probe | None = unavailable_probe("--no-git：未启用 git 落地探测")
@@ -804,6 +849,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             probe=probe,
             rev=args.rev,
             checklist_path=Path(args.checklist),
+            tracker_limit=tracker_limit,
         )
     except ReportError as exc:
         print(f"coverage: {exc}", file=sys.stderr)
