@@ -22,7 +22,9 @@ Boundaries (these are the acceptance criteria, not aspirations)
   checkbox.
 * Before a PASS is written the target line is re-read and must still be
   byte-identical to the line the page was rendered from; otherwise the write is
-  refused (HTTP 409) and the file is not touched.
+  refused (HTTP 409) and the file is not touched. A refused write is a third
+  state (stale), rendered with its own amber note: it is never counted or shown
+  as a human FAIL, and the checkbox stays unchecked.
 * A PASS replaces exactly one checkbox character on exactly that line, then
   writes the file atomically (same-directory temp file + os.replace).
 * A FAIL only marks the card red in the page. It never writes, and nothing is
@@ -449,6 +451,7 @@ def _render_item(
     *,
     passed_line: str | None,
     failed: bool,
+    stale: bool = False,
     own_evidence: Sequence[EvidenceRecord],
     section_evidence: Sequence[EvidenceRecord],
 ) -> str:
@@ -458,6 +461,8 @@ def _render_item(
         classes += " passed"
     if failed:
         classes += " failed"
+    if stale:
+        classes += " stale"
     hint = ""
     if passed_line is not None:
         note = "PASS 已由你点击写入清单：" + item.identity
@@ -465,6 +470,9 @@ def _render_item(
     elif failed:
         note = "FAIL：清单保持未勾，仅本页标红"
         note_class = "bad"
+    elif stale:
+        note = "写入被拒绝（stale）：清单在页面打开后被改动，本页保持未勾"
+        note_class = "warn"
     elif checked:
         note = "页面打开时该条目已是勾选状态"
         note_class = ""
@@ -498,8 +506,8 @@ PAGE_TEMPLATE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1c1d21;--muted:#666b75;--line:#e2e4ea;--accent:#2f6fed;--ok:#1a7f43;--bad:#c0392b;--chip:#eef1f7}
-@media (prefers-color-scheme:dark){:root{--bg:#15161a;--card:#1e2026;--fg:#e9ecf2;--muted:#9aa1ad;--line:#2c3038;--accent:#7aa2ff;--ok:#4ec27a;--bad:#ff6b5e;--chip:#262a33}}
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1c1d21;--muted:#666b75;--line:#e2e4ea;--accent:#2f6fed;--ok:#1a7f43;--bad:#c0392b;--warn:#a2620a;--chip:#eef1f7}
+@media (prefers-color-scheme:dark){:root{--bg:#15161a;--card:#1e2026;--fg:#e9ecf2;--muted:#9aa1ad;--line:#2c3038;--accent:#7aa2ff;--ok:#4ec27a;--bad:#ff6b5e;--warn:#e0a33e;--chip:#262a33}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","Microsoft YaHei",sans-serif}
 .wrap{max-width:1040px;margin:0 auto;padding:28px 20px 72px}
@@ -512,6 +520,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute
 .items{list-style:none;margin:18px 0 0;padding:0;display:flex;flex-direction:column;gap:14px}
 .item{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--line);border-radius:10px;padding:14px 16px 12px}
 .item.passed{border-left-color:var(--ok)}
+.item.stale{border-left-color:var(--warn)}
 .item.failed{border-left-color:var(--bad)}
 .hd{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
 .ident{font:600 12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted);background:var(--chip);border-radius:6px;padding:0 6px}
@@ -544,6 +553,7 @@ button:disabled{opacity:.45;cursor:default}
 .note{margin:0;font-size:12.5px;color:var(--muted)}
 .note.good{color:var(--ok)}
 .note.bad{color:var(--bad)}
+.note.warn{color:var(--warn)}
 footer{margin-top:34px;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px}
 </style>
 </head>
@@ -606,6 +616,11 @@ __ITEMS__
       if (result.ok && result.body.checked) { markPass(card, id, result.body.line); return; }
       if (result.ok && result.body.marked === "fail") { markFail(card); return; }
       btn.disabled = false;
+      if (result.body && result.body.stale) {
+        card.classList.add("stale");
+        note(card, "写入被拒绝（stale）：清单在页面打开后被改动，本页保持未勾", "warn");
+        return;
+      }
       note(card, "写入被拒绝：" + (result.body.error || ("HTTP " + result.status)), "bad");
     }).catch(function (error) {
       btn.disabled = false;
@@ -635,6 +650,7 @@ def render_page(
     token: str = "",
     passed: Mapping[str, str] | None = None,
     failed: Iterable[str] = (),
+    stale: Iterable[str] = (),
 ) -> str:
     section = checklist.section(letter)
     if section is None:
@@ -644,6 +660,7 @@ def render_page(
         raise ChecklistWebError(f"{section.letter} 节没有 checklist 条目")
     passed_map = dict(passed or {})
     failed_set = set(failed)
+    stale_set = set(stale)
 
     by_item: dict[str, list[EvidenceRecord]] = {}
     section_wide: list[EvidenceRecord] = []
@@ -685,6 +702,7 @@ def render_page(
             item,
             passed_line=passed_map.get(item.identity),
             failed=item.identity in failed_set,
+            stale=item.identity in stale_set,
             own_evidence=by_item.get(item.identity, []),
             section_evidence=section_wide,
         )
@@ -728,6 +746,7 @@ class ChecklistApp:
         self.token = token or secrets.token_hex(16)
         self.passed: dict[str, str] = {}
         self.failed: set[str] = set()
+        self.stale: set[str] = set()
         self._lock = threading.Lock()
 
     @property
@@ -738,6 +757,7 @@ class ChecklistApp:
         with self._lock:
             passed = len(self.passed)
             failed = len(self.failed)
+            stale = len(self.stale)
         return {
             "ok": True,
             "schema": SCHEMA,
@@ -747,6 +767,7 @@ class ChecklistApp:
             "items": len(self.items),
             "passed": passed,
             "failed": failed,
+            "stale": stale,
             "checklist": str(self.path),
         }
 
@@ -754,6 +775,7 @@ class ChecklistApp:
         with self._lock:
             passed = dict(self.passed)
             failed = set(self.failed)
+            stale = set(self.stale)
         return render_page(
             self.checklist,
             self.letter,
@@ -762,6 +784,7 @@ class ChecklistApp:
             token=self.token,
             passed=passed,
             failed=failed,
+            stale=stale,
         )
 
     def verdict(self, payload: Any) -> tuple[int, dict[str, Any]]:
@@ -780,11 +803,12 @@ class ChecklistApp:
         with self._lock:
             if verdict == "fail":
                 self.failed.add(identity)
+                self.stale.discard(identity)
                 return 200, {"ok": True, "checked": False, "marked": "fail", "id": identity}
             try:
                 written = apply_pass(self.path, identity, item.raw_line)
             except StaleChecklistError as exc:
-                self.failed.add(identity)
+                self.stale.add(identity)
                 return 409, {
                     "ok": False,
                     "checked": False,
@@ -798,6 +822,7 @@ class ChecklistApp:
                 return 500, {"ok": False, "checked": False, "id": identity, "error": f"写清单失败：{exc}"}
             self.passed[identity] = written.text
             self.failed.discard(identity)
+            self.stale.discard(identity)
             return 200, {"ok": True, "checked": True, "id": identity, "line": written.text}
 
 

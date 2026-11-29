@@ -14,7 +14,8 @@ No browser, no real checklist, no network beyond loopback:
 * rendering (escaping, one section only, PASS/FAIL controls, token);
 * the live service: loopback-only bind, parse-once snapshot, PASS writes exactly
   one line, FAIL writes nothing, wrong token / unknown id / stale edit refused,
-  no audit file, nothing written without a human click.
+  no audit file, nothing written without a human click. A stale refusal is a
+  third state, never a FAIL verdict.
 
 Run: python3 -m unittest discover -s scripts/suite -p 'test_*.py' -v
      python3 scripts/suite/test_checklist_web.py -v
@@ -76,6 +77,22 @@ def checkbox_lines(text: str) -> list[str]:
     return [line for line in text.split("\n") if CHECKBOX_PREFIX.match(line)]
 
 
+def lettered_checkbox_lines(lines: list[str]) -> list[str]:
+    """Checkbox lines that sit under a lettered section heading, in file order."""
+    found: list[str] = []
+    in_lettered = False
+    for line in lines:
+        if web.SECTION_RE.match(line) is not None:
+            in_lettered = True
+            continue
+        if line.startswith("## "):
+            in_lettered = False
+            continue
+        if in_lettered and CHECKBOX_PREFIX.match(line):
+            found.append(line)
+    return found
+
+
 class ChecklistCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="rstxt-checklist-web-")
@@ -130,19 +147,36 @@ class ParseTests(ChecklistCase):
         )
         self.assertNotEqual(original.item("P.1").text, changed.item("P.1").text)
 
-    def test_real_checklist_maps_every_checkbox(self) -> None:
+    def test_real_checklist_parses_every_lettered_checkbox(self) -> None:
+        """Structural properties only: this must survive checklist rewording."""
         checklist = web.DEFAULT_CHECKLIST
         text = web.read_text(checklist)
-        document = web.parse_checklist(web.split_lines(text), checklist)
-        lines = checkbox_lines(text)
-        self.assertGreaterEqual(len(lines), 200)
+        lines = web.split_lines(text)
+        document = web.parse_checklist(lines, checklist)
+
+        expected = lettered_checkbox_lines(lines)
+        self.assertTrue(expected, "the real checklist still has lettered checkbox items")
         self.assertEqual(
-            len(document.items),
-            len(lines),
-            "every checkbox line in the real checklist must carry an identity",
+            [item.raw_line for item in document.items],
+            expected,
+            "every checkbox under a lettered section gets an identity, in file order",
         )
+
         identities = [item.identity for item in document.items]
         self.assertEqual(len(identities), len(set(identities)), "identities must be unique")
+        sections = {section.letter for section in document.sections}
+        for item in document.items:
+            self.assertIn(item.section, sections)
+            self.assertEqual(
+                item.identity,
+                f"{item.section}.{item.ordinal}",
+                "identity is the section letter plus the 1-based intra-section ordinal",
+            )
+            self.assertEqual(
+                lines[item.line_index],
+                item.raw_line,
+                "an item's raw line is exactly the line at its recorded index",
+            )
         for section in document.sections:
             items = document.section_items(section.letter)
             self.assertEqual(
@@ -150,17 +184,18 @@ class ParseTests(ChecklistCase):
                 list(range(1, len(items) + 1)),
                 f"section {section.letter} ordinals must be contiguous from 1",
             )
-        section_s = document.section_items("S")
-        self.assertGreaterEqual(len(section_s), 5, "the #184 capsule-hover section stays present")
-        a11y = [
-            item
-            for item in document.section_items("M")
-            if "#239" in item.text and "a11y" in item.text
-        ]
-        self.assertEqual(len(a11y), 1, "the #239 a11y item lives in section M")
-        self.assertTrue(
-            a11y[0].identity.startswith("M."),
-            "its identity is the section letter plus an intra-section ordinal",
+
+        again = web.parse_checklist(web.split_lines(text), checklist)
+        self.assertEqual(
+            [
+                (item.identity, item.line_index, item.raw_line, item.checked)
+                for item in document.items
+            ],
+            [
+                (item.identity, item.line_index, item.raw_line, item.checked)
+                for item in again.items
+            ],
+            "parsing the same snapshot twice is stable",
         )
 
 
@@ -367,6 +402,15 @@ class RenderTests(ChecklistCase):
         unchecked = page.split('data-item="P.1"')[1].split("</li>")[0]
         self.assertNotIn(" disabled", unchecked, "an unchecked item stays clickable")
 
+    def test_stale_item_renders_its_own_note_not_a_fail(self) -> None:
+        page = self.page(stale=["P.1"])
+        self.assertIn('class="item stale" data-item="P.1"', page)
+        card = page.split('data-item="P.1"')[1].split("data-item=")[0]
+        self.assertNotIn(" failed", card.split(">")[0])
+        self.assertNotIn("FAIL：清单保持未勾", card)
+        self.assertIn("写入被拒绝（stale）", card)
+        self.assertIn('data-checked="0"', card)
+
 
 class ServerCase(ChecklistCase):
     def start(self, section: str = "P", ticket: str = "100", evidence=()):
@@ -511,6 +555,29 @@ class ServerTests(ServerCase):
         self.assertTrue(answer["stale"])
         self.assertFalse(answer["checked"])
         self.assertEqual(self.bytes_of(), before, "the concurrent edit must win")
+
+    def test_refused_stale_pass_is_not_a_fail_verdict(self) -> None:
+        """A stale refusal is its own state: never a human FAIL, never a tick."""
+        app, httpd = self.start()
+        edited = FIXTURE.replace("P 节第一条（触发词：alpha）", "P 节第一条（触发词：alpha，人改了）")
+        self.path.write_text(edited, encoding="utf-8")
+        before = self.bytes_of()
+        status, body = self.request(
+            httpd, "POST", "/verdict", {"token": web_token(httpd), "id": "P.1", "verdict": "pass"}
+        )
+        self.assertEqual(status, 409)
+        self.assertTrue(json.loads(body)["stale"])
+        self.assertNotIn("P.1", app.failed, "a refused write must not be recorded as FAIL")
+        self.assertEqual(app.health()["failed"], 0)
+        self.assertEqual(app.health()["stale"], 1)
+        self.assertEqual(self.bytes_of(), before, "the checklist stays unchecked")
+        page = self.request(httpd, "GET", "/")[1]
+        self.assertNotIn('class="item failed" data-item="P.1"', page)
+        card = page.split('data-item="P.1"')[1].split("data-item=")[0]
+        self.assertNotIn("FAIL：清单保持未勾", card, "the card must not carry the FAIL note")
+        self.assertIn('data-checked="0"', card)
+        self.assertIn("[ ]", card)
+        self.assertIn("写入被拒绝（stale）", card, "stale is shown as its own refusal")
 
     def test_page_is_a_startup_snapshot(self) -> None:
         _, httpd = self.start()
