@@ -375,6 +375,48 @@ class MatrixConsistency(unittest.TestCase):
         self.assertIsNotNone(checklist.section("AE"))
 
 
+RETIRED_CHECKLIST = """# 手测清单
+
+## S. 作废与正常项（#184）
+
+- [ ] ~~**排序下推（#36）· 仅剩 UI 手测**~~ — **作废（#70/#71）**：服务端排序层已撤掉。
+- [ ] **正常项（#184，触发词：正常）** — 还测。
+  期望：可见。
+"""
+
+
+class RetiredItems(Harness):
+    def setUp(self) -> None:
+        super().setUp()
+        self.checklist_path = self.base / "retired.md"
+        self.checklist_path.write_text(RETIRED_CHECKLIST, encoding="utf-8")
+        self.checklist = coverage.load_checklist(self.checklist_path)
+
+    def retired_report(self):
+        return self.report(
+            issues=[{"number": 184, "title": "执行：#183 hover", "labels": []}]
+        )
+
+    def test_retired_items_are_excluded_from_coverage(self):
+        report = self.retired_report()
+        summary = report["summary"]
+        self.assertEqual(summary["checklist_items"], 1, "作废项不进入覆盖率分母")
+        self.assertEqual(summary["checklist_checked"], 0)
+        self.assertEqual(summary["checklist_open"], 1)
+        self.assertEqual(summary["checked_ratio"], 0.0)
+        self.assertEqual(summary["retired_items"], 1)
+        self.assertEqual(summary["retired_checked"], 0)
+        section = report["sections"][0]
+        self.assertEqual(section["items_total"], 1)
+        self.assertEqual(section["retired_total"], 1)
+
+    def test_retired_items_never_show_up_as_remaining(self):
+        report = self.retired_report()
+        identities = [row["identity"] for row in report["remaining_open_items"]]
+        self.assertEqual(identities, ["S.2"], "作废项不出现，正常未勾项保留")
+        self.assertIn("作废条目 1 条", coverage.render_text(report))
+
+
 class TrackerTruncation(Harness):
     def report(self, issues, tracker_limit):
         return coverage.build_report(

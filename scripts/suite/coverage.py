@@ -9,7 +9,7 @@ checklist and the suite claim to verify, what is already checked, what is still
 OPEN, and which still-OPEN execution tickets does each item belong to?
 
 It reads the checklist once through the same parser the checklist page uses
-(`checklist_web.parse_checklist` — one parser, no second dialect), reads the
+(`checklist_web.load_checklist` — one parser, no second dialect), reads the
 still-OPEN issues from the tracker (`gh issue list --state open --json
 number,title,labels`, or a JSON fixture via `--issues` for offline runs), and
 keeps only execution tickets by title prefix.
@@ -31,6 +31,14 @@ ticket boundary — the digits may not touch it, so `#2410` never answers for
 to `main`. The git query (`--grep=#<n> -F`) is a deliberate superset: every
 hit is re-checked against `(?<!\\d)#<n>(?!\\d)` over its full message, and only
 a boundary hit counts as landed.
+
+Retired entries
+---------------
+A checklist line that is both struck through (`~~…~~`) and marked 「作废」 is
+history, not verification debt: the feature it described was removed. Those
+lines are counted as `retired_items` / `retired_checked` and excluded from
+`checklist_items`, the per-section totals and the remaining-OPEN list, so a
+retired unchecked entry can never hold the coverage ratio below 100%.
 
 Blind spots — printed with every report, not hidden in a docstring
 ------------------------------------------------------------------
@@ -73,6 +81,9 @@ NON_EXEC_PREFIXES = ("Spec:", "Spec：", "Wayfinder Map:", "手测 ")
 # net also catches a mislabelled title that happens to start with an exec prefix.
 EXCLUDED_LABELS = frozenset({"wayfinder:map", "wayfinder:grilling", "wayfinder:spec"})
 TICKET_REF_RE = re.compile(r"#(\d{1,6})")
+# A retired checklist line is struck through AND marked 作废 on the same line.
+STRIKE_RE = re.compile(r"~~.+?~~")
+RETIRED_MARK = "作废"
 HEADLINE_LIMIT = 96
 GH_ISSUE_LIMIT = "200"
 # git log records are separated by an ASCII record separator (%x1e) so a
@@ -113,7 +124,6 @@ class MatrixEntry:
     number: int
     sections: tuple[str, ...] = ()
     suite_items: tuple[str, ...] = ()
-    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -347,7 +357,6 @@ def parse_matrix(text: str) -> tuple[MatrixEntry, ...]:
                 number=entry["number"],
                 sections=tuple(s.strip().upper() for s in sections),
                 suite_items=tuple(suite_items),
-                note=str(entry.get("note") or ""),
             )
         )
     return tuple(matrix)
@@ -477,28 +486,37 @@ def merge_refs(*groups: Iterable[int]) -> tuple[int, ...]:
     return tuple(merged)
 
 
-def collect_items(checklist: Any, open_numbers: set[int]) -> list[dict[str, Any]]:
-    """One row per checklist item, marked with the OPEN exec tickets it names.
+def is_retired_item(item: Any) -> bool:
+    """True when the line is struck through and marked 作废 (retired history)."""
+    line = item.raw_line
+    return RETIRED_MARK in line and STRIKE_RE.search(line) is not None
+
+
+def collect_items(
+    checklist: Any, open_numbers: set[int]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """One row per active checklist item, plus one per retired item.
 
     Marks come from the section heading plus the item's first line — the two
     places this repo's checklist convention puts the ticket number. Body prose
-    is deliberately excluded (see BLIND_SPOTS).
+    is deliberately excluded (see BLIND_SPOTS). Retired entries are returned
+    separately so they can be counted, but never scored or marked.
     """
     section_refs = {section.letter: ticket_refs(section.title) for section in checklist.sections}
     rows: list[dict[str, Any]] = []
+    retired: list[dict[str, Any]] = []
     for item in checklist.items:
         refs = merge_refs(section_refs.get(item.section, ()), ticket_refs(item.headline))
-        rows.append(
-            {
-                "identity": item.identity,
-                "section": item.section,
-                "ordinal": item.ordinal,
-                "checked": bool(item.checked),
-                "tickets": [number for number in refs if number in open_numbers],
-                "headline": item.headline.strip(),
-            }
-        )
-    return rows
+        row = {
+            "identity": item.identity,
+            "section": item.section,
+            "ordinal": item.ordinal,
+            "checked": bool(item.checked),
+            "tickets": [number for number in refs if number in open_numbers],
+            "headline": item.headline.strip(),
+        }
+        (retired if is_retired_item(item) else rows).append(row)
+    return rows, retired
 
 
 def build_report(
@@ -524,7 +542,7 @@ def build_report(
         by_number.setdefault(issue.number, issue)
     open_numbers = set(by_number)
 
-    items = collect_items(checklist, open_numbers)
+    items, retired_items = collect_items(checklist, open_numbers)
     items_by_identity = {row["identity"]: row for row in items}
     marks: dict[int, list[str]] = {number: [] for number in by_number}
     for row in items:
@@ -613,12 +631,15 @@ def build_report(
     sections_out = []
     for section in checklist.sections:
         rows = section_items[section.letter]
+        retired_rows = [row for row in retired_items if row["section"] == section.letter]
         sections_out.append(
             {
                 "letter": section.letter,
                 "title": section.title,
                 "items_total": len(rows),
                 "items_open": sum(1 for row in rows if not row["checked"]),
+                "retired_total": len(retired_rows),
+                "retired_checked": sum(1 for row in retired_rows if row["checked"]),
                 "tickets": sorted({number for row in rows for number in row["tickets"]}),
                 "declared_tickets": list(section_declared[section.letter]),
             }
@@ -629,6 +650,8 @@ def build_report(
         "checklist_checked": checked,
         "checklist_open": total - checked,
         "checked_ratio": round(checked / total, 4) if total else 0.0,
+        "retired_items": len(retired_items),
+        "retired_checked": sum(1 for row in retired_items if row["checked"]),
         "items_with_open_ticket": sum(1 for row in items if row["tickets"]),
         "items_without_open_ticket": sum(1 for row in items if not row["tickets"]),
         "open_exec_tickets": len(by_number),
@@ -668,7 +691,9 @@ def build_report(
             }
             for row in all_open_items
         ],
-        "items_without_open_ticket": [row["identity"] for row in items if not row["tickets"]],
+        "items_without_open_ticket_ids": [
+            row["identity"] for row in items if not row["tickets"]
+        ],
         "tickets_without_items": tickets_without_items,
         "tickets_complete_but_open": complete_but_open,
         "matrix_not_open": matrix_not_open,
@@ -711,6 +736,11 @@ def render_text(report: dict[str, Any]) -> str:
         f"清单条目：{summary['checklist_items']} 总 / {summary['checklist_checked']} 已勾 / "
         f"{summary['checklist_open']} 未勾（已勾 {summary['checked_ratio'] * 100:.1f}%）"
     )
+    if summary["retired_items"]:
+        lines.append(
+            f"作废条目 {summary['retired_items']} 条"
+            f"（已勾 {summary['retired_checked']}，不计入覆盖率）"
+        )
     lines.append(
         f"OPEN 执行票：{summary['open_exec_tickets']} 张"
         f"（已落地未关 {summary['landed_but_open']} · "
@@ -731,11 +761,12 @@ def render_text(report: dict[str, Any]) -> str:
     lines.append("")
 
     lines.append("按节：")
-    lines.append("  节   条目  未勾  关联 OPEN 票")
+    lines.append("  节   条目  未勾  作废  关联 OPEN 票")
     for section in report["sections"]:
         lines.append(
             f"  {section['letter']:<3}  {section['items_total']:<4}  "
-            f"{section['items_open']:<4}  {_ticket_marks(section['tickets'])}"
+            f"{section['items_open']:<4}  {section['retired_total']:<4}  "
+            f"{_ticket_marks(section['tickets'])}"
         )
     lines.append("")
 
