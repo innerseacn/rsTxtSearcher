@@ -82,6 +82,14 @@ SCENARIOS: dict[str, Scenario] = {
         ),
         description="临时 DataDir + schema 预检重建 + 扫描入库的 Registry/Index 落盘事实",
     ),
+    "pure_functions": Scenario(
+        id="pure_functions",
+        command=(
+            "python3",
+            "scripts/suite/pure_functions.py",
+        ),
+        description="纯函数族：筛选向量多时区重入一致 + previewHits 纯投影，零 DOM/渲染",
+    ),
 }
 
 
