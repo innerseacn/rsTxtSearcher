@@ -90,6 +90,14 @@ SCENARIOS: dict[str, Scenario] = {
         ),
         description="纯函数族：筛选向量多时区重入一致 + previewHits 纯投影，零 DOM/渲染",
     ),
+    "ipc_seam": Scenario(
+        id="ipc_seam",
+        command=(
+            "python3",
+            "scripts/suite/ipc_seam.py",
+        ),
+        description="临时 DataDir 的 search/preview 响应契约 + CLI/MCP 只读双轨零写快照",
+    ),
 }
 
 
