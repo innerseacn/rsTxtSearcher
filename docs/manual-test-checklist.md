@@ -341,6 +341,9 @@
   期望：常态 1px 线可见；hover 变 2px 蓝线 + 软底；按下整条高亮；两种主题下都清晰可辨。
 - [ ] **运行窗口 a11y 读数与截图证据（#239，触发词：a11y / 无障碍 / 证据切片 / a11y_seam / 截图 / aria-valuenow / Windows 原生；改动文件 `scripts/suite/a11y_seam.py`、`scripts/suite/run.py`）** — 先在 Windows 原生 checkout 用 `npm run tauri dev` 启动 `rstxt-app` 窗口并留在前台（不要用 WSLg 的窗口），另开终端运行 `python3 scripts/suite/run.py a11y_seam`。
   期望：证据里 `a11y.status=verified`、`a11y.window.rect` 是真实窗口矩形、`a11y.item.splitter.aria_valuenow` 读到分隔条当前比例、每批 `a11y.batch.<id>.screenshot.sha256` 是当批截图的 SHA-256；`a11y.summary.a11y_values_read` 只数真读到的控件值（两批各读到一次 = 2，分隔条读不到时 = 0，即使 status 仍是 verified），`a11y.summary.geometry_read` 数矩形宽高 / 树行数，少于 2 个成功批次时 `a11y.summary.geometry_stable=unknown`；任何读不到的项写成 `orca: N/A（原因）`，绝不记 PASS。
+- [ ] **GUI a11y 覆盖展开与人工交接（#243，触发词：a11y / gui_coverage / 覆盖展开 / 交接 / orca N/A）** — 在 Windows 原生 dev 窗口运行 `python3 scripts/suite/gui_coverage.py`（可加 `--section M` / `--sections I-U,AB-AG`；离线用 `--issues <gh issue list --json 输出>`）。① I–U 与 AB–AG 每条都带 a11y 断言或显式 `orca: N/A（原因）`；② 非 OPEN 票条目只有真从 a11y 树读到信号才自动判 PASS/FAIL，读不到保持 OPEN；③ 每条交接单含证据（a11y 状态 / 树 SHA-256 / 清单行）、步骤与票号，指针指回本条目；④ hover、拖动、双击、全局热键、键盘焦点、选区、配色对比、动画与折行/sticky/裁切永不报为自动验证。
+  期望：四条都成立；`gui.check.*` 全 pass（有缺口时输出会点名）；`--evidence-out` 产物可直接喂给 `checklist_web.py --evidence`；本项由人按 Windows 原生实跑结果勾。
+
 ## R. 未索引文件页「重新解析本组」（#173）
 
 - [x] **修好源文件后重解析（触发词：重新解析 / parse 组 / 强制重抽取 / 汇总）** — 制造几个因损坏 / 过大 / 超时进入「解析失败」组的文件，修好其中一部分源文件；打开「未索引文件」面板选中「解析失败」组，点「重新解析本组 N 个文件」。
