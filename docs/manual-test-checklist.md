@@ -228,6 +228,9 @@
   期望：`HKCU\Software\Classes\Directory\shell\rsTxtSearcher` 与 `...\Background\shell\rsTxtSearcher` 两棵键各有 `MUIVerb`（zh「在此搜索」/ en `Search here`）、`Icon`、`MultiSelectModel=Single` 与 `command`（Default）=`"<exe>" --path "%1"` / `"<exe>" --path "%V"`（exe 带引号）；关闭后两棵键被删、再开恢复；切语言后 `MUIVerb` 跟着变；含空格 / 中文 / UNC / `C:\` 路径作为参数不断裂；Win11 条目位于「显示更多选项」子菜单（不做 COM/MSIX，属本轮已知取舍）。
 - 已知限制（不在本轮验收）：>260 字符长路径、被 Office 独占锁定的文件（显示 failed 行即可）、`\\wsl$\` / WSL 内文件索引、UNC 网络盘的实时监控。
 
+- [ ] **E/L 只读验收切片（#244，触发词：windows_coverage / 只读断言 / 执行者 / 宿主前提）** — 在 Windows 原生宿主跑 `python3 scripts/suite/windows_coverage.py --out D:\tmp\windows-coverage.json`。怎么测：① 记录运行者与宿主环境（Windows 版本、是否装了 release 包、安装目录）；② 宿主变更（装包、Win+R 执行 rstxt://、右键菜单、勾选自启、卸载）全部由人做，套件只读注册表键值与路径元数据；③ 逐项看 windows.item.*.status：verified 才算读到与契约一致的证据，not_run 必须带原因（未安装 / 仍安装态 / 用户数据目录不存在 / 非 Windows 宿主），failed 即与契约矛盾；④ 确认 windows.read_only.write_commands=0，套件未删除或修改任何其它注册表项与用户数据目录；⑤ 套件不代勾本清单任何 checkbox。
+  期望：static 8 项全 verified；E.9–E.12 / E.5 与 L.1 / L.3 / L.4 各有独立条目且都记录 executor=human 与宿主前提；卸载后 5 个 HKCU 键/值全消失而 `%USERPROFILE%\.rstxt` 保留。
+
 ## F. 扫描问题归类（2026-11-01 真实语料修复，#127–#130）
 
 - [ ] **WPS 正文可搜（触发词：WPS / wps / et）** — 根里放一个 `.wps`（WPS 文字另存）和一个 `.et`（WPS 表格另存），点「立即扫描」，搜两份文件里的中文词。
@@ -314,6 +317,9 @@
 
 - [ ] **离线重打包（触发词：离线 / 断网 / 预置 / 零下载 / 重打包）** — 按 `scripts/offline-setup.md` 预置 `%LOCALAPPDATA%\tauri\NSIS`（13 个必需文件齐全、含 `Plugins\x86-unicode\additional\nsis_tauri_utils.dll` 且 SHA1 匹配）后：① 联网 `npm run tauri build` 出一次包，记录产物路径、体积、耗时；② **拔网 / 禁网**后再跑一次 `npm run tauri build`。
   期望：两次都产出**同一路径** `crates/app/target/release/bundle/nsis/*_x64-setup.exe`；断网那次不触发任何 NSIS 工具下载（bundler 命中缓存即零下载）、构建成功；记录两次体积与耗时供对照。未预置时断网首包应失败（NSIS 下载失败），可作反证。
+
+- [ ] **NSIS 安装/升级/卸载只读证据（#244，触发词：NSIS / windows_coverage / 卸载键 / DisplayVersion）** — 每完成 L.1 / L.3 / L.4 的一步就重跑一次 `python3 scripts/suite/windows_coverage.py`，对照 windows.item.l.install / l.upgrade / l.uninstall 的 status 与 probe 明细。
+  期望：安装后 l.install=verified（程序目录、开始菜单项、卸载登记项齐全）；升级后 l.upgrade=verified（`config.toml` 与 `meta.db` 元数据仍在、DisplayVersion 可读）；卸载后 l.uninstall=verified（5 个 HKCU 键/值全消失、`%USERPROFILE%\.rstxt` 保留、程序目录与开始菜单项消失）；同一轮运行里套件不得改动其它注册表键或用户数据。
 
 ## P. 扫描间隔并入服务分区 TOC 6→5（#171）
 
