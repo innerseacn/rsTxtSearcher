@@ -82,6 +82,14 @@ SCENARIOS: dict[str, Scenario] = {
         ),
         description="临时 DataDir + schema 预检重建 + 扫描入库的 Registry/Index 落盘事实",
     ),
+    "ipc_seam": Scenario(
+        id="ipc_seam",
+        command=(
+            "python3",
+            "scripts/suite/ipc_seam.py",
+        ),
+        description="临时 DataDir 的 search/preview 响应契约 + CLI/MCP 只读双轨零写快照",
+    ),
 }
 
 
