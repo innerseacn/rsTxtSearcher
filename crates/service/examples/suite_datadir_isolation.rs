@@ -52,10 +52,24 @@ fn main() {
     let data_dir = PathBuf::from(
         env::var_os("RSTXT_HOME").expect("RSTXT_HOME must be set by scripts/suite/run.py"),
     );
-    let base = data_dir.parent().unwrap_or_else(|| Path::new("."));
-    let root = base.join("corpus");
+    // The scan corpus lives *inside* this scenario's private DataDir: a
+    // successful run's `rmtree(data_dir)` then removes it, and a failed run's
+    // `kept_at` preserves the scanned input next to the rest of the evidence.
+    // A shared `<parent>/corpus` would leak (mkdtemp gives every run the same
+    // parent) and let a later run overwrite this one's input. The stale index
+    // stays separate in `data_dir/index`.
+    let shared_corpus = data_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("corpus");
+    let shared_corpus_before = shared_corpus.exists();
+    let root = data_dir.join("corpus");
+    assert!(
+        root.starts_with(&data_dir),
+        "the scan corpus must be scenario-private"
+    );
 
-    // Deterministic corpus, kept outside the DataDir (the thing being indexed).
+    // Deterministic corpus; still the scan root.
     fs::create_dir_all(&root).expect("create scan root");
     fs::write(root.join("alpha.txt"), "suite隔离甲 命中词 内容").expect("seed alpha.txt");
     fs::write(root.join("beta.txt"), "suite隔离乙 另一词 内容").expect("seed beta.txt");
@@ -135,6 +149,13 @@ fn main() {
         hits[0].ends_with("alpha.txt"),
         "hit points at the seeded file, got {:?}",
         hits[0]
+    );
+
+    assert_eq!(
+        shared_corpus.exists(),
+        shared_corpus_before,
+        "scenario must not create or leave a shared <tmp>/corpus: {}",
+        shared_corpus.display()
     );
 
     artifact("schema_preflight.rebuilt", rebuilt);
