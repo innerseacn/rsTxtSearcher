@@ -98,6 +98,14 @@ SCENARIOS: dict[str, Scenario] = {
         ),
         description="临时 DataDir 的 search/preview 响应契约 + CLI/MCP 只读双轨零写快照",
     ),
+    "a11y_seam": Scenario(
+        id="a11y_seam",
+        command=(
+            "python3",
+            "scripts/suite/a11y_seam.py",
+        ),
+        description="运行窗口 a11y 证据切片：Orca a11y 树/测量值/截图 + 读不到项 N/A",
+    ),
 }
 
 
