@@ -12,6 +12,38 @@ scenario-private temporary DataDir. The script:
   4. asserts only what came back on the command-response boundary (JSON on
      stdout/stderr) plus the DataDir snapshot — no Rust internals are touched.
 
+What this slice may and may not claim
+-------------------------------------
+The command seam under test is the **Tauri IPC boundary** (``#[tauri::command]
+search`` at crates/app/src/ipc.rs:425, ``preview`` at :614). Those commands need
+a running window and cannot be driven headlessly under WSL, so this slice uses
+the ``rstxt-agent`` CLI/MCP command boundary as a **headless proxy** for that
+seam — a second view of the same search/preview contract, not the IPC command
+itself. It therefore asserts only the fields the agent DTO and the app IPC DTO
+share:
+
+  search   hits / total / truncated / total_is_lower_bound / elapsed_ms / terms
+           (app ``SearchOut``, crates/app/src/ipc.rs:299; ``HitOut`` at :269)
+  preview  text / next_offset / eof / source / reason
+           (app ``PreviewOut``, crates/app/src/ipc.rs:599)
+
+Fields that exist only on the agent side are recorded in the evidence and
+labelled agent-only — never asserted as IPC contract:
+
+  search   query / mode / filtered_total / offset / limit
+  hit      score / matched_shards / verified
+  preview  path
+
+Because the app DTOs are the contract, ``assert_shared_fields_match_app_dto``
+re-parses both Rust structs on every run and fails if the declared shared set
+and the app fields diverge, so this docstring cannot drift away from the code.
+
+The real Tauri ``search``/``preview`` commands are **not executed** in this
+headless environment. Proving the wire shape the window actually receives stays
+a Windows manual-test item (``docs/manual-test-checklist.md``). This scenario
+needs ``python3``, which the Windows-native host does not ship — it is a
+WSL/dev-side gate only.
+
 The #236 example also seeds the corpus *inside* the DataDir, so a successful
 runner pass deletes the input along with the index and a failed run keeps it
 next to the rest of the evidence.
@@ -26,6 +58,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -43,6 +76,31 @@ BAD_QUERY = "a &"
 PARSE_CODE = "parse:unexpected_token:&"
 CLI_TIMEOUT_S = 90
 MCP_TIMEOUT_S = 90
+
+# ---- the seam this slice is allowed to claim -----------------------------------
+#
+# crates/app/src/ipc.rs is the contract; crates/agent/src/model.rs is the only
+# headless view of it. These tuples name exactly what the two DTOs share, in app
+# source order, with the app struct each one comes from. They must stay equal to
+# the parsed app struct fields: assert_shared_fields_match_app_dto() re-reads
+# both Rust files on every run and fails on any divergence, in either direction.
+APP_IPC_RS = ROOT / "crates" / "app" / "src" / "ipc.rs"
+AGENT_MODEL_RS = ROOT / "crates" / "agent" / "src" / "model.rs"
+
+# crates/app/src/ipc.rs:299 `SearchOut`
+SHARED_SEARCH_FIELDS = ("hits", "total", "truncated", "total_is_lower_bound", "elapsed_ms", "terms")
+# Agent diagnostics the app SearchOut does not carry.
+AGENT_ONLY_SEARCH_FIELDS = ("query", "mode", "filtered_total", "offset", "limit")
+
+# crates/app/src/ipc.rs:269 `HitOut`
+SHARED_HIT_FIELDS = ("path", "name", "ext", "category", "mtime", "size", "ext_group")
+# Precise-verify diagnostics the app HitOut drops.
+AGENT_ONLY_HIT_FIELDS = ("score", "matched_shards", "verified")
+
+# crates/app/src/ipc.rs:599 `PreviewOut`
+SHARED_PREVIEW_FIELDS = ("text", "next_offset", "eof", "source", "reason")
+# The app preview already knows the path it asked for; only the agent echoes it.
+AGENT_ONLY_PREVIEW_FIELDS = ("path",)
 
 
 def artifact(key: str, value: object) -> None:
@@ -111,15 +169,72 @@ def seed(data_dir: Path, env: dict[str, str]) -> None:
         raise AssertionError(f"seed example failed: {tail(proc.stderr or proc.stdout)}")
 
 
+# ---- shared-field guard: the declaration above must match the Rust DTOs ----
+
+
+def struct_fields(source: str, name: str) -> list[str]:
+    """`pub` field names of `pub struct <name>`, in source order."""
+    lines = source.splitlines()
+    header = f"pub struct {name} {{"
+    start = next((i for i, line in enumerate(lines) if line.strip() == header), None)
+    if start is None:
+        raise AssertionError(f"pub struct {name} not found (renamed or moved?)")
+    fields: list[str] = []
+    for line in lines[start + 1 :]:
+        if line.startswith("}"):
+            break
+        match = re.match(r"\s+pub (\w+):", line)
+        if match:
+            fields.append(match.group(1))
+    return fields
+
+
+def assert_shared_fields_match_app_dto() -> None:
+    """The declared shared set *is* the app DTO, and agent = shared + agent-only.
+
+    Guards both directions, so neither the docstring nor the assertions can drift
+    from the sources of truth: an app field added/removed breaks the first
+    check, an agent field added/removed breaks the second. Legit changes update
+    the declarations (and their line-number comments) in the same commit.
+    """
+    app_source = APP_IPC_RS.read_text(encoding="utf-8")
+    agent_source = AGENT_MODEL_RS.read_text(encoding="utf-8")
+    for name, shared, agent_only in (
+        ("SearchOut", SHARED_SEARCH_FIELDS, AGENT_ONLY_SEARCH_FIELDS),
+        ("HitOut", SHARED_HIT_FIELDS, AGENT_ONLY_HIT_FIELDS),
+        ("PreviewOut", SHARED_PREVIEW_FIELDS, AGENT_ONLY_PREVIEW_FIELDS),
+    ):
+        app_fields = struct_fields(app_source, name)
+        assert app_fields, f"app {name}: no fields parsed from {APP_IPC_RS}"
+        assert tuple(app_fields) == shared, (
+            f"app {name} fields {app_fields} != declared shared {list(shared)} — "
+            "update the declaration and the contract assertions together"
+        )
+        agent_fields = struct_fields(agent_source, name)
+        assert sorted(agent_fields) == sorted([*shared, *agent_only]), (
+            f"agent {name} fields {agent_fields} != shared + agent-only "
+            f"{sorted([*shared, *agent_only])} — update the agent-only record"
+        )
+
+
 # ---- response-boundary assertions (pure; test_ipc_seam.py feeds RED fixtures) ----
 
 
 def assert_search_contract(payload: dict, *, expected_path: str, label: str) -> None:
-    """The CLI/MCP SearchOut is field-for-field the UI SearchOut wire shape."""
-    assert payload.get("query") == QUERY, f"{label}: query {payload.get('query')!r}"
-    assert payload.get("mode") == "precise", f"{label}: mode {payload.get('mode')!r}"
+    """Assert only the fields the agent SearchOut shares with the app IPC DTO.
+
+    Contract fields: app `SearchOut` (crates/app/src/ipc.rs:299) and `HitOut`
+    (:269). `query`/`mode`/`filtered_total`/`offset`/`limit` and the hit
+    `score`/`matched_shards`/`verified` are agent-only diagnostics — recorded
+    as evidence by agent_only_evidence(), never asserted as IPC contract.
+    """
     assert payload.get("total") == 1, f"{label}: total {payload.get('total')!r}"
-    assert payload.get("filtered_total") == 1, f"{label}: filtered_total {payload.get('filtered_total')!r}"
+    assert payload.get("truncated") is False, f"{label}: truncated {payload.get('truncated')!r}"
+    assert payload.get("total_is_lower_bound") is False, f"{label}: lower bound {payload.get('total_is_lower_bound')!r}"
+    terms = payload.get("terms")
+    assert isinstance(terms, list) and terms, f"{label}: terms {terms!r}"
+    elapsed = payload.get("elapsed_ms")
+    assert isinstance(elapsed, int) and elapsed >= 0, f"{label}: elapsed_ms {elapsed!r}"
     hits = payload.get("hits")
     assert isinstance(hits, list) and len(hits) == 1, f"{label}: hits {hits!r}"
     hit = hits[0]
@@ -128,16 +243,15 @@ def assert_search_contract(payload: dict, *, expected_path: str, label: str) -> 
     assert hit.get("ext") == "txt", f"{label}: hit ext {hit.get('ext')!r}"
     assert hit.get("category") == "text", f"{label}: hit category {hit.get('category')!r}"
     assert hit.get("ext_group") == "document", f"{label}: ext_group {hit.get('ext_group')!r}"
-    assert hit.get("verified") is True, f"{label}: verified {hit.get('verified')!r}"
-    assert payload.get("truncated") is False, f"{label}: truncated {payload.get('truncated')!r}"
-    assert payload.get("total_is_lower_bound") is False, f"{label}: lower bound {payload.get('total_is_lower_bound')!r}"
-    assert payload.get("offset") == 0, f"{label}: offset {payload.get('offset')!r}"
-    assert payload.get("limit") == 20, f"{label}: limit {payload.get('limit')!r}"
 
 
-def assert_preview_contract(payload: dict, *, expected_path: str, label: str) -> None:
-    """ADR-0004: a UTF-8 text file previews from disk, one chunk, eof."""
-    assert payload.get("path") == expected_path, f"{label}: path {payload.get('path')!r}"
+def assert_preview_contract(payload: dict, *, label: str) -> None:
+    """ADR-0004 preview, restricted to the fields the app `PreviewOut` carries.
+
+    `path` is agent-only (crates/agent/src/model.rs:70 has it, the app DTO at
+    crates/app/src/ipc.rs:599 does not), so it is checked as track evidence in
+    main() instead of being asserted here as contract.
+    """
     assert payload.get("source") == "disk", f"{label}: source {payload.get('source')!r}"
     assert payload.get("eof") is True, f"{label}: eof {payload.get('eof')!r}"
     assert payload.get("next_offset") is None, f"{label}: next_offset {payload.get('next_offset')!r}"
@@ -174,14 +288,60 @@ def assert_mcp_parse_error(reply: dict, *, label: str) -> None:
     assert PARSE_CODE in str(error.get("message")), f"{label}: message {error.get('message')!r}"
 
 
+# Both tracks are rstxt-agent, so comparing every field each one emits (shared
+# ``+`` agent-only) is legitimate here: a difference is a track bug, not IPC
+# evidence. The verdict is computed from the comparison, never assumed.
+# ``elapsed_ms`` is a measurement, not an answer — two runs over the same index
+# never agree on it, so it is excluded instead of compared.
+SEARCH_AGREEMENT_FIELDS = (
+    *(f for f in SHARED_SEARCH_FIELDS if f != "elapsed_ms"),
+    *AGENT_ONLY_SEARCH_FIELDS,
+)
+PREVIEW_AGREEMENT_FIELDS = (*SHARED_PREVIEW_FIELDS, *AGENT_ONLY_PREVIEW_FIELDS)
+
+
+def dual_track_disagreements(
+    cli_search: dict, mcp_search: dict, cli_preview: dict, mcp_preview: dict
+) -> list[str]:
+    """Every field on which the CLI and MCP answers differ (empty == agree)."""
+    diffs = [
+        f"search.{key}"
+        for key in SEARCH_AGREEMENT_FIELDS
+        if cli_search.get(key) != mcp_search.get(key)
+    ]
+    diffs += [
+        f"preview.{key}"
+        for key in PREVIEW_AGREEMENT_FIELDS
+        if cli_preview.get(key) != mcp_preview.get(key)
+    ]
+    return diffs
+
+
 def assert_dual_track_agreement(
     cli_search: dict, mcp_search: dict, cli_preview: dict, mcp_preview: dict
-) -> None:
-    """Same query, same index, same observable answer on both tracks."""
-    for key in ("query", "mode", "total", "filtered_total", "truncated", "total_is_lower_bound", "terms"):
-        assert cli_search.get(key) == mcp_search.get(key), f"dual track disagrees on search.{key}"
-    for key in ("path", "text", "source", "eof"):
-        assert cli_preview.get(key) == mcp_preview.get(key), f"dual track disagrees on preview.{key}"
+) -> bool:
+    """Same query, same index, same observable answer on both tracks.
+
+    Returns the computed verdict (``not diffs``) so the evidence artifact is
+    the real comparison result. Raises with the field list on disagreement.
+    """
+    diffs = dual_track_disagreements(cli_search, mcp_search, cli_preview, mcp_preview)
+    assert not diffs, f"dual track disagrees on: {', '.join(diffs)}"
+    return not diffs
+
+
+def picked(payload: dict, fields: tuple[str, ...]) -> dict:
+    return {name: payload.get(name) for name in fields}
+
+
+def agent_only_evidence(search: dict, preview: dict) -> dict:
+    """The agent-side fields this slice records but never claims as IPC contract."""
+    hits = search.get("hits") or [{}]
+    return {
+        "search": picked(search, AGENT_ONLY_SEARCH_FIELDS),
+        "hit": picked(hits[0], AGENT_ONLY_HIT_FIELDS),
+        "preview": picked(preview, AGENT_ONLY_PREVIEW_FIELDS),
+    }
 
 
 def assert_zero_write(before: str, after: str, *, label: str) -> None:
@@ -203,6 +363,10 @@ def main() -> int:
     env["RSTXT_HOME"] = str(data_dir)
     alpha = data_dir / "corpus" / "alpha.txt"
 
+    # Cheap, no build needed: fail before spending a minute on cargo if the
+    # declared shared set has drifted from the app/agent DTOs.
+    assert_shared_fields_match_app_dto()
+
     build_bins()
     seed(data_dir, env)
     assert alpha.is_file(), f"seed corpus missing: {alpha}"
@@ -218,7 +382,10 @@ def main() -> int:
     preview_proc = run_process([agent, "preview", str(alpha)], env=env)
     assert preview_proc.returncode == 0, f"cli preview failed: {tail(preview_proc.stderr)}"
     cli_preview = json.loads(preview_proc.stdout.strip())
-    assert_preview_contract(cli_preview, expected_path=str(alpha), label="cli preview")
+    assert_preview_contract(cli_preview, label="cli preview")
+    # Agent-only, not IPC contract: the app PreviewOut has no `path`, so this
+    # only proves the CLI answered for the file it was asked about.
+    assert cli_preview.get("path") == str(alpha), f"cli preview agent path {cli_preview.get('path')!r}"
 
     bad_proc = run_process([agent, "search", BAD_QUERY], env=env)
     cli_error = assert_cli_parse_error(bad_proc, label="cli parse error")
@@ -260,13 +427,14 @@ def main() -> int:
     mcp_search = assert_mcp_reply(replies[0], expected_id=1, label="mcp search")
     assert_search_contract(mcp_search, expected_path=str(alpha), label="mcp search")
     mcp_preview = assert_mcp_reply(replies[1], expected_id=2, label="mcp preview")
-    assert_preview_contract(mcp_preview, expected_path=str(alpha), label="mcp preview")
+    assert_preview_contract(mcp_preview, label="mcp preview")
+    assert mcp_preview.get("path") == str(alpha), f"mcp preview agent path {mcp_preview.get('path')!r}"
     assert_mcp_parse_error(replies[2], label="mcp parse error")
     mcp_after = run.snapshot_tree(data_dir)
     assert_zero_write(mcp_before, mcp_after, label="mcp zero-write")
 
     # ---- cross-track honesty ----
-    assert_dual_track_agreement(cli_search, mcp_search, cli_preview, mcp_preview)
+    agreement = assert_dual_track_agreement(cli_search, mcp_search, cli_preview, mcp_preview)
     assert cli_before == mcp_before == cli_after == mcp_after, "track boundaries must share one DataDir"
 
     # ---- observable artifacts only ----
@@ -285,8 +453,32 @@ def main() -> int:
     artifact("mcp_zero_write.before", mcp_before)
     artifact("mcp_zero_write.after", mcp_after)
     artifact("mcp_zero_write.unchanged", mcp_before == mcp_after)
-    artifact("dual_track.response_agreement", True)
+    artifact("dual_track.response_agreement", agreement)
+    artifact(
+        "dual_track.compared_fields", len(SEARCH_AGREEMENT_FIELDS) + len(PREVIEW_AGREEMENT_FIELDS)
+    )
     artifact("dual_track.snapshot_identical", cli_before == mcp_after)
+
+    # ---- what this seam is, and is not ----
+    artifact("seam.track", "rstxt-agent CLI + MCP (headless proxy)")
+    artifact("seam.tauri_command_executed", False)
+    artifact("seam.manual_test_item", "docs/manual-test-checklist.md (Tauri search/preview in a window)")
+    artifact("seam.shared_search_fields", " ".join(SHARED_SEARCH_FIELDS))
+    artifact("seam.shared_preview_fields", " ".join(SHARED_PREVIEW_FIELDS))
+    artifact("seam.shared_field_guard", "declared shared == app DTO fields (parsed)")
+    artifact(
+        "agent_only.note",
+        "agent-only, NOT IPC contract: "
+        + " ".join(
+            [
+                *AGENT_ONLY_SEARCH_FIELDS,
+                *(f"hit.{name}" for name in AGENT_ONLY_HIT_FIELDS),
+                *(f"preview.{name}" for name in AGENT_ONLY_PREVIEW_FIELDS),
+            ]
+        ),
+    )
+    artifact("cli_agent_only", json.dumps(agent_only_evidence(cli_search, cli_preview), ensure_ascii=False))
+    artifact("mcp_agent_only", json.dumps(agent_only_evidence(mcp_search, mcp_preview), ensure_ascii=False))
     return 0
 
 

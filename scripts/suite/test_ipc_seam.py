@@ -7,6 +7,11 @@ one observed field and must raise ``AssertionError``. This is what proves the
 new assertions can actually fail — the end-to-end `run.py ipc_seam` run then
 supplies the GREEN evidence against the real binaries.
 
+The fixtures below are `rstxt-agent` responses, which is what this slice can
+observe headlessly: shared fields are asserted, agent-only fields are asserted
+to be *outside* the contract, and `test_shared_fields_match_app_dto` re-reads
+the Rust DTOs so the shared set cannot drift from crates/app/src/ipc.rs.
+
 Run: python3 -m unittest discover -s scripts/suite -p 'test_*.py' -v
 """
 
@@ -19,6 +24,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 IPC_PY = Path(__file__).with_name("ipc_seam.py")
 _spec = importlib.util.spec_from_file_location("suite_ipc_seam", IPC_PY)
@@ -85,16 +91,13 @@ class CommandBoundaryProof(unittest.TestCase):
 
     def test_search_contract_red_green(self):
         ipc.assert_search_contract(search_payload(), expected_path=PATH, label="green")
-        for key, bad in (
-            ("total", 2),
-            ("filtered_total", 0),
-            ("truncated", True),
-            ("total_is_lower_bound", True),
-            ("offset", 5),
-            ("limit", 200),
-            ("mode", "fuzzy"),
-        ):
+        for key, bad in (("total", 2), ("truncated", True), ("total_is_lower_bound", True)):
             with self.subTest(field=key):
+                payload = search_payload()
+                payload[key] = bad
+                self.assert_red(ipc.assert_search_contract, payload, expected_path=PATH, label=key)
+        for key, bad in (("terms", []), ("terms", "x"), ("elapsed_ms", "1")):
+            with self.subTest(field=key, value=bad):
                 payload = search_payload()
                 payload[key] = bad
                 self.assert_red(ipc.assert_search_contract, payload, expected_path=PATH, label=key)
@@ -105,16 +108,36 @@ class CommandBoundaryProof(unittest.TestCase):
         payload["hits"][0]["path"] = "/tmp/other.txt"
         self.assert_red(ipc.assert_search_contract, payload, expected_path=PATH, label="path")
 
+    def test_agent_only_fields_are_not_contract(self):
+        """Agent diagnostics must never be asserted as IPC contract fields."""
+        payload = search_payload()
+        payload.update({"query": "other", "mode": "fuzzy", "filtered_total": 99, "offset": 7, "limit": 1})
+        payload["hits"][0].update({"verified": False, "score": 0.0, "matched_shards": 9})
+        ipc.assert_search_contract(payload, expected_path=PATH, label="agent-only")
+        preview = preview_payload()
+        preview["path"] = "/tmp/somewhere-else.txt"  # agent-only, app PreviewOut has no path
+        ipc.assert_preview_contract(preview, label="agent-only")
+
     def test_preview_contract_red_green(self):
-        ipc.assert_preview_contract(preview_payload(), expected_path=PATH, label="green")
+        ipc.assert_preview_contract(preview_payload(), label="green")
         for key, bad in (("source", "snapshot"), ("eof", False), ("text", None)):
             with self.subTest(field=key):
                 payload = preview_payload()
                 payload[key] = bad
-                self.assert_red(ipc.assert_preview_contract, payload, expected_path=PATH, label=key)
+                self.assert_red(ipc.assert_preview_contract, payload, label=key)
         payload = preview_payload()
         payload["reason"] = "unreadable"
-        self.assert_red(ipc.assert_preview_contract, payload, expected_path=PATH, label="reason")
+        self.assert_red(ipc.assert_preview_contract, payload, label="reason")
+        payload = preview_payload()
+        payload["next_offset"] = 5
+        self.assert_red(ipc.assert_preview_contract, payload, label="next_offset")
+
+    def test_shared_fields_match_app_dto(self):
+        ipc.assert_shared_fields_match_app_dto()
+        with mock.patch.object(ipc, "SHARED_PREVIEW_FIELDS", ipc.SHARED_PREVIEW_FIELDS[:-1]):
+            self.assert_red(ipc.assert_shared_fields_match_app_dto)
+        with mock.patch.object(ipc, "AGENT_ONLY_SEARCH_FIELDS", ()):
+            self.assert_red(ipc.assert_shared_fields_match_app_dto)
 
     def test_cli_parse_error_red_green(self):
         good = SimpleNamespace(
@@ -158,12 +181,20 @@ class CommandBoundaryProof(unittest.TestCase):
 
     def test_dual_track_agreement_red_green(self):
         s, p = search_payload(), preview_payload()
-        ipc.assert_dual_track_agreement(s, copy.deepcopy(s), p, copy.deepcopy(p))
+        self.assertTrue(ipc.assert_dual_track_agreement(s, copy.deepcopy(s), p, copy.deepcopy(p)))
+        self.assertEqual(ipc.dual_track_disagreements(s, copy.deepcopy(s), p, copy.deepcopy(p)), [])
+        # A timing measurement is not an answer: elapsed_ms never repeats.
+        slower = copy.deepcopy(s)
+        slower["elapsed_ms"] = 999
+        self.assertTrue(ipc.assert_dual_track_agreement(s, slower, p, copy.deepcopy(p)))
+        self.assertEqual(ipc.dual_track_disagreements(s, slower, p, copy.deepcopy(p)), [])
         other = copy.deepcopy(s)
         other["total"] = 2
+        self.assertEqual(ipc.dual_track_disagreements(s, other, p, copy.deepcopy(p)), ["search.total"])
         self.assert_red(ipc.assert_dual_track_agreement, s, other, p, copy.deepcopy(p))
         other_p = copy.deepcopy(p)
         other_p["source"] = "extract"
+        self.assertEqual(ipc.dual_track_disagreements(s, copy.deepcopy(s), p, other_p), ["preview.source"])
         self.assert_red(ipc.assert_dual_track_agreement, s, copy.deepcopy(s), p, other_p)
 
     def test_zero_write_red_green(self):
