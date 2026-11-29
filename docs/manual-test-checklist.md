@@ -64,6 +64,9 @@
 - [ ] **清单网页首次使用（#240，触发词：checklist / 网页 / PASS / FAIL / stale / 回写；脚本 `scripts/suite/checklist_web.py`）** — 先在 Windows 原生检出起好 `rstxt-app`（`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`）；另开终端跑 `python3 scripts/suite/coverage.py`，从输出里取该票对应的节与票号及其手测页命令（形如 `python3 scripts/suite/checklist_web.py --section S --ticket 184`，可加 `--evidence` 指向 `run.py a11y_seam` 的 JSON），浏览器打开它打印的回环地址。① **渲染**：页面一次解析清单、只显示该节条目，每条带稳定身份（如 `S.1`）、步骤、期望与 Orca 证据（没有证据显示「未运行」，不得显示为通过）；② **PASS 精确回写**：对一条真做过的项点 PASS → 清单里且仅那一行由 `- [ ]` 变 `- [x]`，其余字节不变；③ **FAIL 不写**：对另一条点 FAIL → 卡片标红、清单文件不动；④ **stale 拒绝**：页面开着时用编辑器改掉某条未勾项的文字，再对该条点 PASS → 页面给出 stale 提示（HTTP 409）、清单不被覆盖、复选框保持未勾，且不算 FAIL；⑤ **回环边界**：页面只监听 `127.0.0.1`（从另一台机器访问应连不上），关掉服务后页面立即不可用；⑥ **无审计文件**：操作前后 `git status --short` 除被勾的那一行外没有新文件。
   期望：①–⑥ 全部符合；套件自身从不代替人勾选（没点 PASS 的行永远不变）；本条只验网页链路，不要求把 S 节其余条目一并 PASS。
 
+- [ ] **后端覆盖切片首次运行（#242，触发词：backend_coverage / 后端覆盖 / A–H / V–Y / AH–AN / OPEN 原因；脚本 `scripts/suite/backend_coverage.py`）** — 仓库根跑 `python3 scripts/suite/backend_coverage.py`（约 1–2 分钟：6 组 cargo 测试 + 合成基准 + 坏配置 agent 探针；只跑结构守卫用 `--structure-only`）。怎么测：① **逐条账本**：A–H、V–Y、AH–AN 的每个 checkbox 都有一条记录 —— `automated`（全后端断言）/ `partial`（后端已断言、剩余部分带类型化 OPEN 原因）/ `open`（无可无头断言，必带原因）/ `retired`（作废行）/ `pointer`（交叉引用）；② **四类增量**：增量判据（未变跳过 / 改动重建 / 删除清扫）、失败账本互斥（五组计数互斥、两账同一路径不重叠）、就地库隔离根（就地建库、只读跳过不回退、跨库账本合并）、跨库快路与基准（宽命中 total = docs × 库数、窄命中 total = 库数、窗口 = limit）全部 PASS；③ **诚实边界**：没有任何 UI / 悬停 / 拖拽 / 托盘 / 热键 / 原生窗口行为被记成已验证；`sections_open_only` / `sections_without_items` 显名 G 节与 D 节；④ **零写**：真实 `~/.rstxt/` 前后摘要一致，探针只用临时 `RSTXT_HOME`。
+  期望：①–④ 全部符合，退出码 0；失败时保留临时 DataDir 并在 `kept_at` 给出路径；套件只读清单，不勾 checkbox、不产生审计文件、不关票、不提交。
+
 ## B. 正在开发，合并后按此复测
 
 - [ ] **托盘常驻 + 状态文字（#114）① 托盘常驻、关窗不退出** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`，看 macOS 菜单栏右侧出现 rsTxtSearcher 托盘图标（图标右侧带状态短词）；点窗口红色关闭按钮。
