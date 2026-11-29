@@ -333,6 +333,8 @@
   期望：①–③ 全部符合；根因是 `wireSplitter` 初始 `commit` 在 rAF 与 `window load` 各兜底重算一次，确保按最终窗宽落到默认 50/50；零 Rust 改动、零新依赖，`npm run build` 等三闸全绿。
 - [ ] **浅色 / 深色（触发词：浅色 / 深色 / 主题 / prefers-color-scheme / hover）** — 在 `prefers-color-scheme` 与显式 theme 下看分隔条三态。
   期望：常态 1px 线可见；hover 变 2px 蓝线 + 软底；按下整条高亮；两种主题下都清晰可辨。
+- [ ] **运行窗口 a11y 读数与截图证据（#239，触发词：a11y / 无障碍 / 证据切片 / a11y_seam / 截图 / aria-valuenow / Windows 原生；改动文件 `scripts/suite/a11y_seam.py`、`scripts/suite/run.py`）** — 先在 Windows 原生 checkout 用 `npm run tauri dev` 启动 `rstxt-app` 窗口并留在前台（不要用 WSLg 的窗口），另开终端运行 `python3 scripts/suite/run.py a11y_seam`。
+  期望：证据里 `a11y.status=verified`、`a11y.window.rect` 是真实窗口矩形、`a11y.item.splitter.aria_valuenow` 读到分隔条当前比例、每批 `a11y.batch.<id>.screenshot.sha256` 是当批截图的 SHA-256；`a11y.summary.a11y_values_read` 只数真读到的控件值（两批各读到一次 = 2，分隔条读不到时 = 0，即使 status 仍是 verified），`a11y.summary.geometry_read` 数矩形宽高 / 树行数，少于 2 个成功批次时 `a11y.summary.geometry_stable=unknown`；任何读不到的项写成 `orca: N/A（原因）`，绝不记 PASS。
 ## R. 未索引文件页「重新解析本组」（#173）
 
 - [x] **修好源文件后重解析（触发词：重新解析 / parse 组 / 强制重抽取 / 汇总）** — 制造几个因损坏 / 过大 / 超时进入「解析失败」组的文件，修好其中一部分源文件；打开「未索引文件」面板选中「解析失败」组，点「重新解析本组 N 个文件」。

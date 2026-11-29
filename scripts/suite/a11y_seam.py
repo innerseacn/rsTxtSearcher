@@ -19,7 +19,9 @@ is recorded as `orca: N/A（原因）` and is **never** turned into a pass.
 Evidence statuses (there is deliberately no "PASS" status)
 ----------------------------------------------------------
     verified   the adapter attached, at least one batch was captured with a
-               real window rect, a readable screenshot and a measurement
+               real window rect, a readable screenshot and the rect/tree
+               readings; an unreadable control value (splitter ratio) stays
+               `orca: N/A（原因）` and does not block `verified`
     not_run    the adapter is absent or cannot attach on this host (no Orca
                CLI, no running window, permission denied). No tree, rect,
                measurement or screenshot is invented; the record stays empty.
@@ -33,14 +35,19 @@ honest a11y record for this host"; the a11y verdict is always
 `artifacts.a11y.status` (`verified` / `not_run`). On a non-Windows host
 `not_run` exits 0 because the GUI target simply is not here; on Windows it
 exits 1 because the product window is expected to be running. Real-window
-acceptance (tree readings, rect, screenshot) stays a Windows manual-test item;
-under WSL this scenario honestly reports `not_run`.
+acceptance (tree readings, rect, screenshot) stays the Windows manual-test item
+named in `manual_test_item`; under WSL this scenario honestly reports
+`not_run`.
 
 Each batch re-reads the tree in a fresh `get-app-state` call. The batch
 record carries its own `captured_at` and tree SHA-256, so a stale tree from
 before a dev hot-reload cannot be silently reused; `summary.geometry_stable`
 reports whether the rectangle moved between reads (a moved window is evidence,
-not a failure).
+not a failure) and is `unknown` below two captured batches.
+`summary.a11y_values_read` counts only real control values (`aria-valuenow`),
+never the window rectangle; `summary.geometry_read` counts the rect/tree-size
+readings, so a batch with an unreadable splitter still shows
+`a11y_values_read: 0`.
 
 The evidence envelope and the real-DataDir guard stay in `run.py`; this file
 prints `SUITE_ARTIFACT<TAB><dotted.key><TAB><value>` lines and one exit code.
@@ -69,9 +76,14 @@ VERIFIED = "verified"
 NOT_RUN = "not_run"
 ERROR = "error"
 MANUAL_TEST_ITEM = (
-    "docs/manual-test-checklist.md — Windows 原生 dev 窗口 a11y 读数/截图（手测）"
+    "docs/manual-test-checklist.md · M 节「运行窗口 a11y 读数与截图证据」"
+    "（#239，触发词：a11y / 无障碍 / 证据切片 / a11y_seam / 截图）"
 )
 SPLITTER_LABEL = "调整搜索结果区与预览区宽度"
+# Shape readings, not accessibility values: a batch that survives the read
+# contract always carries these, so counting them as "a11y values" would let a
+# window rect stand in for a control reading.
+GEOMETRY_KEYS = frozenset({"window.width", "window.height", "tree.lines"})
 MAX_VALUE_BLOCK_LINES = 40
 ORCA_TIMEOUT_S = 60
 CLI_ENV = "ORCA_CLI_COMMAND"
@@ -299,20 +311,28 @@ def _record(
 ) -> dict[str, Any]:
     first = captures[0] if captures else None
     rects = [capture["window"] for capture in captures]
-    geometry_stable = (
-        None if not rects else len(rects) <= 1 or all(rect == rects[0] for rect in rects)
-    )
+    # One batch cannot show whether the rectangle is stable; two identical
+    # readings can. Below two batches the honest value is "unknown", never a
+    # vacuous true.
+    geometry_stable = None if len(rects) < 2 else all(rect == rects[0] for rect in rects)
     items = [
         {"id": key, **measurement}
         for key, measurement in (first or {}).get("measurements", {}).items()
     ]
-    measurements = [m for capture in captures for m in capture["measurements"].values()]
+    measurements = [
+        (key, measurement)
+        for capture in captures
+        for key, measurement in capture["measurements"].items()
+    ]
+    geometry = [m for key, m in measurements if key in GEOMETRY_KEYS]
+    a11y_values = [m for key, m in measurements if key not in GEOMETRY_KEYS]
     summary = {
         "batches": len(captures),
         "fresh_reads": len(captures),
-        "measurements_read": sum(1 for m in measurements if m["status"] == "read"),
+        "a11y_values_read": sum(1 for m in a11y_values if m["status"] == "read"),
+        "geometry_read": sum(1 for m in geometry if m["status"] == "read"),
         "measurements_na": sum(
-            1 for m in measurements if str(m["status"]).startswith(NA_PREFIX)
+            1 for _, m in measurements if str(m["status"]).startswith(NA_PREFIX)
         ),
         "screenshots": len(captures),
         "geometry_stable": geometry_stable,
@@ -414,7 +434,14 @@ def artifact_lines(record: Mapping[str, Any]) -> list[str]:
     add("a11y.adapter.read_only", "true")
     add("a11y.adapter.launched_window", "false")
     summary = record.get("summary") or {}
-    for key in ("batches", "fresh_reads", "measurements_read", "measurements_na", "screenshots"):
+    for key in (
+        "batches",
+        "fresh_reads",
+        "a11y_values_read",
+        "geometry_read",
+        "measurements_na",
+        "screenshots",
+    ):
         add(f"a11y.summary.{key}", summary.get(key, 0))
     stable = summary.get("geometry_stable")
     add(

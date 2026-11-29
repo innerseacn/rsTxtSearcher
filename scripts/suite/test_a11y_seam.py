@@ -117,8 +117,20 @@ class VerifiedEvidenceTests(unittest.TestCase):
         self.assertEqual(record["summary"]["fresh_reads"], 2)
         self.assertEqual(record["summary"]["screenshots"], 2)
         self.assertEqual(record["summary"]["measurements_na"], 0)
+        self.assertEqual(record["summary"]["a11y_values_read"], 2)
+        self.assertEqual(record["summary"]["geometry_read"], 6)
         self.assertTrue(record["summary"]["geometry_stable"])
         self.assertEqual(record["items"][0], {"id": "window.width", "status": "read", "value": 1543})
+
+    def test_single_batch_cannot_claim_geometry_stable(self):
+        one = (seam.Batch("single", "单批"),)
+        record, _ = collect([snapshot()], batches={"batches": one})
+        self.assertEqual(record["status"], "verified")
+        self.assertIsNone(
+            record["summary"]["geometry_stable"], "one batch is unknown, never stable"
+        )
+        self.assertEqual(record["summary"]["a11y_values_read"], 1)
+        self.assertEqual(record["summary"]["geometry_read"], 3)
 
     def test_every_batch_rereads_the_tree(self):
         second_tree = TREE.replace("Value: 76", "Value: 61")
@@ -175,7 +187,15 @@ class HonestGapTests(unittest.TestCase):
         # The rect + screenshot still verify the batch; only the value is N/A.
         self.assertEqual(record["status"], "verified")
         self.assertEqual(record["summary"]["measurements_na"], 1)
-        self.assertEqual(record["summary"]["measurements_read"], 3)
+        self.assertEqual(record["summary"]["geometry_read"], 3)
+        self.assertEqual(
+            record["summary"]["a11y_values_read"],
+            0,
+            "a window rect is geometry, not an accessibility control value",
+        )
+        self.assertIsNone(
+            record["summary"]["geometry_stable"], "one batch is unknown, never stable"
+        )
 
     def test_contract_violations_are_error_not_pass(self):
         cases = {
@@ -238,6 +258,13 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(batch["screenshot"]["bytes"], len(SHOT))
         self.assertEqual(json.loads(parsed["a11y"]["evidence_json"]), record)
         self.assertEqual(parsed["a11y"]["summary"]["fresh_reads"], 2)
+        self.assertEqual(parsed["a11y"]["summary"]["a11y_values_read"], 2)
+        self.assertEqual(parsed["a11y"]["summary"]["geometry_read"], 6)
+        self.assertNotIn(
+            "measurements_read",
+            parsed["a11y"]["summary"],
+            "geometry and control values are counted separately now",
+        )
         self.assertEqual(parsed["a11y"]["adapter"]["read_only"], True)
         self.assertEqual(parsed["a11y"]["adapter"]["launched_window"], False)
         self.assertIn("snapshot.window", parsed["a11y"]["observation_surface"])
@@ -250,7 +277,37 @@ class ArtifactTests(unittest.TestCase):
         self.assertNotIn("window", parsed["a11y"])
         self.assertNotIn("batch", parsed["a11y"])
         self.assertEqual(parsed["a11y"]["summary"]["batches"], 0)
+        self.assertEqual(parsed["a11y"]["summary"]["a11y_values_read"], 0)
+        self.assertEqual(parsed["a11y"]["summary"]["geometry_read"], 0)
         self.assertEqual(parsed["a11y"]["summary"]["geometry_stable"], "unknown")
+
+
+class ManualTestItemTests(unittest.TestCase):
+    """The evidence must point at a checkbox a human can actually tick (#239)."""
+
+    def test_manual_test_item_resolves_to_a_real_checklist_checkbox(self):
+        checklist = SUITE.parents[1] / "docs" / "manual-test-checklist.md"
+        text = checklist.read_text(encoding="utf-8")
+        self.assertIn("manual-test-checklist.md", seam.MANUAL_TEST_ITEM)
+        self.assertIn("M 节", seam.MANUAL_TEST_ITEM)
+        entry = [
+            line
+            for line in text.splitlines()
+            if line.startswith("- [ ] **运行窗口 a11y 读数与截图证据（#239")
+        ]
+        self.assertEqual(
+            len(entry), 1, "exactly one #239 a11y checkbox must exist in the checklist"
+        )
+        self.assertIn("触发词：a11y / 无障碍 / 证据切片 / a11y_seam / 截图", entry[0])
+        self.assertIn("python3 scripts/suite/run.py a11y_seam", entry[0])
+        lines = text.splitlines()
+        block = "\n".join(lines[lines.index(entry[0]) : lines.index(entry[0]) + 2])
+        self.assertIn("a11y_values_read", block)
+        self.assertLess(
+            text.index("## M. "),
+            text.index(entry[0]),
+            "the checkbox stays inside the M section it documents",
+        )
 
 
 class CliResolutionTests(unittest.TestCase):
