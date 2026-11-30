@@ -23,13 +23,25 @@ slice extends (do not rename these fields; add new ones):
     kept_at         null on pass, DataDir path retained on fail
     timestamp       UTC ISO-8601
 
-Exit codes: 0 pass, 1 scenario/guard failure, 2 usage error.
+Exit codes: 0 pass, 1 scenario/guard failure, 2 usage error. For a DataDir
+scenario, ``status: pass`` means its assertions held. For a GUI / tool-seam
+scenario it means only that an honest record was produced: the real verdict
+lives in ``artifacts`` (e.g. ``gui.observation.status``, ``windows.status``),
+and ``not_run`` on a host that cannot read the window (WSL, no Orca CLI,
+non-Windows) is honest — never a pass claim.
 
-Extending the suite (tickets #237+): append an entry to SCENARIOS. A scenario
-subprocess must (a) take its DataDir from RSTXT_HOME, (b) print zero or more
+Extending the suite (tickets #237+): append an entry to SCENARIOS. For a
+scenario that consumes a DataDir, the subprocess must (a) take its DataDir from
+RSTXT_HOME, (b) print zero or more
 ``SUITE_ARTIFACT<TAB><dotted.key><TAB><value>`` lines summarizing observable
-artifacts, and (c) exit non-zero when any assertion fails. The envelope and the
-real-DataDir guard are shared by every scenario and stay defined here only.
+artifacts, (c) exit non-zero when any assertion fails, and (d) leave the
+caller's real DataDir untouched. GUI / tool seams (a11y_seam, gui_coverage,
+windows_coverage) consume no DataDir: on a host where the window cannot be read
+they may honestly emit a ``not_run`` artifact verdict and still exit 0.
+backend_coverage emits its own complete ``rstxt-suite/evidence/v1`` JSON record
+instead of SUITE_ARTIFACT lines, so CI invokes it directly (see CI_SCENARIOS /
+CI_DIRECT_SCENARIOS below). The envelope and the real-DataDir guard are shared
+by every runner-driven scenario and stay defined here only.
 
 The two optional path flags are not part of the normal one-command flow; they
 exist so the real-DataDir guard itself can be shown red against a synthetic
@@ -106,7 +118,64 @@ SCENARIOS: dict[str, Scenario] = {
         ),
         description="运行窗口 a11y 证据切片：Orca a11y 树/测量值/截图 + 读不到项 N/A",
     ),
+    "backend_coverage": Scenario(
+        id="backend_coverage",
+        command=(
+            "python3",
+            "scripts/suite/backend_coverage.py",
+        ),
+        description="后端清单 A–H/V–Y/AH–AN 覆盖账本：可执行断言 + 类型化 OPEN，不勾选/不报 GUI 通过",
+    ),
+    "gui_coverage": Scenario(
+        id="gui_coverage",
+        command=(
+            "python3",
+            "scripts/suite/gui_coverage.py",
+        ),
+        description="GUI A–AN 接缝：a11y 可读项判据 + 读不到项交接；WSL 可诚实 not_run",
+    ),
+    "windows_coverage": Scenario(
+        id="windows_coverage",
+        command=(
+            "python3",
+            "scripts/suite/windows_coverage.py",
+        ),
+        description="Windows E/L 只读验收：注册表/安装元数据静态断言，非 Windows 宿主 not_run",
+    ),
 }
+
+# Non-GUI scenarios that CI runs on BOTH the ubuntu and the windows job, in
+# this order. GUI seams (a11y_seam, gui_coverage, windows_coverage) are absent
+# by design: they need a native host window / Orca and must never enter CI.
+# ci.yml lists these same ids literally; scripts/suite/test_ci_wiring.py keeps
+# the two lists in sync so a new scenario cannot silently join CI.
+CI_SCENARIOS: tuple[str, ...] = (
+    "datadir_isolation",
+    "pure_functions",
+    "ipc_seam",
+    "backend_coverage",
+)
+# backend_coverage owns its own v1 evidence JSON (no SUITE_ARTIFACT lines), so
+# CI calls it directly and only the remaining ids go through this runner.
+CI_DIRECT_SCENARIOS: tuple[str, ...] = ("backend_coverage",)
+CI_RUNNER_SCENARIOS: tuple[str, ...] = tuple(
+    sid for sid in CI_SCENARIOS if sid not in CI_DIRECT_SCENARIOS
+)
+
+
+def python_command(command: tuple[str, ...] | list[str]) -> list[str]:
+    """Run python scenario children through the interpreter owning this runner.
+
+    Windows CI installs Python via ``actions/setup-python``, where a ``python3``
+    alias is not guaranteed. ``sys.executable`` is always the interpreter that
+    runs the runner, so the child inherits the same (stdlib-only) environment.
+    The argv shape is otherwise untouched and the recorded ``command`` field
+    stays the literal argv that was executed.
+    """
+    argv = list(command)
+    if argv and Path(argv[0]).name in ("python3", "python"):
+        argv[0] = sys.executable
+    return argv
 
 
 def snapshot_tree(path: Path) -> str:
@@ -292,7 +361,7 @@ def main() -> int:
 
     env = os.environ.copy()
     env["RSTXT_HOME"] = str(data_dir)
-    command = list(scenario.command)
+    command = python_command(scenario.command)
     reason: str | None = None
     try:
         proc = subprocess.run(

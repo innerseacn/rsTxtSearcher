@@ -11,6 +11,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# CI 红时按失败 job 的失败 step 日志（及上传的证据）归因，不靠重跑消除：
+# 确定性失败要修代码或开新票（retro #11 / AGENTS.md）。计数漂移是 WARN-ONLY，
+# 但 cargo test / clippy / 套件场景的非零退出按正常失败传播。
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -32,6 +36,10 @@ jobs:
         with:
           node-version: '26'
           cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
 
       - name: Install clippy
         run: rustup component add clippy
@@ -55,6 +63,25 @@ jobs:
       - name: Cargo clippy
         run: cargo clippy --offline --all-targets -- -D warnings
 
+      # IDs listed literally on purpose: no glob / "all", so GUI seams
+      # (a11y_seam, gui_coverage, windows_coverage) can never be dragged in.
+      # Mirrored by run.CI_RUNNER_SCENARIOS + CI_DIRECT_SCENARIOS and guarded
+      # by test_ci_wiring.py.
+      - name: Suite - non-GUI scenarios (explicit list; GUI seams excluded)
+        env:
+          SUITE_PY: python3
+        run: |
+          set -e
+          for scenario in datadir_isolation pure_functions ipc_seam; do
+            echo "::group::suite/$scenario"
+            "$SUITE_PY" scripts/suite/run.py "$scenario"
+            echo "::endgroup::"
+          done
+          # backend_coverage emits its own v1 evidence envelope + exit code.
+          echo "::group::suite/backend_coverage"
+          "$SUITE_PY" scripts/suite/backend_coverage.py
+          echo "::endgroup::"
+
       - name: Test count baseline (warn-only, retro #5)
         run: bash scripts/check-test-count.sh
 
@@ -71,6 +98,10 @@ jobs:
         with:
           node-version: '26'
           cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -94,6 +125,23 @@ jobs:
 
       - name: Cargo clippy
         run: cargo clippy --offline --all-targets -- -D warnings
+
+      # Same explicit non-GUI list as the ubuntu job; setup-python provides
+      # `python` on Windows, where a `python3` alias is not guaranteed.
+      - name: Suite - non-GUI scenarios (explicit list; GUI seams excluded)
+        env:
+          SUITE_PY: python
+        run: |
+          set -e
+          for scenario in datadir_isolation pure_functions ipc_seam; do
+            echo "::group::suite/$scenario"
+            "$SUITE_PY" scripts/suite/run.py "$scenario"
+            echo "::endgroup::"
+          done
+          # backend_coverage emits its own v1 evidence envelope + exit code.
+          echo "::group::suite/backend_coverage"
+          "$SUITE_PY" scripts/suite/backend_coverage.py
+          echo "::endgroup::"
 
       - name: Test count baseline (warn-only, per-OS baseline)
         run: bash scripts/check-test-count.sh
