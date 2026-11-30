@@ -15,10 +15,11 @@ window through the same read-only Orca adapter as `a11y_seam.py`.
 Scope (owned by #243)
 ---------------------
     I J K M N O P Q R S T U          ("I–U" minus L)
-    AA AB AC AD AE AG                ("AB–AG", plus AA)
+    AB AC AD AE AG                   ("AB–AG")
 
-L and E belong to #244; V–Y and AH–AN belong to #242. They are never touched,
-and the record carries a scope check that proves it.
+AA belongs to no slice and is explicitly refused (it was an out-of-scope
+addition). L and E belong to #244; V–Y and AH–AN belong to #242. They are
+never touched, and the record carries a scope check that proves it.
 
 Item verdicts (there is deliberately no checkbox write)
 -------------------------------------------------------
@@ -91,11 +92,11 @@ NOT_RUN = "not_run"
 ERROR = "error"
 
 # Scope order is deliberate: "I-U" expands to I..U (L excluded), and
-# "AB-AG" expands to AB..AG (AA sits before AB in this tuple, so it is not
-# pulled in by that range but is still in the default scope).
+# "AB-AG" expands to AB..AG. AA is out of scope and absent from this tuple,
+# so both an explicit --section AA and any range touching it are refused.
 SCOPE_SECTIONS: tuple[str, ...] = (
     "I", "J", "K", "M", "N", "O", "P", "Q", "R", "S", "T", "U",
-    "AA", "AB", "AC", "AD", "AE", "AG",
+    "AB", "AC", "AD", "AE", "AG",
 )
 EXCLUDED_SECTIONS: tuple[str, ...] = ("E", "L")
 
@@ -436,11 +437,6 @@ SECTION_SPECS: dict[str, SectionSpec] = {
             ),
         ),
         residual="扫描结束后恢复真实计数 / 五个分组 chip 仍需人工。",
-    ),
-    "AA": SectionSpec(
-        letter="AA",
-        key="aa.probe_unit",
-        manual_reason="本节自述无手测项，判定能力以 parsers 单测为准",
     ),
     "AB": SectionSpec(
         letter="AB",
@@ -1182,6 +1178,10 @@ def artifact_lines(record: Mapping[str, Any]) -> list[str]:
             continue
         handoff = item.get("handoff") or {}
         evidence = handoff.get("evidence") or {}
+        # Downstream (#240 / checklist_web) renders what a human must do, so
+        # publish the steps themselves — a count is not a hand-off. The count
+        # stays as a separate field for runners that only need the size.
+        steps = list(handoff.get("steps") or [])
         add(
             f"gui.handoff.{item['identity']}",
             json.dumps(
@@ -1190,7 +1190,8 @@ def artifact_lines(record: Mapping[str, Any]) -> list[str]:
                     "tickets": handoff.get("tickets"),
                     "a11y_status": evidence.get("a11y_status"),
                     "tree_sha256": evidence.get("tree_sha256"),
-                    "steps": len(handoff.get("steps") or []),
+                    "steps": steps,
+                    "steps_count": len(steps),
                     "manual_test_item": handoff.get("manual_test_item"),
                 },
                 ensure_ascii=False,
@@ -1223,6 +1224,10 @@ def evidence_records(record: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "handoff_reason": handoff.get("reason"),
                 "manual_test_item": handoff.get("manual_test_item"),
                 "tree_sha256": tree_sha,
+                # Same array as the artifact handoff. checklist_web.flatten
+                # turns a list into a single JSON row, so the steps reach the
+                # page verbatim instead of a bare length.
+                "steps": list(handoff.get("steps") or []),
             }
         )
     return records

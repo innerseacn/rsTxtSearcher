@@ -166,6 +166,14 @@ NO_TICKET = """# 手测清单
   期望：8px。
 """
 
+NO_MANUAL = """# 手测清单
+
+## I. 自述无手测项（#138）
+
+- [ ] **本阶段无手测项：判定能力以单测为准（触发词：探查）** — 跑 cargo test。
+  期望：判定与样本一致。
+"""
+
 OPEN_ISSUES = [
     {"number": 184, "title": "执行：#183 三胶囊 hover 展开", "labels": []},
     {"number": 215, "title": "执行：#203 阶段 1/4 — 探查判定层", "labels": []},
@@ -268,10 +276,12 @@ class ScopeTests(Harness):
         self.assertEqual(
             gui.SCOPE_SECTIONS,
             ("I", "J", "K", "M", "N", "O", "P", "Q", "R", "S", "T", "U",
-             "AA", "AB", "AC", "AD", "AE", "AG"),
+             "AB", "AC", "AD", "AE", "AG"),
         )
         self.assertNotIn("L", gui.SCOPE_SECTIONS)
         self.assertNotIn("E", gui.SCOPE_SECTIONS)
+        self.assertNotIn("AA", gui.SCOPE_SECTIONS)
+        self.assertNotIn("AA", gui.SECTION_SPECS)
         for letter in ("V", "W", "X", "Y", "AH", "AN"):
             self.assertNotIn(letter, gui.SCOPE_SECTIONS)
 
@@ -281,7 +291,7 @@ class ScopeTests(Harness):
         self.assertEqual(gui.parse_scope(["I", "K"]), ("I", "K"))
 
     def test_out_of_scope_section_is_a_usage_error(self):
-        for letter in ("L", "E", "V", "AH"):
+        for letter in ("L", "E", "V", "AH", "AA"):
             with self.assertRaises(gui.UsageError):
                 gui.parse_scope([letter])
 
@@ -289,6 +299,9 @@ class ScopeTests(Harness):
         record = Harness.build(self, tree=TREE_ALL)
         self.assertEqual([s["letter"] for s in record["sections"]], list(gui.SCOPE_SECTIONS))
         self.assertEqual({i["section"] for i in record["items"]} - set(gui.SCOPE_SECTIONS), set())
+        # AA is present in the fixture but must be skipped entirely.
+        self.assertNotIn("AA", {i["section"] for i in record["items"]})
+        self.assertFalse(any(i["identity"].startswith("AA.") for i in record["items"]))
         self.assertTrue(self.check(record, "scope_respected")["pass"])
 
 
@@ -386,8 +399,11 @@ class NonOpenAutoJudgeTests(Harness):
         self.assertNotIn(item["verdict"], gui.AUTO_VERDICTS)
 
     def test_self_declared_no_manual_item_is_not_applicable(self):
-        record = self.build(tree=TREE_ALL)
-        item = self.item(record, "AA.1")
+        path = self.dir / "no-manual.md"
+        path.write_text(NO_MANUAL, encoding="utf-8")
+        checklist = gui.load_checklist(path)
+        record = self.build(tree=TREE_ALL, checklist=checklist, scope=("I",))
+        item = self.item(record, "I.1")
         self.assertEqual(item["verdict"], gui.VERDICT_NA)
         self.assertIsNone(item["handoff"])
 
@@ -590,6 +606,45 @@ class ArtifactTests(Harness):
         self.assertEqual(first.item, record["items"][0]["identity"])
         self.assertEqual(first.status, record["items"][0]["verdict"])
 
+    def test_handoff_steps_are_real_text_in_artifact_and_evidence(self):
+        """A hand-off must tell a human what to do, not just how many steps."""
+        record = self.build(tree=TREE_ALL)
+        handoff = self.item(record, "S.1")["handoff"]
+        steps = handoff["steps"]
+        self.assertIsInstance(steps, list)
+        self.assertGreaterEqual(len(steps), 2)
+        self.assertTrue(all(isinstance(step, str) for step in steps))
+        action = next(step for step in steps if "指针停住" in step)
+        expectation = next(step for step in steps if "120ms" in step)
+
+        parsed = run_mod.parse_artifacts("\n".join(gui.artifact_lines(record)))
+        # parse_artifacts splits keys on ".", so the identity S.1 nests as
+        # gui -> handoff -> S -> 1.
+        node = parsed["gui"]["handoff"]
+        for part in "S.1".split("."):
+            node = node[part]
+        artifact = json.loads(node)
+        self.assertIsInstance(artifact["steps"], list)
+        self.assertNotIsInstance(artifact["steps"], int)
+        self.assertEqual(artifact["steps"], steps)
+        self.assertIn(action, artifact["steps"])
+        self.assertIn(expectation, artifact["steps"])
+        self.assertEqual(artifact["steps_count"], len(steps))
+
+        evidence_records = gui.evidence_records(record)
+        evidence = self.dir / "evidence-steps.json"
+        evidence.write_text(
+            json.dumps(evidence_records, ensure_ascii=False), encoding="utf-8"
+        )
+        record_for_s1 = next(rec for rec in evidence_records if rec["item"] == "S.1")
+        self.assertEqual(record_for_s1["steps"], steps)
+        loaded = checklist_web.load_evidence([evidence])
+        rendered = next(rec for rec in loaded if rec.item == "S.1")
+        step_rows = [value for key, value in rendered.values if key == "steps"]
+        self.assertEqual(len(step_rows), 1)
+        self.assertEqual(json.loads(step_rows[0]), steps)
+        self.assertTrue(self.check(record, "manual_never_auto")["pass"])
+
     def test_the_slice_never_writes_the_checklist(self):
         before = self.path.read_bytes()
         self.build(tree=TREE_ALL)
@@ -659,9 +714,22 @@ class ArtifactTests(Harness):
         self.assertEqual(code, 2)
         self.assertIn("L", buffer.getvalue())
 
+    def test_scope_flag_rejects_aa_with_exit_two(self):
+        original = sys.stderr
+        import io
+
+        buffer = io.StringIO()
+        sys.stderr = buffer
+        try:
+            code = gui.main(["--checklist", str(self.path), "--issues", "/dev/null", "--section", "AA"])
+        finally:
+            sys.stderr = original
+        self.assertEqual(code, 2)
+        self.assertIn("AA", buffer.getvalue())
+
 
 class RealChecklistTests(unittest.TestCase):
-    """Drift guard: the real checklist must still cover all 18 scoped sections."""
+    """Drift guard: the real checklist must still cover all 17 scoped sections."""
 
     def setUp(self) -> None:
         self.checklist = gui.load_checklist(ROOT / "docs" / "manual-test-checklist.md")
