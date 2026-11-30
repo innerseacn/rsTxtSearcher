@@ -196,6 +196,113 @@ class EvidenceGuards(unittest.TestCase):
         self.assertTrue(any("platform-gated" in e for e in errors), errors)
 
 
+class WrapperLedger(unittest.TestCase):
+    """The four existence-only items must never read as executed this run."""
+
+    FLAGGED = {
+        "A.8": "pdf_stress",
+        "A.10": "csv_tsv_indexing",
+        "B.37": "cli_mcp",
+        "F.3": "doc_ppt_indexing",
+    }
+
+    def setUp(self) -> None:
+        self.checklist = bc.checklist_web.load_checklist(bc.CHECKLIST_PATH)
+        self.report = bc.build_report(
+            checklist=self.checklist,
+            data_dir=Path("/tmp/rstxt-suite-test"),
+            real_home=Path("/tmp/rstxt-suite-test-real"),
+            watched=[Path("/tmp/rstxt-suite-test-real")],
+            before="a" * 64,
+            after="a" * 64,
+            errors=[],
+            probes={"skipped": "unit"},
+            kept_at=None,
+        )
+        self.items = {
+            item["identity"]: item
+            for section in self.report["sections"]
+            for item in section["items"]
+        }
+
+    def test_flagged_items_are_wrappers_not_automated(self) -> None:
+        for identity, wrapped in self.FLAGGED.items():
+            with self.subTest(identity=identity):
+                item = self.items[identity]
+                self.assertEqual(item["status"], bc.WRAPPER)
+                self.assertNotEqual(item["status"], bc.AUTOMATED)
+                self.assertEqual(item["evidence_kind"], bc.EXISTING_WRAPPER)
+                self.assertEqual(item["wrapped_test"], wrapped)
+                self.assertEqual(item["reason"], bc.WRAPPED_REASON)
+                self.assertIn("不重跑", item["note"])
+                self.assertTrue(item["evidence"])
+
+    def test_cargo_group_items_stay_automated(self) -> None:
+        for identity in ("V.2", "Y.7"):
+            with self.subTest(identity=identity):
+                self.assertEqual(self.items[identity]["status"], bc.AUTOMATED)
+                self.assertEqual(self.items[identity]["evidence_kind"], bc.EXECUTED_HERE)
+        self.assertEqual(bc.guard_evidence(), [])
+        executed = bc._executed_keys()
+        for identity in self.FLAGGED:
+            refs = [r for r in bc.MAPPING[identity].evidence if isinstance(r, bc.TestRef)]
+            self.assertTrue(refs, identity)
+            self.assertFalse(
+                all((r.package, r.target, r.name) in executed for r in refs),
+                identity + " must keep at least one non-executed wrapper ref",
+            )
+
+    def test_wrapper_claim_shape_is_red(self) -> None:
+        ref = bc.T("rstxt-service", "pdf_stress", "stress_pdf_tails_are_searchable_and_a_broken_pdf_is_visible")
+        cases = (
+            (bc.Claim(bc.WRAPPER), "wrapper without evidence"),
+            (bc.Claim(bc.WRAPPER, (ref,), bc.PARTIAL, "x", "pdf_stress"), "existing-test-wrapper reason"),
+            (bc.Claim(bc.WRAPPER, (ref,), bc.WRAPPED_REASON, "", "pdf_stress"), "not re-run here"),
+            (bc.Claim(bc.WRAPPER, (ref,), bc.WRAPPED_REASON, "x", None), "needs wrapped_test"),
+        )
+        for claim, needle in cases:
+            with self.subTest(needle=needle):
+                errors = bc._claim_errors("X.1", claim)
+                self.assertTrue(any(needle in e for e in errors), errors)
+
+    def test_all_executed_evidence_cannot_be_a_wrapper(self) -> None:
+        claim = bc.wrap("incremental_scan", *bc.SCAN_INCR, note="x")
+        with mock.patch.dict(bc.MAPPING, {"A.1": claim}):
+            errors = bc.guard_evidence()
+        self.assertTrue(any("mark it automated" in e for e in errors), errors)
+
+    def test_wrapped_test_must_resolve_to_a_reference(self) -> None:
+        claim = bc.wrap("not_a_target", bc.SCAN_INCR[0], note="x")
+        with mock.patch.dict(bc.MAPPING, {"A.1": claim}):
+            errors = bc.guard_evidence()
+        self.assertTrue(any("wrapped_test matches no referenced test" in e for e in errors), errors)
+
+    def test_wrapped_test_only_on_wrapper_claims(self) -> None:
+        claim = dataclasses.replace(bc.auto(bc.BENCH), wrapped_test="bench")
+        with mock.patch.dict(bc.MAPPING, {"AI.5": claim}):
+            errors = bc.guard_evidence()
+        self.assertTrue(any("only allowed on a wrapper claim" in e for e in errors), errors)
+
+    def test_wrappers_section_present_in_json_and_text(self) -> None:
+        wrappers = self.report["wrappers"]
+        self.assertEqual({w["identity"] for w in wrappers}, set(self.FLAGGED))
+        for wrapper in wrappers:
+            with self.subTest(identity=wrapper["identity"]):
+                self.assertEqual(wrapper["evidence_kind"], bc.EXISTING_WRAPPER)
+                self.assertEqual(wrapper["wrapped_test"], self.FLAGGED[wrapper["identity"]])
+                self.assertTrue(wrapper["wrapped_tests"])
+                self.assertTrue(wrapper["executor_gate"])
+                self.assertIn("不重跑", wrapper["why_not_run_here"])
+        text = bc.render_text(self.report)
+        self.assertIn("## 现有测试包装（wrappers）", text)
+        for name in self.FLAGGED.values():
+            self.assertIn("wrapped_test=" + name, text)
+        self.assertIn(bc.EXISTING_WRAPPER, text)
+        # executed_here is computed per reference, never a constant echo.
+        f3 = next(w for w in wrappers if w["identity"] == "F.3")
+        self.assertEqual({t["executed_here"] for t in f3["wrapped_tests"]}, {True, False})
+
+
 class BenchAssertions(unittest.TestCase):
     def test_green_rows_pass(self) -> None:
         rows = bc.parse_bench_rows(bench_stdout())

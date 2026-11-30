@@ -26,11 +26,19 @@ An item is backed by evidence that is observable *outside* the process:
   probe         a scenario this file runs: the synthetic multi-library
                 benchmark and a malformed-config agent query against a freshly
                 seeded temporary DataDir.
+  wrapper       an existing test that an already-shipped cargo/npm gate runs.
+                This command only proves the test still exists; it is NOT
+                executed here and emits no red->green evidence from this run.
+                Such an item has status 'wrapper' (never 'automated'), a typed
+                'existing-test-wrapper' reason and a machine-readable
+                evidence_kind='existing_test_wrapper' + wrapped_test=<name>.
+                Every wrapper is listed in the report's 'wrappers' section,
+                in both JSON and the --text rendering.
 
-Everything else is an existing-test wrapper or an explicit OPEN: no assertion
-is invented, no UI, hover, drag, tray, hotkey, clipboard, colour-contrast or
-native-OS behaviour is claimed verified. Each partial/open item carries a typed
-reason and a one-line note naming what a human still has to look at.
+Everything else is an explicit OPEN: no assertion is invented, no UI, hover,
+drag, tray, hotkey, clipboard, colour-contrast or native-OS behaviour is claimed
+verified. Each partial/open item carries a typed reason and a one-line note
+naming what a human still has to look at.
 
 Honesty guards (all cheap, all fail the run)
 --------------------------------------------
@@ -100,10 +108,27 @@ OWNED_ELSEWHERE = ("E", "L")
 
 AUTOMATED = "automated"
 PARTIAL = "partial"
+WRAPPER = "wrapper"
 OPEN = "open"
 RETIRED = "retired"
 POINTER = "pointer"
-STATUSES = (AUTOMATED, PARTIAL, OPEN, RETIRED, POINTER)
+STATUSES = (AUTOMATED, PARTIAL, WRAPPER, OPEN, RETIRED, POINTER)
+
+# Machine-readable evidence kinds carried by every item in the JSON report.
+EXECUTED_HERE = "executed_here"
+EXISTING_WRAPPER = "existing_test_wrapper"
+PARTIAL_HERE = "partially_executed_here"
+NO_EVIDENCE = "none"
+EVIDENCE_KIND = {
+    AUTOMATED: EXECUTED_HERE,
+    PARTIAL: PARTIAL_HERE,
+    WRAPPER: EXISTING_WRAPPER,
+    OPEN: NO_EVIDENCE,
+    RETIRED: NO_EVIDENCE,
+    POINTER: NO_EVIDENCE,
+}
+WRAPPED_REASON = "existing-test-wrapper"
+WRAPPED_GATE = "cargo test --offline --workspace（既有闸门，非本命令）"
 
 REASONS: dict[str, str] = {
     "needs-real-window": "真实窗口交互（点击 / 输入 / 焦点 / 托盘 / 热键 / 布局）",
@@ -113,6 +138,7 @@ REASONS: dict[str, str] = {
     "needs-real-corpus": "需真实语料 / 加密样本 / 真实数据目录（无头扫描入口不可用）",
     "human-judgement": "需人读报告或与文档基线对照",
     "deferred": "已暂缓，等条件满足后再排",
+    WRAPPED_REASON: "现有测试包装，本命令不重跑（由既有 cargo/npm 闸门执行）",
 }
 WINDOW = "needs-real-window"
 VISUAL = "visual-only"
@@ -186,6 +212,9 @@ class Claim:
     evidence: tuple[Any, ...] = ()
     reason: str | None = None
     note: str = ""
+    # Set only on status == WRAPPER: the existing test group whose presence is
+    # existence-checked here but whose assertions are run by a shipped gate.
+    wrapped_test: str | None = None
 
 
 RETIRED_CLAIM = Claim(RETIRED)
@@ -197,6 +226,15 @@ def auto(*evidence: Any, note: str = "") -> Claim:
 
 def part(reason: str, *evidence: Any, note: str = "") -> Claim:
     return Claim(PARTIAL, evidence, reason, note)
+
+
+def wrap(wrapped_test: str, *evidence: Any, note: str) -> Claim:
+    """Claim evidence that is already asserted by a shipped cargo/npm gate.
+
+    status is deliberately not AUTOMATED: this command only regex-checks that
+    the named tests still exist; it never executes or claims them this run.
+    """
+    return Claim(WRAPPER, evidence, WRAPPED_REASON, note, wrapped_test)
 
 
 def opn(reason: str, note: str = "") -> Claim:
@@ -504,9 +542,17 @@ MAPPING: dict[str, Claim] = {
     "A.5": part(WINDOW, *RELOCATE, note="指针 / env / 不可达回退 / 新目录重建已断言；设置页改址与重启交互"),
     "A.6": part(WINDOW, *SYNTAX, note="全角等价 / 未闭合引号 / 正则护栏已断言；正则按钮 disabled 与反馈行红字"),
     "A.7": opn(HUMAN, "访达定位与「没有删除旧目录按钮」只能人眼核对"),
-    "A.8": auto(*PDF_STRESS, note="字符上限、尾部标记、坏 PDF 可见均为落盘断言（原手测已退役）"),
+    "A.8": wrap(
+        "pdf_stress",
+        *PDF_STRESS,
+        note="PDF 字符上限 / 尾部 / 坏 PDF 断言由既有 cargo 闸门跑；本命令只验测试仍存在，不重跑、不冒称本次执行",
+    ),
     "A.9": opn(WINDOW, "失败汇总行与失败面板下钻只能眼看；后端账本由 A.8 覆盖"),
-    "A.10": auto(*CSV_INDEX, note="正文进索引 / GBK 无乱码 / 增量重扫一致均为断言"),
+    "A.10": wrap(
+        "csv_tsv_indexing",
+        *CSV_INDEX,
+        note="CSV/TSV/XLSX 入索引与 GBK 解码断言由既有 cargo 闸门跑；本命令只验测试仍存在，不重跑、不冒称本次执行",
+    ),
     "A.11": opn(VISUAL, "摘要与预览里的中文排版、<mark> 与字体回退只能眼看"),
     "A.12": part(
         WINDOW,
@@ -525,10 +571,6 @@ MAPPING: dict[str, Claim] = {
         note="空查询守卫已断言；界面旧结果清空与反馈行残留只能看",
     ),
     "A.15": opn(HUMAN, "网页首次使用必须人开浏览器；其解析 / 回写 / HTTP 层由 #240 的 test_checklist_web.py 自测"),
-    "A.16": opn(
-        HUMAN,
-        "本条验证的是套件自身：①–④ 由结构守卫与三类探针在运行时断言，但「读一遍报告确认口径」只能人做；本切片不替人勾选",
-    ),
     # ---- B. in development, retest after merge ---------------------------
     "B.1": part(
         WINDOW,
@@ -624,7 +666,11 @@ MAPPING: dict[str, Claim] = {
     "B.34": part(WINDOW, *FILTER_VECTORS, note="排除极性向量已断言；结果内排除的 chips 交互"),
     "B.35": opn(VISUAL, "查询遮罩与 spinner 的出现时机是视觉项"),
     "B.36": part(WINDOW, *LEDGER, note="两本账、五组计数与下钻行数已断言；双分区面板与 CSV 导出"),
-    "B.37": auto(*AGENT_RO, note="CLI/MCP JSON 形状、只读零写与双轨一致均为断言（见 ipc_seam 场景）"),
+    "B.37": wrap(
+        "cli_mcp",
+        *AGENT_RO,
+        note="CLI/MCP JSON 形状、只读零写与双轨断言由既有 cargo 闸门跑（ipc_seam 场景同款）；本命令只验存在，不重跑、不冒称本次执行",
+    ),
     "B.38": part(OS_NATIVE, *LAUNCH, note="命令行 / URL 解析与合并已断言；冷启动窗口预填只能实机"),
     "B.39": opn(OS_NATIVE, "单实例转发只能起两个进程观察"),
     "B.40": opn(OS_NATIVE, "rstxt:// 只在打包产物注册，方案冷/热启动只能实机"),
@@ -638,17 +684,22 @@ MAPPING: dict[str, Claim] = {
     "B.43": part(OS_NATIVE, *TRAY, note="状态词与菜单文案（zh/en）已断言；托盘实际刷新与语言切换"),
     "B.44": opn(OS_NATIVE, "菜单栏只留图标、状态走 tooltip 只能系统侧观察"),
     "B.45": opn(HUMAN, "覆盖率报告首次联网运行需人读报告；其解析 / 判定由 #241 的 test_coverage.py 自测"),
+    "B.46": opn(
+        HUMAN,
+        "本条验证的是套件自身：①–④ 由结构守卫与三类探针在运行时断言，但「读一遍报告确认口径」只能人做；本切片不替人勾选",
+    ),
     # ---- C. deferred -----------------------------------------------------
     "C.1": opn(DEFERRED, "UI 截图审计轮等 A/B 全绿后再排"),
     "C.2": part(CORPUS, *SCAN_INCR, note="增删改正确性已断言；1 万文件首屏 <1s 未测（无该规模语料）"),
     # ---- F. scan problem classification ---------------------------------
     "F.1": part(WINDOW, *OFFICE, note="WPS/ET 抽取与文档/表格类别已断言；预览正文只能看"),
     "F.2": part(WINDOW, *LIAR, note="按声明扩展名路由到真实解析器已断言；结果行分类显示只能看"),
-    "F.3": auto(
+    "F.3": wrap(
+        "doc_ppt_indexing",
         T("rstxt-service", "coverage_report", "an_encrypted_office_file_is_a_failure_row_in_its_own_group_not_a_coverage_row"),
         T("rstxt-service", "unindexed_groups", "one_scan_fills_exactly_the_five_groups_and_keeps_the_ledgers_disjoint"),
         T("rstxt-service", "doc_ppt_indexing", "doc_ppt_corpus_is_indexed_searchable_and_refusals_are_visible"),
-        note="加密组归属与 fail_reason='encrypted' 均为断言",
+        note="加密组归属与 fail_reason='encrypted' 的 doc/ppt 断言由既有 cargo 闸门跑；本命令只验存在、不重跑（另两条账本断言由本命令的 cargo 组执行），不把 doc/ppt 冒称本次执行",
     ),
     "F.4": part(WINDOW, *LEDGER, note="五组计数、下钻行数与两账互斥已断言；面板并列展示"),
     "F.5": opn(CORPUS, "真实语料 D:\\work\\材料 的 215 条基线无法合成；数字对不上必须停"),
@@ -936,6 +987,15 @@ def _claim_errors(identity: str, claim: Claim) -> list[str]:
             errors.append(identity + ": partial needs a typed reason")
         if not claim.note:
             errors.append(identity + ": partial must say what remains manual")
+    elif claim.status == WRAPPER:
+        if not claim.evidence:
+            errors.append(identity + ": wrapper without evidence")
+        if claim.reason != WRAPPED_REASON:
+            errors.append(identity + ": wrapper needs the existing-test-wrapper reason")
+        if not claim.wrapped_test:
+            errors.append(identity + ": wrapper needs wrapped_test")
+        if not claim.note:
+            errors.append(identity + ": wrapper must say why it is not re-run here")
     elif claim.status == OPEN:
         if claim.reason not in REASONS:
             errors.append(identity + ": open needs a typed reason")
@@ -1057,16 +1117,31 @@ def _check_frontend_ref(ref: FrontendRef) -> list[str]:
     return []
 
 
+def _executed_keys() -> set[tuple[str, str, str]]:
+    """Tests this command actually executes (the required names of its groups)."""
+    return {
+        (group.package, group.target, name)
+        for group in CARGO_GROUPS
+        for name in group.required
+    }
+
+
 def guard_evidence() -> list[str]:
     """Every referenced test exists, is platform-honest, and every executed
-    test is claimed by at least one item."""
+    test is claimed by at least one item. A wrapper is existence-checked but
+    never counted as evidence this command executed."""
     errors: list[str] = []
     claimed_names: set[tuple[str, str, str]] = set()
+    executed = _executed_keys()
     for identity, claim in MAPPING.items():
         for ref in claim.evidence:
             if isinstance(ref, TestRef):
                 errors.extend(identity + ": " + e for e in _check_cargo_ref(ref))
-                claimed_names.add((ref.package, ref.target, ref.name))
+                key = (ref.package, ref.target, ref.name)
+                # A wrapper's non-executed refs must not satisfy the
+                # "every executed test is claimed" check below.
+                if claim.status != WRAPPER or key in executed:
+                    claimed_names.add(key)
             elif isinstance(ref, FrontendRef):
                 errors.extend(identity + ": " + e for e in _check_frontend_ref(ref))
             elif isinstance(ref, ProbeRef):
@@ -1074,6 +1149,23 @@ def guard_evidence() -> list[str]:
                     errors.append(identity + ": unknown probe " + repr(ref.name))
             else:
                 errors.append(identity + ": unsupported evidence reference " + repr(ref))
+        if claim.status == WRAPPER:
+            refs = [r for r in claim.evidence if isinstance(r, TestRef)]
+            if not refs:
+                errors.append(identity + ": wrapper has no cargo test reference")
+            else:
+                keys = {(r.package, r.target, r.name) for r in refs}
+                if keys <= executed:
+                    errors.append(
+                        identity + ": all wrapper evidence is executed by this command; mark it automated"
+                    )
+                if claim.wrapped_test and (
+                    claim.wrapped_test not in {r.target for r in refs}
+                    and not any(claim.wrapped_test in r.name for r in refs)
+                ):
+                    errors.append(identity + ": wrapped_test matches no referenced test")
+        elif claim.wrapped_test is not None:
+            errors.append(identity + ": wrapped_test is only allowed on a wrapper claim")
     for group in CARGO_GROUPS:
         for name in group.required:
             key = (group.package, group.target, name)
@@ -1535,12 +1627,15 @@ def _clean_headline(item: Any) -> str:
 
 def _evidence_labels(claim: Claim) -> list[str]:
     labels: list[str] = []
+    executed = _executed_keys()
     for ref in claim.evidence:
         if isinstance(ref, TestRef):
             target = "--lib" if ref.target == "lib" else "--test " + ref.target
             label = "cargo test -p " + ref.package + " " + target + " -- " + ref.name
             if ref.platform != "any":
                 label += " [" + ref.platform + "-only]"
+            if claim.status == WRAPPER and (ref.package, ref.target, ref.name) not in executed:
+                label += " [existing wrapper: not re-run here]"
             labels.append(label)
         elif isinstance(ref, FrontendRef):
             labels.append(
@@ -1572,6 +1667,8 @@ def _section_record(letter: str, checklist: Any) -> dict[str, Any]:
                     "reason_label": None,
                     "note": "no claim in the ledger",
                     "evidence": [],
+                    "evidence_kind": NO_EVIDENCE,
+                    "wrapped_test": None,
                 }
             )
             continue
@@ -1586,6 +1683,8 @@ def _section_record(letter: str, checklist: Any) -> dict[str, Any]:
                 "reason_label": REASONS.get(claim.reason or ""),
                 "note": claim.note,
                 "evidence": _evidence_labels(claim),
+                "evidence_kind": EVIDENCE_KIND[claim.status],
+                "wrapped_test": claim.wrapped_test,
             }
         )
     counts["items"] = len(items)
@@ -1616,7 +1715,12 @@ def _summary(sections: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "items": items,
         **counts,
         "backend_asserted": counts[AUTOMATED] + counts[PARTIAL],
-        "without_backend_assertion": counts[OPEN] + counts[POINTER] + counts[RETIRED],
+        # A wrapper is an existing gate's assertion, not an assertion executed
+        # by this command, so it is not backend_asserted here.
+        "wrappers": counts[WRAPPER],
+        "without_backend_assertion": (
+            counts[OPEN] + counts[POINTER] + counts[RETIRED] + counts[WRAPPER]
+        ),
         "sections_with_backend_assertion": sum(
             1
             for section in sections
@@ -1633,6 +1737,78 @@ def _summary(sections: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "sections_without_items": [section["letter"] for section in sections if not section["items"]],
         "open_reasons": reasons,
     }
+
+
+def _wrapper_records(sections: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every wrapper, in ledger order: who it is, what it wraps, why not here."""
+    records: list[dict[str, Any]] = []
+    executed = _executed_keys()
+    for section in sections:
+        for item in section["items"]:
+            if item["status"] != WRAPPER:
+                continue
+            claim = MAPPING[item["identity"]]
+            wrapped_tests = [
+                {
+                    "package": ref.package,
+                    "target": ref.target,
+                    "name": ref.name,
+                    "executed_here": (ref.package, ref.target, ref.name) in executed,
+                }
+                for ref in claim.evidence
+                if isinstance(ref, TestRef)
+            ]
+            records.append(
+                {
+                    "identity": item["identity"],
+                    "headline": item["headline"],
+                    "evidence_kind": EXISTING_WRAPPER,
+                    "wrapped_test": claim.wrapped_test,
+                    "wrapped_tests": wrapped_tests,
+                    "executor_gate": WRAPPED_GATE,
+                    "reason": claim.reason,
+                    "reason_label": REASONS.get(claim.reason or ""),
+                    "why_not_run_here": claim.note,
+                }
+            )
+    return records
+
+
+def render_text(report: dict[str, Any]) -> str:
+    """Human-readable rendering of the same report, including all wrappers."""
+    summary = report["summary"]
+    lines = [
+        "后端覆盖报告（" + report["schema"] + "）",
+        "清单：" + report["checklist"] + " · 范围：" + ", ".join(report["scope"]),
+        "状态：" + report["status"] + " · 生成：" + report["timestamp"],
+        "",
+        "条目 " + str(summary["items"])
+        + "：automated " + str(summary[AUTOMATED])
+        + " / wrapper " + str(summary[WRAPPER])
+        + " / partial " + str(summary[PARTIAL])
+        + " / open " + str(summary[OPEN])
+        + " / retired " + str(summary[RETIRED])
+        + " / pointer " + str(summary[POINTER]),
+        "",
+        "## 现有测试包装（wrappers）— 既有闸门执行，本命令只验存在、不重跑",
+    ]
+    wrappers = report["wrappers"]
+    if not wrappers:
+        lines.append("  （无）")
+    for wrapper in wrappers:
+        lines.append(
+            "  - " + wrapper["identity"]
+            + ": wrapped_test=" + str(wrapper["wrapped_test"])
+            + " [" + wrapper["evidence_kind"] + "]"
+        )
+        lines.append(
+            "    包裹测试："
+            + ", ".join(t["target"] + "::" + t["name"] for t in wrapper["wrapped_tests"])
+        )
+        lines.append("    执行闸门：" + wrapper["executor_gate"])
+        lines.append("    为何不在此处重跑：" + wrapper["why_not_run_here"])
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _probe_failures(probes: dict[str, Any]) -> list[str]:
@@ -1684,6 +1860,7 @@ def build_report(
             "unchanged": unchanged,
         },
         "summary": _summary(sections),
+        "wrappers": _wrapper_records(sections),
         "guards": {
             "items_checked": sum(len(section["items"]) for section in sections),
             "errors": list(errors),
@@ -1714,6 +1891,11 @@ def main() -> int:
     parser.add_argument("--data-dir", help="use this dir as RSTXT_HOME instead of a fresh temp dir")
     parser.add_argument("--real-home", help="treat this path as the real DataDir (forensics only)")
     parser.add_argument("--keep", action="store_true", help="keep the DataDir even on pass")
+    parser.add_argument(
+        "--text",
+        action="store_true",
+        help="print the human-readable report (with the wrappers section) instead of JSON",
+    )
     args = parser.parse_args()
 
     owns_dir = args.data_dir is None
@@ -1773,7 +1955,10 @@ def main() -> int:
     elif owns_dir:
         shutil.rmtree(data_dir, ignore_errors=True)
     provisional["kept_at"] = kept_at
-    print(json.dumps(provisional, ensure_ascii=False, indent=2))
+    if args.text:
+        print(render_text(provisional), end="")
+    else:
+        print(json.dumps(provisional, ensure_ascii=False, indent=2))
     if not unchanged:
         print("real DataDir changed during the run", file=sys.stderr)
     return 0 if passed else 1

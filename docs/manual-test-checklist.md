@@ -64,9 +64,6 @@
 - [ ] **清单网页首次使用（#240，触发词：checklist / 网页 / PASS / FAIL / stale / 回写；脚本 `scripts/suite/checklist_web.py`）** — 先在 Windows 原生检出起好 `rstxt-app`（`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`）；另开终端跑 `python3 scripts/suite/coverage.py`，从输出里取该票对应的节与票号及其手测页命令（形如 `python3 scripts/suite/checklist_web.py --section S --ticket 184`，可加 `--evidence` 指向 `run.py a11y_seam` 的 JSON），浏览器打开它打印的回环地址。① **渲染**：页面一次解析清单、只显示该节条目，每条带稳定身份（如 `S.1`）、步骤、期望与 Orca 证据（没有证据显示「未运行」，不得显示为通过）；② **PASS 精确回写**：对一条真做过的项点 PASS → 清单里且仅那一行由 `- [ ]` 变 `- [x]`，其余字节不变；③ **FAIL 不写**：对另一条点 FAIL → 卡片标红、清单文件不动；④ **stale 拒绝**：页面开着时用编辑器改掉某条未勾项的文字，再对该条点 PASS → 页面给出 stale 提示（HTTP 409）、清单不被覆盖、复选框保持未勾，且不算 FAIL；⑤ **回环边界**：页面只监听 `127.0.0.1`（从另一台机器访问应连不上），关掉服务后页面立即不可用；⑥ **无审计文件**：操作前后 `git status --short` 除被勾的那一行外没有新文件。
   期望：①–⑥ 全部符合；套件自身从不代替人勾选（没点 PASS 的行永远不变）；本条只验网页链路，不要求把 S 节其余条目一并 PASS。
 
-- [ ] **后端覆盖切片首次运行（#242，触发词：backend_coverage / 后端覆盖 / A–H / V–Y / AH–AN / OPEN 原因；脚本 `scripts/suite/backend_coverage.py`）** — 仓库根跑 `python3 scripts/suite/backend_coverage.py`（约 1–2 分钟：6 组 cargo 测试 + 合成基准 + 坏配置 agent 探针；只跑结构守卫用 `--structure-only`）。怎么测：① **逐条账本**：A–H、V–Y、AH–AN 的每个 checkbox 都有一条记录 —— `automated`（全后端断言）/ `partial`（后端已断言、剩余部分带类型化 OPEN 原因）/ `open`（无可无头断言，必带原因）/ `retired`（作废行）/ `pointer`（交叉引用）；② **四类增量**：增量判据（未变跳过 / 改动重建 / 删除清扫）、失败账本互斥（五组计数互斥、两账同一路径不重叠）、就地库隔离根（就地建库、只读跳过不回退、跨库账本合并）、跨库快路与基准（宽命中 total = docs × 库数、窄命中 total = 库数、窗口 = limit）全部 PASS；③ **诚实边界**：没有任何 UI / 悬停 / 拖拽 / 托盘 / 热键 / 原生窗口行为被记成已验证；`sections_open_only` / `sections_without_items` 显名 G 节与 D 节；④ **零写**：真实 `~/.rstxt/` 前后摘要一致，探针只用临时 `RSTXT_HOME`。
-  期望：①–④ 全部符合，退出码 0；失败时保留临时 DataDir 并在 `kept_at` 给出路径；套件只读清单，不勾 checkbox、不产生审计文件、不关票、不提交。
-
 ## B. 正在开发，合并后按此复测
 
 - [ ] **托盘常驻 + 状态文字（#114）① 托盘常驻、关窗不退出** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`，看 macOS 菜单栏右侧出现 rsTxtSearcher 托盘图标（图标右侧带状态短词）；点窗口红色关闭按钮。
@@ -191,6 +188,9 @@
 
 - [ ] **覆盖率报告首次运行（#241，触发词：coverage / 覆盖率 / OPEN 票 / 已落地 / 矩阵漂移；脚本 `scripts/suite/coverage.py`）** — 仓库根直接跑 `python3 scripts/suite/coverage.py`（联网读 gh；离线复核先 `gh issue list --state open --limit 200 --json number,title,labels > /tmp/open.json`（该 dump 必须是完整 OPEN 列表；条数打满 200 时报告会给出截断警告），再加 `--issues /tmp/open.json --no-git`）。怎么测：① **只认执行票**：「OPEN 执行票」只含标题以「执行：」/「测试套件 」开头的票，`Spec:` / `Wayfinder Map:` / 「手测 …」与带 `wayfinder:*` 标签的票落在「已排除的非执行票」并带原因；② **落地分类**：每张执行票标「已落地未关」（提交信息里以票号边界命中的票，附 commit 短 sha）或「未落地」（`git log main` 无边界命中）；`--no-git` 或 rev 不存在时全部「无法判定」并写明原因，**不猜**；③ **覆盖率与剩余**：打印条目覆盖率（已勾 / 总）与仍 OPEN 条目的完整清单（`A.1` 这类身份 + 票号）；④ **矩阵漂移**：矩阵写的节里没有该票条目时列进「矩阵期望的节未标注该票」，矩阵票已关时列进「矩阵中不再 OPEN」；⑤ **盲区**：末尾总是打印 blind spots，含 tracker 截断与「标题缺执行前缀会被丢弃」；跑完 `git status --short` 除本次改动外无新文件、无审计产物。
   期望：①–⑤ 全部符合，退出码 0；报告里的每个票号都来自真实 tracker / git 观测，`unknown` 一律写明原因、不冒充已落地或未落地；套件只读清单与 git，不改清单、不开票、不关票。
+
+- [ ] **后端覆盖切片首次运行（#242，触发词：backend_coverage / 后端覆盖 / A–H / V–Y / AH–AN / OPEN 原因；脚本 `scripts/suite/backend_coverage.py`）** — 仓库根跑 `python3 scripts/suite/backend_coverage.py`（约 1–2 分钟：6 组 cargo 测试 + 合成基准 + 坏配置 agent 探针；只跑结构守卫用 `--structure-only`）。怎么测：① **逐条账本**：A–H、V–Y、AH–AN 的每个 checkbox 都有一条记录 —— `automated`（全后端断言）/ `partial`（后端已断言、剩余部分带类型化 OPEN 原因）/ `open`（无可无头断言，必带原因）/ `retired`（作废行）/ `pointer`（交叉引用）；② **四类增量**：增量判据（未变跳过 / 改动重建 / 删除清扫）、失败账本互斥（五组计数互斥、两账同一路径不重叠）、就地库隔离根（就地建库、只读跳过不回退、跨库账本合并）、跨库快路与基准（宽命中 total = docs × 库数、窄命中 total = 库数、窗口 = limit）全部 PASS；③ **诚实边界**：没有任何 UI / 悬停 / 拖拽 / 托盘 / 热键 / 原生窗口行为被记成已验证；`sections_open_only` / `sections_without_items` 显名 G 节与 D 节；④ **零写**：真实 `~/.rstxt/` 前后摘要一致，探针只用临时 `RSTXT_HOME`。
+  期望：①–④ 全部符合，退出码 0；失败时保留临时 DataDir 并在 `kept_at` 给出路径；套件只读清单，不勾 checkbox、不产生审计文件、不关票、不提交。
 
 ## C. 待办（暂缓，等条件）
 
