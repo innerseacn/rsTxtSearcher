@@ -39,7 +39,8 @@ windows.static.status。退出码 0 = 无矛盾（verified 或 not_run），1 = 
 探针计划只允许三种类型：RegistryRead（只生成 reg query argv）、PathStat（只 lstat
 元数据，绝不打开文件内容）、SourceRead（只读仓库文本）。assert_read_only_plan 在
 收集前拒绝任何其它探针、任何非 HKCU 的键、任何 reg query 以外的命令；记录里
-windows.read_only 给出计数，write_commands 恒为 0。卸载项的待验证键集与卸载钩子
+windows.read_only 给出计数，均由实际计划/命令/读取记录现算（绿夹具下 write_commands 与
+user_data_content_reads 都是 0，源码文本读取另计 source_reads）。卸载项的待验证键集与卸载钩子
 解析出的删除集合来自同一份 #120 定案常量，所以「套件期望消失的键」与「卸载实际
 删除的键」不会各自漂移。
 """
@@ -372,9 +373,10 @@ def default_items() -> tuple[Item, ...]:
             checklist_identity="E.11",
             trigger=("非法 URL", "未知动作"),
             ticket=121,
-            gate="any",
+            gate="installed",
             host_precondition=(
-                "同一安装；应用运行中；前端 i18n 双语已带 launch:* 机器码映射"
+                "Windows 原生宿主 + 同一 release 安装；应用运行中；"
+                "前端 i18n 双语已带 launch:* 机器码映射"
             ),
             host_mutation=("依次执行 rstxt://open?q=x 与 rstxt://（缺动作）"),
             human_observed=(
@@ -811,12 +813,91 @@ _READ_VERBS = frozenset({"query"})
 
 def assert_read_only_commands(argv: Sequence[Sequence[str]]) -> None:
     for command in argv:
-        if len(command) < 3 or command[0] != REGISTRY_CLI:
-            raise ContractError(f"非 reg 命令：{command!r}")
-        if command[1] not in _READ_VERBS:
-            raise ContractError(f"reg 子命令不是只读查询：{command!r}")
-        if set(command) & _WRITE_VERBS:
+        if not is_read_only_command(command):
+            if len(command) < 3 or command[0] != REGISTRY_CLI:
+                raise ContractError(f"非 reg 命令：{command!r}")
+            if command[1] not in _READ_VERBS:
+                raise ContractError(f"reg 子命令不是只读查询：{command!r}")
             raise ContractError(f"命令含写动词：{command!r}")
+
+
+# 宿主上其它可能的写动词（del / rm 等）：证据字段按命令字面量现算。
+_HOST_WRITE_VERBS = frozenset(
+    {"del", "rm", "erase", "copy", "move", "md", "mkdir", "rd", "rmdir", "setx"}
+)
+
+
+def is_write_command(command: Sequence[str]) -> bool:
+    """A command carries a write verb - counted from the command, never assumed."""
+    tokens = [str(token).lower() for token in command]
+    if not tokens:
+        return False
+    if tokens[0] == REGISTRY_CLI:
+        return bool(set(tokens[1:]) & (_WRITE_VERBS | _HOST_WRITE_VERBS))
+    return bool(set(tokens) & (_WRITE_VERBS | _HOST_WRITE_VERBS))
+
+
+def is_read_only_command(command: Sequence[str]) -> bool:
+    return (
+        len(command) >= 3
+        and command[0] == REGISTRY_CLI
+        and command[1] in _READ_VERBS
+        and not is_write_command(command)
+    )
+
+
+@dataclass(frozen=True)
+class ReadEvent:
+    """One read the suite actually performed while evaluating the plan."""
+
+    kind: str  # "source_text" | "user_data_content" | "path_metadata" | "registry_metadata"
+    target: str
+
+
+@dataclass
+class ReadLog:
+    """Observed reads; evidence counts are derived from this log, not constants."""
+
+    events: list[ReadEvent] = field(default_factory=list)
+
+    def record(self, kind: str, target: str) -> None:
+        self.events.append(ReadEvent(kind, target))
+
+
+def compute_read_only_evidence(
+    items: Sequence[Item],
+    counts: Mapping[str, int],
+    commands: Sequence[Sequence[str]],
+    read_log: ReadLog,
+) -> dict[str, Any]:
+    """Derive every read_only evidence field from the observed plan/commands/reads.
+
+    Nothing here is a literal: a write verb inserted into the command list, or a
+    user-data content read inserted into the log, changes the emitted count.
+    """
+    planned = sum(len(item.probes) for item in items)
+    observed = sum(counts.get(name, 0) for name in ("registry_read", "path_stat", "source_read"))
+    plan_verified = (
+        bool(counts)
+        and observed == planned
+        and all(is_read_only_command(command) for command in commands)
+    )
+    return {
+        "plan_verified": plan_verified,
+        "probe_kinds": {
+            name: counts.get(name, 0) for name in ("registry_read", "path_stat", "source_read")
+        },
+        "host_commands": [list(command) for command in commands],
+        "write_commands": sum(1 for command in commands if is_write_command(command)),
+        "source_reads": sum(1 for event in read_log.events if event.kind == "source_text"),
+        "user_data_content_reads": sum(
+            1 for event in read_log.events if event.kind == "user_data_content"
+        ),
+        "note": (
+            "注册表只 query、路径只 lstat 元数据、仓库源码只读文本；"
+            "用户数据目录内容从不打开（user_data_content_reads 由实际读取记录现算）"
+        ),
+    }
 
 
 def load_checklist_module() -> Any:
@@ -1190,7 +1271,9 @@ def _render_path(template: str, paths: Mapping[str, Path | None]) -> Path | None
     return Path(rendered)
 
 
-def evaluate_registry_probe(probe: RegistryRead, reader: HostReader) -> dict[str, Any]:
+def evaluate_registry_probe(
+    probe: RegistryRead, reader: HostReader, read_log: ReadLog | None = None
+) -> dict[str, Any]:
     record: dict[str, Any] = {
         "kind": "registry_read",
         "target": f"{HIVE}\\{probe.key}"
@@ -1202,6 +1285,8 @@ def evaluate_registry_probe(probe: RegistryRead, reader: HostReader) -> dict[str
         "expect": probe.expect,
         "observed": {},
     }
+    if read_log is not None:
+        read_log.record("registry_metadata", f"{HIVE}\\{probe.key}")
     try:
         answer = reader.query_registry(probe)
     except HostUnavailable as exc:
@@ -1236,7 +1321,10 @@ def evaluate_registry_probe(probe: RegistryRead, reader: HostReader) -> dict[str
 
 
 def evaluate_path_probe(
-    probe: PathStat, reader: HostReader, paths: Mapping[str, Path | None]
+    probe: PathStat,
+    reader: HostReader,
+    paths: Mapping[str, Path | None],
+    read_log: ReadLog | None = None,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
         "kind": "path_stat",
@@ -1252,6 +1340,8 @@ def evaluate_path_probe(
         )
         return record
     record["target"] = str(resolved)
+    if read_log is not None:
+        read_log.record("path_metadata", str(resolved))
     try:
         answer = reader.stat(resolved)
     except HostUnavailable as exc:
@@ -1272,13 +1362,17 @@ def evaluate_path_probe(
     return record
 
 
-def evaluate_source_probe(probe: SourceRead, repo: Path) -> dict[str, Any]:
+def evaluate_source_probe(
+    probe: SourceRead, repo: Path, read_log: ReadLog | None = None
+) -> dict[str, Any]:
     record: dict[str, Any] = {
         "kind": "source_read",
         "target": f"source:{probe.check}",
         "expect": "present",
         "observed": {"repo": str(repo)},
     }
+    if read_log is not None:
+        read_log.record("source_text", f"source:{probe.check}")
     try:
         problem = SOURCE_EVALUATORS[probe.check](repo)
     except ContractError as exc:
@@ -1329,6 +1423,7 @@ def evaluate_item(
     repo: Path,
     paths: Mapping[str, Path | None],
     anchors: Mapping[str, Anchor],
+    read_log: ReadLog | None = None,
 ) -> dict[str, Any]:
     gate_reason = GATES[item.gate](view)
     probes: list[dict[str, Any]] = []
@@ -1338,11 +1433,11 @@ def evaluate_item(
             probes.append(_gated_probe(probe, paths, gate_reason))
             continue
         if isinstance(probe, RegistryRead):
-            probes.append(evaluate_registry_probe(probe, reader))
+            probes.append(evaluate_registry_probe(probe, reader, read_log))
         elif isinstance(probe, PathStat):
-            probes.append(evaluate_path_probe(probe, reader, paths))
+            probes.append(evaluate_path_probe(probe, reader, paths, read_log))
         else:
-            probes.append(evaluate_source_probe(probe, repo))
+            probes.append(evaluate_source_probe(probe, repo, read_log))
 
     statuses = [probe["status"] for probe in probes]
     reasons = [
@@ -1428,18 +1523,26 @@ def collect_evidence(
     host["user_data_dir_source"] = "--user-data-dir" if user_data_dir else "default"
     host["timestamp"] = now()
 
+    counts: dict[str, int] = {}
+    commands: tuple[tuple[str, ...], ...] = ()
+    plan_error: str | None = None
     try:
         counts = assert_read_only_plan(items)
         commands = read_only_commands(items)
         assert_read_only_commands(commands)
     except ContractError as exc:
-        return _error_record(host, f"只读计划不成立：{exc}", items)
+        plan_error = f"只读计划不成立：{exc}"
+
+    read_log = ReadLog()
+    read_only = compute_read_only_evidence(items, counts, commands, read_log)
+    if plan_error:
+        return _error_record(host, plan_error, items, read_only)
 
     try:
         checklist = load_checklist_module().load_checklist(checklist_file)
         anchors = resolve_anchors(checklist, items)
     except (ContractError, OSError) as exc:
-        return _error_record(host, f"清单锚点不成立：{exc}", items)
+        return _error_record(host, f"清单锚点不成立：{exc}", items, read_only)
 
     static_records = []
     for check in SOURCE_CHECKS:
@@ -1460,8 +1563,11 @@ def collect_evidence(
     view = build_view(reader, paths)
     host["facts"] = dict(view.facts)
     item_records = [
-        evaluate_item(item, view, reader, repo, paths, anchors) for item in items
+        evaluate_item(item, view, reader, repo, paths, anchors, read_log) for item in items
     ]
+    # 读取日志现在是完整的（source_text / path_metadata / registry_metadata 都已记录），
+    # 用同一份观测重新现算 read_only，避免把收集前的空日志快照当成证据。
+    read_only = compute_read_only_evidence(items, counts, commands, read_log)
 
     statuses = [record["status"] for record in item_records]
     host_verified = sum(
@@ -1496,14 +1602,7 @@ def collect_evidence(
         "timestamp": host["timestamp"],
         "host": host,
         "checklist": str(checklist_file),
-        "read_only": {
-            "plan_verified": True,
-            "probe_kinds": counts,
-            "host_commands": [list(command) for command in commands],
-            "write_commands": 0,
-            "content_reads": 0,
-            "note": "注册表只 query、路径只 lstat 元数据、仓库只读文本；用户数据目录内容从不打开",
-        },
+        "read_only": read_only,
         "static": {
             "status": FAILED if static_failed else VERIFIED,
             "checks": static_records,
@@ -1532,15 +1631,20 @@ def _display(path: Path | None) -> str | None:
 
 
 def _error_record(
-    host: Mapping[str, Any], reason: str, items: Sequence[Item]
+    host: Mapping[str, Any],
+    reason: str,
+    items: Sequence[Item],
+    read_only: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if read_only is None:  # pragma: no cover - all call sites pass observed evidence
+        read_only = compute_read_only_evidence(items, {}, (), ReadLog())
     return {
         "schema": SCHEMA,
         "status": ERROR,
         "timestamp": host.get("timestamp", utc_now()),
         "host": dict(host),
         "checklist": "",
-        "read_only": {"plan_verified": False, "write_commands": 0},
+        "read_only": dict(read_only),
         "static": {"status": ERROR, "checks": [], "failed": 0},
         "items": [],
         "summary": {
@@ -1595,20 +1699,23 @@ def artifact_lines(record: Mapping[str, Any]) -> list[str]:
     for name in ("installed", "executable", "start_menu_shortcut", "user_data"):
         add(f"windows.host.fact.{name}", "true" if facts.get(name) else "false")
 
-    read_only = record.get("read_only") or {}
+    # Read-only evidence values come straight from the record: no .get(..., 0)
+    # fallback that would turn a missing observation into a constant zero.
+    read_only = record["read_only"]
     add(
         "windows.read_only.plan_verified",
-        "true" if read_only.get("plan_verified") else "false",
+        "true" if read_only["plan_verified"] else "false",
     )
     for name in ("registry_read", "path_stat", "source_read"):
-        add(
-            f"windows.read_only.probe.{name}",
-            (read_only.get("probe_kinds") or {}).get(name, 0),
-        )
-    add("windows.read_only.write_commands", read_only.get("write_commands", 0))
-    add("windows.read_only.content_reads", read_only.get("content_reads", 0))
-    add("windows.read_only.note", read_only.get("note", ""))
-    for index, command in enumerate(read_only.get("host_commands") or [], 1):
+        add(f"windows.read_only.probe.{name}", read_only["probe_kinds"][name])
+    add("windows.read_only.write_commands", read_only["write_commands"])
+    add("windows.read_only.source_reads", read_only["source_reads"])
+    add(
+        "windows.read_only.user_data_content_reads",
+        read_only["user_data_content_reads"],
+    )
+    add("windows.read_only.note", read_only["note"])
+    for index, command in enumerate(read_only["host_commands"], 1):
         add(f"windows.read_only.command.{index}", " ".join(command))
 
     static = record.get("static") or {}

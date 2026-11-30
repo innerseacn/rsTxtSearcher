@@ -359,7 +359,8 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(record["status"], "error")
         self.assertEqual(record["items"], [])
         self.assertEqual(wc.exit_code(record), 1)
-        self.assertFalse(record["read_only"]["plan_verified"])
+        # 只读计划本身在这一路径上已通过校验；失败的是清单锚点，不能倒写成计划未验证。
+        self.assertTrue(record["read_only"]["plan_verified"])
 
 
 class RegistryParsingTests(unittest.TestCase):
@@ -508,12 +509,30 @@ class GateTests(unittest.TestCase):
     def test_off_host_never_reports_a_pass(self):
         record = collect(FakeReader(available=False, reason="非 Windows 宿主"))
         for entry in record["items"]:
-            if entry["id"] == "e.deep_link.invalid_url":
-                continue  # source-only item: honest on any host
-            self.assertEqual(entry["status"], "not_run")
+            self.assertEqual(entry["status"], "not_run", entry["id"])
             self.assertIn("非 Windows 宿主", entry["reason"])
         self.assertEqual(record["status"], "not_run")
         self.assertEqual(wc.exit_code(record), 0)
+
+    def test_invalid_url_item_not_run_off_host_despite_source_probe(self):
+        record = collect(FakeReader(available=False, reason="非 Windows 宿主"))
+        entry = item(record, "e.deep_link.invalid_url")
+        self.assertEqual(entry["status"], "not_run")
+        self.assertTrue(entry["reason"])
+        self.assertIn("非 Windows 宿主", entry["reason"])
+        # 机器码源码检查仍作为静态证据留下，但宿主反馈从未被观察到，不判 verified。
+        self.assertTrue(
+            any(
+                probe["kind"] == "source_read" and probe["status"] == "verified"
+                for probe in entry["probes"]
+            )
+        )
+        self.assertIn("launch", entry["human_observed"])
+
+    def test_invalid_url_item_verified_on_windows_host(self):
+        record = collect(FakeReader({}, dirs={INSTALL}, files={EXE}))
+        entry = item(record, "e.deep_link.invalid_url")
+        self.assertEqual(entry["status"], "verified", entry["reason"])
 
     def test_unavailable_host_reports_no_host_commands(self):
         record = collect(FakeReader(available=False, reason="非 Windows 宿主"))
@@ -670,7 +689,8 @@ class EvidenceShapeTests(unittest.TestCase):
         read_only = self.record["read_only"]
         self.assertTrue(read_only["plan_verified"])
         self.assertEqual(read_only["write_commands"], 0)
-        self.assertEqual(read_only["content_reads"], 0)
+        self.assertEqual(read_only["user_data_content_reads"], 0)
+        self.assertEqual(read_only["source_reads"], 6)
         self.assertTrue(read_only["host_commands"])
 
     def test_item_fields_are_recorded(self):
@@ -720,6 +740,73 @@ class EvidenceShapeTests(unittest.TestCase):
         self.assertIn("error", statuses)
         self.assertEqual(record["status"], "error")
         self.assertEqual(wc.exit_code(record), 1)
+
+
+class ReadOnlyEvidenceComputationTests(unittest.TestCase):
+    """Mutation proof: evidence fields follow the observed inputs, not constants."""
+
+    @staticmethod
+    def evidence(*, commands=None, log=None):
+        counts = wc.assert_read_only_plan(wc.ITEMS)
+        observed = wc.read_only_commands(wc.ITEMS) if commands is None else commands
+        return wc.compute_read_only_evidence(
+            wc.ITEMS, counts, observed, wc.ReadLog() if log is None else log
+        )
+
+    @staticmethod
+    def artifact_values(record):
+        values = {}
+        for line in wc.artifact_lines(record):
+            if not line.startswith("SUITE_ARTIFACT\t"):
+                continue
+            _, key, value = line.split("\t", 2)
+            if key.startswith("windows.read_only."):
+                values[key.split(".", 2)[2]] = value
+        return values
+
+    def test_green_fixture_fields_are_observed(self):
+        observed = collect(FakeReader({}, dirs={INSTALL}, files={EXE}))["read_only"]
+        self.assertTrue(observed["plan_verified"])
+        self.assertEqual(observed["write_commands"], 0)
+        self.assertEqual(observed["user_data_content_reads"], 0)
+        self.assertEqual(observed["source_reads"], 6)
+        self.assertEqual(sum(observed["probe_kinds"].values()), 31)
+
+    def test_write_verb_in_command_list_flips_write_commands_and_plan(self):
+        green = self.evidence()
+        commands = wc.read_only_commands(wc.ITEMS) + (
+            ("reg", "add", r"HKCU\Software\Classes\rstxt", "/v", "x"),
+        )
+        mutated = self.evidence(commands=commands)
+        self.assertEqual(mutated["write_commands"], green["write_commands"] + 1)
+        self.assertFalse(mutated["plan_verified"])
+
+    def test_bare_shell_write_verb_is_counted(self):
+        commands = wc.read_only_commands(wc.ITEMS) + (("del", DATA + r"\meta.db"),)
+        self.assertEqual(self.evidence(commands=commands)["write_commands"], 1)
+
+    def test_user_data_content_read_is_counted_from_log(self):
+        green = self.evidence()
+        log = wc.ReadLog()
+        log.record("user_data_content", DATA + r"\meta.db")
+        mutated = self.evidence(log=log)
+        self.assertEqual(green["user_data_content_reads"], 0)
+        self.assertEqual(mutated["user_data_content_reads"], 1)
+        self.assertEqual(mutated["source_reads"], green["source_reads"])
+
+    def test_artifact_values_come_from_record_not_defaults(self):
+        record = collect(FakeReader({}, dirs={INSTALL}, files={EXE}))
+        before = self.artifact_values(record)
+        self.assertEqual(before["write_commands"], "0")
+        self.assertEqual(before["user_data_content_reads"], "0")
+        self.assertEqual(before["source_reads"], "6")
+        record["read_only"].update(
+            write_commands=3, user_data_content_reads=2, plan_verified=False
+        )
+        after = self.artifact_values(record)
+        self.assertEqual(after["write_commands"], "3")
+        self.assertEqual(after["user_data_content_reads"], "2")
+        self.assertEqual(after["plan_verified"], "false")
 
 
 class ExitCodeTests(unittest.TestCase):
