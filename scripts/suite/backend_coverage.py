@@ -1267,7 +1267,11 @@ CARGO_GROUPS: tuple[CargoGroup, ...] = (
         "local_index",
         "rstxt-service",
         "lib",
-        ("local",),
+        # The self-exclusion test has no "local" in its name, so the "local"
+        # substring filter alone never reaches it. A second, exact-name filter
+        # runs that one test precisely (lib targets cannot use libtest --exact
+        # without module paths; see _cargo_test_argv).
+        ("local", "self_index_stays_excluded_with_hidden_scanning_off"),
         (
             "local_index_built_in_place_and_main_library_unchanged",
             "unwritable_local_root_is_skipped_and_main_library_starts",
@@ -1277,6 +1281,12 @@ CARGO_GROUPS: tuple[CargoGroup, ...] = (
             "skipped_local_root_never_falls_back_to_global",
             "deleting_local_root_clears_rows_in_both_libraries",
             "stale_global_rows_for_local_root_are_swept_on_upgrade",
+            # V.2 / Y.7 are automated: these three refs must be really executed
+            # here, not just existence-checked (the two "local" ones run under
+            # the "local" filter, the self-exclusion one under its own filter).
+            "self_index_stays_excluded_with_hidden_scanning_off",
+            "local_index_dir_is_pruned_even_with_hidden_scanning_on",
+            "admit_ignores_local_index_files_when_hidden_scanning_is_off",
         ),
         "就地库隔离根：就地建库、只读跳过不回退、跨库账本合并与清扫",
     ),

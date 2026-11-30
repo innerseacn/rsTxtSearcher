@@ -195,6 +195,20 @@ class EvidenceGuards(unittest.TestCase):
             errors = bc.guard_evidence()
         self.assertTrue(any("platform-gated" in e for e in errors), errors)
 
+    def test_every_automated_test_ref_is_executed(self) -> None:
+        """automated/executed_here must never be claimed for a TestRef this
+        command does not actually run (the V.2/Y.7 self-exclusion regression)."""
+        executed = bc._executed_keys()
+        offenders = [
+            identity + "::" + ref.name
+            for identity, claim in bc.MAPPING.items()
+            if claim.status == bc.AUTOMATED
+            for ref in claim.evidence
+            if isinstance(ref, bc.TestRef)
+            and (ref.package, ref.target, ref.name) not in executed
+        ]
+        self.assertEqual(offenders, [], "automated claim on a test not executed here")
+
 
 class WrapperLedger(unittest.TestCase):
     """The four existence-only items must never read as executed this run."""
@@ -238,12 +252,23 @@ class WrapperLedger(unittest.TestCase):
                 self.assertTrue(item["evidence"])
 
     def test_cargo_group_items_stay_automated(self) -> None:
+        executed = bc._executed_keys()
         for identity in ("V.2", "Y.7"):
             with self.subTest(identity=identity):
+                claim = bc.MAPPING[identity]
+                self.assertEqual(claim.status, bc.AUTOMATED)
+                self.assertIsNone(claim.wrapped_test)
                 self.assertEqual(self.items[identity]["status"], bc.AUTOMATED)
                 self.assertEqual(self.items[identity]["evidence_kind"], bc.EXECUTED_HERE)
+                refs = [r for r in claim.evidence if isinstance(r, bc.TestRef)]
+                self.assertTrue(refs, identity)
+                for ref in refs:
+                    self.assertIn(
+                        (ref.package, ref.target, ref.name),
+                        executed,
+                        identity + "::" + ref.name + " is not executed here",
+                    )
         self.assertEqual(bc.guard_evidence(), [])
-        executed = bc._executed_keys()
         for identity in self.FLAGGED:
             refs = [r for r in bc.MAPPING[identity].evidence if isinstance(r, bc.TestRef)]
             self.assertTrue(refs, identity)
