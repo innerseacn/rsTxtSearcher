@@ -122,12 +122,22 @@ class FakeReader(wc.HostReader):
         return wc.PathAnswer(False, False, False, None)
 
 
-def collect(reader, *, repo=REAL_REPO, env=ENV, items=None):
+def collect(
+    reader,
+    *,
+    repo=REAL_REPO,
+    env=ENV,
+    items=None,
+    uninstall_observed=False,
+    checklist_path=None,
+):
     return wc.collect_evidence(
         repo=repo,
+        checklist_path=checklist_path,
         reader=reader,
         env=env,
         items=items,
+        uninstall_observed=uninstall_observed,
         now=lambda: "2026-11-29T00:00:00+00:00",
     )
 
@@ -462,7 +472,7 @@ class ItemEvidenceTests(unittest.TestCase):
 
     def test_uninstall_verified_when_keys_gone_and_data_kept(self):
         reader = FakeReader({}, dirs={DATA})
-        entry = item(collect(reader), "l.uninstall")
+        entry = item(collect(reader, uninstall_observed=True), "l.uninstall")
         self.assertEqual(entry["status"], "verified", entry["reason"])
         self.assertEqual(entry["probes_total"], 9)
         self.assertEqual(
@@ -471,7 +481,7 @@ class ItemEvidenceTests(unittest.TestCase):
 
     def test_uninstall_fails_when_protocol_key_survives(self):
         reader = FakeReader({wc.PROTOCOL_KEY: {"": "URL:rsTxtSearcher"}}, dirs={DATA})
-        entry = item(collect(reader), "l.uninstall")
+        entry = item(collect(reader, uninstall_observed=True), "l.uninstall")
         self.assertEqual(entry["status"], "failed")
         self.assertIn("仍然存在", entry["reason"])
 
@@ -499,6 +509,53 @@ class GateTests(unittest.TestCase):
         entry = item(record, "l.uninstall")
         self.assertEqual(entry["status"], "not_run")
         self.assertIn("仍处于安装态", entry["reason"])
+
+    def test_uninstall_not_run_without_declaration_even_with_stale_keys(self):
+        # installed=false cannot tell "never installed" from "uninstalled":
+        # leftover dev-time keys must not be judged as a failed uninstall.
+        reader = FakeReader({wc.PROTOCOL_KEY: {"": "URL:rsTxtSearcher"}}, dirs={DATA})
+        entry = item(collect(reader), "l.uninstall")
+        self.assertEqual(entry["status"], "not_run", entry["reason"])
+        self.assertIn("卸载", entry["reason"])
+        # Host probes are gated off; the repo-only source assertion still runs.
+        self.assertTrue(
+            all(p["status"] == "not_run" for p in entry["probes"][:-1])
+        )
+        self.assertEqual(entry["probes"][-1]["status"], "verified")
+
+    def test_uninstall_not_run_when_declared_but_user_data_missing(self):
+        record = collect(FakeReader({}, dirs=set()), uninstall_observed=True)
+        entry = item(record, "l.uninstall")
+        self.assertEqual(entry["status"], "not_run")
+        self.assertIn("用户数据目录不存在", entry["reason"])
+
+    def test_gated_uninstall_stays_not_run_even_if_source_probe_fails(self):
+        # A drifted repo contract must not resurrect the false "uninstall
+        # failed" on a machine that never had a release install. The source
+        # probe still records its own failure for audit; the gated item's
+        # verdict stays not_run.
+        hook = "\n".join(
+            [
+                "!macro NSIS_HOOK_PREUNINSTALL",
+                r'  DeleteRegKey HKCU "Software\Classes\rstxt"',
+                r'  DeleteRegKey HKLM "Software\Classes\rstxt"',
+                "!macroend",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            record = collect(
+                FakeReader({}, dirs={DATA}),
+                repo=write_repo(Path(tmp), hook=hook),
+                checklist_path=REAL_REPO / "docs/manual-test-checklist.md",
+            )
+        entry = item(record, "l.uninstall")
+        self.assertEqual(entry["status"], "not_run", entry["reason"])
+        self.assertIn("未声明已执行卸载", entry["reason"])
+        self.assertEqual(entry["probes"][-1]["status"], "failed")
+
+    def test_uninstall_declaration_is_recorded_in_host_fact(self):
+        record = collect(FakeReader({}, dirs={DATA}), uninstall_observed=True)
+        self.assertTrue(record["host"]["uninstall_observed"])
 
     def test_upgrade_not_run_without_user_data(self):
         record = collect(FakeReader({}, dirs={INSTALL}, files={EXE}))
@@ -733,6 +790,24 @@ class EvidenceShapeTests(unittest.TestCase):
         self.assertIn("\twindows.item.l.install.status\tverified", joined)
         self.assertIn("\twindows.item.e.context_menu.status\tverified", joined)
         self.assertIn("\twindows.item.e.context_menu.executor\thuman", joined)
+
+    def test_uninstall_declaration_artifact_is_computed_not_fabricated(self):
+        declared = collect(FakeReader({}, dirs={DATA}), uninstall_observed=True)
+        self.assertIn(
+            "\twindows.host.uninstall_observed\ttrue",
+            "\n".join(wc.artifact_lines(declared)),
+        )
+        undeclared = collect(FakeReader({}, dirs={DATA}))
+        self.assertIn(
+            "\twindows.host.uninstall_observed\tfalse",
+            "\n".join(wc.artifact_lines(undeclared)),
+        )
+        # An older record without the fact must not get a made-up value.
+        undeclared["host"].pop("uninstall_observed", None)
+        self.assertNotIn(
+            "windows.host.uninstall_observed",
+            "\n".join(wc.artifact_lines(undeclared)),
+        )
 
     def test_errors_and_failures_are_counted_distinctly(self):
         record = collect(FakeReader(available=True, unparsable=True, dirs={INSTALL}, files={EXE, LNK}))

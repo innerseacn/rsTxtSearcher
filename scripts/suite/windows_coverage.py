@@ -1162,6 +1162,16 @@ def _gate_uninstalled_with_data(view: "HostView") -> str | None:
         return view.reason or "宿主不可用"
     if view.facts["installed"]:
         return "仍处于安装态，卸载阶段尚未执行"
+    # installed=false alone cannot distinguish "never installed" from
+    # "installed then uninstalled" — both have no program dir / Uninstall key
+    # and both keep the user data dir. Reading the 5 keys in that state would
+    # turn leftover dev-time registrations into a false "uninstall failed".
+    # The human must declare the L.4 step was performed (--uninstall-observed).
+    if not view.uninstall_observed:
+        return (
+            "未声明已执行卸载（--uninstall-observed）；"
+            "未安装态无法区分「从未安装」与「已卸载」，L.4 不判定"
+        )
     if not view.facts["user_data"]:
         shown = view.user_data_dir if view.user_data_dir is not None else "未定义"
         return f"用户数据目录不存在（{shown}），卸载保留语义无法验证"
@@ -1185,6 +1195,7 @@ class HostView:
     start_menu_shortcut: Path | None
     executable: Path | None
     facts: Mapping[str, bool]
+    uninstall_observed: bool = False
 
 
 def resolve_paths(
@@ -1223,7 +1234,11 @@ def resolve_paths(
     }
 
 
-def build_view(reader: HostReader, paths: Mapping[str, Path | None]) -> HostView:
+def build_view(
+    reader: HostReader,
+    paths: Mapping[str, Path | None],
+    uninstall_observed: bool = False,
+) -> HostView:
     if not reader.available():
         reason = getattr(reader, "reason", None) or "宿主不支持只读注册表检查"
         return HostView(
@@ -1239,6 +1254,7 @@ def build_view(reader: HostReader, paths: Mapping[str, Path | None]) -> HostView
                 "executable": False,
                 "start_menu_shortcut": False,
             },
+            uninstall_observed=uninstall_observed,
         )
 
     def exists(path: Path | None) -> bool:
@@ -1257,6 +1273,7 @@ def build_view(reader: HostReader, paths: Mapping[str, Path | None]) -> HostView
             "start_menu_shortcut": exists(paths["start_menu_shortcut"]),
             "user_data": exists(paths["user_data_dir"]),
         },
+        uninstall_observed=uninstall_observed,
     )
 
 
@@ -1445,7 +1462,13 @@ def evaluate_item(
         for probe in probes
         if probe["status"] not in (VERIFIED, ABSENT)
     ]
-    if FAILED in statuses:
+    if gate_reason:
+        # A gated stage is never judged. SourceRead probes still run (repo
+        # assertions are host-independent) and keep their own failed status,
+        # and a static failure already fails the record's static section —
+        # but neither may turn this item back into a false "uninstall failed".
+        status, reason = NOT_RUN, gate_reason
+    elif FAILED in statuses:
         status = FAILED
         reason = "; ".join(
             probe["detail"] for probe in probes if probe["status"] == FAILED
@@ -1455,8 +1478,6 @@ def evaluate_item(
         reason = "; ".join(
             probe["detail"] for probe in probes if probe["status"] == ERROR
         )
-    elif gate_reason:
-        status, reason = NOT_RUN, gate_reason
     elif all(value == VERIFIED for value in statuses):
         status, reason = VERIFIED, None
     else:
@@ -1503,6 +1524,7 @@ def collect_evidence(
     user_data_dir: str | None = None,
     start_menu_dir: str | None = None,
     items: Sequence[Item] | None = None,
+    uninstall_observed: bool = False,
     now: Callable[[], str] = utc_now,
 ) -> dict[str, Any]:
     """Build the read-only E/L evidence record; never raises on host trouble."""
@@ -1521,6 +1543,7 @@ def collect_evidence(
     host["install_dir"] = _display(paths["install_dir"])
     host["user_data_dir"] = _display(paths["user_data_dir"])
     host["user_data_dir_source"] = "--user-data-dir" if user_data_dir else "default"
+    host["uninstall_observed"] = uninstall_observed
     host["timestamp"] = now()
 
     counts: dict[str, int] = {}
@@ -1560,7 +1583,7 @@ def collect_evidence(
         )
     static_failed = [record for record in static_records if record["status"] != VERIFIED]
 
-    view = build_view(reader, paths)
+    view = build_view(reader, paths, uninstall_observed=uninstall_observed)
     host["facts"] = dict(view.facts)
     item_records = [
         evaluate_item(item, view, reader, repo, paths, anchors, read_log) for item in items
@@ -1695,6 +1718,13 @@ def artifact_lines(record: Mapping[str, Any]) -> list[str]:
     add("windows.host.install_dir", host.get("install_dir") or "")
     add("windows.host.user_data_dir", host.get("user_data_dir") or "")
     add("windows.host.user_data_dir_source", host.get("user_data_dir_source", ""))
+    # Only emit when the record actually carries the fact — never fabricate a
+    # false for an older record that predates the L.4 declaration flag.
+    if "uninstall_observed" in host:
+        add(
+            "windows.host.uninstall_observed",
+            "true" if host["uninstall_observed"] else "false",
+        )
     facts = host.get("facts") or {}
     for name in ("installed", "executable", "start_menu_shortcut", "user_data"):
         add(f"windows.host.fact.{name}", "true" if facts.get(name) else "false")
@@ -1793,6 +1823,14 @@ def main(argv: list[str] | None = None) -> int:
         "--start-menu-dir", default=None, help="覆盖开始菜单 Programs 目录"
     )
     parser.add_argument("--out", default=None, help="同时把证据 JSON 写到该路径")
+    parser.add_argument(
+        "--uninstall-observed",
+        action="store_true",
+        help=(
+            "声明人工已按清单 L.4 种键并完成卸载；"
+            "未声明时 L.4 一律 not_run，不把「从未安装」误判为「卸载失败」"
+        ),
+    )
     args = parser.parse_args(argv)
 
     record = collect_evidence(
@@ -1801,6 +1839,7 @@ def main(argv: list[str] | None = None) -> int:
         install_dir=args.install_dir,
         user_data_dir=args.user_data_dir,
         start_menu_dir=args.start_menu_dir,
+        uninstall_observed=args.uninstall_observed,
     )
     for line in artifact_lines(record):
         print(line)
