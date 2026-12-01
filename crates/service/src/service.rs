@@ -1418,13 +1418,16 @@ mod tests {
         };
         assert_global_clean(&service);
 
+        // The local library holds SQLite/index handles into <root>/.rstxt-index
+        // for the Service's lifetime. Windows cannot delete files with open
+        // handles, so release the Service before removing the directory; the
+        // restart below re-checks that the global library stays clean. POSIX
+        // allows unlinking open files, which masked this on Linux.
+        drop(service);
+
         // deleting the root takes its whole in-place index with it
         std::fs::remove_dir_all(&root).unwrap();
         assert!(!local_index_dir.exists(), "in-place index vanished with the directory");
-        assert!(service.scan_now(), "rescan starts");
-        assert!(service.wait_idle(Duration::from_secs(10)), "rescan ends");
-        assert_global_clean(&service);
-        drop(service);
 
         // a restart with the same config (root now missing) skips the local
         // library and never rebuilds a global copy of the old privacy content
