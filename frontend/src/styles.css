@@ -285,8 +285,18 @@ input:focus-visible,
 #filter-bar .fcap[aria-expanded="true"] {
   border-color: var(--accent); color: var(--accent); background: var(--accent-soft);
 }
-/* #184：点击锁定（pin）态软环——移出不关，须点外部 / Esc。 */
-#filter-bar .fcap.pinned { box-shadow: 0 0 0 2px var(--accent-soft); }
+/* #246 锁定态（原型 A：accent 实底 + 12px 锁标）——移出不关，须点外部 / Esc。
+   放在 .on / [aria-expanded=true] 之后：同特异性下后写者胜，实底压过筛选描边与
+   展开软底，避免「已锁定」被误读为「筛选生效 / 浮层展开」。accent 底 + panel 字
+   复用现有 token（浅 4.55:1 / 深 5.87:1），不新增颜色。 */
+#filter-bar .fcap.pinned {
+  background: var(--accent); border-color: var(--accent); color: var(--panel);
+}
+#filter-bar .fcap.pinned .fcap-sum,
+#filter-bar .fcap.pinned .fcap-caret { color: var(--panel); }
+/* 徽章在实底上反色，否则 accent 底 + accent 徽章 = 数字轮廓看不见。 */
+#filter-bar .fcap.pinned .fcap-badge { background: var(--panel); color: var(--accent); }
+#filter-bar .fcap.pinned .fcap-lock { display: inline-flex; }
 .fcap-sum { color: var(--muted); font-size: var(--fs-sm); }
 .fcap.on .fcap-sum, .fcap[aria-expanded="true"] .fcap-sum { color: var(--accent); }
 .fcap-caret { font-size: 10px; color: var(--muted); }
@@ -297,6 +307,10 @@ input:focus-visible,
   background: var(--accent); color: #fff;
   font-size: var(--fs-xs); line-height: 16px; text-align: center;
 }
+/* #246 锁标：仅 .pinned 时占位；aria-hidden 不进 a11y 树、不改按钮名，
+   <5px 细节不靠 emoji，SVG 用 currentColor 随实底上的 panel 字自动反色。 */
+.fcap-lock { display: none; align-items: center; justify-content: center; }
+.fcap-lock svg { width: 12px; height: 12px; }
 
 /* 单一面板内的三个标签（#199/#208）：移入即切、无需点击；复用现有 token，
    不新增设计令牌。active 与 hover 都只改前景/底色，不改尺寸以免布局跳动。 */
