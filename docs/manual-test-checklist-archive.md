@@ -103,9 +103,9 @@
 - [x] **计数行下界口径「≥ N」+ 双语（#93）** — 怎么测：`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`；下界路径需候选超过验证预算（20,000 候选分片，`crates/core/src/search.rs` 的 `VERIFY_BUDGET`），可临时把常量调低复验、验完改回（同 #71 护栏条目的做法）。① **下界路径**：精准模式搜一个超预算的宽词 → 计数行显示「≥ N · 结果过多，请细化查询」，N = 已验证命中数（下界，不是精确总数）；② **精确路径**：搜普通窄词 → 计数行仍是既有精确形态（「共 N 条 · X ms」/ 有筛选「筛选后 N / 共 M 条」/ 护栏截断「已取 N / 命中 M 条」），全程不出现「≥」；③ **两标志同时为真**（命中的候选分片恰好压线 20,000）→ 显示下界口径而非「已取 / 命中」——「命中 M」此时是下界，不许冒充精确数；④ **升级首启重建后**：拿 #92 之前（或任何旧 schema）的数据目录启动 → 等全量重建跑完 → 宽词/窄词各搜一次，两形态随查询正确切换、计数自洽；⑤ **双语即时**：结果驻留时在设置切 English 保存 → 计数行立即变 "≥ N · Too many matches — refine your query"（无中文残留）；切回中文同样无残留。
   期望：只有下界标志为真才出现「≥」；为假时永远保持精确计数形态，绝不静默截断（#70）；双语词条齐全、语言切换即时重标；`.row` 仍 32px、既有 DOM id 未改名、零 Rust 改动；`npm run build` / `cargo test --offline` / `cargo clippy --offline --all-targets -- -D warnings` 三闸全绿。
 
-- [ ] **搜索改提交制（回车 /「搜索」按钮才发查询）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`。怎么测：① 逐字输入一个词，**输入过程中不发查询**（状态栏耗时不变、不闪「加载中」、结果行保持原样，原先每个字触发一次 300ms 去抖查询）；② 回车 → 只发一次查询、结果更新；③ 再改几个字点新增的「搜索」按钮 → 同样只发一次；④ 把输入框删空 → **立即**回到空态「输入关键词开始搜索…」且无加载态（老行为保留，空查询分支不发 IPC）；⑤ 输入草稿后点 模糊/精准 → 按输入框当前文字（而非上次提交的词）重新查一次；⑥ 设置里切英文保存 → 按钮变「Search」、aria-label/tooltip 同步。
+- [x] **搜索改提交制（回车 /「搜索」按钮才发查询）** — `RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`。怎么测：① 逐字输入一个词，**输入过程中不发查询**（状态栏耗时不变、不闪「加载中」、结果行保持原样，原先每个字触发一次 300ms 去抖查询）；② 回车 → 只发一次查询、结果更新；③ 再改几个字点新增的「搜索」按钮 → 同样只发一次；④ 把输入框删空 → **立即**回到空态「输入关键词开始搜索…」且无加载态（老行为保留，空查询分支不发 IPC）；⑤ 输入草稿后点 模糊/精准 → 按输入框当前文字（而非上次提交的词）重新查一次；⑥ 设置里切英文保存 → 按钮变「Search」、aria-label/tooltip 同步。
   期望：只有 回车 /「搜索」按钮 / 切换搜索模式 三条路径会发查询；按钮在深浅两套主题下都清晰可读（accent 底 + 面板色字）。
-- [ ] **坏扫描根不再阻断启动（写入 `watcher.log`）** — 配置里保留一个解析不了的扫描根（已删掉的路径，或 `chmod 000` 的父目录，如 `/Users/innersea/case`）：① 应用**照常启动、窗口出现**（此前直接在 setup 阶段 panic `Failed to setup app: ... io: No path was found. about [...]`，窗口根本不出来）；② `~/.rstxt/logs/watcher.log` 追加一行 `cannot watch <root>: No path was found. ... (skipped)`，终端 dev 输出同步打印；③ 好根仍能搜到内容、文件改动仍实时更新。
+- [x] **坏扫描根不再阻断启动（写入 `watcher.log`）** — 配置里保留一个解析不了的扫描根（已删掉的路径，或 `chmod 000` 的父目录，如 `/Users/innersea/case`）：① 应用**照常启动、窗口出现**（此前直接在 setup 阶段 panic `Failed to setup app: ... io: No path was found. about [...]`，窗口根本不出来）；② `~/.rstxt/logs/watcher.log` 追加一行 `cannot watch <root>: No path was found. ... (skipped)`，终端 dev 输出同步打印；③ 好根仍能搜到内容、文件改动仍实时更新。
   期望：坏根只记日志 + 跳过，好根索引与监听一切正常（自动化：`cargo test --offline -p rstxt-service` 里 `unwatchable_root_is_skipped_and_logged_not_fatal` / `unwatchable_scan_root_does_not_block_service_start`）。
 - [x] **过滤与设置（#34）** — 后端过滤逻辑已自动化（#67），**只剩「跟随系统」主题需手测**：设置页把主题切到「跟随系统」，再在 macOS 系统设置里切深色/浅色外观。
   期望：跟随系统主题时切换 macOS 深/浅色 UI 实时跟随、无需重启应用。
@@ -213,21 +213,21 @@
 - `rstxt://` URL scheme（#116）**只在打包产物里注册**：Tauri 没有 scheme 配置项，只能把 `CFBundleURLTypes` 并进 bundle 的 Info.plist（`crates/app/Info.plist`）。所以 `npm run tauri dev` 下 scheme 不生效，验 URL 相关手测项必须先 `npm run tauri build` 打出 `.app` 再测。
 ## E. Windows 原生首跑（2026-11，ADR-0006）
 
-- [ ] **工具链与基线（触发词：Windows / toolchain / 首跑）** — 在 Windows 侧检出 `D:\dev\rsTxtSearcher`（不是 `\\wsl$\` 路径），确认 `cargo -V`、`node -v`、`npm -v` 可用，`where link.exe` 指向 MSVC 的链接器（不是 Git 的 GNU link）；先跑 `cargo test --offline --workspace`、`cargo clippy --offline --all-targets -- -D warnings`、`npm ci && npm run build` 三条基线。
+- [x] **工具链与基线（触发词：Windows / toolchain / 首跑）** — 在 Windows 侧检出 `D:\dev\rsTxtSearcher`（不是 `\\wsl$\` 路径），确认 `cargo -V`、`node -v`、`npm -v` 可用，`where link.exe` 指向 MSVC 的链接器（不是 Git 的 GNU link）；先跑 `cargo test --offline --workspace`、`cargo clippy --offline --all-targets -- -D warnings`、`npm ci && npm run build` 三条基线。
   期望：三条全绿；Windows 上 4 个 symlink 测试为 Unix-only，故 `cargo test` 计数为 439（Linux/macOS 为 443）。若 `link.exe` 报 GNU 版本，说明 VS Build Tools 的 VCTools workload 没装好，先修工具链，不要改代码绕过。
-- [ ] **开发窗口 + 扫描/搜索/预览（触发词：Windows / tauri dev / 首跑）** — PowerShell 里 `$env:RSTXT_HOME='D:\tmp\rstxt-win'; npm run tauri dev`；设置页加一个临时根（放中英文 txt/md 各一个），点「立即扫描」，搜中文与英文词，点结果看预览。
+- [x] **开发窗口 + 扫描/搜索/预览（触发词：Windows / tauri dev / 首跑）** — PowerShell 里 `$env:RSTXT_HOME='D:\tmp\rstxt-win'; npm run tauri dev`；设置页加一个临时根（放中英文 txt/md 各一个），点「立即扫描」，搜中文与英文词，点结果看预览。
   期望：窗口正常打开、中文不方框；扫描完成后能命中中英文；预览正文与行号正常；托盘出现。
-- [ ] **托盘状态与关窗（触发词：Windows / 托盘 / 关窗）** — 扫描时悬停托盘图标看 tooltip；点窗口关闭按钮；再从托盘菜单打开窗口。
+- [x] **托盘状态与关窗（触发词：Windows / 托盘 / 关窗）** — 扫描时悬停托盘图标看 tooltip；点窗口关闭按钮；再从托盘菜单打开窗口。
   期望：tooltip 显示「索引中 / 已完成 / 空闲 / 待处理 N」之一，不是固定 `rsTxtSearcher`；关窗只隐藏到托盘、进程不退；托盘「打开窗口」能恢复。
-- [ ] **全局热键 + 单实例（触发词：Windows / 热键 / 单实例）** — 默认 `Ctrl+Shift+Space` 唤起并聚焦搜索框；先输入 `abc` 不提交，切到别的窗口再按热键，确认输入还在；再启动第二个实例（同一条命令）。
+- [x] **全局热键 + 单实例（触发词：Windows / 热键 / 单实例）** — 默认 `Ctrl+Shift+Space` 唤起并聚焦搜索框；先输入 `abc` 不提交，切到别的窗口再按热键，确认输入还在；再启动第二个实例（同一条命令）。
   期望：热键唤回并聚焦 `#q`，输入不丢；第二实例不新开窗口、不增加进程，已有窗口被唤到前台。
-- [ ] **自启可用（触发词：Windows / autostart / 开机自启 / 静默启动 / 任务管理器禁用）** — 用 **release 构建**的安装包装好后（`rstxt://` 协议只在 release 构建注册、dev 版不写协议键；本票的自启 Run 值由设置页勾选即时写入、无 debug 门，dev 版同样会写），打开设置页「服务」分区。怎么测：① Windows 设置页应出现「开机自启」勾选框（显隐依据为后端 `platform()` 命令，非 `navigator.userAgent`）；勾选 → 即时生效 → 注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 出现值名 `rsTxtSearcher`、值形如 `"<exe 绝对路径>" --autostart`（exe 带引号、指向当前安装 exe、永不写 HKLM）；② 取消勾选 → Run 值消失，且 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` 的同名值一并被删；③ 在任务管理器「启动」页手动把 rsTxtSearcher 设为「禁用」→ 重开设置页 → 「开机自启」勾选框如实显示为关（读回系统真实状态，不是缓存）；④ 注销后重新登录（或重启开机）→ 应用随 `--autostart` 静默自启：不弹主窗口、托盘出现、按全局热键 / 点托盘「打开窗口」能唤出窗口，扫描照常；从开始菜单手动启动仍正常显示主窗口。
+- [x] **自启可用（触发词：Windows / autostart / 开机自启 / 静默启动 / 任务管理器禁用）** — 用 **release 构建**的安装包装好后（`rstxt://` 协议只在 release 构建注册、dev 版不写协议键；本票的自启 Run 值由设置页勾选即时写入、无 debug 门，dev 版同样会写），打开设置页「服务」分区。怎么测：① Windows 设置页应出现「开机自启」勾选框（显隐依据为后端 `platform()` 命令，非 `navigator.userAgent`）；勾选 → 即时生效 → 注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 出现值名 `rsTxtSearcher`、值形如 `"<exe 绝对路径>" --autostart`（exe 带引号、指向当前安装 exe、永不写 HKLM）；② 取消勾选 → Run 值消失，且 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` 的同名值一并被删；③ 在任务管理器「启动」页手动把 rsTxtSearcher 设为「禁用」→ 重开设置页 → 「开机自启」勾选框如实显示为关（读回系统真实状态，不是缓存）；④ 注销后重新登录（或重启开机）→ 应用随 `--autostart` 静默自启：不弹主窗口、托盘出现、按全局热键 / 点托盘「打开窗口」能唤出窗口，扫描照常；从开始菜单手动启动仍正常显示主窗口。
   期望：① Windows 与 **macOS 仍出现**「开机自启」开关（macOS 走 `tauri-plugin-autostart`，行为不变；显隐依据后端 `platform()`，一次 IPC 失败也回落为显示、不把开关藏掉）；② Run 值带引号且指向当前 exe、关闭后消失、关闭顺带清 StartupApproved 同名值；③ 任务管理器手动禁用后读回为关；④ 自启不弹窗、托盘/热键/扫描照常、手动启动照常显示窗口。后端 `autostart_get/set` 命令保留、不报错。
-- [ ] **Windows 路径大小写 + 增删改（触发词：Windows / 路径 / 大小写 / junction）** — 根用 `c:\...` 小写盘符配置，实际磁盘路径为 `C:\...`；扫描后在同一文件上做改名、编辑、删除，各等一轮 watcher。
+- [x] **Windows 路径大小写 + 增删改（触发词：Windows / 路径 / 大小写 / junction）** — 根用 `c:\...` 小写盘符配置，实际磁盘路径为 `C:\...`；扫描后在同一文件上做改名、编辑、删除，各等一轮 watcher。
   期望：同一文件只出现一行（不因盘符/大小写产生重复行）；改名/编辑/删除后结果正确更新，删除后无幽灵行；不出现重复的 registry 行。
-- [ ] **CRLF + UTF-16LE BOM（触发词：Windows / CRLF / UTF-16）** — 放一个 CRLF 的 `crlf.txt`（含可搜中文）和一个 UTF-16LE 带 BOM 的 `utf16.txt`；扫描后搜中文并预览。
+- [x] **CRLF + UTF-16LE BOM（触发词：Windows / CRLF / UTF-16）** — 放一个 CRLF 的 `crlf.txt`（含可搜中文）和一个 UTF-16LE 带 BOM 的 `utf16.txt`；扫描后搜中文并预览。
   期望：两者都能命中；预览行尾不显示 `\r`；UTF-16 内容正常解码（BOM-less UTF-16 仍按 binary 跳过，属已知策略）。
-- [ ] **默认排除 + 存储迁移（触发词：Windows / RECYCLE.BIN / relocate）** — 根下放 `$RECYCLE.BIN` 与 `System Volume Information` 各一个文件；再在设置页把存储路径改到一个**已有 config.toml** 的目录，重启后确认配置被新目录覆盖且指针指向新目录。
+- [x] **默认排除 + 存储迁移（触发词：Windows / RECYCLE.BIN / relocate）** — 根下放 `$RECYCLE.BIN` 与 `System Volume Information` 各一个文件；再在设置页把存储路径改到一个**已有 config.toml** 的目录，重启后确认配置被新目录覆盖且指针指向新目录。
   期望：两个系统目录不进入结果/覆盖度；迁移成功、旧目录保留；启动后索引在新目录重建。
 - [x] **Windows `rstxt://` deep link · 冷启动（#121，触发词：deep link / 冷启动 / 注册表）** — 用 **release 构建**（`npm run tauri build` 出的安装包；`rstxt://` 协议只在 release 构建注册，dev 版不写注册表，故 `npm run tauri dev` 下 scheme 不生效）装好并完全退出应用；Win+R 运行对话框执行 `rstxt://search?q=%E6%8A%A5%E5%91%8A` → 应用冷启动、`#q` 预填「报告」并出结果。
   期望：进程由 0 起 1、窗口前置、搜索框预填、计数行有数字、零控制台报错；`HKCU\Software\Classes\rstxt` 下 `(Default)=URL:rsTxtSearcher`、`URL Protocol`、`DefaultIcon`、`shell\open\command` 四项齐全且命令指向当前安装目录的 exe。
