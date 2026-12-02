@@ -360,6 +360,9 @@ input:focus-visible,
     box-shadow: 0 -10px 30px rgb(0 0 0 / 25%);
     animation: fp-sheet-up 0.16s ease-out;
   }
+  /* #247 定案 A：三个 pane 内容高度不同，窄屏抽屉顶边随 pane 变化会让标签条上下移动。
+     .ftabpane 固定高 + 内部滚动 → 切 pane 时抽屉总高恒定、.ftabs 位置不跳动。 */
+  .ftabpane { height: min(52vh, 320px); overflow: auto; }
   .fp-pop::before {
     content: ""; display: block;
     width: 36px; height: 4px; border-radius: 2px;
