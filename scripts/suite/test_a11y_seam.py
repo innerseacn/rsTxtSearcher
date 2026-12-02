@@ -286,14 +286,17 @@ class ManualTestItemTests(unittest.TestCase):
     """The evidence must point at a checkbox a human can actually tick (#239)."""
 
     def test_manual_test_item_resolves_to_a_real_checklist_checkbox(self):
-        checklist = SUITE.parents[1] / "docs" / "manual-test-checklist.md"
+        checklist = SUITE.parents[1] / "docs" / "manual-test-checklist-archive.md"
         text = checklist.read_text(encoding="utf-8")
-        self.assertIn("manual-test-checklist.md", seam.MANUAL_TEST_ITEM)
+        self.assertIn("manual-test-checklist-archive.md", seam.MANUAL_TEST_ITEM)
         self.assertIn("M 节", seam.MANUAL_TEST_ITEM)
+        # The pointer must resolve to one real checkbox line; its tick state is
+        # not part of the contract — a human may tick it after a PASS handback.
         entry = [
             line
             for line in text.splitlines()
-            if line.startswith("- [ ] **运行窗口 a11y 读数与截图证据（#239")
+            if line[:6] in ("- [ ] ", "- [x] ")
+            and line.startswith("**运行窗口 a11y 读数与截图证据（#239", 6)
         ]
         self.assertEqual(
             len(entry), 1, "exactly one #239 a11y checkbox must exist in the checklist"

@@ -76,7 +76,7 @@ VERIFIED = "verified"
 NOT_RUN = "not_run"
 ERROR = "error"
 MANUAL_TEST_ITEM = (
-    "docs/manual-test-checklist.md · M 节「运行窗口 a11y 读数与截图证据」"
+    "docs/manual-test-checklist-archive.md · M 节「运行窗口 a11y 读数与截图证据」"
     "（#239，触发词：a11y / 无障碍 / 证据切片 / a11y_seam / 截图）"
 )
 SPLITTER_LABEL = "调整搜索结果区与预览区宽度"

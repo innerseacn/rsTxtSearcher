@@ -353,7 +353,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(anchors["l.uninstall"].identity, "L.4")
         record = collect(FakeReader(available=False, reason="off-host"))
         for entry in record["items"]:
-            self.assertIn("docs/manual-test-checklist.md", entry["manual_test_item"])
+            self.assertIn("docs/manual-test-checklist-archive.md", entry["manual_test_item"])
             self.assertIn(entry["checklist_identity"], entry["manual_test_item"])
 
     def test_unresolvable_anchor_is_an_error_record(self):
@@ -546,7 +546,7 @@ class GateTests(unittest.TestCase):
             record = collect(
                 FakeReader({}, dirs={DATA}),
                 repo=write_repo(Path(tmp), hook=hook),
-                checklist_path=REAL_REPO / "docs/manual-test-checklist.md",
+                checklist_path=REAL_REPO / "docs/manual-test-checklist-archive.md",
             )
         entry = item(record, "l.uninstall")
         self.assertEqual(entry["status"], "not_run", entry["reason"])

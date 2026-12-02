@@ -61,7 +61,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 SCHEMA = "rstxt-suite/windows-evidence/v1"
 ARTIFACT_PREFIX = "SUITE_ARTIFACT"
-CHECKLIST_REL = Path("docs") / "manual-test-checklist.md"
+CHECKLIST_REL = Path("docs") / "manual-test-checklist-archive.md"
 REPO_DEFAULT = Path(__file__).resolve().parents[2]
 HIVE = "HKCU"
 REGISTRY_CLI = "reg"
@@ -1807,7 +1807,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--repo", default=str(REPO_DEFAULT), help="仓库根（默认自动定位）")
     parser.add_argument(
-        "--checklist", default=None, help="清单路径（默认 <repo>/docs/manual-test-checklist.md）"
+        "--checklist", default=None, help="清单路径（默认 <repo>/docs/manual-test-checklist-archive.md）"
     )
     parser.add_argument(
         "--install-dir",

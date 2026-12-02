@@ -71,7 +71,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 SCHEMA = "rstxt-suite/coverage/v1"
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CHECKLIST = ROOT / "docs" / "manual-test-checklist.md"
+DEFAULT_CHECKLIST = ROOT / "docs" / "manual-test-checklist-archive.md"
 DEFAULT_REV = "main"
 # 「执行：」 is the repo's execution-ticket prefix. The suite slices (#236+)
 # use 「测试套件 NN：」 instead of it, so both count as execution tickets.

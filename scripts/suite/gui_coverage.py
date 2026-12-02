@@ -83,7 +83,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 SCHEMA = "rstxt-suite/gui-coverage/v1"
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CHECKLIST = ROOT / "docs" / "manual-test-checklist.md"
+DEFAULT_CHECKLIST = ROOT / "docs" / "manual-test-checklist-archive.md"
 ARTIFACT_PREFIX = "SUITE_ARTIFACT"
 APP = "rstxt-app"
 NA_PREFIX = "orca: N/A"
@@ -633,7 +633,7 @@ def _clip(text: str, limit: int = 40) -> str:
 
 def _pointer(item: Any) -> str:
     return (
-        f"docs/manual-test-checklist.md · {item.section} 节 {item.identity}"
+        f"docs/manual-test-checklist-archive.md · {item.section} 节 {item.identity}"
         f"「{_clip(item.headline)}」"
     )
 

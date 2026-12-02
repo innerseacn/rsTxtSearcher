@@ -40,7 +40,7 @@ and the app fields diverge, so this docstring cannot drift away from the code.
 
 The real Tauri ``search``/``preview`` commands are **not executed** in this
 headless environment. Proving the wire shape the window actually receives stays
-a Windows manual-test item (``docs/manual-test-checklist.md``). This scenario
+a Windows manual-test item (``docs/manual-test-checklist-archive.md``). This scenario
 needs ``python3``, which the Windows-native host does not ship — it is a
 WSL/dev-side gate only.
 
@@ -462,7 +462,7 @@ def main() -> int:
     # ---- what this seam is, and is not ----
     artifact("seam.track", "rstxt-agent CLI + MCP (headless proxy)")
     artifact("seam.tauri_command_executed", False)
-    artifact("seam.manual_test_item", "docs/manual-test-checklist.md (Tauri search/preview in a window)")
+    artifact("seam.manual_test_item", "docs/manual-test-checklist-archive.md (Tauri search/preview in a window)")
     artifact("seam.shared_search_fields", " ".join(SHARED_SEARCH_FIELDS))
     artifact("seam.shared_preview_fields", " ".join(SHARED_PREVIEW_FIELDS))
     artifact("seam.shared_field_guard", "declared shared == app DTO fields (parsed)")

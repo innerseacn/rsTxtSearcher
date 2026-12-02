@@ -732,7 +732,7 @@ class RealChecklistTests(unittest.TestCase):
     """Drift guard: the real checklist must still cover all 17 scoped sections."""
 
     def setUp(self) -> None:
-        self.checklist = gui.load_checklist(ROOT / "docs" / "manual-test-checklist.md")
+        self.checklist = gui.load_checklist(ROOT / "docs" / "manual-test-checklist-archive.md")
         self.known = {item.identity: item.section for item in self.checklist.items}
 
     def test_all_scope_sections_exist_and_are_not_gaps(self):

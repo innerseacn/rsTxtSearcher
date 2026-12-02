@@ -81,7 +81,7 @@ from typing import Any, Sequence
 
 SCHEMA = "rstxt-suite/backend-coverage/v1"
 ROOT = Path(__file__).resolve().parents[2]
-CHECKLIST_PATH = ROOT / "docs" / "manual-test-checklist.md"
+CHECKLIST_PATH = ROOT / "docs" / "manual-test-checklist-archive.md"
 IN_SCOPE = (
     "A",
     "B",

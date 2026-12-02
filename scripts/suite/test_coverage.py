@@ -350,7 +350,7 @@ class LandedProbe(unittest.TestCase):
 
 class MatrixConsistency(unittest.TestCase):
     def test_builtin_matrix_matches_the_real_checklist(self):
-        checklist = coverage.load_checklist(ROOT / "docs" / "manual-test-checklist.md")
+        checklist = coverage.load_checklist(ROOT / "docs" / "manual-test-checklist-archive.md")
         self.assertGreater(len(checklist.items), 150)
         issues = [
             coverage.Issue(entry.number, f"执行：矩阵票 #{entry.number}", ())
@@ -370,7 +370,7 @@ class MatrixConsistency(unittest.TestCase):
         self.assertIn(233, suite["golden_filter_vectors"])
 
     def test_real_sections_s_and_ae_exist(self):
-        checklist = coverage.load_checklist(ROOT / "docs" / "manual-test-checklist.md")
+        checklist = coverage.load_checklist(ROOT / "docs" / "manual-test-checklist-archive.md")
         self.assertIsNotNone(checklist.section("S"))
         self.assertIsNotNone(checklist.section("AE"))
 
