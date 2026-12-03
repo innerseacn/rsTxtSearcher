@@ -154,6 +154,41 @@ function splitLines(v: string): string[] {
     .filter((x) => x.length > 0);
 }
 
+/** #250: per-root toggle styling for the settings drawer. The ticket's file
+ *  boundary deliberately excludes `styles.css`, so the rules live here, scoped
+ *  under `#roots-list` (the preview toolbar already has its own `.switch`).
+ *  Track 36×20 / knob 14 / accent solid when on, no extra check or lock icon —
+ *  exactly the ruled prototype block 4. */
+function ensureLocalToggleStyles(): void {
+  if (document.getElementById("rstxt-local-toggle-style")) return;
+  const style = document.createElement("style");
+  style.id = "rstxt-local-toggle-style";
+  style.textContent = `
+#roots-list .local-toggle-label {
+  color: var(--muted); font-size: var(--fs-sm); white-space: nowrap;
+}
+#roots-list button.set-toggle {
+  position: relative; display: inline-flex; flex: none;
+  width: 36px; height: 20px; padding: 0;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--input); cursor: pointer;
+}
+#roots-list button.set-toggle::after {
+  content: ""; position: absolute; left: 2px; top: 2px;
+  width: 14px; height: 14px; border-radius: 50%;
+  background: var(--muted);
+  transition: left 120ms ease, background 120ms ease;
+}
+#roots-list button.set-toggle[aria-checked="true"] {
+  background: var(--accent); border-color: var(--accent);
+}
+#roots-list button.set-toggle[aria-checked="true"]::after {
+  left: 18px; background: #fff;
+}
+`;
+  document.head.appendChild(style);
+}
+
 async function loadStatus(span: HTMLElement): Promise<void> {
   try {
     const st = await serviceStatus();
@@ -169,7 +204,10 @@ export function refreshSettingsStatus(): void {
   if (span) void loadStatus(span);
 }
 
-export async function openSettings(onSaved: () => void, opts?: { saved?: boolean }): Promise<void> {
+export async function openSettings(
+  onSaved: () => void,
+  opts?: { saved?: boolean; localRestart?: boolean },
+): Promise<void> {
   // #169: a save re-enters openSettings; drop the previous form's capture
   // listener before any await so it can never stack or keep swallowing keys.
   detachHotkeyKeydown?.();
@@ -185,6 +223,16 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
     return;
   }
   body.textContent = "";
+
+  // 票 #122: 平台一次取回，既供开机自启显隐，也供 #250 就地根的拼写比较。
+  // 取不到时回落为空串 = 按不区分大小写之外的严格比较处理，绝不因拿不到
+  // 平台把开关藏掉。
+  const os = await platform().catch(() => "");
+  // #250: 后端 rootset::same 在 Windows 折叠大小写，配置允许 include 与 local
+  // 两份列表拼写大小写不同（config.rs::validate_accepts_case_different_equal_roots）。
+  // 开关必须认出这类就地根，否则任意保存都会把它当成「未勾选」而清掉。
+  const sameRoot = (a: string, b: string): boolean =>
+    os === "windows" ? a.toLowerCase() === b.toLowerCase() : a === b;
 
   const head = document.createElement("div");
   head.className = "set-head";
@@ -214,7 +262,11 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   saveBtn.textContent = t("saveSettings");
   const savedSpan = document.createElement("span");
   savedSpan.id = "set-saved";
-  if (opts?.saved) savedSpan.textContent = t("savedTip");
+  // #250: a save that switched libraries must keep the restart notice across
+  // the post-save form rebuild — a plain 「已保存」 would hide the one action
+  // that makes the switch take effect.
+  if (opts?.saved)
+    savedSpan.textContent = opts.localRestart ? t("localIndexSavedRestart") : t("savedTip");
   const errSpan = document.createElement("span");
   errSpan.id = "set-err";
   saveBar.append(saveBtn, savedSpan, errSpan);
@@ -230,12 +282,23 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
 
   // ---- roots ----
   const { sec: secRoots, inner: innerRoots } = section("secRoots", "sec-roots", expanders);
+  ensureLocalToggleStyles();
   const roots = [...cfg.include_roots];
+  // #250: the toggles are the single source of truth for the list sent back.
+  // A stored local root that is not (any longer) a scan root cannot be
+  // represented by a toggle, so drop it instead of silently persisting an
+  // invalid subset on save.
+  const localRoots = new Set(
+    cfg.local_index_roots.filter((r) => roots.some((root) => sameRoot(root, r))),
+  );
   const list = document.createElement("ul");
   list.id = "roots-list";
   const hint = document.createElement("div");
   hint.className = "set-hint";
   hint.textContent = t("rootsHint");
+  const localHint = document.createElement("div");
+  localHint.className = "set-hint";
+  localHint.textContent = t("localIndexHint");
   const renderRoots = (): void => {
     list.textContent = "";
     if (roots.length === 0) {
@@ -251,16 +314,49 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
       span.className = "root-path";
       span.textContent = r;
       span.title = r;
+      const toggleLbl = document.createElement("span");
+      toggleLbl.className = "local-toggle-label";
+      toggleLbl.textContent = t("localIndexToggle");
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "set-toggle";
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-label", t("localIndexToggle"));
+      toggle.title = t("localIndexToggle");
+      const syncToggle = (): void => {
+        toggle.setAttribute("aria-checked", String(localRoots.has(r)));
+      };
+      syncToggle();
+      // #250: every switch is an explicit library swap + rebuild, not a
+      // one-way lock. Confirm spells out the asymmetric data handling, and
+      // both directions carry the restart notice.
+      toggle.addEventListener("click", () => {
+        const next = !localRoots.has(r);
+        void (async () => {
+          const ok = await ask(t(next ? "localIndexConfirmOn" : "localIndexConfirmOff"), {
+            title: t("localIndexConfirmTitle"),
+            kind: "warning",
+            okLabel: t("confirmBtn"),
+            cancelLabel: t("cancelBtn"),
+          });
+          if (!ok) return;
+          if (next) localRoots.add(r);
+          else localRoots.delete(r);
+          syncToggle();
+          markDirty();
+        })();
+      });
       const rm = document.createElement("button");
       rm.type = "button";
       rm.className = "set-btn small";
       rm.textContent = t("removeRoot");
       rm.addEventListener("click", () => {
         roots.splice(i, 1);
+        localRoots.delete(r); // a removed root must not survive as a local root
         renderRoots();
         markDirty();
       });
-      li.append(span, rm);
+      li.append(span, toggleLbl, toggle, rm);
       list.appendChild(li);
     });
   };
@@ -279,7 +375,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
       }
     })();
   });
-  innerRoots.append(list, addBtn, hint);
+  innerRoots.append(list, addBtn, hint, localHint);
   main.appendChild(secRoots);
 
   // ---- excludes ----
@@ -638,8 +734,7 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
   // 票 #122: Windows 自启已启用，开关照常出现；显隐依据改为后端 platform()
   // （std::env::consts::OS，异步取），替代不可靠的 navigator.userAgent 嗅探。
   // Windows 与 macOS 都提供自启 → 显示；其余平台（Linux 无 release，ADR-0006）
-  // 隐藏。一次 IPC 取不到时 catch 回落为空串 = 显示，绝不因拿不到平台把开关藏掉。
-  const os = await platform().catch(() => "");
+  // 隐藏。`os` 已在表单开头取回（#250 的拼写比较也用它）。
   const hideAutostart = os !== "" && os !== "windows" && os !== "macos";
   const autoRow = document.createElement("div");
   autoRow.className = "set-row";
@@ -745,6 +840,10 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
 
   const buildNext = (): Config => ({
     include_roots: [...roots],
+    // #250: always send the field — absence is a legacy fallback on the
+    // backend, not the way this form asks for a clear. Unchecking every
+    // toggle produces [] here and really clears the stored list.
+    local_index_roots: [...localRoots],
     exclude_dirs: splitLines(exDirs.value),
     exclude_patterns: splitLines(exPat.value),
     skip_hidden: skipChk.checked,
@@ -780,21 +879,25 @@ export async function openSettings(onSaved: () => void, opts?: { saved?: boolean
     applyStaticText();
   };
 
-  const saveForm = async (): Promise<void> => {
+  const saveForm = async (): Promise<boolean> => {
     errSpan.textContent = "";
     savedSpan.textContent = "";
     const next = buildNext();
     await configSet(next);
-    savedSpan.textContent = t("savedTip");
+    const localChanged =
+      next.local_index_roots.length !== cfg.local_index_roots.length ||
+      next.local_index_roots.some((r) => !cfg.local_index_roots.some((old) => sameRoot(old, r)));
+    savedSpan.textContent = localChanged ? t("localIndexSavedRestart") : t("savedTip");
     applyUi(next);
     onSaved();
+    return localChanged;
   };
 
   saveBtn.addEventListener("click", () => {
     void (async () => {
       try {
-        await saveForm();
-        await openSettings(onSaved, { saved: true });
+        const localRestart = await saveForm();
+        await openSettings(onSaved, { saved: true, localRestart });
       } catch (e) {
         errSpan.textContent = t("saveFailed") + String(e);
       }

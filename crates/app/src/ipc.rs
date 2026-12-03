@@ -847,6 +847,30 @@ pub fn config_get(state: State<'_, AppState>) -> Result<Config, String> {
     config::load(&state.config_path).map_err(|e| e.to_string())
 }
 
+/// #250: turn the raw `config_set` payload into the config to persist.
+///
+/// `Config` has a container-level `#[serde(default)]`, so deserializing a
+/// missing `local_index_roots` gives the same empty Vec as an explicit `[]`.
+/// The in-place library list is the one field where those two states mean
+/// opposite things (keep old vs. really clear), so presence is decided here —
+/// on the raw JSON — before the typed `Config` exists. Every other field keeps
+/// its existing serde semantics.
+fn config_from_payload(payload: &serde_json::Value, old: &Config) -> Result<Config, String> {
+    let mut cfg: Config = serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+    match payload.get("local_index_roots") {
+        // Explicit list — including `[]` from unchecking every toggle — wins.
+        Some(value) => {
+            cfg.local_index_roots =
+                serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        }
+        // Field absent (older front-end, or a direct invoke): keep what is on
+        // disk. Never `if is_empty() { old }` — that would also undo a real
+        // clear.
+        None => cfg.local_index_roots = old.local_index_roots.clone(),
+    }
+    Ok(cfg)
+}
+
 /// Save the config, and rebuild the service when a scan-relevant field
 /// changed.
 ///
@@ -857,8 +881,14 @@ pub fn config_get(state: State<'_, AppState>) -> Result<Config, String> {
 /// the user; the invoke still resolves only after the restart completed, so a
 /// failed start surfaces as the save error instead of a silently dead service.
 #[tauri::command]
-pub async fn config_set(app: AppHandle, state: State<'_, AppState>, cfg: Config) -> Result<(), String> {
+pub async fn config_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cfg: serde_json::Value,
+) -> Result<(), String> {
     let old = config::load(&state.config_path).unwrap_or_default();
+    let payload = cfg; // the wire name is `cfg`; keep it distinct from the typed value
+    let cfg = config_from_payload(&payload, &old)?;
     // 票 #115: 热键改动立即重绑定（不重启）。先 apply 再落盘：非法 / 被占用的
     // 组合在这里就报错，既不写坏配置，也由 hotkey::apply 回滚到旧绑定。
     if old.hotkey != cfg.hotkey {
@@ -1451,6 +1481,91 @@ mod tests {
         assert!(
             scan_relevant(&a) == scan_relevant(&b),
             "context_menu must not restart the service"
+        );
+    }
+
+    // ---- #250: local_index_roots save semantics on the IPC wire ----
+    //
+    // `Config` carries a container-level `#[serde(default)]`, so deserializing a
+    // payload that omits `local_index_roots` yields the same empty Vec as an
+    // explicit `[]`. Only the raw JSON keeps the two states distinct. Both
+    // frontend save paths (plain 保存设置 and 改存储路径前保存) call the same
+    // `configSet(next)`, so both must survive this seam with the field intact.
+
+    fn local_roots_config(tag: &str) -> (std::path::PathBuf, Config) {
+        let path = scratch(tag).join("config.toml");
+        let cfg = Config {
+            include_roots: vec![
+                PathBuf::from("/data/docs"),
+                PathBuf::from("/data/private"),
+            ],
+            local_index_roots: vec![PathBuf::from("/data/private")],
+            ..Default::default()
+        };
+        config::save(&cfg, &path).unwrap();
+        (path, cfg)
+    }
+
+    #[test]
+    fn normal_save_without_local_index_roots_keeps_the_old_list() {
+        let (path, _old) = local_roots_config("cfg250-normal");
+        let old = config::load(&path).unwrap();
+        let mut payload = serde_json::to_value(&old).unwrap();
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("local_index_roots");
+        assert!(payload.get("local_index_roots").is_none());
+
+        let next = config_from_payload(&payload, &old).unwrap();
+        config::save(&next, &path).unwrap();
+        assert_eq!(
+            config::load(&path).unwrap().local_index_roots,
+            vec![PathBuf::from("/data/private")],
+            "a missing field must not clear the in-place library"
+        );
+    }
+
+    #[test]
+    fn save_before_relocate_with_explicit_empty_clears_the_old_list() {
+        let (path, _old) = local_roots_config("cfg250-relocate");
+        let old = config::load(&path).unwrap();
+        let mut payload = serde_json::to_value(&old).unwrap();
+        payload["local_index_roots"] = serde_json::json!([]);
+
+        let next = config_from_payload(&payload, &old).unwrap();
+        config::save(&next, &path).unwrap();
+        assert!(
+            config::load(&path).unwrap().local_index_roots.is_empty(),
+            "an explicit [] must really clear the list"
+        );
+    }
+
+    #[test]
+    fn explicit_local_index_roots_round_trip_the_same_list() {
+        let (path, _old) = local_roots_config("cfg250-explicit");
+        let old = config::load(&path).unwrap();
+        let mut payload = serde_json::to_value(&old).unwrap();
+        payload["local_index_roots"] = serde_json::json!(["/data/docs", "/data/private"]);
+
+        let next = config_from_payload(&payload, &old).unwrap();
+        config::save(&next, &path).unwrap();
+        assert_eq!(
+            config::load(&path).unwrap().local_index_roots,
+            vec![PathBuf::from("/data/docs"), PathBuf::from("/data/private")]
+        );
+    }
+
+    #[test]
+    fn local_index_roots_stays_out_of_scan_relevant() {
+        let a = Config::default();
+        let b = Config {
+            local_index_roots: vec![PathBuf::from("/private")],
+            ..Default::default()
+        };
+        assert!(
+            scan_relevant(&a) == scan_relevant(&b),
+            "#250: switching libraries needs an explicit restart, not a silent service swap"
         );
     }
 

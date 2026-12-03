@@ -119,6 +119,17 @@ const zh = {
   removeRoot: "移除",
   noRoots: "尚未配置扫描根目录（默认不扫描任何目录）",
   rootsHint: "保存时自动重启监控服务",
+  // #250 就地索引 per-root toggle（隐私措辞，不写「不索引 / 正文不外泄」）
+  localIndexToggle: "就地索引",
+  localIndexHint:
+    "开关打开 = 索引与 meta.db 建在该目录下的 .rstxt-index/，随目录复制 / 删除；应用不会自动识别隐私内容。保存后需重启应用生效。",
+  localIndexConfirmTitle: "切换就地索引",
+  localIndexConfirmOn:
+    "开启后，重启时该目录改由就地库索引与搜索；全局库中的旧索引会在重启后的首轮全量扫描中清除，不会迁移到就地库。确认切换？保存后需重启应用生效。",
+  localIndexConfirmOff:
+    "关闭后，该目录的 .rstxt-index/ 会留在目录内但不再被读取；再次开启会复用它。要彻底删除请自行删除该目录。确认切换？保存后需重启应用生效。",
+  localIndexSavedRestart: "已保存，重启应用后生效",
+  confirmBtn: "确认",
   secExclude: "排除规则",
   excludeDirsLabel: "目录名（精确匹配，每行一个）",
   excludePatternsLabel: "文件名模式（前后缀匹配，每行一个）",
@@ -448,6 +459,17 @@ const en: Record<TKey, string> = {
   removeRoot: "Remove",
   noRoots: "No scan roots configured (nothing is scanned by default)",
   rootsHint: "The watcher restarts automatically when you save",
+  // #250 per-root in-place index toggle (privacy wording; never "not indexed")
+  localIndexToggle: "In-place index",
+  localIndexHint:
+    "On = the index and meta.db live in that folder's .rstxt-index/, copied/deleted with the folder; the app does not detect private content automatically. Restart the app after saving to apply.",
+  localIndexConfirmTitle: "Switch in-place index",
+  localIndexConfirmOn:
+    "Turning this on makes the folder use its own in-place library on restart. Old global-library rows are cleared by the first full scan after restart; nothing is migrated. Confirm the switch? Restart the app after saving to apply.",
+  localIndexConfirmOff:
+    "Turning this off leaves the folder's .rstxt-index/ in place but unused; turning it back on reuses it. To remove it completely, delete that folder yourself. Confirm the switch? Restart the app after saving to apply.",
+  localIndexSavedRestart: "Saved — restart the app to apply",
+  confirmBtn: "Confirm",
   secExclude: "Exclusion rules",
   excludeDirsLabel: "Directory names (exact, one per line)",
   excludePatternsLabel: "Filename patterns (prefix/suffix, one per line)",

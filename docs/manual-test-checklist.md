@@ -194,3 +194,19 @@
 
 > #232 把 reader 归属与预览路由收进 core `LibrarySet`，显式归属、不回退；agent 从「遍历取第一个有正文」改为按路径路由。GS 闸门只证明代码绿，**不声称已真机验证**；本节 checkbox 未逐项 PASS 前不得关票。
 
+
+## AO. 就地索引 per-root toggle + 双向切换数据语义（#250 / #249 定案 C）
+
+> #250 按 #249 终裁 C 落地：设置页「扫描根目录」每行加「就地索引」toggle（轨道 36×20px / 滑块 14px / 开态 accent 实底、无冗余图标），保存时由开关派生 `local_index_roots`；允许双向切换，每次切换有确认 + 重启提示，不迁移索引、各自全量重建。`config_set` 改收原始 JSON 载荷以区分「字段缺失 → 沿用旧列表」与「显式 `[]` → 真清空」，前端 `Config` 与 `buildNext()` 都补字段做双层保险；`local_index_roots` 仍不进 `scan_relevant`（保存后必须重启才生效）。后端边界仅 `crates/app/src/ipc.rs`，前端边界 `frontend/src/ipc.ts` / `settings.ts` / `i18n.ts`，未改 service/core 索引逻辑。全局→隐私沿用既有首轮全量清扫，隐私→全局保留 `<root>/.rstxt-index/` 不自动删。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`，临时数据目录）。GS 闸门（`cargo test` / `cargo clippy` / `npm run build`）与 IPC 自动测试只证明代码绿，**不声称已真机验证**；本节 checkbox 未逐项 PASS 前不得关 #250 / #249。
+
+- [ ] **① 全局 → 隐私（触发词：就地索引 / 切换 / local_index_roots / 重启；改动文件 `frontend/src/settings.ts`、`crates/app/src/ipc.rs`）** — 先在「扫描根目录」添加一个已有全局索引的目录，确认搜索能命中；点该行「就地索引」开关到开，确认弹窗出现且写明「重启后清除全局副本」，点确认 → 保存设置 → 重启应用。
+  期望：`<root>/.rstxt-index/{index,meta.db}` 生成；全局 `meta.db` 的 `files` / `unsupported_file` 两表都不再有该 root 的行；同一关键词的命中来自就地库；保存后提示「重启应用后生效」而非立即切换。
+- [ ] **② 隐私 → 全局（触发词：就地索引 / 关闭 / 保留 / .rstxt-index；改动文件 `frontend/src/settings.ts`、`frontend/src/i18n.ts`）** — 在①基础上把该行开关关掉，确认弹窗写明「就地索引留在目录内、不再使用、切回复用、彻底删除请自行删该目录」，确认 → 保存 → 重启。
+  期望：全局库重新出现该 root 的命中；`<root>/.rstxt-index/` 仍在但不再被读取；再次打开开关并重启会复用旧就地库（无需重头抽取）。
+- [ ] **③ 保存不丢字段 / 取消勾选真清空（触发词：config.toml / 改存储路径 / 显式空列表；改动文件 `frontend/src/settings.ts`、`frontend/src/ipc.ts`、`crates/app/src/ipc.rs`）** — 打开设置核对 `config.toml` 已有 `local_index_roots`；分别走「保存设置」和「更改存储位置」前的保存，回看 `config.toml`；再把所有开关关掉保存一次。
+  期望：两条保存路径都不清空列表；最后一次保存 `local_index_roots = []`（不是保留旧值）；IPC 层自动测试覆盖「缺字段保留 / 显式 `[]` 清空」两条路径。
+- [ ] **④ 确认与重启文案 zh/en（触发词：就地索引 / 切换 / 重启 / i18n；改动文件 `frontend/src/i18n.ts`、`frontend/src/settings.ts`）** — 在 zh / en 两种语言下各点一次开、关，并查看根分区说明。
+  期望：开 / 关两个方向的确认文案、标题、按钮与「保存后需重启应用生效」都正确本地化；文案只说「索引 + meta.db 建在 `.rstxt-index/`、随目录复制/删除、应用不自动识别隐私内容」，不出现「不索引」或「正文自动不外泄」。
+- [ ] **⑤ 开关观感（触发词：就地索引 / toggle / 36×20；改动文件 `frontend/src/settings.ts`）** — 在 Windows 原生设置页看已配置的两个扫描根行，开关开 / 关各一。
+  期望：轨道 36×20px、滑块 14px、开态 accent 实底且滑块右移，不叠加对勾 / 锁图标；键盘 Tab 可达、Enter / Space 切换并触发确认，取消时开关保持原状。
+

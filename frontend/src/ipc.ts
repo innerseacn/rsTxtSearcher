@@ -133,6 +133,11 @@ export interface UnindexedFileRow {
 
 export interface Config {
   include_roots: string[];
+  /** #250: scan roots whose index + meta.db live in `<root>/.rstxt-index/`.
+   *  Always sent by the settings form (derived from the per-root toggles) and
+   *  by the preview-wrap round-trip; the backend still treats a missing field
+   *  as "keep the stored list" and an explicit `[]` as a real clear. */
+  local_index_roots: string[];
   exclude_dirs: string[];
   exclude_patterns: string[];
   skip_hidden: boolean;
