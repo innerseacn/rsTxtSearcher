@@ -114,35 +114,99 @@ pub fn open_index_or_create(index_dir: &std::path::Path) -> tantivy::Result<Inde
 /// is the incremental-scan baseline, and a fresh index kept against a stale
 /// baseline would never reindex unchanged files.
 ///
-/// Returns `true` when a rebuild was triggered. A matching schema must stay a
-/// strict no-op — `meta.json` round-trips through tantivy's serialization,
-/// and any false positive here would rescan the whole corpus on every launch.
+/// The same pairing is enforced for a *matching* schema that has lost its
+/// segments: an empty index + a non-empty `files` baseline (`status=indexed`)
+/// is exactly the state where the incremental scan sees every file as
+/// unchanged and never rebuilds — search stays silently empty forever. Both
+/// cases wipe the same two files and let the startup scan rebuild.
+///
+/// Returns `true` when a rebuild was triggered. A genuinely fresh/consistent
+/// pair stays a strict no-op — `meta.json` round-trips through tantivy's
+/// serialization, and any false positive here would rescan on every launch.
 pub fn ensure_index_schema(data_dir: &std::path::Path) -> tantivy::Result<bool> {
     let index_dir = data_dir.join("index");
     if !index_dir.join("meta.json").exists() {
-        // Fresh data dir: `open_index_or_create` builds a matching one.
+        // No index at all. A fresh data dir has no registry and is a strict
+        // no-op. But a surviving meta.db with indexed rows means the index
+        // was lost — its baseline would keep every unchanged file from being
+        // reindexed, so wipe it and let the startup scan rebuild.
+        if registry_claims_indexed(data_dir) {
+            let registry = data_dir.join("meta.db");
+            if registry.exists() {
+                std::fs::remove_file(registry)?;
+            }
+            log_rebuild(
+                data_dir,
+                "no index/ but meta.db has indexed rows: wiped stale baseline, the startup scan rebuilds",
+            );
+            return Ok(true);
+        }
         return Ok(false);
     }
-    let on_disk = Index::open_in_dir(&index_dir)?.schema();
     let expected = build_schema();
-    if on_disk == expected {
-        return Ok(false);
+    // Keep the Tantivy handles inside a scope: on Windows an open reader holds
+    // file locks that would keep the wipe below from removing the directory.
+    let (drift, on_disk_fields, num_docs) = {
+        let index = Index::open_in_dir(&index_dir)?;
+        let schema = index.schema();
+        let drift = schema != expected;
+        let num_docs = if drift {
+            0
+        } else {
+            index.reader()?.searcher().num_docs()
+        };
+        (drift, schema.fields().count(), num_docs)
+    };
+    if drift {
+        wipe_derived(data_dir)?;
+        // Log AFTER the wipe so the line never claims a rebuild that did not happen.
+        log_rebuild(
+            data_dir,
+            &format!(
+                "index schema mismatch: {on_disk_fields} fields on disk, {} expected (index written by an older build): wiped index/ + meta.db, the startup scan rebuilds",
+                expected.fields().count(),
+            ),
+        );
+        return Ok(true);
     }
-    std::fs::remove_dir_all(&index_dir)?;
+    if num_docs == 0 && registry_claims_indexed(data_dir) {
+        wipe_derived(data_dir)?;
+        log_rebuild(
+            data_dir,
+            "empty index with a stale files baseline: index/ has 0 documents but meta.db has indexed rows; wiped index/ + meta.db, the startup scan rebuilds",
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// True when meta.db still claims at least one file was indexed while the
+/// index itself holds no documents — the incremental scan would never rebuild
+/// it. Read-only: a missing, unreadable or older-schema database is never a
+/// reason to wipe (only the desktop app migrates; the agent reads read-only).
+fn registry_claims_indexed(data_dir: &std::path::Path) -> bool {
+    let path = data_dir.join("meta.db");
+    if !path.exists() {
+        return false;
+    }
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    conn.query_row("SELECT 1 FROM files WHERE status = 'indexed' LIMIT 1", [], |_| Ok(()))
+        .is_ok()
+}
+
+/// Remove both derived files as one unit. The index must never outlive its
+/// incremental baseline or the other way around.
+fn wipe_derived(data_dir: &std::path::Path) -> tantivy::Result<()> {
+    std::fs::remove_dir_all(data_dir.join("index"))?;
     let registry = data_dir.join("meta.db");
     if registry.exists() {
         std::fs::remove_file(registry)?;
     }
-    // Log AFTER the wipe so the line never claims a rebuild that did not happen.
-    log_rebuild(
-        data_dir,
-        &format!(
-            "index schema mismatch: {} fields on disk, {} expected (index written by an older build): wiped index/ + meta.db, the startup scan rebuilds",
-            on_disk.fields().count(),
-            expected.fields().count(),
-        ),
-    );
-    Ok(true)
+    Ok(())
 }
 
 /// Append one line to `<data dir>/logs/startup.log`. Best-effort: a logging
@@ -428,6 +492,54 @@ mod tests {
         let dir = ensure_dir("d");
         assert!(!ensure_index_schema(&dir).unwrap());
         assert!(!dir.join("index").exists(), "the check itself creates nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bug this guard fixes: a matching-schema index that has lost its
+    /// segments while meta.db still claims a file was indexed. The incremental
+    /// scan trusts that baseline and never reindexes the unchanged file, so
+    /// search stays empty across every restart unless both files are wiped.
+    #[test]
+    fn ensure_wipes_empty_index_with_stale_indexed_baseline() {
+        let dir = ensure_dir("empty-stale");
+        drop(open_index_or_create(&dir.join("index")).unwrap());
+        {
+            let conn = rusqlite::Connection::open(dir.join("meta.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (path TEXT PRIMARY KEY, status TEXT NOT NULL);
+                 INSERT INTO files(path, status) VALUES ('/ghost.txt', 'indexed');",
+            )
+            .unwrap();
+        }
+
+        assert!(
+            ensure_index_schema(&dir).unwrap(),
+            "empty index + stale indexed baseline must trigger a rebuild"
+        );
+        assert!(!dir.join("index").exists(), "empty index wiped");
+        assert!(!dir.join("meta.db").exists(), "stale baseline wiped with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The inverse guard: a legitimately empty pair (fresh install, or a
+    /// corpus where every file failed extraction) must stay a strict no-op —
+    /// otherwise every launch would rescan the whole corpus.
+    #[test]
+    fn ensure_keeps_legitimate_empty_pair() {
+        let dir = ensure_dir("empty-clean");
+        drop(open_index_or_create(&dir.join("index")).unwrap());
+        {
+            let conn = rusqlite::Connection::open(dir.join("meta.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (path TEXT PRIMARY KEY, status TEXT NOT NULL);
+                 INSERT INTO files(path, status) VALUES ('/broken.pdf', 'failed');",
+            )
+            .unwrap();
+        }
+
+        assert!(!ensure_index_schema(&dir).unwrap(), "no indexed rows means nothing was lost");
+        assert!(dir.join("index").join("meta.json").exists(), "index kept");
+        assert!(dir.join("meta.db").exists(), "registry kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

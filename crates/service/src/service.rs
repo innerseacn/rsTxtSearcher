@@ -1074,6 +1074,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// An empty Tantivy index paired with a "already indexed" meta.db baseline
+    /// used to survive every restart (the incremental scan saw no changed
+    /// files) — leaving the in-place library permanently unsearchable. The
+    /// startup pre-flight must wipe both so the full scan rebuilds it.
+    #[test]
+    fn empty_index_with_stale_baseline_rebuilds_on_restart() {
+        use rstxt_core::library_set::{LibrarySet, LocalOpenError};
+        use rstxt_core::search::{search_with_total_multi, Mode, SearchOptions};
+
+        let base =
+            std::env::temp_dir().join(format!("rstxt-svc-stale-rebuild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("private");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("b.txt"), "隐私关键词内容 beta").unwrap();
+        let data_dir = base.join("global");
+
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            local_index_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let service = Service::start_in(cfg.clone(), vec![root.clone()], &data_dir, |_| {}).unwrap();
+        assert!(service.wait_idle(Duration::from_secs(10)), "initial scan done");
+        drop(service);
+
+        // Lose only Tantivy's index/; meta.db keeps its indexed baseline.
+        std::fs::remove_dir_all(config::local_index_dir(&root).join("index")).unwrap();
+
+        let service = Service::start_in(cfg, vec![root.clone()], &data_dir, |_| {}).unwrap();
+        assert!(service.wait_idle(Duration::from_secs(10)), "restart scan done");
+
+        let main = rstxt_core::schema::open_index_or_create(&data_dir.join("index"))
+            .unwrap()
+            .reader()
+            .unwrap();
+        let locals: Vec<_> = service
+            .local_indexes()
+            .iter()
+            .map(|l| {
+                (
+                    l.root.clone(),
+                    l.index.reader().map_err(|e| LocalOpenError::Failed(e.to_string())),
+                )
+            })
+            .collect();
+        let set = LibrarySet::from_parts(main, locals, true).unwrap();
+        let opts = SearchOptions {
+            mode: Mode::Precise,
+            offset: 0,
+            limit: 50,
+        };
+        let (hits, total, _) = search_with_total_multi(&set.all(), "隐私关键词", &opts).unwrap();
+        assert!(
+            total > 0 && hits.iter().any(|h| h.path.contains("private")),
+            "stale pair must self-heal across a restart: total={total} hits={:?}",
+            hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+
+        drop(service);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// #201: a failed local build (here a plain file occupying the index dir,
     /// which fails `create_dir_all` on every platform) is skipped with a
     /// warning and never falls back to the global library.

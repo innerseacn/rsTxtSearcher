@@ -210,3 +210,12 @@
 - [x] **⑤ 开关观感（触发词：就地索引 / toggle / 36×20；改动文件 `frontend/src/settings.ts`）** — 在 Windows 原生设置页看已配置的两个扫描根行，开关开 / 关各一。
   期望：轨道 36×20px、滑块 14px、开态 accent 实底且滑块右移，不叠加对勾 / 锁图标；键盘 Tab 可达、Enter / Space 切换并触发确认，取消时开关保持原状。
 
+## AP. 启动自愈：空索引 + 陈旧 registry 基线（就地索引搜不到，2026-12-04）
+
+> 修复 `ensure_index_schema`：schema 匹配但 Tantivy 索引 0 文档、而 `meta.db` 仍有 `status=indexed` 行时，把 index/ 与 meta.db 一起 wipe，让启动扫描全量重建；`index/` 整个丢失但 meta.db 残留 indexed 基线的情形同样 wipe 基线。core 单元测试 + service 端到端测试（含红→绿）只证明代码绿，**不声称已真机验证**。本节 checkbox 未逐项 PASS 前不得视为已验证。
+
+- [ ] **① 就地库空索引自愈（触发词：就地索引 / 搜不到 / .rstxt-index / 重启；改动文件 `crates/core/src/schema.rs`）** — Windows 原生检出 `D:\dev\rsTxtSearcher` 以 `RSTXT_HOME=D:\tmp\rstxt-manual` 重新编译启动（本次含 Rust 改动，不能靠 HMR），用 `D:\work\材料` 当前状态（`index/meta.json` 的 `segments=[]`、meta.db 有 204 条 indexed）直接重启，等首轮全量扫描结束，再搜此前搜不到的词。
+  期望：启动时 `logs/startup.log`（或终端）出现「empty index with a stale files baseline」；`<root>/.rstxt-index/index/` 重建出 segment 文件、meta.db 重建，同一关键词的命中来自就地库，不再全是 0 命中。
+- [ ] **② 不误伤合法空库（触发词：全 failed / 空索引 / 不重扫；改动文件 `crates/core/src/schema.rs`）** — 用一个所有文件都解析失败的扫描根（meta.db 只有 `status=failed` 行、索引 0 文档），重启两次。
+  期望：不触发 wipe，启动日志不出现上述自愈行，重复启动不做全量重扫。
+
