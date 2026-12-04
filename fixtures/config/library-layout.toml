@@ -1,7 +1,7 @@
-# Golden config.toml for the shared local-library derivation seam (#231).
-# Fed to BOTH rstxt_service::config::load and rstxt_core::library_layout::parse;
-# both must derive the same <root>/.rstxt-index data dirs. Kept outside
-# fixtures/corpus/ so the scanner never indexes it.
+# Golden config.toml for the shared local-library derivation seam (#231/#258).
+# Loaded by rstxt_service::config::load (full Config); the already-parsed roots
+# are then paired with their <root>/.rstxt-index dirs via Layout::from_roots.
+# Kept outside fixtures/corpus/ so the scanner never indexes it.
 include_roots = ["/data/docs", "C:\\Users\\me\\work"]
 # A comment that mentions local_index_roots = ["/trap"] is not a real key.
 local_index_roots = [

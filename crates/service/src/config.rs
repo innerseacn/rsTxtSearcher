@@ -698,44 +698,49 @@ preview_wrap = false
         assert!(!path.exists(), "an invalid config must never reach disk");
     }
 
-    // #231: the golden config fixture is read by both the full service Config
-    // and the core LibraryLayout projection. They must derive byte-identical
-    // local index dirs — this is the seam that keeps the agent and the app in
-    // agreement without either crate depending on the other's parser.
+    // #231 / #258: the service loads the full `Config` through `toml::from_str`
+    // and then hands the already-parsed roots to `Layout::from_roots` — no
+    // second read of the same file, no minimal projection that could drop the
+    // other keys. This asserts that path pairs roots <-> dirs and leaves the
+    // fixture untouched.
     fn golden_fixture() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/config/library-layout.toml")
     }
 
     #[test]
-    fn golden_fixture_derives_identical_local_dirs_on_both_sides() {
+    fn golden_fixture_service_load_pairs_roots_and_dirs_without_rewriting() {
         let path = golden_fixture();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
 
-        // Service: full Config via the normal load path.
+        // Service: full Config via the normal load path (one read, all keys).
         let cfg = load(&path).unwrap();
-        let service_dirs: Vec<PathBuf> = cfg
-            .local_index_roots
-            .iter()
-            .map(|root| local_index_dir(root))
-            .collect();
+        assert_eq!(cfg.include_roots.len(), 2, "the full parse keeps every key");
+        assert_eq!(cfg.local_index_roots.len(), 3);
+        assert!(!cfg.watch_enabled, "non-layout keys survive the full parse");
 
-        // Core: the minimal pure projection used by the agent's DataPaths.
-        let core_dirs = rstxt_core::library_layout::parse(&text)
-            .unwrap()
+        // Derive from the validated roots without re-reading the file.
+        let service_dirs = rstxt_core::library_layout::Layout::from_roots(&cfg.local_index_roots)
             .local_index_dirs();
 
-        assert_eq!(service_dirs, core_dirs, "both sides must agree");
-        assert_eq!(core_dirs.len(), 3);
-        assert_eq!(core_dirs[0], PathBuf::from("/data/private").join(LOCAL_INDEX_DIR_NAME));
+        assert_eq!(service_dirs.len(), cfg.local_index_roots.len());
+        for (root, dir) in cfg.local_index_roots.iter().zip(&service_dirs) {
+            assert_eq!(dir, &local_index_dir(root), "roots and dirs stay paired");
+        }
+        assert_eq!(service_dirs[0], PathBuf::from("/data/private").join(LOCAL_INDEX_DIR_NAME));
         assert_eq!(
-            core_dirs[1],
+            service_dirs[1],
             PathBuf::from("/data/single-quoted").join(LOCAL_INDEX_DIR_NAME),
             "single-quoted TOML literals round-trip"
         );
         assert!(
-            core_dirs[2].ends_with(LOCAL_INDEX_DIR_NAME),
+            service_dirs[2].ends_with(LOCAL_INDEX_DIR_NAME),
             "Windows \\\\-escaped path is unescaped before derivation"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before,
+            "service load must not rewrite the config"
         );
     }
 
@@ -745,12 +750,15 @@ preview_wrap = false
         std::fs::write(&path, "local_index_roots = [\"/unterminated\"\n").unwrap();
         // Service load bubbles the malformed document up as Err.
         assert!(matches!(load(&path), Err(ConfigError::Toml(_))));
-        // Core parse also refuses it (the agent catches this and degrades, a
-        // policy asserted in agent_api tests).
-        assert!(rstxt_core::library_layout::parse(
-            &std::fs::read_to_string(&path).unwrap()
-        )
-        .is_err());
+        // Core's strict policy refuses it too (the agent picks Lenient and
+        // degrades, a policy asserted in library_layout / agent_api tests).
+        assert!(matches!(
+            rstxt_core::library_layout::Layout::read(
+                &path,
+                rstxt_core::library_layout::ReadPolicy::Strict
+            ),
+            Err(rstxt_core::library_layout::ReadError::Parse(_))
+        ));
     }
 
     #[test]
@@ -758,7 +766,12 @@ preview_wrap = false
         let path = Path::new("/nonexistent/rstxt/config.toml");
         assert_eq!(load(path).unwrap(), Config::default());
         assert_eq!(
-            rstxt_core::library_layout::parse("").unwrap().local_index_dirs(),
+            rstxt_core::library_layout::Layout::read(
+                path,
+                rstxt_core::library_layout::ReadPolicy::Lenient
+            )
+            .unwrap()
+            .local_index_dirs(),
             Vec::<PathBuf>::new()
         );
     }

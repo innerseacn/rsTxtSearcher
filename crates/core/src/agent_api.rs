@@ -160,7 +160,7 @@ impl DataPaths {
         local_roots: impl IntoIterator<Item = PathBuf>,
     ) -> Self {
         let local_roots: Vec<PathBuf> = local_roots.into_iter().collect();
-        let local_index_dirs = local_roots.iter().map(|r| library_layout::local_index_dir(r)).collect();
+        let local_index_dirs = library_layout::Layout::from_roots(&local_roots).local_index_dirs();
         DataPaths {
             data_dir: data_dir.into(),
             local_roots,
@@ -194,30 +194,21 @@ impl DataPaths {
 }
 
 /// Read `local_index_roots` from `<data_dir>/config.toml` without writing
-/// anything, and return the roots paired with their index dirs. The I/O lives
-/// here (the adapter); the text goes to the pure [`library_layout::parse`]
-/// seam shared with the service.
+/// anything, and return the roots paired with their index dirs. The I/O and
+/// the strategy now live behind [`library_layout::Layout::read`]; this adapter
+/// only picks the agent's [`library_layout::ReadPolicy::Lenient`] policy.
 ///
 /// Recorded policy (#226 A): a missing, unreadable or malformed config
 /// degrades to "no local indexes" — the read-only default, never a write, a
 /// created file, or a changed mtime. The service instead surfaces malformed
 /// input as `Err`; the two policies are deliberate, not a drift.
 fn local_layout_from_config(data_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let text = match std::fs::read_to_string(data_dir.join("config.toml")) {
-        Ok(text) => text,
-        Err(_) => return (Vec::new(), Vec::new()),
-    };
-    match library_layout::parse(&text) {
-        Ok(layout) => (layout.local_index_roots.clone(), layout.local_index_dirs()),
-        Err(_) => (Vec::new(), Vec::new()),
-    }
-}
-
-/// Index-dir-only view of [`local_layout_from_config`], kept for the config
-/// adapter tests; production carries both vectors through `DataPaths`.
-#[cfg(test)]
-fn local_index_dirs_from_config(data_dir: &Path) -> Vec<PathBuf> {
-    local_layout_from_config(data_dir).1
+    let layout = library_layout::Layout::read(
+        &data_dir.join("config.toml"),
+        library_layout::ReadPolicy::Lenient,
+    )
+    .unwrap_or_default();
+    (layout.local_index_roots.clone(), layout.local_index_dirs())
 }
 
 /// Side-effect-free twin of [`crate::paths::data_dir`]: same precedence chain,
@@ -708,7 +699,14 @@ mod tests {
         .unwrap();
         let before = mtime_snapshot(&dir);
         let roots_dir = dir.clone();
-        let roots = within_two_seconds(move || local_index_dirs_from_config(&roots_dir));
+        let roots = within_two_seconds(move || {
+            library_layout::Layout::read(
+                &roots_dir.join("config.toml"),
+                library_layout::ReadPolicy::Lenient,
+            )
+            .unwrap_or_default()
+            .local_index_dirs()
+        });
         assert_eq!(
             roots,
             vec![
