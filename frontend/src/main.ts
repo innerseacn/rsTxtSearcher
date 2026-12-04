@@ -47,6 +47,7 @@ import {
   type Mode,
   type SortKey,
 } from "./state";
+import { formatMeta } from "./result-view";
 import {
   EXT_GROUP_KEYS,
   chipsOf,
@@ -98,19 +99,12 @@ function renderMeta(): void {
   }
   // 命中非零但筛选后归零：结果行空、计数行说清是筛选干的。
   if (state.rows.length === 0 && !state.loading) showTableEmpty(emptyMessage());
-  // 四种计数形态（票 #71/#93）：下界口径 > 后端护栏截断 > 有结果筛选 > 纯命中数。
-  let s: string;
-  if (state.totalIsLowerBound) {
-    // 验证预算耗尽（#92）：`total` 是下界，绝不能冒充精确数（#70）。
-    s = t("hitsLowerBoundMeta", { n: state.total });
-  } else if (state.truncated) {
-    // Never a silent cut (#70): say what came back vs what matched.
-    s = t("hitsTruncatedMeta", { n: state.rows.length, m: state.total });
-  } else if (state.rows.length < state.hits.length) {
-    s = t("hitsFilteredMeta", { n: state.rows.length, m: state.hits.length });
-  } else {
-    s = t("hitsMeta", { n: state.total, ms: state.elapsedMs });
+  if (!state.meta) {
+    meta.textContent = "";
+    return;
   }
+  // 计数口径由投影（result-view.ts）统一算好，这里只映射文案 + UI 后缀。
+  let s = formatMeta(state.meta);
   if (!state.sort) {
     s += ` · ${t("relevanceNote")}`;
   }
