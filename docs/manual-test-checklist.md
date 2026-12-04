@@ -51,6 +51,7 @@
 ## E. Windows 原生首跑（2026-11，ADR-0006）
 
 - 已知限制（不在本轮验收）：>260 字符长路径、被 Office 独占锁定的文件（显示 failed 行即可）、`\\wsl$\` / WSL 内文件索引、UNC 网络盘的实时监控。
+- [ ] **E-12（#263 / #192 定案 A）右键/协议/自启注册表值不含 `\\\\?\\` 前缀**：应用内切换一次右键开关（或语言）让 `context_menu_apply` 重写后，读 `HKCU\\Software\\Classes\\Directory\\shell\\rsTxtSearcher\\command` 与 `...\\Directory\\Background\\shell\\rsTxtSearcher\\command`，值应为 `"<普通绝对路径>\\rstxt-app.exe" --path "%1"` / `"%V"`；右键 `D:\\work\\材料\\旧工作总结` → 显示更多选项 → 在此搜索不再弹「Windows 无法访问指定设备、路径或文件」并正常打开；只读检查 `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\rsTxtSearcher` 与 `HKCU\\Software\\Classes\\rstxt\\shell\\open\\command` 亦无前缀。
 
 
 ## F. 扫描问题归类（2026-11-01 真实语料修复，#127–#130）
@@ -128,6 +129,8 @@
 ## Y. 隐私就地索引 阶段4 删除/移动/watcher 一致性与边界手测（#213 / #201 阶段 4 收口）
 
 > 定案 A（#201）的收口阶段。阶段 1（#210）建库、阶段 2（#211）查询/报告 fan-out、阶段 3（#212）agent 双轨已落地；本阶段补齐**写入隔离**——就地 root 的正文/失败账本只进 `<root>/.rstxt-index/{index,meta.db}`，全局库一个行都不建（含只读跳过的 root，绝不回退全局），watcher 按路径把增删事件路由到对应就地库，目录删除=就地索引随目录消失。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。隐私与数据落盘位置属自动化难判定项，须人工勾验；WSL 闸门（`cargo test` / `clippy`）只证明代码绿，不证明 Windows 原生窗口的实际结果。V/W/X 三节的 checkbox 仍按各自阶段口径勾验，本节负责收口语义。
+
+- [ ] **#257 Windows junction 拼写下的就地库归属**：把一个就地库根配成 junction 路径，再在同一目标的真实拼写下搜索 / 预览其中一个文件 —— 结果与预览都必须由就地库服务、不回退主库；主库侧若有旧行应已被清掉。触发词：就地库 / junction / 归属。
 
 
 ## AB. Excel 大小上限 50 MiB + 超限本地化提示含 WPS 建议（#217）
@@ -212,10 +215,31 @@
 
 ## AP. 启动自愈：空索引 + 陈旧 registry 基线（就地索引搜不到，2026-12-04）
 
-> 修复 `ensure_index_schema`：schema 匹配但 Tantivy 索引 0 文档、而 `meta.db` 仍有 `status=indexed` 行时，把 index/ 与 meta.db 一起 wipe，让启动扫描全量重建；`index/` 整个丢失但 meta.db 残留 indexed 基线的情形同样 wipe 基线。core 单元测试 + service 端到端测试（含红→绿）只证明代码绿，**不声称已真机验证**。本节 checkbox 未逐项 PASS 前不得视为已验证。
+> 启动自愈（#259 起收敛为 `DerivedPair::repair_all`，三类稳定码）：schema 匹配但 Tantivy 索引 0 文档、而 `meta.db` 仍有 `status=indexed` 行时，把 index/ 与 meta.db 一起 wipe，让启动扫描全量重建；`index/` 整个丢失但 meta.db 残留 indexed 基线的情形同样 wipe 基线。core 单元测试 + service 端到端测试（含红→绿）只证明代码绿，**不声称已真机验证**。本节 checkbox 未逐项 PASS 前不得视为已验证。
 
 - [ ] **① 就地库空索引自愈（触发词：就地索引 / 搜不到 / .rstxt-index / 重启；改动文件 `crates/core/src/schema.rs`）** — Windows 原生检出 `D:\dev\rsTxtSearcher` 以 `RSTXT_HOME=D:\tmp\rstxt-manual` 重新编译启动（本次含 Rust 改动，不能靠 HMR），用 `D:\work\材料` 当前状态（`index/meta.json` 的 `segments=[]`、meta.db 有 204 条 indexed）直接重启，等首轮全量扫描结束，再搜此前搜不到的词。
   期望：启动时 `logs/startup.log`（或终端）出现「empty index with a stale files baseline」；`<root>/.rstxt-index/index/` 重建出 segment 文件、meta.db 重建，同一关键词的命中来自就地库，不再全是 0 命中。
 - [ ] **② 不误伤合法空库（触发词：全 failed / 空索引 / 不重扫；改动文件 `crates/core/src/schema.rs`）** — 用一个所有文件都解析失败的扫描根（meta.db 只有 `status=failed` 行、索引 0 文档），重启两次。
   期望：不触发 wipe，启动日志不出现上述自愈行，重复启动不做全量重扫。
+- [ ] **③ 派生对修复三入口收敛 + startup.log 码口径（触发词：无索引 / 陈旧基线 / 主库首启重建 / 就地库 index 丢失 / startup.log；改动文件 `crates/core/src/schema.rs`、`crates/service/src/service.rs`、`crates/app/src/ipc.rs`）** — Windows 原生检出 `D:\dev\rsTxtSearcher` 重新编译启动（Rust 改动不能靠 HMR）：(a) 删掉 `%RSTXT_HOME%\index\` 保留 meta.db → 重启后主库全量重建，`%RSTXT_HOME%\logs\startup.log` 出现 `no-index-stale-baseline: …` 行；(b) 删掉 `<就地根>\.rstxt-index\index\` 保留其 meta.db → 重启后就地库重建，`<就地根>\.rstxt-index\logs\startup.log` 出现同名 code 行；(c) 把某个就地根改名/删除后重启 → 只跳过、不报错、绝不把该根写进全局库，其它库照常启动。
+  期望：三类修复各写一行 `<code>: <message>`（`no-index-stale-baseline` / `schema-drift` / `empty-index-stale-baseline`），`config.toml` 不被改写、旧目录不自动删；一致时严格 no-op（不重建、不写日志）。
+
+## AQ. 结果计数行（#260 / #254 定案）
+
+- [ ] 护栏截断 + 结果筛选同开：计数行「已取 N / 命中 M 条」，N = 后端取回条数（不是筛选后显示行数），M = 命中总数；再切换本地排序，N/M 不变、只有结果行变化。触发词「已取」「命中」。
+- [ ] 结果筛选生效但未截断：「筛选后 N / 共 M 条」，N = 显示行数，M = 取回行数。
+- [ ] 验证预算耗尽：「≥ N · 结果过多，请细化查询」，N = 下界。
+- [ ] 中/英切换后以上文案随语言变化且数字不变。
+
+## AR. 预览命中一致性（#262 / #256 定案 B）
+
+- [ ] **① 命中 walk + n/m（触发词：预览 / F3 / Shift+F3 / 上下箭头 / n/m；改动文件 `frontend/src/preview-tools.ts`、`frontend/src/main.ts`）** — 打开多命中文本文件，用 ⌃/⌄ 与 F3/Shift+F3 逐条走；环移动、`n/m` 分母等于可见命中数、到底回绕首条。
+- [ ] **② 打开自动定位首命中（触发词：预览 / 自动定位 / 首命中）** — 搜索后打开含命中文件，打开即滚到第一条且 `n/m` = 1/N。
+- [ ] **③ innerTerm 查找同步（触发词：预览内再搜索 / innerTerm / 查找）** — 查找与外层命中重叠的子串，外层命中拆两段且 `n/m` 分母同步；清空恢复。
+- [ ] **④ 表格逐单元格命中 + 短语跳转（触发词：表格预览 / csv / 逐单元格 / 短语）** — 表格每单元格独立计数、短语面板按行合并后跳转行号正确。
+
+## AS. 配置保存后果表（#261 / #255 定案）
+
+- [ ] **① 设置页保存提示文案（触发词：设置 → 修改扫描根 / 语言 / 就地库 → 保存）** — 改扫描语义显示「已保存，服务已按新设置重启」；切换就地库显示「已保存，重启应用后生效」；其余显示「已保存」。
+- [ ] **② Windows 根路径大小写 parity（触发词：设置 → 就地索引勾选 → 把某根写成不同大小写再保存）** — 不出现重启应用提示；WSL 无法验证真机 Windows 行为。
 
