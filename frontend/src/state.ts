@@ -1,6 +1,7 @@
 import { search, type Hit, type SearchOut } from "./ipc";
-import { applyFilters, emptyFilters, type FilterState } from "./filters";
+import { emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
+import { emptyMessageKey, project, type ResultMeta } from "./result-view";
 
 export type Mode = "fuzzy" | "precise";
 export type View = "search" | "settings";
@@ -23,6 +24,9 @@ export interface AppState {
   /** 视图数组 = hits 经结果筛选 + 本地排序后的结果（票 #71）。表格与行号一切
    *  下标都指向它；`hits` 只在相关度态与它同引用。 */
   rows: Hit[];
+  /** 计数行形态（票 #260）：与 `rows` 同一次投影产出，`main.ts::renderMeta` 只
+   *  按 kind 映射文案，不再自行数 rows/hits/total。null = 还没有结果。 */
+  meta: ResultMeta | null;
   /** 后端护栏截断了结果集（#70）：`hits.length` 是上限而非命中数。 */
   truncated: boolean;
   /** `total` 是下界而非精确命中数（#92 验证预算耗尽）：计数行渲染「≥ N」形态。 */
@@ -45,6 +49,7 @@ export const state: AppState = {
   filters: emptyFilters(),
   hits: [],
   rows: [],
+  meta: null,
   truncated: false,
   totalIsLowerBound: false,
   total: 0,
@@ -75,39 +80,16 @@ export function patch(p: Partial<AppState>): void {
 
 let seq = 0;
 
-/**
- * 结果视图 = 全量 `hits` 经**客户端谓词筛选**（票 #73）再本地排序（票 #71）。
- * 相关度态（`sort === null`）且无筛选条件时直接返回原数组——后端一次给全、按
- * 引擎默认序返回，没有第二次请求。
- */
-function viewRows(hits: Hit[], sort: SortSpec | null, filters: FilterState): Hit[] {
-  const filtered = applyFilters(hits, filters);
-  if (!sort) return filtered;
-  const dir = sort.asc ? 1 : -1;
-  const out = filtered.map((h, i) => ({ h, i }));
-  out.sort((a, b) => {
-    let c = 0;
-    switch (sort.key) {
-      case "name":
-        c = a.h.name.localeCompare(b.h.name);
-        break;
-      case "dir":
-        c = a.h.path.localeCompare(b.h.path);
-        break;
-      case "type":
-        c = a.h.category.localeCompare(b.h.category);
-        break;
-      case "mtime":
-        c = a.h.mtime - b.h.mtime;
-        break;
-      case "size":
-        c = a.h.size - b.h.size;
-        break;
-    }
-    // 平分时退回后端（相关度）顺序：本地排序不得重排同分行的相对位置。
-    return c !== 0 ? dir * c : a.i - b.i;
-  });
-  return out.map((r) => r.h);
+/** 当前结果集投影的输入（`SearchOut` 形状，供 `project` 在排序/筛选重算时复用）。 */
+function searchOut(): SearchOut {
+  return {
+    hits: state.hits,
+    total: state.total,
+    truncated: state.truncated,
+    total_is_lower_bound: state.totalIsLowerBound,
+    elapsed_ms: state.elapsedMs,
+    terms: state.terms,
+  };
 }
 
 async function invokeSearch(): Promise<SearchOut> {
@@ -126,6 +108,7 @@ export async function runSearch(): Promise<void> {
       loading: false,
       hits: [],
       rows: [],
+      meta: null,
       truncated: false,
       totalIsLowerBound: false,
       total: 0,
@@ -140,9 +123,11 @@ export async function runSearch(): Promise<void> {
   try {
     const res = await invokeSearch();
     if (my !== seq) return;
+    const view = project(res, state.filters, state.sort);
     patch({
       hits: res.hits,
-      rows: viewRows(res.hits, state.sort, state.filters),
+      rows: view.rows,
+      meta: view.meta,
       truncated: res.truncated,
       totalIsLowerBound: res.total_is_lower_bound,
       total: res.total,
@@ -159,6 +144,7 @@ export async function runSearch(): Promise<void> {
       loading: false,
       hits: [],
       rows: [],
+      meta: null,
       truncated: false,
       totalIsLowerBound: false,
       total: 0,
@@ -177,9 +163,11 @@ export function cycleSort(key: SortKey): void {
   const cur = state.sort;
   const next: SortSpec | null =
     cur && cur.key === key ? (cur.asc ? null : { key, asc: true }) : { key, asc: false };
+  const view = project(searchOut(), state.filters, next);
   patch({
     sort: next,
-    rows: viewRows(state.hits, next, state.filters),
+    rows: view.rows,
+    meta: view.meta,
     selectedIndex: -1,
   });
 }
@@ -187,7 +175,8 @@ export function cycleSort(key: SortKey): void {
 /** 筛选条件唯一的写入口：改完立刻重算视图行，**不发 IPC**（票 #73）。 */
 export function setFilters(next: FilterState): void {
   state.filters = next;
-  patch({ rows: viewRows(state.hits, state.sort, next), selectedIndex: -1 });
+  const view = project(searchOut(), next, state.sort);
+  patch({ rows: view.rows, meta: view.meta, selectedIndex: -1 });
 }
 
 /** 清空全部筛选条件。结果集本身不变，只是视图回到全量。 */
@@ -217,10 +206,7 @@ function hintFor(query: string, mode: Mode): Feedback | null {
  * 说「筛选后无匹配」，好和「根本没有命中」区分开。
  */
 export function emptyMessage(): string {
-  if (!state.query.trim()) return t("noQuery");
-  if (state.rows.length === 0 && !state.loading) {
-    return state.hits.length > 0 ? t("noFilterMatch") : t("noResults");
-  }
-  return "";
+  const key = emptyMessageKey(state.query.trim() !== "", state.loading, state.hits, state.rows);
+  return key === "" ? "" : t(key);
 }
 
