@@ -9,9 +9,13 @@ import {
   escapeRegExp,
   highlightHtml,
   previewHits,
+  previewUnitLines,
+  previewUnits,
   phraseLines,
   phrasePairs,
   snippet,
+  type PreviewHitUnit,
+  type PreviewUnitSource,
 } from "../src/preview-tools.ts";
 import { previewLines } from "../src/preview-session.ts";
 
@@ -158,17 +162,15 @@ test("detectHeaderRow falls back to row 0 without numeric evidence", () => {
 // (`mark.pv-hit` + `document.createRange` offsets) by a throwaway oracle that
 // renders with the real highlightHtml and derives ratio/snippet with the same
 // formulas as collectPreviewHits. These literals are the migration contract.
+// 票 #262: the units now come from `previewUnits`, so the same literals also
+// pin the shared derivation the hit projection and the phrase panel consume.
 
 test("previewHits reproduces the CRLF text-line DOM baseline", () => {
-  // The raw CRLF body goes through the real previewLines — the exact seam
-  // main.ts uses for text-mode units — so a CRLF split regression fails here.
-  const lines = previewLines("报告 A\r\nB 报告 报告\r\nend");
-  const hits = previewHits(
-    lines.map((text, i) => ({ line: i + 1, text })),
-    ["报告"],
-    "",
-    lines.length,
-  );
+  // The raw CRLF body goes through the real previewLines (via previewUnits) —
+  // the exact seam main.ts uses for text-mode units — so a CRLF split
+  // regression fails here.
+  const source: PreviewUnitSource = { mode: "text", text: "报告 A\r\nB 报告 报告\r\nend", rows: [] };
+  const hits = previewHits(previewUnits(source), ["报告"], "", previewLines(source.text).length);
   assert.deepEqual(hits, [
     { index: 0, line: 1, ratio: 0.16666666666666666, snippet: "报告 A" },
     { index: 1, line: 2, ratio: 0.5, snippet: "B 报告 报告" },
@@ -177,17 +179,15 @@ test("previewHits reproduces the CRLF text-line DOM baseline", () => {
 });
 
 test("previewHits pins table hits per cell, not per joined row", () => {
-  const hits = previewHits(
-    [
-      { line: 1, text: "alpha 报告 beta" },
-      { line: 1, text: "gamma 报告" },
-      { line: 2, text: "报告" },
-      { line: 2, text: "x 报告 y" },
+  const source: PreviewUnitSource = {
+    mode: "table",
+    text: "",
+    rows: [
+      ["alpha 报告 beta", "gamma 报告"],
+      ["报告", "x 报告 y"],
     ],
-    ["报告"],
-    "",
-    2,
-  );
+  };
+  const hits = previewHits(previewUnits(source), ["报告"], "", source.rows.length);
   assert.deepEqual(hits, [
     { index: 0, line: 1, ratio: 0.25, snippet: "alpha 报告 beta" },
     { index: 1, line: 1, ratio: 0.25, snippet: "gamma 报告" },
@@ -200,16 +200,15 @@ test("previewHits pins table hits per cell, not per joined row", () => {
 });
 
 test("previewHits keeps line numbers across continued chunks", () => {
-  // Assemble the raw two-chunk string exactly as session.text does, then
-  // split it with the real previewLines: the hit straddles the chunk boundary
-  // inside row 2, and rowCount tracks previewLines' length (3).
-  const lines = previewLines("one\r\ntwo 报" + "告 three\r\nfour");
-  const hits = previewHits(
-    lines.map((text, i) => ({ line: i + 1, text })),
-    ["报告"],
-    "",
-    lines.length,
-  );
+  // Assemble the raw two-chunk string exactly as session.text does: the hit
+  // straddles the chunk boundary inside row 2, and rowCount tracks previewLines'
+  // length (3).
+  const source: PreviewUnitSource = {
+    mode: "text",
+    text: "one\r\ntwo 报" + "告 three\r\nfour",
+    rows: [],
+  };
+  const hits = previewHits(previewUnits(source), ["报告"], "", previewLines(source.text).length);
   assert.deepEqual(hits, [{ index: 0, line: 2, ratio: 0.5, snippet: "two 报告 three" }]);
 });
 
@@ -231,4 +230,118 @@ test("previewHits clamps with an empty term set or zero total", () => {
   const zero = previewHits([{ line: 1, text: "报告" }], ["报告"], "", 0);
   assert.equal(zero.length, 1);
   assert.equal(zero[0].ratio, 0);
+});
+
+// 票 #262: the two consumers (hit projection / phrase panel) share one unit
+// derivation, and the projection must stay byte-for-byte consistent with the
+// `mark.pv-hit` set the DOM renders (the navigation / `n/m` index source).
+
+/** Line numbers of every `mark.pv-hit` highlightHtml would paint, in document
+ *  order — exactly the ring `pvMarks()` sees, without needing a DOM. Anchored
+ *  on `<mark class="` so literal text (escapeHtml leaves quotes alone) cannot
+ *  fake a mark; `pv-both` carries `pv-hit` too, like `querySelectorAll`. */
+function renderedMarkLines(units: PreviewHitUnit[], terms: string[], inner: string): number[] {
+  const out: number[] = [];
+  for (const u of units) {
+    const n = (highlightHtml(u.text, terms, inner).match(/<mark class="[^"]*\bpv-hit\b/g) ?? []).length;
+    for (let k = 0; k < n; k++) out.push(u.line);
+  }
+  return out;
+}
+
+/** Projection ↔ render contract: the `n/m` denominator (`hits.length`) equals
+ *  the DOM ring length (`mark.pv-hit` count), and each projected hit lands on
+ *  the same mark, in the same order. */
+function assertProjectionMatchesRender(source: PreviewUnitSource, terms: string[], inner: string): void {
+  const total = source.mode === "table" ? source.rows.length : previewLines(source.text).length;
+  const units = previewUnits(source);
+  const hits = previewHits(units, terms, inner, total);
+  const marks = renderedMarkLines(units, terms, inner);
+  assert.equal(marks.length, hits.length, "projection count == rendered pv-hit count");
+  assert.deepEqual(
+    marks,
+    hits.map((h) => h.line),
+    "rendered mark lines == projected hit lines, in order",
+  );
+}
+
+test("previewUnits numbers text lines 1-based and mirrors previewLines", () => {
+  const text = "a\r\nb\nc";
+  const units = previewUnits({ mode: "text", text, rows: [] });
+  assert.deepEqual(
+    units,
+    previewLines(text).map((t, i) => ({ line: i + 1, text: t })),
+  );
+  assert.deepEqual(
+    units.map((u) => u.line),
+    [1, 2, 3],
+  );
+});
+
+test("previewUnits emits one unit per table cell sharing the row number", () => {
+  const units = previewUnits({
+    mode: "table",
+    text: "",
+    rows: [
+      ["a", "b"],
+      ["c"],
+    ],
+  });
+  assert.deepEqual(units, [
+    { line: 1, text: "a" },
+    { line: 1, text: "b" },
+    { line: 2, text: "c" },
+  ]);
+});
+
+test("previewUnitLines rebuilds the phrase panel's per-row view from the same units", () => {
+  // text mode: previewLines verbatim.
+  const text = "报告 A\r\nB 报告";
+  assert.deepEqual(previewUnitLines({ mode: "text", text, rows: [] }), previewLines(text));
+
+  // table mode: the historical join(" ") per row, including an empty first
+  // cell and an empty row — both keep their line slot so line numbers stay 1:1.
+  const rows: string[][] = [["", "x 报告"], [], ["报告", "y"]];
+  const expected = rows.map((cells) => cells.join(" "));
+  assert.deepEqual(previewUnitLines({ mode: "table", text: "", rows }), expected);
+
+  // The phrase panel fed through the shared lines matches the old derivation.
+  const terms = ["报告", "x"];
+  assert.deepEqual(
+    phraseLines(previewUnitLines({ mode: "table", text: "", rows }), terms),
+    phraseLines(expected, terms),
+  );
+});
+
+test("projection matches rendered pv-hit marks: count, order, line", () => {
+  const crlf: PreviewUnitSource = { mode: "text", text: "报告 A\r\nB 报告 报告\r\nend", rows: [] };
+  const grid: PreviewUnitSource = {
+    mode: "table",
+    text: "",
+    rows: [
+      ["alpha 报告 beta", "gamma 报告"],
+      ["报告", "x 报告 y"],
+    ],
+  };
+  const chunk: PreviewUnitSource = {
+    mode: "text",
+    text: "one\r\ntwo 报" + "告 three\r\nfour",
+    rows: [],
+  };
+  for (const src of [crlf, grid, chunk]) {
+    assertProjectionMatchesRender(src, ["报告"], ""); // find off
+    assertProjectionMatchesRender(src, ["报告"], "告"); // find on: splitting runs stays in sync
+  }
+});
+
+test("innerTerm toggles projection and rendered marks together", () => {
+  const source: PreviewUnitSource = { mode: "text", text: "报告 A", rows: [] };
+  const units = previewUnits(source);
+  const offHits = previewHits(units, ["报告"], "", 1);
+  const onHits = previewHits(units, ["报告"], "告", 1);
+  assert.equal(renderedMarkLines(units, ["报告"], "").length, offHits.length);
+  assert.equal(renderedMarkLines(units, ["报告"], "告").length, onHits.length);
+  // the overlapping find term splits the single outer run into two marks.
+  assert.equal(offHits.length, 1);
+  assert.equal(onHits.length, 2);
 });

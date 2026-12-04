@@ -67,10 +67,11 @@ import {
   bucketOf,
   highlightHtml,
   previewHits,
+  previewUnitLines,
+  previewUnits,
   phraseLines,
   phrasePairs,
   type PreviewHit,
-  type PreviewHitUnit,
 } from "./preview-tools";
 
 let table: VirtualTable | null = null;
@@ -1143,18 +1144,15 @@ function markTextContext(
 }
 
 /** The hit projection, shared by the `n/m` counter, the hit list and the
- *  histogram. Pure: `preview-tools.ts` classifies the rendered units and
- *  projects their outer runs; the DOM here only scrolls / rings the matches
- *  (F3, `markCurrentMatch`). Table units stay per cell — never join(" "). */
+ *  histogram. Pure: `previewUnits` derives the rendered units once and
+ *  `preview-tools.ts` classifies their outer runs; the DOM here only scrolls /
+ *  rings the matches (F3, `markCurrentMatch`). Table units stay per cell —
+ *  never join(" "). */
 function collectPreviewHits(): PreviewHit[] {
   const session = pv;
   if (!session) return [];
-  const units: PreviewHitUnit[] =
-    session.mode === "table"
-      ? session.rows.flatMap((cells, i) => cells.map((text) => ({ line: i + 1, text })))
-      : previewLines(session.text).map((text, i) => ({ line: i + 1, text }));
   const total = session.mode === "table" ? session.rows.length : session.rowCount;
-  return previewHits(units, state.terms, pvInnerTerm, total);
+  return previewHits(previewUnits(session), state.terms, pvInnerTerm, total);
 }
 
 /** Jumps to the first outer hit on `line` (co-occurrence rows are line-based). */
@@ -1169,11 +1167,11 @@ function pvJumpToLine(line: number): void {
   }
 }
 
-/** Loaded preview body as plain lines — text stream, or table rows joined. */
+/** Loaded preview body as plain lines — text stream, or table rows joined.
+ *  Rebuilt from the same `previewUnits` derivation the hit projection uses, so
+ *  the phrase panel and the counter can never disagree on what a unit is. */
 function previewToolLines(session: PreviewSession): string[] {
-  return session.mode === "table"
-    ? session.rows.map((cells) => cells.join(" "))
-    : previewLines(session.text);
+  return previewUnitLines(session);
 }
 
 function previewRowHtml(no: number, line: string): string {
