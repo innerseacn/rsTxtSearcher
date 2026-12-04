@@ -25,6 +25,13 @@ export function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/** Lines of `text` for row rendering; CRLF and lone CR end a line. The single
+ *  splitter for both the rendered rows (`preview-session.ts` re-exports this)
+ *  and the unit derivation below — no second definition can drift. */
+export function previewLines(text: string): string[] {
+  return text.split(/\r?\n/).map((s) => (s.endsWith("\r") ? s.slice(0, -1) : s));
+}
+
 /** All non-overlapping `[start, end)` ranges of `term` in `text` — literal,
  *  case-folded (empty term → none). */
 export function matchRanges(text: string, term: string): Array<[number, number]> {
@@ -197,6 +204,43 @@ export interface PreviewHit {
   /** 0..1 position in the loaded content — drives the histogram buckets. */
   ratio: number;
   snippet: string;
+}
+
+/** Minimal shape `previewUnits` derives from — satisfied structurally by
+ *  PreviewSession without importing it (that module already depends on this
+ *  one, so importing back would close a cycle). */
+export interface PreviewUnitSource {
+  mode: "text" | "table";
+  text: string;
+  rows: string[][];
+}
+
+/** The rendered units in document order — one per text line, or one per table
+ *  cell tagged with its row. The single derivation behind both consumers: the
+ *  hit projection (`collectPreviewHits`) and the phrase panel. Line numbers are
+ *  1-based and identical to the gutter / row number the pane paints. */
+export function previewUnits(source: PreviewUnitSource): PreviewHitUnit[] {
+  if (source.mode === "table") {
+    return source.rows.flatMap((cells, i) => cells.map((text) => ({ line: i + 1, text })));
+  }
+  return previewLines(source.text).map((text, i) => ({ line: i + 1, text }));
+}
+
+/** Rendered lines rebuilt from `previewUnits`: text lines stay verbatim, table
+ *  cells sharing a row join with a single space (the phrase panel's per-row
+ *  view). Index `i` is line `i + 1`, so `phraseLines` line numbers stay exact. */
+export function previewUnitLines(source: PreviewUnitSource): string[] {
+  const units = previewUnits(source);
+  const count = source.mode === "table" ? source.rows.length : previewLines(source.text).length;
+  const lines = new Array<string>(count).fill("");
+  const seen = new Uint8Array(count);
+  for (const u of units) {
+    const i = u.line - 1;
+    if (i < 0 || i >= count) continue;
+    lines[i] = seen[i] === 1 ? `${lines[i]} ${u.text}` : u.text;
+    seen[i] = 1;
+  }
+  return lines;
 }
 
 /** Projects `classifyLine`'s outer runs into hit records: the same set, order,

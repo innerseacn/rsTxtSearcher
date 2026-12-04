@@ -1,5 +1,10 @@
 import type { PreviewOut, PreviewReason, PreviewSource, TablePreviewOut } from "./ipc";
-import { detectHeaderRow } from "./preview-tools.ts";
+import { detectHeaderRow, previewLines } from "./preview-tools.ts";
+
+// `previewLines` lives in the DOM-free helper module (票 #262) so the session
+// row count, the rendered rows and the unit derivation all split text with one
+// definition; re-exported here to keep the existing import sites stable.
+export { previewLines };
 
 /** Text stream or sheet grid (票 #90). */
 export type PreviewMode = "text" | "table";
@@ -41,11 +46,6 @@ export interface PreviewSession {
   /** A newer preview took the pane: every later event on this session is a
    *  no-op, so a slow response can never paint into the next file's pane. */
   superseded: boolean;
-}
-
-/** Lines of `text` for row rendering; CRLF and lone CR end a line. */
-export function previewLines(text: string): string[] {
-  return text.split(/\r?\n/).map((s) => (s.endsWith("\r") ? s.slice(0, -1) : s));
 }
 
 /** A fresh session for `path`; nothing is loaded until the first chunk lands. */
