@@ -1,5 +1,5 @@
 //! In-place (local) library layout — the single read-only derivation seam
-//! (decision #226 A, exec #231).
+//! (decision #226 A, exec #231, deepened by #252 A / exec #258).
 //!
 //! This module owns the two things that used to be spelled out twice: the
 //! in-place index directory name ([`LOCAL_INDEX_DIR_NAME`]) and the derivation
@@ -7,13 +7,17 @@
 //! scanner / service call sites keep using `config::LOCAL_INDEX_DIR_NAME`;
 //! the agent reads the same derivation here without depending on the service.
 //!
-//! [`parse`] is pure (zero I/O): it projects only `local_index_roots` out of a
-//! `config.toml` text slice and deliberately ignores every other key, so the
-//! full service `Config` and this minimal projection can read the same file.
-//! Callers own the I/O and the error policy: the service keeps its full
-//! `Config` and bubbles malformed input up as `Err`; the agent's `DataPaths`
-//! adapter reads the file and degrades to "no local indexes". No validation
-//! lives here — `Config::validate` remains the only configuration gate.
+//! [`Layout::read`] owns the I/O and applies an explicit [`ReadPolicy`]: the
+//! agent calls it with [`ReadPolicy::Lenient`] (missing / unreadable / malformed
+//! config degrades to the empty layout), while [`ReadPolicy::Strict`] surfaces
+//! the [`ReadError`] instead. [`parse`] stays the module-internal pure seam
+//! (zero I/O) that both policies share.
+//!
+//! [`Layout::from_roots`] is the service-facing entry point: the service has
+//! already parsed the full `Config` through `toml::from_str` and validated it,
+//! so it hands the roots over without reading the same file twice and without
+//! losing the other config keys to a minimal projection. No validation lives
+//! here — `Config::validate` remains the only configuration gate.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -49,10 +53,80 @@ pub struct Layout {
     pub local_index_roots: Vec<PathBuf>,
 }
 
+/// How [`Layout::read`] treats a missing, unreadable or malformed config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPolicy {
+    /// Degrade any read or parse failure to the empty (single-library) layout.
+    /// This is the agent's recorded policy (#226 A).
+    Lenient,
+    /// Surface the failure as [`ReadError`] instead of degrading.
+    Strict,
+}
+
 impl Layout {
+    /// Read `local_index_roots` from `path` under `policy`.
+    ///
+    /// [`ReadPolicy::Lenient`] never fails: a missing file, an I/O error and a
+    /// malformed document all yield [`Layout::default`]. [`ReadPolicy::Strict`]
+    /// returns the originating [`ReadError`] in those cases.
+    pub fn read(path: &Path, policy: ReadPolicy) -> Result<Layout, ReadError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                return match policy {
+                    ReadPolicy::Lenient => Ok(Layout::default()),
+                    ReadPolicy::Strict => Err(ReadError::Io(e)),
+                }
+            }
+        };
+        match parse(&text) {
+            Ok(layout) => Ok(layout),
+            Err(e) => match policy {
+                ReadPolicy::Lenient => Ok(Layout::default()),
+                ReadPolicy::Strict => Err(ReadError::Parse(e)),
+            },
+        }
+    }
+
+    /// Build a layout from roots that were already parsed and validated by the
+    /// caller (the service's `Config`). Zero I/O: no second read of the same
+    /// file, no projection that could drop other config keys.
+    pub fn from_roots(roots: &[PathBuf]) -> Layout {
+        Layout {
+            local_index_roots: roots.to_vec(),
+        }
+    }
+
     /// The in-place index data dirs, in configured order.
     pub fn local_index_dirs(&self) -> Vec<PathBuf> {
         self.local_index_roots.iter().map(|r| local_index_dir(r)).collect()
+    }
+}
+
+/// Error from [`Layout::read`] under [`ReadPolicy::Strict`].
+#[derive(Debug)]
+pub enum ReadError {
+    /// The config file could not be read (including "does not exist").
+    Io(std::io::Error),
+    /// The config file was read but is not valid TOML for this projection.
+    Parse(ParseError),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::Io(e) => write!(f, "library layout read: {e}"),
+            ReadError::Parse(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ReadError::Io(e) => Some(e),
+            ReadError::Parse(e) => Some(e),
+        }
     }
 }
 
@@ -81,11 +155,12 @@ impl From<toml::de::Error> for ParseError {
 
 /// Project `local_index_roots` from a config.toml text slice (zero I/O).
 ///
-/// A missing key yields an empty layout (the single-library default). A
-/// malformed document or a wrong-typed field is returned as `Err` — each
-/// caller records its own policy for that case; there is no silent fallback
-/// and no second validation gate here.
-pub fn parse(text: &str) -> Result<Layout, ParseError> {
+/// Module-internal seam shared by both [`ReadPolicy`] arms of [`Layout::read`]
+/// and by the syntax-level tests below. A missing key yields an empty layout
+/// (the single-library default); a malformed document or a wrong-typed field is
+/// returned as `Err`. There is no silent fallback and no second validation gate
+/// here — the policy is chosen by the caller.
+fn parse(text: &str) -> Result<Layout, ParseError> {
     let minimal: MinimalConfig = toml::from_str(text)?;
     Ok(Layout {
         local_index_roots: minimal.local_index_roots,
@@ -95,6 +170,34 @@ pub fn parse(text: &str) -> Result<Layout, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rstxt-layout-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Directory names plus their mtimes, to prove a read never creates or
+    /// rewrites anything.
+    fn snapshot(dir: &Path) -> Vec<(String, SystemTime)> {
+        let mut entries: Vec<(String, SystemTime)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    meta.modified().unwrap(),
+                )
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    // ---- pure seam: TOML syntax coverage (kept from #231) ----
 
     #[test]
     fn parse_derives_local_index_dirs_from_a_realistic_config() {
@@ -156,5 +259,81 @@ mod tests {
         let root = Path::new("/data/private");
         assert_eq!(local_index_dir(root), root.join(".rstxt-index"));
         assert_eq!(LOCAL_INDEX_DIR_NAME, ".rstxt-index");
+    }
+
+    // ---- boundary: 3 inputs x 2 policies, pairing, zero writes ----
+
+    #[test]
+    fn read_success_pairs_roots_and_dirs_under_both_policies() {
+        let dir = temp_dir("read-success");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "local_index_roots = [\"/data/a\", \"/data/b\"]\n").unwrap();
+
+        for policy in [ReadPolicy::Lenient, ReadPolicy::Strict] {
+            let layout = Layout::read(&path, policy).unwrap();
+            let dirs = layout.local_index_dirs();
+            assert_eq!(layout.local_index_roots.len(), 2, "policy {policy:?}");
+            assert_eq!(dirs.len(), layout.local_index_roots.len());
+            for (root, index_dir) in layout.local_index_roots.iter().zip(&dirs) {
+                assert_eq!(index_dir, &local_index_dir(root), "pairing under {policy:?}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_parse_failure_degrades_lenient_and_errors_strict() {
+        let dir = temp_dir("read-parse-failure");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "local_index_roots = [\"/unterminated\"\n").unwrap();
+        let before = snapshot(&dir);
+
+        assert_eq!(
+            Layout::read(&path, ReadPolicy::Lenient).unwrap(),
+            Layout::default(),
+            "lenient swallows a malformed document"
+        );
+        assert!(matches!(
+            Layout::read(&path, ReadPolicy::Strict),
+            Err(ReadError::Parse(_))
+        ));
+        assert_eq!(snapshot(&dir), before, "reading must not create or rewrite files");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_failure_degrades_lenient_and_errors_strict() {
+        let dir = temp_dir("read-io-failure");
+        let path = dir.join("config.toml"); // never created
+        let before = snapshot(&dir);
+
+        assert_eq!(
+            Layout::read(&path, ReadPolicy::Lenient).unwrap(),
+            Layout::default(),
+            "lenient swallows a missing/unreadable file"
+        );
+        assert!(matches!(
+            Layout::read(&path, ReadPolicy::Strict),
+            Err(ReadError::Io(_))
+        ));
+        assert!(!path.exists(), "a failed read must never create the config");
+        assert_eq!(snapshot(&dir), before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_roots_pairs_roots_and_dirs_without_io() {
+        let roots = vec![PathBuf::from("/r/one"), PathBuf::from("C:\\r\\two")];
+        let layout = Layout::from_roots(&roots);
+
+        assert_eq!(layout.local_index_roots, roots);
+        let dirs = layout.local_index_dirs();
+        assert_eq!(dirs.len(), layout.local_index_roots.len());
+        for (root, index_dir) in layout.local_index_roots.iter().zip(&dirs) {
+            assert_eq!(index_dir, &local_index_dir(root));
+        }
     }
 }
