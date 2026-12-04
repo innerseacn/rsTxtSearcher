@@ -191,6 +191,17 @@ impl DataPaths {
     pub fn registry_path(&self) -> PathBuf {
         self.data_dir.join("meta.db")
     }
+
+    /// Every data dir that owns a derived pair (`index/` + `meta.db`): the
+    /// main library first, then each in-place library. Pure — no config I/O,
+    /// no existence check. [`crate::schema::DerivedPair::repair_all`] tolerates
+    /// dirs that do not exist, so callers never special-case an absent root.
+    pub fn all_index_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::with_capacity(1 + self.local_index_dirs.len());
+        dirs.push(self.data_dir.clone());
+        dirs.extend(self.local_index_dirs.iter().cloned());
+        dirs
+    }
 }
 
 /// Read `local_index_roots` from `<data_dir>/config.toml` without writing
@@ -631,6 +642,33 @@ mod tests {
             ).local_roots,
             vec![PathBuf::from("/root-x")]
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #259: the derived-pair list is the main data dir followed by each
+    /// in-place library — pure, ordered, no existence check, no write.
+    #[test]
+    fn data_paths_all_index_dirs_is_main_then_locals_without_writing() {
+        let dir = temp_dir("paths-all-dirs");
+        let paths = DataPaths::at_with_local_roots(
+            &dir,
+            [PathBuf::from("/private/a"), PathBuf::from("/private/b")],
+        );
+        let before = mtime_snapshot(&dir);
+        assert_eq!(
+            paths.all_index_dirs(),
+            vec![
+                dir.clone(),
+                PathBuf::from("/private/a").join(LOCAL_INDEX_DIR_NAME),
+                PathBuf::from("/private/b").join(LOCAL_INDEX_DIR_NAME),
+            ],
+            "main first, then each local data dir in config order"
+        );
+        assert_eq!(mtime_snapshot(&dir), before, "listing dirs must not write");
+        assert!(!dir.join("logs").exists(), "no data-dir.log may be created");
+
+        // Single-library shape: just the main data dir.
+        assert_eq!(DataPaths::at(&dir).all_index_dirs(), vec![dir.clone()]);
         fs::remove_dir_all(dir).unwrap();
     }
 
