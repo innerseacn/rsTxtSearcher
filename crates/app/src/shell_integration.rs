@@ -37,11 +37,74 @@ use windows_sys::Win32::System::Registry::{
 /// 协议键（相对 `HKEY_CURRENT_USER`）。
 const ROOT: &str = "Software\\Classes\\rstxt";
 
-/// 当前可执行文件的绝对路径（`current_exe` + `canonicalize`）。
+/// 当前可执行文件的普通绝对路径。
+///
+/// 不用 `canonicalize`：Windows 上它产出带 `\\?\` 前缀的 verbatim 路径，Explorer
+/// 静态动词（右键「在此搜索」）按该路径解析时直接报「Windows 无法访问指定设备、
+/// 路径或文件」（#192 定案 A / #263）。`current_exe` 返回普通 DOS 绝对路径；若上
+/// 层仍给出 verbatim 形式，这里统一剥掉前缀。
 fn exe_path() -> Result<PathBuf, String> {
     std::env::current_exe()
-        .and_then(|path| path.canonicalize())
+        .map(strip_verbatim_prefix)
         .map_err(|e| format!("cannot resolve current exe: {e}"))
+}
+
+/// `\\?\C:\...` → `C:\...`；`\\?\UNC\server\share\...` → `\\server\share\...`。
+/// 其它前缀（`\\.\`、设备名、`\\?\Volume{...}`）没有等价的普通 DOS 形式，原样返
+/// 回。三处消费端（`rstxt://` 协议 / 自启 `Run` / 右键动词）都经 `exe_path` 取路
+/// 径，前缀只在这里剥一次。
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const SEP: u16 = b'\\' as u16;
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let Some(rest) = raw.strip_prefix(&[SEP, SEP, b'?' as u16, SEP]) else {
+        return path;
+    };
+    let is_ascii = |c: u16, lower: u8| c == lower as u16 || c == lower.to_ascii_uppercase() as u16;
+    let plain: Vec<u16> = if rest.len() >= 4
+        && is_ascii(rest[0], b'u')
+        && is_ascii(rest[1], b'n')
+        && is_ascii(rest[2], b'c')
+        && rest[3] == SEP
+    {
+        // `\\?\UNC\server\share` → `\\server\share`
+        let mut out = vec![SEP, SEP];
+        out.extend_from_slice(&rest[4..]);
+        out
+    } else if rest.len() >= 2
+        && rest[1] == b':' as u16
+        && rest[0] < 128
+        && (rest[0] as u8).is_ascii_alphabetic()
+    {
+        // `\\?\C:\...` → `C:\...`
+        rest.to_vec()
+    } else {
+        // `\\?\Volume{...}` 等没有等价的普通 DOS 形式。
+        return path;
+    };
+    PathBuf::from(OsString::from_wide(&plain))
+}
+
+/// `"<exe>",0` —— 协议 `DefaultIcon` 与右键动词 `Icon` 的注册表值。
+fn icon_value(exe: &str) -> String {
+    format!("{},0", quoted(exe))
+}
+
+/// `"<exe>" "%1"` —— 协议 `shell\open\command` 的注册表值。
+fn protocol_command(exe: &str) -> String {
+    format!("{} {}", quoted(exe), quoted("%1"))
+}
+
+/// `"<exe>" --autostart` —— HKCU `Run` 的注册表值。
+fn autostart_command(exe: &str) -> String {
+    format!("{} --autostart", quoted(exe))
+}
+
+/// `"<exe>" --path "<arg>"` —— 右键动词 `command` 的注册表值（arg 是 `%1` / `%V`）。
+fn context_menu_command(exe: &str, arg: &str) -> String {
+    format!("{} --path {}", quoted(exe), quoted(arg))
 }
 
 /// UTF-16 + 结尾 NUL，供 `PCWSTR` 参数使用。
@@ -109,10 +172,10 @@ pub fn register_protocol() -> Result<(), String> {
     set_value(&root, Some("URL Protocol"), "")?;
 
     let icon = create_key(&format!("{ROOT}\\DefaultIcon"))?;
-    set_value(&icon, None, &format!("\"{exe}\",0"))?;
+    set_value(&icon, None, &icon_value(&exe))?;
 
     let command = create_key(&format!("{ROOT}\\shell\\open\\command"))?;
-    set_value(&command, None, &format!("\"{exe}\" \"%1\""))?;
+    set_value(&command, None, &protocol_command(&exe))?;
 
     Ok(())
 }
@@ -226,11 +289,7 @@ pub fn autostart_set(enabled: bool) -> Result<(), String> {
     if enabled {
         let exe = exe_path()?.to_string_lossy().into_owned();
         let key = create_key(AUTOSTART_RUN)?;
-        set_value(
-            &key,
-            Some(AUTOSTART_VALUE),
-            &format!("\"{exe}\" --autostart"),
-        )
+        set_value(&key, Some(AUTOSTART_VALUE), &autostart_command(&exe))
     } else {
         delete_value(AUTOSTART_RUN, AUTOSTART_VALUE)?;
         delete_value(AUTOSTART_APPROVED, AUTOSTART_VALUE)
@@ -317,7 +376,102 @@ pub fn context_menu_apply(enabled: bool, lang: &str) -> Result<(), String> {
     }
     let verb = if lang == "zh" { "在此搜索" } else { "Search here" };
     let exe = exe_path()?.to_string_lossy().into_owned();
-    let icon = format!("{},0", quoted(&exe));
-    write_menu(CTX_DIR, verb, &icon, &format!("{} --path {}", quoted(&exe), quoted("%1")))?;
-    write_menu(CTX_BG, verb, &icon, &format!("{} --path {}", quoted(&exe), quoted("%V")))
+    let icon = icon_value(&exe);
+    write_menu(CTX_DIR, verb, &icon, &context_menu_command(&exe, "%1"))?;
+    write_menu(CTX_BG, verb, &icon, &context_menu_command(&exe, "%V"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_verbatim_prefix_rebases_drive_path() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(
+                r"\\?\C:\Program Files\rsTxtSearcher\rstxt-app.exe"
+            )),
+            PathBuf::from(r"C:\Program Files\rsTxtSearcher\rstxt-app.exe")
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_rebases_unc_path() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\rstxt-app.exe")),
+            PathBuf::from(r"\\server\share\rstxt-app.exe")
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_leaves_other_forms_alone() {
+        for text in [
+            r"C:\rsTxtSearcher\rstxt-app.exe",
+            r"\\server\share\rstxt-app.exe",
+            r"\\.\pipe\rstxt",
+            r"\\?\Volume{6f0af0e0-0000-0000-0000-100000000000}\rstxt-app.exe",
+            "relative\rstxt-app.exe",
+        ] {
+            let path = PathBuf::from(text);
+            assert_eq!(
+                strip_verbatim_prefix(path.clone()),
+                path,
+                "{text} should be unchanged"
+            );
+        }
+    }
+
+    /// #192 / #263：三处注册表写入都从 `exe_path()` 取 exe，路径不得再带 `\\?\`。
+    #[test]
+    fn exe_path_has_no_verbatim_prefix() {
+        let exe = exe_path().expect("current_exe");
+        assert!(exe.is_absolute(), "exe path is not absolute: {exe:?}");
+        let text = exe.to_string_lossy();
+        assert!(
+            !text.starts_with(r"\\?\"),
+            "exe path still carries the verbatim prefix: {text}"
+        );
+    }
+
+    #[test]
+    fn registry_values_never_contain_verbatim_prefix() {
+        let exe = exe_path()
+            .expect("current_exe")
+            .to_string_lossy()
+            .into_owned();
+        for value in [
+            icon_value(&exe),
+            protocol_command(&exe),
+            autostart_command(&exe),
+            context_menu_command(&exe, "%1"),
+            context_menu_command(&exe, "%V"),
+        ] {
+            assert!(
+                !value.contains(r"\\?\"),
+                "registry value still contains the verbatim prefix: {value}"
+            );
+        }
+    }
+
+    /// 引号 / `%1` / `%V` / `--autostart` 的结构必须原样保留（票面明确不改）。
+    #[test]
+    fn registry_value_shapes_are_unchanged() {
+        let exe = r"C:\Program Files\rsTxtSearcher\rstxt-app.exe";
+        assert_eq!(
+            icon_value(exe),
+            r#""C:\Program Files\rsTxtSearcher\rstxt-app.exe",0"#
+        );
+        assert_eq!(
+            protocol_command(exe),
+            r#""C:\Program Files\rsTxtSearcher\rstxt-app.exe" "%1""#
+        );
+        assert_eq!(
+            autostart_command(exe),
+            r#""C:\Program Files\rsTxtSearcher\rstxt-app.exe" --autostart"#
+        );
+        assert_eq!(
+            context_menu_command(exe, "%V"),
+            r#""C:\Program Files\rsTxtSearcher\rstxt-app.exe" --path "%V""#
+        );
+    }
 }
