@@ -22,7 +22,7 @@ pub const FIELD_CONTENT_FUZZY: &str = "content_fuzzy";
 /// matching became literal substring, but the name stays jieba-tokenized for
 /// indexing — precise-mode queries recall name candidates through this field
 /// and verify them by reading the stored `name`. Old indexes are wiped and
-/// rebuilt by `ensure_index_schema` (schema drift, no migration code).
+/// rebuilt by [`DerivedPair::repair_all`] (schema drift, no migration code).
 pub const FIELD_NAME_FUZZY: &str = "name_fuzzy";
 pub const TOKENIZER_JIEBA: &str = "jieba";
 pub const TOKENIZER_FUZZY: &str = "cjk_ngram";
@@ -445,7 +445,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// Pre-#42 on-disk layout (8 fields, no `shard`/`label`): the exact drift
-    /// `ensure_index_schema` exists for — this is what `~/.rstxt/index`
+    /// [`DerivedPair::repair_all`] exists for — this is what `~/.rstxt/index`
     /// written before 2026-10-03 still carries.
     fn legacy_schema() -> Schema {
         let mut builder = Schema::builder();
