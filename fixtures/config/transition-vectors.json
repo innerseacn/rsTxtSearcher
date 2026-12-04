@@ -1,0 +1,223 @@
+{
+  "_comment": [
+    "One committed spec for two implementations of the config-save consequence table (decision #255, exec #261).",
+    "root_identity: replays `rootset::same` (Rust) and `sameRoot` (front-end, config-transition.ts) on both OS semantics.",
+    "transitions: the ordered effects of one save. `old` is the caller's baseline (backend: config.toml on disk;",
+    "settings page: the Config it loaded when the drawer opened). Overrides are laid on top of the platform defaults.",
+    "`expect` is the POSIX result; `expect_windows` overrides it where rootset::same folds case per component.",
+    "Effect names are wire names from Effect::as_str / ConfigEffect."
+  ],
+  "root_identity": [
+    {
+      "a": "/data/docs",
+      "b": "/data/docs/",
+      "unix": true,
+      "windows": true,
+      "note": "trailing separator normalises away"
+    },
+    {
+      "a": "/data/docs",
+      "b": "/data/docs/.",
+      "unix": true,
+      "windows": true,
+      "note": "trailing `.` normalises away"
+    },
+    {
+      "a": "/data//docs",
+      "b": "/data/docs",
+      "unix": true,
+      "windows": true,
+      "note": "duplicate separators collapse"
+    },
+    {
+      "a": "/data/docs",
+      "b": "/data/Docs",
+      "unix": false,
+      "windows": true,
+      "note": "case folds per component on Windows only"
+    },
+    {
+      "a": "/data/docs",
+      "b": "/data/other",
+      "unix": false,
+      "windows": false,
+      "note": "different last component"
+    },
+    {
+      "a": "/private",
+      "b": "/privates",
+      "unix": false,
+      "windows": false,
+      "note": "component prefix is not equality"
+    },
+    {
+      "a": "D:\\Docs",
+      "b": "d:\\docs",
+      "unix": false,
+      "windows": true,
+      "note": "drive-letter case folds on Windows"
+    },
+    {
+      "a": "D:\\Docs",
+      "b": "D:\\Docs\\",
+      "unix": false,
+      "windows": true,
+      "note": "backslash is a separator only on Windows"
+    },
+    {
+      "a": "D:\\Docs",
+      "b": "D:\\Docs\\.",
+      "unix": false,
+      "windows": true,
+      "note": "trailing `.` after a Windows separator"
+    },
+    {
+      "a": "D:/Docs",
+      "b": "D:\\Docs",
+      "unix": false,
+      "windows": true,
+      "note": "mixed separators fold on Windows"
+    },
+    {
+      "a": "D:\\Docs",
+      "b": "D:\\Other",
+      "unix": false,
+      "windows": false,
+      "note": "different Windows component"
+    },
+    {
+      "a": "\\\\server\\share\\Docs",
+      "b": "\\\\SERVER\\share\\docs\\",
+      "unix": false,
+      "windows": true,
+      "note": "UNC spelling, case-folded and trailing separator"
+    }
+  ],
+  "transitions": [
+    {
+      "id": "config-set-noop",
+      "command": "config_set",
+      "old": {},
+      "new": {},
+      "expect": ["save"],
+      "note": "an unchanged save only writes the file"
+    },
+    {
+      "id": "config-set-hotkey-before-save",
+      "command": "config_set",
+      "old": { "hotkey": "CommandOrControl+A" },
+      "new": { "hotkey": "CommandOrControl+B" },
+      "expect": ["hotkey_rebind", "save"],
+      "note": "ADR-0005 §6: apply-then-save"
+    },
+    {
+      "id": "config-set-context-menu-before-save",
+      "command": "config_set",
+      "old": { "context_menu": true },
+      "new": { "context_menu": false },
+      "expect": ["context_menu", "save"],
+      "note": "#123: registry keys first, file second"
+    },
+    {
+      "id": "config-set-language",
+      "command": "config_set",
+      "old": { "language": "zh" },
+      "new": { "language": "en" },
+      "expect": ["context_menu", "save", "tray_relabel"],
+      "note": "#159: language rewrites MUIVerb before save, retitles the tray after"
+    },
+    {
+      "id": "config-set-scan-root",
+      "command": "config_set",
+      "old": { "include_roots": ["/data/a"] },
+      "new": { "include_roots": ["/data/a", "/data/b"] },
+      "expect": ["save", "service_restart"],
+      "note": "scan-relevant field rebuilds the service"
+    },
+    {
+      "id": "config-set-watcher-flip",
+      "command": "config_set",
+      "old": { "watch_enabled": true },
+      "new": { "watch_enabled": false },
+      "expect": ["save", "watcher_flip"],
+      "note": "#99: flip in place, no restart"
+    },
+    {
+      "id": "config-set-scan-beats-watcher",
+      "command": "config_set",
+      "old": { "include_roots": ["/a"], "watch_enabled": true },
+      "new": { "include_roots": ["/b"], "watch_enabled": false },
+      "expect": ["save", "service_restart"],
+      "note": "the executor's else-if: a fresh service already carries the watcher flag"
+    },
+    {
+      "id": "config-set-local-index-on",
+      "command": "config_set",
+      "old": { "include_roots": ["/data/docs"] },
+      "new": { "include_roots": ["/data/docs"], "local_index_roots": ["/data/docs"] },
+      "expect": ["save", "local_index_restart_prompt"],
+      "note": "#250: library switch prompts for an app restart, never a silent service swap"
+    },
+    {
+      "id": "config-set-local-index-respelling",
+      "command": "config_set",
+      "old": { "include_roots": ["/data/docs"], "local_index_roots": ["/data/docs"] },
+      "new": { "include_roots": ["/data/docs"], "local_index_roots": ["/data/docs/./"] },
+      "expect": ["save"],
+      "note": "separator / `.` respelling is the same root — no false restart notice"
+    },
+    {
+      "id": "config-set-local-index-case-only",
+      "command": "config_set",
+      "old": { "include_roots": ["D:\\Docs"], "local_index_roots": ["D:\\Docs"] },
+      "new": { "include_roots": ["D:\\Docs"], "local_index_roots": ["d:\\docs"] },
+      "expect": ["save", "local_index_restart_prompt"],
+      "expect_windows": ["save"],
+      "note": "Windows folds the case, POSIX does not"
+    },
+    {
+      "id": "config-set-ui-only",
+      "command": "config_set",
+      "old": { "preview_wrap": true },
+      "new": { "preview_wrap": false, "theme": "dark" },
+      "expect": ["save"],
+      "note": "UI-only fields never reach the service"
+    },
+    {
+      "id": "config-set-everything",
+      "command": "config_set",
+      "old": {},
+      "new": {
+        "include_roots": ["/data"],
+        "exclude_dirs": ["skip"],
+        "exclude_patterns": [".zz"],
+        "skip_hidden": false,
+        "scan_interval": "daily",
+        "watch_enabled": false,
+        "local_index_roots": ["/data"],
+        "language": "en",
+        "hotkey": "CommandOrControl+K",
+        "theme": "dark",
+        "preview_wrap": false,
+        "context_menu": false
+      },
+      "expect": [
+        "hotkey_rebind",
+        "context_menu",
+        "save",
+        "tray_relabel",
+        "service_restart",
+        "local_index_restart_prompt"
+      ],
+      "note": "full table in execution order"
+    },
+    {
+      "id": "relocate-storage",
+      "command": "relocate_storage",
+      "old": {},
+      "new": {},
+      "expect": ["app_restart"],
+      "note": "ADR-0002: keyed by command, invisible to a Config diff"
+    }
+  ]
+}

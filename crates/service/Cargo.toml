@@ -17,3 +17,5 @@ tantivy = "0.26.2"
 # #130: the unlock e2e builds real encrypted samples in-test
 cfb = "0.14.0"
 rstxt-parsers = { path = "../parsers", features = ["test-support"] }
+# #261: replay the committed config-transition vector file
+serde_json = "1"
