@@ -3843,6 +3843,7 @@ dependencies = [
  "rstxt-core",
  "rstxt-parsers",
  "serde",
+ "serde_json",
  "tantivy",
  "toml 1.1.6+spec-1.1.0",
  "walkdir",

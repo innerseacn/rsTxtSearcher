@@ -18,6 +18,7 @@ import {
   type Config,
 } from "./ipc";
 import { applyStaticText, setLang, t, type TKey } from "./i18n";
+import { classifyConfigSet, sameRoot, type ConfigEffect } from "./config-transition";
 
 const IV_KEYS: Record<string, TKey> = {
   "30min": "iv30m",
@@ -26,6 +27,15 @@ const IV_KEYS: Record<string, TKey> = {
   "4h": "iv4h",
   daily: "ivDaily",
 };
+
+/** Notice text for a completed save, driven solely by the classify plan
+ *  (#261): an in-place library switch outranks everything (it needs an app
+ *  restart), then a service rebuild, otherwise the plain 「已保存」. */
+function savedTipKey(plan: ConfigEffect[]): TKey {
+  if (plan.includes("local_index_restart_prompt")) return "localIndexSavedRestart";
+  if (plan.includes("service_restart")) return "savedServiceRestart";
+  return "savedTip";
+}
 
 // #169: saveForm re-enters openSettings after every save, so a window-capture
 // keydown listener added per form would stack. Keep one detach handle and drop
@@ -206,7 +216,7 @@ export function refreshSettingsStatus(): void {
 
 export async function openSettings(
   onSaved: () => void,
-  opts?: { saved?: boolean; localRestart?: boolean },
+  opts?: { saved?: boolean; plan?: ConfigEffect[] },
 ): Promise<void> {
   // #169: a save re-enters openSettings; drop the previous form's capture
   // listener before any await so it can never stack or keep swallowing keys.
@@ -228,11 +238,6 @@ export async function openSettings(
   // 取不到时回落为空串 = 按不区分大小写之外的严格比较处理，绝不因拿不到
   // 平台把开关藏掉。
   const os = await platform().catch(() => "");
-  // #250: 后端 rootset::same 在 Windows 折叠大小写，配置允许 include 与 local
-  // 两份列表拼写大小写不同（config.rs::validate_accepts_case_different_equal_roots）。
-  // 开关必须认出这类就地根，否则任意保存都会把它当成「未勾选」而清掉。
-  const sameRoot = (a: string, b: string): boolean =>
-    os === "windows" ? a.toLowerCase() === b.toLowerCase() : a === b;
 
   const head = document.createElement("div");
   head.className = "set-head";
@@ -265,8 +270,7 @@ export async function openSettings(
   // #250: a save that switched libraries must keep the restart notice across
   // the post-save form rebuild — a plain 「已保存」 would hide the one action
   // that makes the switch take effect.
-  if (opts?.saved)
-    savedSpan.textContent = opts.localRestart ? t("localIndexSavedRestart") : t("savedTip");
+  if (opts?.saved) savedSpan.textContent = t(savedTipKey(opts.plan ?? []));
   const errSpan = document.createElement("span");
   errSpan.id = "set-err";
   saveBar.append(saveBtn, savedSpan, errSpan);
@@ -289,7 +293,7 @@ export async function openSettings(
   // represented by a toggle, so drop it instead of silently persisting an
   // invalid subset on save.
   const localRoots = new Set(
-    cfg.local_index_roots.filter((r) => roots.some((root) => sameRoot(root, r))),
+    cfg.local_index_roots.filter((r) => roots.some((root) => sameRoot(root, r, os))),
   );
   const list = document.createElement("ul");
   list.id = "roots-list";
@@ -879,25 +883,28 @@ export async function openSettings(
     applyStaticText();
   };
 
-  const saveForm = async (): Promise<boolean> => {
+  const saveForm = async (): Promise<ConfigEffect[]> => {
     errSpan.textContent = "";
     savedSpan.textContent = "";
     const next = buildNext();
     await configSet(next);
-    const localChanged =
-      next.local_index_roots.length !== cfg.local_index_roots.length ||
-      next.local_index_roots.some((r) => !cfg.local_index_roots.some((old) => sameRoot(old, r)));
-    savedSpan.textContent = localChanged ? t("localIndexSavedRestart") : t("savedTip");
+    // #261: the same table the backend just executed picks the notice. The
+    // baseline is this drawer's snapshot (`cfg`), not `old` from disk — the UI
+    // can only describe what the user changed relative to the form it showed.
+    // Root identity is shared with `rootset::same`, so a respelled root never
+    // raises the restart prompt.
+    const plan = classifyConfigSet(cfg, next, os);
+    savedSpan.textContent = t(savedTipKey(plan));
     applyUi(next);
     onSaved();
-    return localChanged;
+    return plan;
   };
 
   saveBtn.addEventListener("click", () => {
     void (async () => {
       try {
-        const localRestart = await saveForm();
-        await openSettings(onSaved, { saved: true, localRestart });
+        const plan = await saveForm();
+        await openSettings(onSaved, { saved: true, plan });
       } catch (e) {
         errSpan.textContent = t("saveFailed") + String(e);
       }

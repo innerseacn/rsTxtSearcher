@@ -18,7 +18,7 @@ use rstxt_core::search::{
 use rstxt_parsers::table::{
     delimited_rows_window, delimiter_for_ext, workbook_rows_window, RowsWindow,
 };
-use rstxt_service::config::{self, Config};
+use rstxt_service::config::{self, Config, ConfigTransition, Effect, SaveCommand};
 use rstxt_service::scanner::{ScanProgress, UpdateOutcome};
 use rstxt_service::service::{ReparseError, Service, ServiceStatus, UnlockError};
 use serde::{Deserialize, Serialize};
@@ -337,18 +337,6 @@ fn build_opts(req: &SearchReq) -> SearchOptions {
         limit: SEARCH_GUARD,
         offset: 0,
     }
-}
-
-/// Fields whose change forces a service restart (everything except UI-only
-/// theme/language/hotkey).
-fn scan_relevant(c: &Config) -> impl PartialEq {
-    (
-        c.include_roots.clone(),
-        c.exclude_dirs.clone(),
-        c.exclude_patterns.clone(),
-        c.skip_hidden,
-        c.scan_interval,
-    )
 }
 
 pub fn start_service(
@@ -889,53 +877,66 @@ pub async fn config_set(
     let old = config::load(&state.config_path).unwrap_or_default();
     let payload = cfg; // the wire name is `cfg`; keep it distinct from the typed value
     let cfg = config_from_payload(&payload, &old)?;
-    // 票 #115: 热键改动立即重绑定（不重启）。先 apply 再落盘：非法 / 被占用的
-    // 组合在这里就报错，既不写坏配置，也由 hotkey::apply 回滚到旧绑定。
-    if old.hotkey != cfg.hotkey {
-        crate::hotkey::apply(&app, &cfg.hotkey)?;
-    }
-    // 票 #123: 右键菜单按 hotkey 的 apply-then-save —— context_menu 或
-    // language 变了先应用（Windows 写 / 删 HKCU 两棵键），失败直接返回错误、
-    // 不落盘；切语言传的是新语言，MUIVerb 随之重写。与 #159 的 language
-    // 分支（落盘后就地重标托盘）共存，不回退它。
-    if old.context_menu != cfg.context_menu || old.language != cfg.language {
-        crate::context_menu::apply(cfg.context_menu, cfg.language)?;
-    }
-    config::save(&cfg, &state.config_path).map_err(|e| e.to_string())?;
-    // 票 #159: language 是纯 UI 字段，不触发服务重启；落盘后就地重标托盘
-    // 标题与菜单（不重建托盘、不动刷新线程）。
-    if old.language != cfg.language {
-        crate::tray::apply_language(&app, cfg.language);
-    }
-    if scan_relevant(&old) != scan_relevant(&cfg) {
-        let data_dir = state
-            .config_path
-            .parent()
-            .ok_or("config has no parent")?
-            .to_path_buf();
-        let _restart = state.restart.lock().map_err(|_| "restart lock poisoned")?;
-        // Take the old service out of the slot and drop it *outside* that
-        // lock: shutdown joins the scan thread, and `service_status` polls
-        // the same slot every 3s from the UI thread. While the slot is empty
-        // the status command reports idle rather than blocking.
-        let old_service = state
-            .service
-            .lock()
-            .map_err(|_| "service lock poisoned")?
-            .take();
-        drop(old_service);
-        let replacement = start_service(&app, &cfg, &data_dir)?;
-        let mut slot = state.service.lock().map_err(|_| "service lock poisoned")?;
-        *slot = Some(replacement);
-    } else if old.watch_enabled != cfg.watch_enabled {
-        // 票 #99: the watcher toggle is not scan-relevant — flip it in place so
-        // the change lands without paying a full service restart (and without
-        // disturbing a running scan). Held under the restart lock so a
-        // concurrent restart cannot interleave with the flip.
-        let _restart = state.restart.lock().map_err(|_| "restart lock poisoned")?;
-        let mut slot = state.service.lock().map_err(|_| "service lock poisoned")?;
-        if let Some(service) = slot.as_mut() {
-            service.set_watching(cfg.watch_enabled).map_err(|e| e.to_string())?;
+    // #255/#261: the consequence table — not this function — decides what a
+    // save implies and in which order. `SaveConfig` is the boundary step: the
+    // apply-then-save rows before it must fail *before* the new file is
+    // written, everything after it runs on the durable config. `AppRestart`
+    // belongs to `relocate_storage` and never appears on this command.
+    let plan = ConfigTransition::classify(&old, &cfg, SaveCommand::ConfigSet);
+    for step in plan.steps() {
+        match step.effect {
+            // 票 #115 / ADR-0005 §6: 热键改动立即重绑定（不重启）。先 apply 再
+            // 落盘：非法 / 被占用的组合在这里就报错，由 hotkey::apply 回滚旧绑定。
+            Effect::HotkeyRebind => crate::hotkey::apply(&app, &cfg.hotkey)?,
+            // 票 #123: 右键菜单同 apply-then-save（Windows 写 / 删 HKCU 两棵键），
+            // 失败直接返回、不落盘；切语言传的是新语言，MUIVerb 随之重写。
+            Effect::ContextMenuSync => {
+                crate::context_menu::apply(cfg.context_menu, cfg.language)?
+            }
+            Effect::SaveConfig => {
+                config::save(&cfg, &state.config_path).map_err(|e| e.to_string())?
+            }
+            // 票 #159: language 是纯 UI 字段；落盘后就地重标托盘标题与菜单
+            // （不重建托盘、不动刷新线程）。
+            Effect::TrayRelabel => crate::tray::apply_language(&app, cfg.language),
+            Effect::ServiceRestart => {
+                let data_dir = state
+                    .config_path
+                    .parent()
+                    .ok_or("config has no parent")?
+                    .to_path_buf();
+                let _restart = state.restart.lock().map_err(|_| "restart lock poisoned")?;
+                // Take the old service out of the slot and drop it *outside*
+                // that lock: shutdown joins the scan thread, and
+                // `service_status` polls the same slot every 3s from the UI
+                // thread. While the slot is empty the status command reports
+                // idle rather than blocking.
+                let old_service = state
+                    .service
+                    .lock()
+                    .map_err(|_| "service lock poisoned")?
+                    .take();
+                drop(old_service);
+                let replacement = start_service(&app, &cfg, &data_dir)?;
+                let mut slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+                *slot = Some(replacement);
+            }
+            // 票 #99: the watcher toggle is not scan-relevant — flip it in
+            // place so the change lands without paying a full service restart
+            // (and without disturbing a running scan). Held under the restart
+            // lock so a concurrent restart cannot interleave with the flip.
+            Effect::WatcherFlip => {
+                let _restart = state.restart.lock().map_err(|_| "restart lock poisoned")?;
+                let mut slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+                if let Some(service) = slot.as_mut() {
+                    service.set_watching(cfg.watch_enabled).map_err(|e| e.to_string())?;
+                }
+            }
+            // #250: an in-place library switch is surfaced by the settings page
+            // as "restart the app"; the IPC layer has nothing to execute.
+            Effect::LocalIndexRestartPrompt => {}
+            // Produced only by `SaveCommand::RelocateStorage` (ADR-0002).
+            Effect::AppRestart => {}
         }
     }
     Ok(())
@@ -1430,7 +1431,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            scan_relevant(&a) == scan_relevant(&b),
+            a.scan_relevant_eq(&b),
             "UI fields must not restart service"
         );
 
@@ -1439,7 +1440,7 @@ mod tests {
             ..b
         };
         assert!(
-            scan_relevant(&a) != scan_relevant(&b),
+            !a.scan_relevant_eq(&b),
             "roots change must restart"
         );
 
@@ -1448,7 +1449,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            scan_relevant(&a) != scan_relevant(&b),
+            !a.scan_relevant_eq(&b),
             "interval change restarts scheduler"
         );
     }
@@ -1464,7 +1465,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            scan_relevant(&a) == scan_relevant(&b),
+            a.scan_relevant_eq(&b),
             "the watcher toggle flips in place, not through a restart"
         );
     }
@@ -1479,7 +1480,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            scan_relevant(&a) == scan_relevant(&b),
+            a.scan_relevant_eq(&b),
             "context_menu must not restart the service"
         );
     }
@@ -1564,7 +1565,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            scan_relevant(&a) == scan_relevant(&b),
+            a.scan_relevant_eq(&b),
             "#250: switching libraries needs an explicit restart, not a silent service swap"
         );
     }

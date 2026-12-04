@@ -112,12 +112,12 @@ pub struct Config {
     #[serde(default)]
     pub language: Language,
     /// 预览「自动换行」（票 #139）：`true`（默认）文本预览折行显示；`false`
-    /// 维持横向滚动（`white-space: pre`）。纯前端偏好，不属于
-    /// `scan_relevant` —— 改动只落盘，绝不触发服务重启。
+    /// 维持横向滚动（`white-space: pre`）。纯前端偏好 —— 见
+    /// [`ConfigTransition::classify`]：改动只有「落盘」，没有别的后果。
     pub preview_wrap: bool,
     /// 资源管理器右键「在此搜索」（票 #123，#120 定案第 5 条）。`true`（默认）
-    /// 在 Windows 注册两棵 HKCU 右键键，`false` 删除。纯 UI 偏好，不进
-    /// `scan_relevant` —— 切换只落盘、绝不触发服务重启。容器级
+    /// 在 Windows 注册两棵 HKCU 右键键，`false` 删除。纯 UI 偏好 —— 见
+    /// [`ConfigTransition::classify`]：只有 `context_menu` 后果，绝无服务重启。容器级
     /// `#[serde(default)]` 让本字段加入前的旧 config.toml 加载为默认「开」；
     /// 不要加字段级 default，那会回退成 `bool::default()` 的 false。
     pub context_menu: bool,
@@ -169,6 +169,22 @@ impl Config {
             Ok(()) => Ok(()),
             Err(overlapping) => Err(ConfigError::OverlappingIndexRoots(overlapping)),
         }
+    }
+
+    /// The five scan fields whose change rebuilds the service, compared as a
+    /// unit. Everything else is UI-only, a watcher flip, or an explicit app
+    /// restart — the full list of consequences lives in
+    /// [`ConfigTransition::classify`], which is the only place allowed to
+    /// decide what a save implies.
+    ///
+    /// `local_index_roots` is deliberately absent (#250): switching in-place
+    /// libraries needs a user-driven app restart, never a silent service swap.
+    pub fn scan_relevant_eq(&self, other: &Self) -> bool {
+        self.include_roots == other.include_roots
+            && self.exclude_dirs == other.exclude_dirs
+            && self.exclude_patterns == other.exclude_patterns
+            && self.skip_hidden == other.skip_hidden
+            && self.scan_interval == other.scan_interval
     }
 }
 
@@ -309,6 +325,235 @@ pub fn save(config: &Config, path: &Path) -> Result<(), ConfigError> {
     let text = toml::to_string_pretty(config)?;
     std::fs::write(path, text)?;
     Ok(())
+}
+
+// ---- the config-save consequence table (decision #255, exec #261) ----
+//
+// One source of truth for "what does saving this config do, and in what
+// order". The executor in `ipc::config_set` walks the returned steps; it must
+// not grow a second opinion about which field implies which side effect.
+
+/// One consequence of a successful config write, named as it appears in the
+/// committed vector file (`fixtures/config/transition-vectors.json`).
+///
+/// [`Effect::SaveConfig`] is not a side effect but the boundary marker: steps
+/// listed before it must run *before* the file is written (a rejected hotkey or
+/// context-menu registration must leave the old config on disk), steps after it
+/// run only once the file is durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Effect {
+    /// Write `config.toml` (after validation).
+    SaveConfig,
+    /// Re-bind the global hotkey in place — apply-then-save.
+    HotkeyRebind,
+    /// Rewrite the Explorer context-menu registry keys (language switches
+    /// rewrite `MUIVerb` in the same pass) — apply-then-save.
+    ContextMenuSync,
+    /// Retitle the tray after the file is written; no rebuild, no thread churn.
+    TrayRelabel,
+    /// Tear down and rebuild the service (scan semantics changed).
+    ServiceRestart,
+    /// Flip the notify watcher in place (#99). Mutually exclusive with
+    /// [`Effect::ServiceRestart`], exactly like the executor's `else if`.
+    WatcherFlip,
+    /// Tell the user an app restart is needed for an in-place library switch
+    /// (#250). A UI consequence: the IPC layer has nothing to execute.
+    LocalIndexRestartPrompt,
+    /// Restart the whole app (ADR-0002 data-dir move). Produced only by
+    /// [`SaveCommand::RelocateStorage`], never by `config_set`.
+    AppRestart,
+}
+
+impl Effect {
+    /// Every consequence the table can produce — the coverage test replays the
+    /// committed vector file against this list so a new effect cannot be added
+    /// without a row.
+    pub const ALL: [Effect; 8] = [
+        Effect::SaveConfig,
+        Effect::HotkeyRebind,
+        Effect::ContextMenuSync,
+        Effect::TrayRelabel,
+        Effect::ServiceRestart,
+        Effect::WatcherFlip,
+        Effect::LocalIndexRestartPrompt,
+        Effect::AppRestart,
+    ];
+
+    /// Stable wire name shared with the front-end twin and the vector file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effect::SaveConfig => "save",
+            Effect::HotkeyRebind => "hotkey_rebind",
+            Effect::ContextMenuSync => "context_menu",
+            Effect::TrayRelabel => "tray_relabel",
+            Effect::ServiceRestart => "service_restart",
+            Effect::WatcherFlip => "watcher_flip",
+            Effect::LocalIndexRestartPrompt => "local_index_restart_prompt",
+            Effect::AppRestart => "app_restart",
+        }
+    }
+}
+
+/// Where a step's mandate comes from. The two ADR rows are pinned by name in
+/// the tests: they come from decisions that a future field diff must not be
+/// able to infer away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectSource {
+    /// Plain consequence of the field diff.
+    ConfigDiff,
+    /// ADR-0002: moving the data dir ends in an app restart.
+    Adr0002,
+    /// ADR-0005 decision 6: a hotkey change applies immediately.
+    Adr0005Section6,
+}
+
+impl EffectSource {
+    /// The label asserted verbatim in tests and mirrored by the front-end map.
+    pub fn label(self) -> &'static str {
+        match self {
+            EffectSource::ConfigDiff => "config diff",
+            EffectSource::Adr0002 => "ADR-0002",
+            EffectSource::Adr0005Section6 => "ADR-0005 §6",
+        }
+    }
+}
+
+/// An effect plus the decision that mandates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    pub effect: Effect,
+    pub source: EffectSource,
+}
+
+/// The ordered consequences of one save. `steps` is execution order; the
+/// [`Effect::SaveConfig`] step splits "before the file is written" from after.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Consequences {
+    steps: Vec<Step>,
+}
+
+impl Consequences {
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    pub fn effects(&self) -> impl Iterator<Item = Effect> + '_ {
+        self.steps.iter().map(|s| s.effect)
+    }
+
+    pub fn has(&self, effect: Effect) -> bool {
+        self.steps.iter().any(|s| s.effect == effect)
+    }
+
+    pub fn step(&self, effect: Effect) -> Option<Step> {
+        self.steps.iter().copied().find(|s| s.effect == effect)
+    }
+
+    pub fn position(&self, effect: Effect) -> Option<usize> {
+        self.steps.iter().position(|s| s.effect == effect)
+    }
+
+    fn new(steps: Vec<Step>) -> Self {
+        Consequences { steps }
+    }
+}
+
+/// The command whose consequences are being classified. The table is keyed by
+/// command because ADR-0002's restart belongs to `relocate_storage` — it is a
+/// different IPC command, invisible to any `Config` diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveCommand {
+    ConfigSet,
+    RelocateStorage,
+}
+
+/// Pure classifier: `old` is the baseline the caller trusts (the app passes the
+/// copy read from disk at the start of `config_set`; the settings page passes
+/// the copy it loaded when the drawer opened), `new` is what will be written.
+///
+/// No I/O and no index access — the caller owns persistence and locking. The
+/// baseline difference is intentional: the backend must act on what is actually
+/// on disk, while the UI can only describe what the user changed relative to
+/// the form it showed.
+pub struct ConfigTransition;
+
+impl ConfigTransition {
+    pub fn classify(old: &Config, new: &Config, command: SaveCommand) -> Consequences {
+        match command {
+            SaveCommand::ConfigSet => Self::config_set(old, new),
+            // ADR-0002: a storage move copies the data dir, flips the pointer
+            // and restarts the process. The config file itself is not the
+            // vehicle; nothing else in this table applies.
+            SaveCommand::RelocateStorage => Consequences::new(vec![Step {
+                effect: Effect::AppRestart,
+                source: EffectSource::Adr0002,
+            }]),
+        }
+    }
+
+    fn config_set(old: &Config, new: &Config) -> Consequences {
+        let diff = EffectSource::ConfigDiff;
+        let mut steps = Vec::new();
+
+        // ADR-0005 §6: apply-then-save. A rejected or occupied accelerator
+        // returns an error here, before the file is touched.
+        if old.hotkey != new.hotkey {
+            steps.push(Step {
+                effect: Effect::HotkeyRebind,
+                source: EffectSource::Adr0005Section6,
+            });
+        }
+        // #123: same apply-then-save reason for the HKCU keys; a language
+        // switch arrives with the new MUIVerb in the same call.
+        if old.context_menu != new.context_menu || old.language != new.language {
+            steps.push(Step {
+                effect: Effect::ContextMenuSync,
+                source: diff,
+            });
+        }
+
+        steps.push(Step {
+            effect: Effect::SaveConfig,
+            source: diff,
+        });
+
+        // #159: language is UI-only; retitle the tray after the file is written.
+        if old.language != new.language {
+            steps.push(Step {
+                effect: Effect::TrayRelabel,
+                source: diff,
+            });
+        }
+        // Repair branch, mirroring the executor's `else if`: a scan change
+        // rebuilds the service; a watcher-only change flips it in place (#99).
+        if !old.scan_relevant_eq(new) {
+            steps.push(Step {
+                effect: Effect::ServiceRestart,
+                source: diff,
+            });
+        } else if old.watch_enabled != new.watch_enabled {
+            steps.push(Step {
+                effect: Effect::WatcherFlip,
+                source: diff,
+            });
+        }
+        // #250: switching in-place libraries needs an app restart — the user
+        // is told, the service is not silently swapped.
+        if !same_root_list(&old.local_index_roots, &new.local_index_roots) {
+            steps.push(Step {
+                effect: Effect::LocalIndexRestartPrompt,
+                source: diff,
+            });
+        }
+
+        Consequences::new(steps)
+    }
+}
+
+/// Order-sensitive list equality with [`rootset::same`] per root, so a
+/// separator / `.` / (on Windows) case-only respelling is not a library switch.
+fn same_root_list(a: &[PathBuf], b: &[PathBuf]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| rootset::same(x, y))
 }
 
 #[cfg(test)]
@@ -761,5 +1006,340 @@ preview_wrap = false
             rstxt_core::library_layout::parse("").unwrap().local_index_dirs(),
             Vec::<PathBuf>::new()
         );
+    }
+
+    // ---- consequence table (#255 / #261) ----
+
+    #[test]
+    fn scan_relevant_ignores_ui_only_fields() {
+        let a = Config::default();
+        let b = Config {
+            theme: Theme::Dark,
+            language: Language::En,
+            hotkey: "Cmd+K".into(),
+            ..Default::default()
+        };
+        assert!(
+            a.scan_relevant_eq(&b),
+            "UI fields must not restart the service"
+        );
+
+        let b = Config {
+            include_roots: vec![PathBuf::from("/x")],
+            ..b
+        };
+        assert!(!a.scan_relevant_eq(&b), "roots change must restart");
+
+        let b = Config {
+            scan_interval: ScanInterval::TwoHours,
+            ..Default::default()
+        };
+        assert!(
+            !a.scan_relevant_eq(&b),
+            "interval change restarts the scheduler"
+        );
+    }
+
+    #[test]
+    fn watch_toggle_is_not_scan_relevant() {
+        // #99: the watcher flips in place; only the table knows that.
+        let a = Config::default();
+        let b = Config {
+            watch_enabled: false,
+            ..Default::default()
+        };
+        assert!(a.scan_relevant_eq(&b), "the watcher toggle flips in place");
+        let plan = ConfigTransition::classify(&a, &b, SaveCommand::ConfigSet);
+        assert!(plan.has(Effect::WatcherFlip));
+        assert!(!plan.has(Effect::ServiceRestart));
+    }
+
+    #[test]
+    fn context_menu_toggle_is_not_scan_relevant() {
+        // #123: pure UI preference, no service restart.
+        let a = Config::default();
+        let b = Config {
+            context_menu: !a.context_menu,
+            ..Default::default()
+        };
+        assert!(a.scan_relevant_eq(&b), "context_menu must not restart");
+        let plan = ConfigTransition::classify(&a, &b, SaveCommand::ConfigSet);
+        assert!(plan.has(Effect::ContextMenuSync));
+        assert!(!plan.has(Effect::ServiceRestart));
+    }
+
+    #[test]
+    fn local_index_roots_stays_out_of_scan_relevant() {
+        // #250: switching libraries needs an explicit restart, not a silent
+        // service swap — the table reports it as a user-facing prompt instead.
+        let b = Config {
+            include_roots: vec![PathBuf::from("/data")],
+            local_index_roots: vec![PathBuf::from("/data")],
+            ..Default::default()
+        };
+        let old = Config {
+            include_roots: vec![PathBuf::from("/data")],
+            ..Default::default()
+        };
+        assert!(
+            old.scan_relevant_eq(&b),
+            "#250: the library switch is not a scan-relevant change"
+        );
+        let plan = ConfigTransition::classify(&old, &b, SaveCommand::ConfigSet);
+        assert!(plan.has(Effect::LocalIndexRestartPrompt));
+        assert!(!plan.has(Effect::ServiceRestart));
+    }
+
+    #[test]
+    fn classify_walks_every_consequence_in_execution_order() {
+        let old = Config::default();
+        let new = Config {
+            include_roots: vec![PathBuf::from("/data")],
+            exclude_dirs: vec!["skip".into()],
+            exclude_patterns: vec![".zz".into()],
+            skip_hidden: false,
+            scan_interval: ScanInterval::Daily,
+            watch_enabled: !old.watch_enabled,
+            local_index_roots: vec![PathBuf::from("/data")],
+            language: Language::En,
+            hotkey: "CommandOrControl+K".into(),
+            theme: Theme::Dark,
+            preview_wrap: false,
+            context_menu: !old.context_menu,
+        };
+        let plan = ConfigTransition::classify(&old, &new, SaveCommand::ConfigSet);
+        assert_eq!(
+            plan.effects().map(Effect::as_str).collect::<Vec<_>>(),
+            vec![
+                "hotkey_rebind",
+                "context_menu",
+                "save",
+                "tray_relabel",
+                "service_restart",
+                "local_index_restart_prompt",
+            ],
+            "full table, fixed order"
+        );
+        // The boundary is real: both apply-then-save steps precede the write.
+        let save = plan.position(Effect::SaveConfig).unwrap();
+        assert!(plan.position(Effect::HotkeyRebind).unwrap() < save);
+        assert!(plan.position(Effect::ContextMenuSync).unwrap() < save);
+        // Everything else follows the durable write.
+        for effect in [
+            Effect::TrayRelabel,
+            Effect::ServiceRestart,
+            Effect::LocalIndexRestartPrompt,
+        ] {
+            assert!(plan.position(effect).unwrap() > save, "{effect:?} after save");
+        }
+    }
+
+    #[test]
+    fn classify_pins_the_adr_sources_by_name() {
+        let old = Config::default();
+        let new = Config {
+            hotkey: "CommandOrControl+K".into(),
+            ..Default::default()
+        };
+        let plan = ConfigTransition::classify(&old, &new, SaveCommand::ConfigSet);
+        assert_eq!(
+            plan.step(Effect::HotkeyRebind).unwrap().source.label(),
+            "ADR-0005 §6",
+            "the immediate hotkey row is a decision, not a diff inference"
+        );
+
+        let relocate =
+            ConfigTransition::classify(&old, &new, SaveCommand::RelocateStorage);
+        assert_eq!(
+            relocate.effects().map(Effect::as_str).collect::<Vec<_>>(),
+            vec!["app_restart"],
+            "relocate_storage is keyed by command, not by a Config diff"
+        );
+        assert_eq!(
+            relocate.steps()[0].source.label(),
+            "ADR-0002",
+            "the app restart row is pinned to ADR-0002"
+        );
+    }
+
+    #[test]
+    fn classify_ui_only_change_just_saves() {
+        let old = Config::default();
+        let new = Config {
+            preview_wrap: !old.preview_wrap,
+            theme: Theme::Dark,
+            ..Default::default()
+        };
+        let plan = ConfigTransition::classify(&old, &new, SaveCommand::ConfigSet);
+        assert_eq!(
+            plan.effects().map(Effect::as_str).collect::<Vec<_>>(),
+            vec!["save"]
+        );
+    }
+
+    #[test]
+    fn classify_service_restart_supersedes_watcher_flip() {
+        // Mirrors the executor's else-if: when both change, only the restart
+        // runs (a fresh service already carries the new watcher flag).
+        let old = Config {
+            include_roots: vec![PathBuf::from("/a")],
+            ..Default::default()
+        };
+        let new = Config {
+            include_roots: vec![PathBuf::from("/b")],
+            watch_enabled: !old.watch_enabled,
+            ..Default::default()
+        };
+        let plan = ConfigTransition::classify(&old, &new, SaveCommand::ConfigSet);
+        assert!(plan.has(Effect::ServiceRestart));
+        assert!(!plan.has(Effect::WatcherFlip));
+    }
+
+    #[test]
+    fn local_index_respelling_is_not_a_library_switch() {
+        // Parity with `rootset::same`: separator / `.` respellings must not
+        // raise the restart prompt, or every save would show a false notice.
+        let old = Config {
+            include_roots: vec![PathBuf::from("/data/docs")],
+            local_index_roots: vec![PathBuf::from("/data/docs")],
+            ..Default::default()
+        };
+        let new = Config {
+            include_roots: vec![PathBuf::from("/data/docs")],
+            local_index_roots: vec![PathBuf::from("/data/docs/./")],
+            ..Default::default()
+        };
+        let plan = ConfigTransition::classify(&old, &new, SaveCommand::ConfigSet);
+        assert!(!plan.has(Effect::LocalIndexRestartPrompt));
+        assert_eq!(
+            plan.effects().map(Effect::as_str).collect::<Vec<_>>(),
+            vec!["save"]
+        );
+    }
+
+    #[test]
+    fn baseline_is_the_callers_choice_and_changes_the_plan() {
+        // The backend classifies against `config::load` at save time; the
+        // settings page classifies against the copy it loaded when the drawer
+        // opened. When another writer changed the file meanwhile the two plans
+        // differ — deliberately: the backend must act on disk, the UI can only
+        // describe the form it showed. This test documents that seam.
+        let drawer_open = Config::default();
+        let disk_now = Config {
+            language: Language::En,
+            ..Default::default()
+        };
+        let next = Config {
+            language: Language::Zh,
+            ..Default::default()
+        };
+        let from_drawer = ConfigTransition::classify(&drawer_open, &next, SaveCommand::ConfigSet);
+        let from_disk = ConfigTransition::classify(&disk_now, &next, SaveCommand::ConfigSet);
+        assert!(!from_drawer.has(Effect::TrayRelabel), "no language change from the drawer baseline");
+        assert!(from_disk.has(Effect::TrayRelabel), "disk still says en → tray retitle");
+    }
+
+    // ---- committed vector table, replayed on this side ----
+
+    fn vector_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/config/transition-vectors.json")
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RootCase {
+        a: String,
+        b: String,
+        unix: bool,
+        windows: bool,
+        #[serde(default)]
+        note: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct TransitionCase {
+        id: String,
+        command: String,
+        old: serde_json::Value,
+        new: serde_json::Value,
+        expect: Vec<String>,
+        #[serde(default)]
+        expect_windows: Option<Vec<String>>,
+        #[serde(default)]
+        note: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct VectorTable {
+        root_identity: Vec<RootCase>,
+        transitions: Vec<TransitionCase>,
+    }
+
+    fn vector_table() -> VectorTable {
+        let text = std::fs::read_to_string(vector_path()).expect("vector file is committed");
+        serde_json::from_str(&text).expect("vector file parses")
+    }
+
+    /// Overlay a partial JSON object on [`Config::default`] and deserialize, so
+    /// each vector row only spells out the fields it changes.
+    fn config_from_overrides(v: &serde_json::Value) -> Config {
+        let mut base = serde_json::to_value(Config::default()).unwrap();
+        let obj = v.as_object().expect("overrides must be an object");
+        let base_obj = base.as_object_mut().unwrap();
+        for (k, val) in obj {
+            base_obj.insert(k.clone(), val.clone());
+        }
+        serde_json::from_value(base).expect("overrides fit Config")
+    }
+
+    #[test]
+    fn transition_vectors_cover_every_effect_and_replay_here() {
+        let table = vector_table();
+        let mut seen: Vec<&'static str> = Vec::new();
+        for case in &table.transitions {
+            let command = match case.command.as_str() {
+                "config_set" => SaveCommand::ConfigSet,
+                "relocate_storage" => SaveCommand::RelocateStorage,
+                other => panic!("{}: unknown command {other}", case.id),
+            };
+            let old = config_from_overrides(&case.old);
+            let new = config_from_overrides(&case.new);
+            let plan = ConfigTransition::classify(&old, &new, command);
+            let want = if cfg!(windows) {
+                case.expect_windows.as_ref().unwrap_or(&case.expect)
+            } else {
+                &case.expect
+            };
+            let got: Vec<&str> = plan.effects().map(Effect::as_str).collect();
+            assert_eq!(&got, &want.iter().map(String::as_str).collect::<Vec<_>>(), "{}: {}", case.id, case.note);
+            for name in want {
+                if let Some(effect) = Effect::ALL.iter().find(|e| e.as_str() == name) {
+                    if !seen.contains(&effect.as_str()) {
+                        seen.push(effect.as_str());
+                    }
+                }
+            }
+        }
+        for effect in Effect::ALL {
+            assert!(
+                seen.contains(&effect.as_str()),
+                "vector table has no row producing {}",
+                effect.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn root_identity_vectors_agree_with_rootset_same() {
+        let table = vector_table();
+        assert!(!table.root_identity.is_empty(), "parity corpus must not be empty");
+        for case in &table.root_identity {
+            let same = rootset::same(Path::new(&case.a), Path::new(&case.b));
+            let want = if cfg!(windows) { case.windows } else { case.unix };
+            assert_eq!(
+                same, want,
+                "{:?} vs {:?} ({}): rootset::same disagrees with the vector",
+                case.a, case.b, case.note
+            );
+        }
     }
 }
