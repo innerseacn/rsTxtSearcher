@@ -265,10 +265,22 @@ impl Service {
 
         std::fs::create_dir_all(data_dir)?;
 
-        // Same schema pre-flight as `setup_state`: start_in is also entered
-        // directly (service restart after settings save, tests), and the
-        // registry open below must see a wiped baseline on mismatch.
-        rstxt_core::schema::ensure_index_schema(data_dir)?;
+        // Same derived-pair pre-flight as `setup_state`: start_in is also
+        // entered directly (service restart after settings save, tests), and
+        // the registry open below must see a wiped baseline on mismatch.
+        // #259: one repair pass for the main library plus every in-place
+        // library that can exist. A root that is gone is skipped here (and by
+        // the local-root loop below anyway); the pass never falls back to the
+        // global data dir for it.
+        let mut derived_dirs = Vec::with_capacity(1 + cfg.local_index_roots.len());
+        derived_dirs.push(data_dir.to_path_buf());
+        derived_dirs.extend(
+            cfg.local_index_roots
+                .iter()
+                .filter(|root| root.is_dir())
+                .map(|root| config::local_index_dir(root)),
+        );
+        rstxt_core::schema::DerivedPair::repair_all(&derived_dirs)?;
 
         let index = open_or_create_index(&data_dir.join("index"))?;
         let registry = Registry::open(&data_dir.join("meta.db"))?;
@@ -908,7 +920,11 @@ fn open_or_create_index(index_dir: &Path) -> Result<Index, ServiceError> {
 fn build_local_index(root: &Path, cfg: &Config, failures_log: &Path) -> Result<LocalIndex, ServiceError> {
     let data_dir = config::local_index_dir(root);
     std::fs::create_dir_all(&data_dir)?;
-    rstxt_core::schema::ensure_index_schema(&data_dir)?;
+    // Second pre-flight for this library: `start_in` repairs existing roots
+    // before any library is built, but `build_local_index` also owns the
+    // invariant for the dir it is about to open (and is entered directly in
+    // tests). A pair that `start_in` just repaired is a strict no-op here.
+    rstxt_core::schema::DerivedPair::repair_all(std::slice::from_ref(&data_dir))?;
     let index = open_or_create_index(&data_dir.join("index"))?;
     let registry = Registry::open(&data_dir.join("meta.db"))?;
     // `Index` is an Arc-backed handle: clone it into the writer so the LocalIndex
@@ -1078,12 +1094,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// An empty Tantivy index paired with a "already indexed" meta.db baseline
-    /// used to survive every restart (the incremental scan saw no changed
-    /// files) — leaving the in-place library permanently unsearchable. The
-    /// startup pre-flight must wipe both so the full scan rebuilds it.
+    /// A *missing* Tantivy index (`index/` deleted) paired with an "already
+    /// indexed" meta.db baseline used to survive every restart (the
+    /// incremental scan saw no changed files) — leaving the in-place library
+    /// permanently unsearchable. The startup pre-flight must wipe the stale
+    /// baseline and log the repair code in the library's own `startup.log`.
+    /// (#259: this is repair class 1, `no-index-stale-baseline` — not an
+    /// "empty index", which is the separate 0-docs class.)
     #[test]
-    fn empty_index_with_stale_baseline_rebuilds_on_restart() {
+    fn missing_index_with_stale_baseline_rebuilds_on_restart() {
         use rstxt_core::library_set::{LibrarySet, LocalOpenError};
         use rstxt_core::search::{search_with_total_multi, Mode, SearchOptions};
 
@@ -1109,6 +1128,17 @@ mod tests {
 
         let service = Service::start_in(cfg, vec![root.clone()], &data_dir, |_| {}).unwrap();
         assert!(service.wait_idle(Duration::from_secs(10)), "restart scan done");
+
+        // #259: every repair writes `<code>: <message>` into the wiped dir's
+        // own startup.log — the stable code is the machine-readable half.
+        let repair_log = std::fs::read_to_string(
+            config::local_index_dir(&root).join("logs").join("startup.log"),
+        )
+        .expect("a repair must be logged in the in-place library's startup.log");
+        assert!(
+            repair_log.contains("no-index-stale-baseline"),
+            "stable repair code missing from startup.log: {repair_log}"
+        );
 
         let main = rstxt_core::schema::open_index_or_create(&data_dir.join("index"))
             .unwrap()
