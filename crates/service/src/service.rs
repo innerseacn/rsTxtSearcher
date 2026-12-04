@@ -935,15 +935,19 @@ fn build_local_index(root: &Path, cfg: &Config, failures_log: &Path) -> Result<L
 /// #201 stage 4: build the watcher's routing table. Every configured local
 /// root gets an entry; a root whose library failed to build has `scanner=None`
 /// so its events are dropped (never redirected to the global library).
+/// [`WatchTarget::new`] caches each root's spellings once, here — routing a
+/// debounced event must not `canonicalize` (#251 / #257).
 fn watch_targets_for(local_roots: &[PathBuf], local_indexes: &[LocalIndex]) -> Vec<WatchTarget> {
     local_roots
         .iter()
-        .map(|root| WatchTarget {
-            root: root.clone(),
-            scanner: local_indexes
-                .iter()
-                .find(|l| rootset::same(&l.root, root))
-                .map(|l| Arc::clone(&l.scanner)),
+        .map(|root| {
+            WatchTarget::new(
+                root.clone(),
+                local_indexes
+                    .iter()
+                    .find(|l| rootset::same(&l.root, root))
+                    .map(|l| Arc::clone(&l.scanner)),
+            )
         })
         .collect()
 }

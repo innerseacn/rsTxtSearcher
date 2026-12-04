@@ -11,10 +11,14 @@
 //!
 //! One set now owns both decisions:
 //!
-//! - [`LibrarySet::reader_for`] is the only path→library routing rule. It
-//!   reuses [`crate::rootset`] for the prefix test (no second spelling logic)
-//!   and picks the longest matching root; a path under no in-place root
-//!   belongs to the main library.
+//! - [`owner`] is the single path→library decision (decision #251 A, exec
+//!   #257). Every surface that asks "whose library holds this path" — the IPC
+//!   reader, the watcher router and the scanner's backstop guard — calls it
+//!   with the same two inputs: the configured roots and their **cached**
+//!   spellings. It reuses [`crate::rootset`] for the prefix test (no second
+//!   spelling logic) and picks the longest matching configured root.
+//! - [`LibrarySet::reader_for`] is the read-surface wrapper: a path under no
+//!   in-place root belongs to the main library.
 //! - Ownership is **explicit, never a fallback**. A container whose owning
 //!   library has no body returns that library's empty result, even when the
 //!   main library happens to hold a body for the same path. This is the
@@ -49,11 +53,49 @@ pub enum LocalOpenError<E> {
     Failed(E),
 }
 
+/// Which configured root owns `path` — the one ownership primitive every
+/// library surface derives from (decision #251 A, exec #257).
+///
+/// `locals` yields `(configured_root, every accepted spelling of that root)`
+/// pairs. A root matches when **any** of its spellings contains `path`
+/// ([`rootset::under`]), so a symlink / junction-resolved event still lands in
+/// the library that owns the configured root. Among the matching roots the
+/// longest **configured** spelling wins — the length of the configured root,
+/// not of the spelling that happened to match, so an alias never changes the
+/// ranking. `None` means no configured root owns the path.
+///
+/// The spellings are cached inputs, never computed here: this is the preview /
+/// snippet path, and [`rootset::under`] is I/O-free by contract
+/// ([`crate::rootset`] module docs). A caller builds the table once, at
+/// construction time, with [`rootset::spellings`].
+pub fn owner<'a, I>(path: &Path, locals: I) -> Option<usize>
+where
+    I: IntoIterator<Item = (&'a Path, &'a [PathBuf])>,
+{
+    let mut best: Option<usize> = None;
+    let mut best_len = 0usize;
+    for (i, (root, spellings)) in locals.into_iter().enumerate() {
+        if !spellings.iter().any(|s| rootset::under(path, s)) {
+            continue;
+        }
+        let len = root.as_os_str().as_encoded_bytes().len();
+        if len > best_len {
+            best = Some(i);
+            best_len = len;
+        }
+    }
+    best
+}
+
 /// All libraries a read surface sees: the mandatory main library plus zero or
 /// more in-place libraries, each paired with the root that owns its paths.
 pub struct LibrarySet {
     main: tantivy::IndexReader,
     locals: Vec<(PathBuf, tantivy::IndexReader)>,
+    /// Accepted spellings per local root, paired by index with `locals`.
+    /// Computed once in [`LibrarySet::from_parts`] — ownership must not
+    /// `canonicalize` per preview / snippet request.
+    spellings: Vec<Vec<PathBuf>>,
 }
 
 impl fmt::Debug for LibrarySet {
@@ -76,15 +118,25 @@ impl LibrarySet {
         strict: bool,
     ) -> Result<Self, E> {
         let mut out = Vec::new();
+        let mut spellings = Vec::new();
         for (root, opened) in locals {
             match opened {
-                Ok(reader) => out.push((root, reader)),
+                Ok(reader) => {
+                    // Cached once, here: every later `reader_for` is pure path
+                    // algebra (`owner`), never a `canonicalize`.
+                    spellings.push(rootset::spellings(&root));
+                    out.push((root, reader));
+                }
                 Err(LocalOpenError::Missing(_)) if !strict => {}
                 Err(LocalOpenError::Missing(err)) => return Err(err),
                 Err(LocalOpenError::Failed(err)) => return Err(err),
             }
         }
-        Ok(Self { main, locals: out })
+        Ok(Self {
+            main,
+            locals: out,
+            spellings,
+        })
     }
 
     /// Agent entry point: open every reader from `DataPaths`, read-only.
@@ -114,24 +166,20 @@ impl LibrarySet {
         Self::from_parts(main, locals, strict)
     }
 
-    /// Resolve which library owns `path`. Longest matching root wins; a path
-    /// under no in-place root belongs to the main library. Ownership is
-    /// explicit — there is deliberately no "try another reader for a body"
-    /// step, so a private library's path cannot leak to the main library.
+    /// Resolve which library owns `path` — the thin read-surface wrapper over
+    /// [`owner`] with the cached spellings. A path under no in-place root
+    /// belongs to the main library. Ownership is explicit — there is
+    /// deliberately no "try another reader for a body" step, so a private
+    /// library's path cannot leak to the main library.
     pub fn reader_for(&self, path: &str) -> &tantivy::IndexReader {
-        let path = Path::new(path);
-        let mut best: Option<&tantivy::IndexReader> = None;
-        let mut best_len = 0usize;
-        for (root, reader) in &self.locals {
-            if rootset::under(path, root) {
-                let len = root.as_os_str().as_encoded_bytes().len();
-                if len > best_len {
-                    best = Some(reader);
-                    best_len = len;
-                }
-            }
-        }
-        best.unwrap_or(&self.main)
+        let owned = owner(
+            Path::new(path),
+            self.locals
+                .iter()
+                .map(|(root, _)| root.as_path())
+                .zip(self.spellings.iter().map(Vec::as_slice)),
+        );
+        owned.map_or(&self.main, |i| &self.locals[i].1)
     }
 
     /// All readers, main first — the fan-out input for `search_with_total_multi`.
@@ -305,6 +353,132 @@ mod tests {
                 "schema drift is refused in both modes (strict={strict})"
             );
         }
+    }
+
+    /// #257 parity: the in-place root is configured under one spelling and the
+    /// path arrives under the other. Both spellings must route to the local
+    /// library — that is the whole point of caching `rootset::spellings` — and
+    /// the cross case (configured spelling owned locally, body only in main)
+    /// must still not fall back.
+    #[cfg(unix)]
+    #[test]
+    fn cached_spellings_route_both_sides_of_a_symlink_to_the_local_library() {
+        let base = temp_dir("spellings");
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let resolved_doc = real.join("private.pdf");
+        let configured_secret = link.join("secret.pdf");
+        let main = reader_with(&[
+            (resolved_doc.to_str().unwrap(), "MAIN 不能泄露"),
+            (configured_secret.to_str().unwrap(), "MAIN 不能泄露"),
+        ]);
+        let local = reader_with(&[(resolved_doc.to_str().unwrap(), "LOCAL")]);
+        let set = set(main, vec![(link.to_str().unwrap(), local)]);
+
+        assert_eq!(
+            set.preview_of(resolved_doc.to_str().unwrap(), None).text.as_deref(),
+            Some("LOCAL"),
+            "a path in the resolved spelling belongs to the configured local root"
+        );
+        let cross = set.preview_of(configured_secret.to_str().unwrap(), None);
+        assert!(
+            cross.text.is_none(),
+            "the configured spelling is owned by the local library too — never the main body"
+        );
+
+        drop(set);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// #257: ownership reads the spellings cached at construction. Once the
+    /// alias is gone a fresh `rootset::spellings` would collapse to the
+    /// configured path only, so the second set below demonstrates what the
+    /// cache buys: the live set keeps routing the resolved path home, while a
+    /// set built after the unlink no longer does.
+    #[cfg(unix)]
+    #[test]
+    fn reader_for_never_recanonicalizes_after_construction() {
+        let base = temp_dir("cached");
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let doc = real.join("a.pdf");
+        let doc_str = doc.to_str().unwrap();
+
+        let main = reader_with(&[(doc_str, "MAIN")]);
+        let local = reader_with(&[(doc_str, "LOCAL")]);
+        let set = set(main, vec![(link.to_str().unwrap(), local)]);
+        assert_eq!(
+            set.preview_of(doc_str, None).text.as_deref(),
+            Some("LOCAL"),
+            "the cached resolved spelling owns the path"
+        );
+
+        std::fs::remove_file(&link).unwrap();
+        assert_eq!(
+            set.preview_of(doc_str, None).text.as_deref(),
+            Some("LOCAL"),
+            "routing reads the construction-time cache, not a per-request canonicalize"
+        );
+
+        // The discriminating half: with the alias gone, a *new* spelling table
+        // has no resolved entry, so the resolved path falls back to main. A
+        // per-request canonicalize would have made the live set behave like
+        // this — it must not.
+        let fresh_main = reader_with(&[(doc_str, "MAIN")]);
+        let fresh_local = reader_with(&[(doc_str, "LOCAL")]);
+        let fresh = LibrarySet::from_parts(
+            fresh_main,
+            vec![(
+                link.clone(),
+                Ok::<_, LocalOpenError<String>>(fresh_local),
+            )],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fresh.preview_of(doc_str, None).text.as_deref(),
+            Some("MAIN"),
+            "control: without the cached alias the resolved path is not owned"
+        );
+
+        drop(fresh);
+        drop(set);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// #257: the primitive's own contract — match on any spelling, rank by the
+    /// configured root's byte length (an alias that resolves deeper must not
+    /// steal ownership from a longer configured root).
+    #[cfg(unix)]
+    #[test]
+    fn owner_ranks_by_configured_length_not_by_the_matching_spelling() {
+        let base = temp_dir("owner-rank");
+        let private = base.join("private");
+        let deep = private.join("deep");
+        let link = base.join("link");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::os::unix::fs::symlink(&deep, &link).unwrap();
+
+        let private_spellings = rootset::spellings(&private);
+        let link_spellings = rootset::spellings(&link);
+        let locals = [
+            (private.as_path(), private_spellings.as_slice()),
+            (link.as_path(), link_spellings.as_slice()),
+        ];
+        let doc = deep.join("c.pdf");
+        assert_eq!(
+            owner(&doc, locals),
+            Some(0),
+            "the longer configured root wins even though the alias resolves deeper"
+        );
+        assert_eq!(owner(&base.join("elsewhere/c.pdf"), locals), None);
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     fn built_index_dir(index_dir: &Path) {

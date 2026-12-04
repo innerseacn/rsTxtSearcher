@@ -328,6 +328,11 @@ pub struct Scanner {
     /// cleanup on upgrade). Read-only roots that failed to build are included
     /// here too — "skipped" must never mean "fell back to the global library".
     local_roots: Vec<PathBuf>,
+    /// Every accepted spelling of each `local_roots` entry, paired by index.
+    /// Computed once in [`Scanner::with_local_roots`]: the notify funnel asks
+    /// "is this path someone else's" per event, and that must not
+    /// `canonicalize` (decision #251 A, exec #257).
+    local_spellings: Vec<Vec<PathBuf>>,
 }
 
 /// Which entry point is asking for admission, and therefore whether an
@@ -383,6 +388,7 @@ impl Scanner {
             pending_ops: 0,
             failures_log,
             local_roots: Vec::new(),
+            local_spellings: Vec::new(),
         }
     }
 
@@ -391,6 +397,9 @@ impl Scanner {
     /// `local_index_roots` entry; a per-library scanner keeps the default empty
     /// set. Consumed by [`Scanner::should_skip_file`] / [`Scanner::admit`].
     pub(crate) fn with_local_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        // Cached once, at the same moment the roots arrive (#257): the notify
+        // funnel consults this table per event.
+        self.local_spellings = roots.iter().map(|r| rootset::spellings(r)).collect();
         self.local_roots = roots;
         self
     }
@@ -468,7 +477,17 @@ impl Scanner {
         // never this one. The watcher normally routes its events to that
         // library; this guard is the backstop for any event that reaches the
         // global scanner by another path (and sweeps a pre-stage-4 stale row).
-        if self.local_roots.iter().any(|r| rootset::under(path, r)) {
+        // Ownership is the shared `library_set::owner` rule (#251 / #257), so a
+        // symlink-resolved event judges the same as the watcher and the reader.
+        if rstxt_core::library_set::owner(
+            path,
+            self.local_roots
+                .iter()
+                .map(PathBuf::as_path)
+                .zip(self.local_spellings.iter().map(Vec::as_slice)),
+        )
+        .is_some()
+        {
             if self.registry.get(&path_str)?.is_some() {
                 self.remove_file(path)?;
             }
@@ -1578,6 +1597,62 @@ mod tests {
         assert_eq!(result.files_total, Some(2), "only a.txt and b.txt are candidates");
         assert_eq!(result.files_seen, 2, "main walk sees the same set");
         assert!(result.done);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #257 parity: the global scanner's backstop guard answers with the same
+    /// ownership rule as the reader and the watcher. The in-place root is
+    /// configured under a symlink spelling; a notify-style path arrives in the
+    /// resolved spelling. Before the shared primitive this fell through and the
+    /// privacy file was indexed into the global library.
+    #[cfg(unix)]
+    #[test]
+    fn admit_backstop_owns_the_resolved_spelling_of_a_local_root() {
+        let base = std::env::temp_dir().join(format!(
+            "rstxt-scanner-owner-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real").join("private");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("a.txt"), "私密正文").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(base.join("real"), &link).unwrap();
+
+        let cfg = Config {
+            include_roots: vec![base.clone()],
+            ..Default::default()
+        };
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let registry = Registry::open(&data.join("meta.db")).unwrap();
+        let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
+        let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+        let mut scanner = Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"))
+            .with_local_roots(vec![link.join("private")]);
+
+        let resolved = real.join("a.txt");
+        assert_eq!(
+            scanner.update_if_changed(&resolved).unwrap(),
+            UpdateOutcome::Ignored,
+            "the resolved spelling belongs to the in-place library, not the global one"
+        );
+        assert!(
+            scanner
+                .registry()
+                .get(resolved.to_str().unwrap())
+                .unwrap()
+                .is_none(),
+            "nothing may be written to the global registry for an owned path"
+        );
+        // The configured spelling is owned for the same reason.
+        assert_eq!(
+            scanner
+                .update_if_changed(&link.join("private").join("a.txt"))
+                .unwrap(),
+            UpdateOutcome::Ignored
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -40,32 +40,37 @@ struct Pending {
 /// watcher even when its own library could not be created.
 pub struct WatchTarget {
     pub root: PathBuf,
+    /// Every accepted spelling of `root`, computed once by [`WatchTarget::new`].
+    /// An event may arrive symlink-resolved and must still be owned by this
+    /// library; recomputing per event would `canonicalize` on the debounce path.
+    pub spellings: Vec<PathBuf>,
     pub scanner: Option<Arc<Mutex<Scanner>>>,
 }
 
-/// Which configured in-place root owns `path` (longest matching root wins, the
-/// same rule the IPC `ReaderSet::reader_for` uses). `None` means the global
-/// library. Uses the shared `core::rootset` path-identity rule so Windows case
-/// drift cannot misroute an event.
-fn target_index(path: &Path, locals: &[WatchTarget]) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    let mut best_len = 0usize;
-    for (i, target) in locals.iter().enumerate() {
-        // check every spelling of the root, not just the configured one: a
-        // notify event may arrive symlink-resolved and must still be owned by
-        // this library (never fall through to the global scanner).
-        if rootset::spellings(&target.root)
-            .iter()
-            .any(|s| rootset::under(path, s))
-        {
-            let len = target.root.as_os_str().as_encoded_bytes().len();
-            if len > best_len {
-                best = Some(i);
-                best_len = len;
-            }
+impl WatchTarget {
+    /// The only constructor: caches the spellings so routing is pure path
+    /// algebra (#251 / #257).
+    pub fn new(root: PathBuf, scanner: Option<Arc<Mutex<Scanner>>>) -> Self {
+        let spellings = rootset::spellings(&root);
+        Self {
+            root,
+            spellings,
+            scanner,
         }
     }
-    best
+}
+
+/// Which configured in-place root owns `path` (longest matching root wins —
+/// the same [`rstxt_core::library_set::owner`] rule the read surfaces use).
+/// `None` means the global library. Every spelling of each root is checked, so
+/// a symlink-resolved notify event cannot misroute.
+fn target_index(path: &Path, locals: &[WatchTarget]) -> Option<usize> {
+    rstxt_core::library_set::owner(
+        path,
+        locals
+            .iter()
+            .map(|t| (t.root.as_path(), t.spellings.as_slice())),
+    )
 }
 
 pub struct Watcher {
@@ -315,16 +320,14 @@ mod tests {
     use super::*;
 
     fn target(root: &str) -> WatchTarget {
-        WatchTarget {
-            root: PathBuf::from(root),
-            scanner: None,
-        }
+        WatchTarget::new(PathBuf::from(root), None)
     }
 
-    /// #201 stage 4 (coordinator invariant 6): a symlink-resolved event path
-    /// must still be owned by the local library whose root was configured by
-    /// the other spelling — otherwise it falls through to the global scanner
-    /// and breaks the isolation. Uses the scanner's own `RootSpelling` set.
+    /// #201 stage 4 (coordinator invariant 6) / #257: a symlink-resolved event
+    /// path must still be owned by the local library whose root was configured
+    /// by the other spelling — otherwise it falls through to the global scanner
+    /// and breaks the isolation. Both sides of the alias are asserted so the
+    /// parity with `LibrarySet::reader_for` is explicit.
     #[cfg(unix)]
     #[test]
     fn target_index_routes_symlink_resolved_event_to_local_root() {
@@ -340,14 +343,52 @@ mod tests {
         let link = link_parent.join("private");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        let locals = vec![WatchTarget {
-            root: link.clone(),
-            scanner: None,
-        }];
+        let locals = vec![WatchTarget::new(link.clone(), None)];
         // notify reports the canonical path; config held the symlink spelling.
         assert_eq!(target_index(&real.join("a.txt"), &locals), Some(0));
         assert_eq!(target_index(&link.join("b.txt"), &locals), Some(0));
         assert_eq!(target_index(&base.join("elsewhere").join("c.txt"), &locals), None);
+
+        // #257: the spelling table is cached at construction. Routing keeps
+        // working for the resolved spelling after the alias disappears; a
+        // fresh target no longer resolves it.
+        std::fs::remove_file(&link).unwrap();
+        assert_eq!(
+            target_index(&real.join("a.txt"), &locals),
+            Some(0),
+            "routing reads the cached spellings, not a per-event canonicalize"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #257: the deeper root may be configured through an alias — its
+    /// *resolved* spelling still outranks the parent's configured spelling,
+    /// exactly as `owner` does for the reader and the scanner.
+    #[cfg(unix)]
+    #[test]
+    fn target_index_parity_with_reader_tie_break_on_nested_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "rstxt-watch-nested-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let docs = base.join("docs");
+        let private = docs.join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let alias = docs.join("alias");
+        std::os::unix::fs::symlink(&private, &alias).unwrap();
+
+        let locals = vec![
+            target(docs.to_str().unwrap()),
+            WatchTarget::new(alias.clone(), None),
+        ];
+        assert_eq!(
+            target_index(&private.join("a.txt"), &locals),
+            Some(1),
+            "the deeper root owns its resolved spelling even when configured via an alias"
+        );
+        assert_eq!(target_index(&docs.join("public/a.txt"), &locals), Some(0));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1,12 +1,13 @@
 //! Root identity primitives — one component-wise fold, every caller derives
 //! from it (decision #225 A, exec #230).
 //!
-//! This is deliberately *not* a library router: `owner(path)` / reader choice
-//! belong to a separate decision. What lives here is the small, shared answer
-//! to "do these two paths name the same directory", "is this path at or below
-//! that root", and "are these roots pairwise disjoint". The three adapters
-//! (service config / scanner+service / app IPC) used to carry three slightly
-//! different answers; they now all call this module.
+//! This is deliberately *not* a library router: the "which library owns this
+//! path" decision lives in [`crate::library_set::owner`] (#251 / #257), which
+//! consumes this module's [`under`] and [`spellings`]. What lives here is the
+//! small, shared answer to "do these two paths name the same directory", "is
+//! this path at or below that root", and "are these roots pairwise disjoint".
+//! The three adapters (service config / scanner+service / app IPC) used to
+//! carry three slightly different answers; they now all call this module.
 //!
 //! ADR-0006 决策 6 is preserved: the configured spelling is the key (display /
 //! registry / index), the comparison is a case-insensitive *component* prefix
