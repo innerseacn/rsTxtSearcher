@@ -17,6 +17,7 @@ use rstxt_core::shards::FileShard;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::config::{self, Config};
+use crate::profile::{Stage, ScanProfile};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScanProgress {
@@ -333,6 +334,10 @@ pub struct Scanner {
     /// "is this path someone else's" per event, and that must not
     /// `canonicalize` (decision #251 A, exec #257).
     local_spellings: Vec<Vec<PathBuf>>,
+    /// #277 stage telemetry. The log path is derived from `failures_log`'s
+    /// parent so no constructor signature changes; the gate is read once per
+    /// process, and when off every `start` returns `None` (no clock, no alloc).
+    profile: ScanProfile,
 }
 
 /// Which entry point is asking for admission, and therefore whether an
@@ -379,6 +384,7 @@ impl Scanner {
     ) -> Self {
         let roots = config.include_roots.clone();
         let root_spellings = roots.iter().flat_map(|r| rootset::spellings(r)).collect();
+        let profile_log = failures_log.with_file_name("scan-profile.log");
         Scanner {
             registry,
             indexer,
@@ -389,7 +395,31 @@ impl Scanner {
             failures_log,
             local_roots: Vec::new(),
             local_spellings: Vec::new(),
+            profile: ScanProfile::new(profile_log),
         }
+    }
+
+    /// Start a stage clock, or `None` when profiling is off.
+    fn stage_start(&self, stage: Stage) -> Option<Instant> {
+        self.profile.start(stage)
+    }
+
+    /// Close a stage clock. `None` is the disabled path: nothing to record.
+    fn stage_finish(&mut self, stage: Stage, start: Option<Instant>, path: &Path) {
+        if let Some(start) = start {
+            self.profile.record(stage, start.elapsed(), path);
+        }
+    }
+
+    /// One commit, timed as the `commit` stage. Used by the periodic gate,
+    /// the explicit end-of-scan commit, and the single-file paths alike.
+    fn commit_timed(&mut self) -> Result<(), ScanError> {
+        let start = self.stage_start(Stage::Commit);
+        let result = self.indexer.commit();
+        self.stage_finish(Stage::Commit, start, Path::new("<commit>"));
+        result?;
+        self.pending_ops = 0;
+        Ok(())
     }
 
     /// #201 stage 4: mark the roots whose content lives in a separate in-place
@@ -467,6 +497,15 @@ impl Scanner {
     /// verdict — otherwise the two ledgers (or the two spellings) disagree.
     /// Only the final signature comparison depends on mode.
     fn admit(&mut self, path: &Path, mode: AdmitMode) -> Result<Admit, ScanError> {
+        // #277: one clock around the whole chain, including every early
+        // return (Unchanged / Unsupported / Removed are real admission work).
+        let start = self.stage_start(Stage::Admit);
+        let outcome = self.admit_inner(path, mode);
+        self.stage_finish(Stage::Admit, start, path);
+        outcome
+    }
+
+    fn admit_inner(&mut self, path: &Path, mode: AdmitMode) -> Result<Admit, ScanError> {
         // 票 #84: every path is keyed by its configured spelling before
         // anything else looks at it, so the walk and the watcher can never
         // write the same file under two spellings.
@@ -673,7 +712,10 @@ impl Scanner {
         previous: Option<FileRecord>,
         password: Option<&str>,
     ) -> Result<UpdateOutcome, StoreError> {
-        match rstxt_parsers::extract_with_password(path, password) {
+        let extract_start = self.stage_start(Stage::Extract);
+        let extracted = rstxt_parsers::extract_with_password(path, password);
+        self.stage_finish(Stage::Extract, extract_start, path);
+        match extracted {
             Ok(ext) => {
                 let rec = Self::record_for(path, mtime, size);
                 // E3/E4 office extractors will return `Vec<FileShard>`; today
@@ -681,11 +723,24 @@ impl Scanner {
                 // The multi-shard path is `Indexer::upsert_shards` — no other
                 // change needed in the scanner.
                 let shards = vec![FileShard::single(&ext.text)];
-                self.indexer.upsert_shards(&rec, &shards).map_err(StoreError::scan)?;
+                let index_start = self.stage_start(Stage::Index);
+                let indexed = self
+                    .indexer
+                    .upsert_shards(&rec, &shards)
+                    .map_err(StoreError::scan);
+                self.stage_finish(Stage::Index, index_start, path);
+                indexed?;
                 // 票 #98: an extractable file leaves the coverage ledger, so a
                 // path is never counted as both unsupported and indexed.
-                self.registry.remove_unsupported(&rec.path).map_err(StoreError::scan)?;
-                self.registry.upsert(&rec).map_err(StoreError::scan)?;
+                let registry_start = self.stage_start(Stage::Registry);
+                let registered = (|| -> Result<(), StoreError> {
+                    self.registry
+                        .remove_unsupported(&rec.path)
+                        .map_err(StoreError::scan)?;
+                    self.registry.upsert(&rec).map_err(StoreError::scan)
+                })();
+                self.stage_finish(Stage::Registry, registry_start, path);
+                registered?;
                 self.pending_ops += 1;
                 self.maybe_commit().map_err(StoreError::scan)?;
                 Ok(UpdateOutcome::Indexed)
@@ -710,7 +765,12 @@ impl Scanner {
                         if previous.is_some() {
                             self.remove_file(path).map_err(StoreError::scan)?;
                         }
-                        self.record_unsupported(path, mtime, size).map_err(StoreError::scan)?;
+                        let registry_start = self.stage_start(Stage::Registry);
+                        let registered = self
+                            .record_unsupported(path, mtime, size)
+                            .map_err(StoreError::scan);
+                        self.stage_finish(Stage::Registry, registry_start, path);
+                        registered?;
                         return Ok(UpdateOutcome::Unsupported);
                     }
                     if previous.is_some() {
@@ -720,8 +780,12 @@ impl Scanner {
                     return Ok(UpdateOutcome::Ignored);
                 };
                 let rec = Self::record_for(path, mtime, size);
-                self.record_failure(rec, reason, e.fail_detail(), previous.as_ref())
-                    .map_err(StoreError::scan)?;
+                let registry_start = self.stage_start(Stage::Registry);
+                let registered = self
+                    .record_failure(rec, reason, e.fail_detail(), previous.as_ref())
+                    .map_err(StoreError::scan);
+                self.stage_finish(Stage::Registry, registry_start, path);
+                registered?;
                 // #51: never silent — the registry row is the queryable record, and the
                 // scanner failure log is the human-readable one (manual checklist ③).
                 self.log_failure(path, &e);
@@ -817,6 +881,9 @@ impl Scanner {
         // before anything is keyed. Idempotent: re-scanning the same root adds
         // nothing.
         self.note_scan_roots(roots);
+        // #277: one pass = one log line. Watcher events between scans also
+        // enter `update_if_changed`, but their samples are cleared here.
+        self.profile.reset();
         let start = Instant::now();
         let registry_rows = self.registry.list()?;
         let total_hint = registry_rows
@@ -885,25 +952,36 @@ impl Scanner {
                         cancelled = true;
                         break 'roots;
                     }
-                    let Ok(entry) = entry_res else { continue };
+                    // #277: walk time ends at the admission boundary, so it
+                    // measures enumeration + exclusion, not the file's work.
+                    let walk_start = self.stage_start(Stage::Walk);
+                    let Ok(entry) = entry_res else {
+                        self.stage_finish(Stage::Walk, walk_start, root);
+                        continue;
+                    };
                     if entry.file_type().is_dir() {
+                        self.stage_finish(Stage::Walk, walk_start, entry.path());
                         continue;
                     }
                     let path = entry.path();
                     if self.should_skip_file(path) {
+                        self.stage_finish(Stage::Walk, walk_start, path);
                         continue;
                     }
                     // 票 #84: the sweep below compares these keys, so `seen` has to
                     // hold the same spelling the registry does.
                     seen.insert(self.key_for(path).to_string_lossy().into_owned());
                     progress.files_seen += 1;
+                    self.stage_finish(Stage::Walk, walk_start, path);
                     let outcome = self.update_if_changed(path);
                     progress.record_outcome(path, outcome, &mut seen_unsupported_exts);
                     if last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
                         absorb_candidate_total(&total_rx, &mut progress);
                         progress.elapsed = start.elapsed();
                         progress.refresh_eta(total_hint);
+                        let emit_start = self.stage_start(Stage::Emit);
                         on_progress(&progress);
+                        self.stage_finish(Stage::Emit, emit_start, Path::new("<progress>"));
                         last_emit = Some(Instant::now());
                     }
                 }
@@ -917,12 +995,14 @@ impl Scanner {
 
         if cancelled {
             // partial walk: committing what we indexed is safe, sweeping is not
-            self.indexer.commit()?;
-            self.pending_ops = 0;
+            self.commit_timed()?;
             progress.elapsed = start.elapsed();
             absorb_candidate_total(&total_rx, &mut progress);
             progress.refresh_eta(total_hint);
+            let emit_start = self.stage_start(Stage::Emit);
             on_progress(&progress);
+            self.stage_finish(Stage::Emit, emit_start, Path::new("<progress>"));
+            self.profile.finish(roots, progress.elapsed, "cancelled");
             return Ok(progress);
         }
 
@@ -976,17 +1056,22 @@ impl Scanner {
         // the rollups are maintained incrementally; one recompute after the
         // sweep keeps a long-lived database from drifting away from the
         // drilldown it summarizes.
-        self.registry.recompute_unsupported_counts()?;
+        let registry_start = self.stage_start(Stage::Registry);
+        let recomputed = self.registry.recompute_unsupported_counts();
+        self.stage_finish(Stage::Registry, registry_start, Path::new("<sweep>"));
+        recomputed?;
 
         progress.unsupported_exts = seen_unsupported_exts.len() as u64;
 
-        self.indexer.commit()?;
-        self.pending_ops = 0;
+        self.commit_timed()?;
         progress.done = true;
         progress.elapsed = start.elapsed();
         absorb_candidate_total(&total_rx, &mut progress);
         progress.refresh_eta(total_hint);
+        let emit_start = self.stage_start(Stage::Emit);
         on_progress(&progress);
+        self.stage_finish(Stage::Emit, emit_start, Path::new("<progress>"));
+        self.profile.finish(roots, progress.elapsed, "complete");
         Ok(progress)
     }
 
@@ -997,9 +1082,7 @@ impl Scanner {
     /// Commit pending index ops immediately (used by the watcher after each
     /// debounced event batch so searches see fresh results).
     pub fn commit(&mut self) -> Result<(), ScanError> {
-        self.indexer.commit()?;
-        self.pending_ops = 0;
-        Ok(())
+        self.commit_timed()
     }
 
     /// File-level exclusions for one walk entry: `skip_hidden` (票 #81) and
@@ -1022,8 +1105,7 @@ impl Scanner {
 
     fn maybe_commit(&mut self) -> Result<(), ScanError> {
         if self.pending_ops >= COMMIT_EVERY {
-            self.indexer.commit()?;
-            self.pending_ops = 0;
+            self.commit_timed()?;
         }
         Ok(())
     }
@@ -1429,6 +1511,69 @@ mod tests {
         let outcome = scanner.update_if_changed(&index_file).unwrap();
         assert!(matches!(outcome, UpdateOutcome::Ignored), "got {outcome:?}");
         assert_eq!(scanner.registry().count_files().unwrap(), 0, "no corpus row");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #277: the telemetry is wired into the real scan pipeline, not just
+    /// unit-tested in isolation. One enabled pass writes a full seven-stage
+    /// line; a disabled pass writes nothing at all.
+    #[test]
+    fn scan_writes_profile_log_only_when_enabled() {
+        let base =
+            std::env::temp_dir().join(format!("rstxt-profile-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("corpus");
+        let data = base.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(root.join("a.txt"), "hello world").unwrap();
+        std::fs::write(root.join("b.rs"), "fn main() {}").unwrap();
+        let log = data.join("logs").join("scan-profile.log");
+
+        {
+            let registry = Registry::open(&data.join("meta.db")).unwrap();
+            let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
+            let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+            let cfg = Config {
+                include_roots: vec![root.clone()],
+                ..Default::default()
+            };
+            let mut scanner =
+                Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"));
+            scanner.profile = ScanProfile::new_at(log.clone(), true);
+            let progress = scanner.scan(std::slice::from_ref(&root), |_| {}).unwrap();
+            assert_eq!(progress.files_indexed, 2);
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        for token in [
+            "status=complete",
+            "walk:n=",
+            "admit:n=",
+            "extract:n=",
+            "extract[text]:n=",
+            "extract[code]:n=",
+            "index:n=",
+            "registry:n=",
+            "commit:n=",
+            "emit:n=",
+        ] {
+            assert!(text.contains(token), "missing {token} in: {text}");
+        }
+
+        let quiet_data = base.join("quiet");
+        std::fs::create_dir_all(&quiet_data).unwrap();
+        let quiet_log = quiet_data.join("logs").join("scan-profile.log");
+        let registry = Registry::open(&quiet_data.join("meta.db")).unwrap();
+        let index = rstxt_core::schema::open_index_or_create(&quiet_data.join("index")).unwrap();
+        let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let mut scanner = Scanner::new(registry, indexer, cfg, quiet_data.join("scan-failures.log"));
+        scanner.scan(std::slice::from_ref(&root), |_| {}).unwrap();
+        assert!(!quiet_log.exists(), "gate off writes no log");
 
         let _ = std::fs::remove_dir_all(&base);
     }

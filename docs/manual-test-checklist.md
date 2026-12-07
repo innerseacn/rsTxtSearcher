@@ -244,3 +244,19 @@
 - [ ] **① 设置页保存提示文案（触发词：设置 → 修改扫描根 / 语言 / 就地库 → 保存）** — 改扫描语义显示「已保存，服务已按新设置重启」；切换就地库显示「已保存，重启应用后生效」；其余显示「已保存」。
 - [ ] **② Windows 根路径大小写 parity（触发词：设置 → 就地索引勾选 → 把某根写成不同大小写再保存）** — 不出现重启应用提示；WSL 无法验证真机 Windows 行为。
 
+## AT. 阶段耗时埋点（#277 / #264 定案 D）
+
+> 定案 D（#264，2026-12-08 grill）：本轮**只做埋点，不实现并行**；A/B/C 待数据到手后另开决策票。零新依赖，阶段用 `Instant` 累计；`RSTXT_PROFILE` 存在且非 `0` 即开、启动时读一次，关时计时代码完全不执行。阶段 = walk / admit / extract / `indexer.upsert_shards` / registry / commit / progress emit，extract 按 `category_for_path` 的 `Category` 细分；每阶段记 Duration + 次数 + 最慢 Top-10（path + 耗时）。出口 `<数据目录>/logs/scan-profile.log`，首行 run id（时间戳+pid）、app 版本、平台、`include_roots` 原样拼写。Windows 原生检出 `D:\dev\rsTxtSearcher`，`RSTXT_HOME=D:\tmp\rstxt-manual`。GS 闸门只证明代码绿，**不声称已真机验证**；本节 checkbox 未逐项 PASS 前不得关 #277。
+
+> 2026-12-08 自动实测：Windows 原生 **release** 二进制（`D:\tmp\rstxt-verify-target\release\rstxt-app.exe`，内嵌 `frontend/dist`，从当前 WSL 源码复制到 `D:\tmp\rstxt-verify-src\` 后 MSVC 构建，未改动 `D:\dev\rsTxtSearcher`）。三轮由 `D:\tmp\rstxt-verify-src\run-handtests.ps1` 驱动，原始输出 `D:\tmp\rstxt-handtest-results.txt`。debug 二进制会去连 `localhost:1420` 的 Vite dev server，独立运行时窗口报拒绝连接——那是 dev 约定，release 内嵌前端无此问题。
+
+- [x] **① 真实语料日志（触发词：RSTXT_PROFILE / scan-profile.log / 阶段耗时；样本 `D:\work\材料`）** — 设 `RSTXT_PROFILE=1` 启动应用，等首轮全量扫描结束，打开 `D:\tmp\rstxt-manual-real\logs\scan-profile.log`。
+  期望：末尾追加一轮完整记录，首行含 run id（时间戳+pid）、app 版本、平台与 `include_roots` 原样拼写；七个阶段各有 Duration + 次数 + 最慢 Top-10（path 与耗时）；extract 段按 `Category` 细分，维度名与类目表一致，不出现自造格式标签。
+  实测：`run=1796663322291-24240 … platform=windows-"x86_64" roots=["D:\\work\\材料"] status=complete`；walk/admit/extract/index/registry/commit/emit 七阶段与 `extract[text|word|sheet|slides|pdf]` 五类目全在，Top-10 路径含中文原文；meta.db `files=207 failed=3 unsupported=8`。
+- [x] **② 生成 500 文件样本同口径（触发词：生成样本 / 500 文件 / `D:\tmp\rstxt-profile\`）** — 在 Windows 原生检出跑 `python3 scripts/generate-profile-corpus.py`（默认输出 `D:\tmp\rstxt-profile\`），得到 500 个混合类目文件（text/code/csv/xlsx/xls/docx/doc/pptx/ppt/pdf + 少量数 MB 大文件），把它配成扫描根，同样带 `RSTXT_PROFILE=1` 跑一轮。
+  期望：日志结构与①逐字段一致、run id 不同；两轮日志可并排对比；样本由生成器可复现。
+  实测：`run=1796663567204-5276 … status=complete`，与①字段集合一致、run id 不同；500 文件全索引（`files=500 failed=0 unsupported=0`），`extract[code|text|sheet|word|slides|pdf]` 六类目齐全；生成器同参数二次运行 SHA256 汇总一致。
+- [x] **③ env 开关关闭零副作用（触发词：RSTXT_PROFILE / 关闭 / 零开销）** — 去掉 `RSTXT_PROFILE` 再跑一轮同目录扫描。
+  期望：不新增 `scan-profile.log` 记录；进度条 / 计数 / 失败账 / 搜索结果与开埋点时一致（埋点不改变用户可见行为）。
+  实测：`D:\tmp\rstxt-manual-quiet\logs\scan-profile.log` 不存在；`rstxt-agent stats` 与②逐字段相同（`files_indexed=500`、`by_category` 六类目同值、`files_failed=0`、`unsupported_total=0`）；`search profiling --mode precise` 两轮 `total=250`、前 5 条 hits 逐字节相同。**headless proxy 声明**：计数/失败账/搜索结果经 agent CLI 只读核对，进度条观感未逐帧肉眼观察（②日志 `emit:n=21` 证明 emit 阶段仍在跑）。
+
