@@ -1,5 +1,6 @@
-650
-# Windows baseline: 653 Linux/macOS tests minus the 4 Unix-only symlink_roots
+654
+# Windows baseline: 655 Linux/macOS tests minus the 4 Unix-only symlink_roots
 # tests (service/tests/symlink_roots.rs), minus the 5 Unix-only #257 library_set
-# spelling tests, plus the 6 Windows-only #263 shell-integration tests.
+# spelling tests, plus the 6 Windows-only #263 shell-integration tests, plus
+# the 2 Windows-only #275 verbatim-rootset tests.
 # Keep this in sync with test-count-baseline.txt after every batch.
