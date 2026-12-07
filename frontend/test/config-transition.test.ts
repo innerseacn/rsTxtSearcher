@@ -28,17 +28,23 @@ interface RootCase {
   note?: string;
 }
 
+/** An override may name a field's committed default instead of spelling it out. */
+type Overrides = Partial<{
+  [K in keyof TransitionConfig]: TransitionConfig[K] | "$default";
+}>;
+
 interface TransitionCase {
   id: string;
   command: string;
-  old: Partial<TransitionConfig>;
-  new: Partial<TransitionConfig>;
+  old: Overrides;
+  new: Overrides;
   expect: ConfigEffect[];
   expect_windows?: ConfigEffect[];
   note?: string;
 }
 
 interface VectorTable {
+  defaults: TransitionConfig;
   root_identity: RootCase[];
   transitions: TransitionCase[];
 }
@@ -48,18 +54,21 @@ const table = JSON.parse(
   readFileSync(join(root, "fixtures/config/transition-vectors.json"), "utf8"),
 ) as VectorTable;
 
-/** The fields the table reads, at the same defaults as `Config::default`. */
+/** The fields the table reads. Single source: the fixture's `defaults` mirror
+ *  of Rust `Config::default()` — the Rust test `vector_defaults_match_config_default`
+ *  asserts the mirror stays byte-equal, so this side can no longer drift to
+ *  `[]` silently. */
 const DEFAULTS: TransitionConfig = {
-  include_roots: [],
-  local_index_roots: [],
-  exclude_dirs: [],
-  exclude_patterns: [],
-  skip_hidden: true,
-  scan_interval: "30min",
-  watch_enabled: true,
-  language: "zh",
-  context_menu: true,
-  hotkey: "CommandOrControl+Shift+Space",
+  include_roots: table.defaults.include_roots,
+  local_index_roots: table.defaults.local_index_roots,
+  exclude_dirs: table.defaults.exclude_dirs,
+  exclude_patterns: table.defaults.exclude_patterns,
+  skip_hidden: table.defaults.skip_hidden,
+  scan_interval: table.defaults.scan_interval,
+  watch_enabled: table.defaults.watch_enabled,
+  language: table.defaults.language,
+  context_menu: table.defaults.context_menu,
+  hotkey: table.defaults.hotkey,
 };
 
 const ALL_EFFECTS: ConfigEffect[] = [
@@ -73,8 +82,15 @@ const ALL_EFFECTS: ConfigEffect[] = [
   "app_restart",
 ];
 
-function withOverrides(o: Partial<TransitionConfig>): TransitionConfig {
-  return { ...DEFAULTS, ...o };
+function withOverrides(o: Overrides): TransitionConfig {
+  const resolved: Record<string, unknown> = {};
+  for (const [field, value] of Object.entries(o)) {
+    resolved[field] =
+      value === "$default"
+        ? (table.defaults as unknown as Record<string, unknown>)[field]
+        : value;
+  }
+  return { ...DEFAULTS, ...resolved } as TransitionConfig;
 }
 
 test("root identity vectors replay for both OS semantics", () => {

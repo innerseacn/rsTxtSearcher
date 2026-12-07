@@ -5,8 +5,30 @@
     "transitions: the ordered effects of one save. `old` is the caller's baseline (backend: config.toml on disk;",
     "settings page: the Config it loaded when the drawer opened). Overrides are laid on top of the platform defaults.",
     "`expect` is the POSIX result; `expect_windows` overrides it where rootset::same folds case per component.",
-    "Effect names are wire names from Effect::as_str / ConfigEffect."
+    "Effect names are wire names from Effect::as_str / ConfigEffect.",
+    "`defaults` is the one committed mirror of Rust `Config::default()` (the whole serialized Config):",
+    "the Rust test `vector_defaults_match_config_default` asserts byte-equality with the real default, and",
+    "the front-end builds its DEFAULTS from it — neither side can drift silently.",
+    "An override value of \"$default\" means 'the committed default of this field', resolved by both consumers."
   ],
+  "defaults": {
+    "include_roots": [],
+    "local_index_roots": [],
+    "exclude_dirs": [
+      ".rstxt-index", "node_modules", "target", "build", "dist", "vendor", "__pycache__",
+      "venv", ".venv", ".cache", "Library", ".Trash", "tmp", "temp", "cache", "log",
+      "dump", "$RECYCLE.BIN", "System Volume Information"
+    ],
+    "exclude_patterns": [".db", ".sqlite", ".dat", ".journal", ".moc", ".qrc", ".tmp", ".cache", ".dump"],
+    "skip_hidden": true,
+    "scan_interval": "30min",
+    "watch_enabled": true,
+    "theme": "system",
+    "language": "zh",
+    "preview_wrap": true,
+    "context_menu": true,
+    "hotkey": "CommandOrControl+Shift+Space"
+  },
   "root_identity": [
     {
       "a": "/data/docs",
@@ -101,6 +123,14 @@
       "new": {},
       "expect": ["save"],
       "note": "an unchanged save only writes the file"
+    },
+    {
+      "id": "config-set-exclude-defaults-noop",
+      "command": "config_set",
+      "old": { "exclude_dirs": "$default", "exclude_patterns": "$default" },
+      "new": {},
+      "expect": ["save"],
+      "note": "a field whose value equals Config::default must match the default baseline; the front-end DEFAULTS have to mirror the non-empty Rust lists"
     },
     {
       "id": "config-set-hotkey-before-save",

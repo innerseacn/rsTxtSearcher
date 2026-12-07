@@ -1283,6 +1283,8 @@ preview_wrap = false
 
     #[derive(serde::Deserialize)]
     struct VectorTable {
+        /// Committed mirror of the whole serialized `Config::default()`.
+        defaults: serde_json::Value,
         root_identity: Vec<RootCase>,
         transitions: Vec<TransitionCase>,
     }
@@ -1293,15 +1295,35 @@ preview_wrap = false
     }
 
     /// Overlay a partial JSON object on [`Config::default`] and deserialize, so
-    /// each vector row only spells out the fields it changes.
+    /// each vector row only spells out the fields it changes. A value of
+    /// `"$default"` means "the real default of this field", never an empty
+    /// stand-in — that is what catches a front-end baseline that drifted to
+    /// `[]` for the non-empty exclusion lists.
     fn config_from_overrides(v: &serde_json::Value) -> Config {
         let mut base = serde_json::to_value(Config::default()).unwrap();
         let obj = v.as_object().expect("overrides must be an object");
-        let base_obj = base.as_object_mut().unwrap();
         for (k, val) in obj {
-            base_obj.insert(k.clone(), val.clone());
+            let resolved = if val == "$default" {
+                base.get(k).expect("override names a Config field").clone()
+            } else {
+                val.clone()
+            };
+            base.as_object_mut().unwrap().insert(k.clone(), resolved);
         }
         serde_json::from_value(base).expect("overrides fit Config")
+    }
+
+    /// The fixture is the single spec shared with the front-end test, so it
+    /// must stay byte-equal to the runtime default. Without this guard a
+    /// changed default could silently desynchronise the two consumers.
+    #[test]
+    fn vector_defaults_match_config_default() {
+        let table = vector_table();
+        assert_eq!(
+            table.defaults,
+            serde_json::to_value(Config::default()).unwrap(),
+            "fixture defaults must mirror Config::default()"
+        );
     }
 
     #[test]
