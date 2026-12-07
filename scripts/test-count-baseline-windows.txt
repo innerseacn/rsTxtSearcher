@@ -1,4 +1,4 @@
-654
+659
 # Windows baseline: 655 Linux/macOS tests minus the 4 Unix-only symlink_roots
 # tests (service/tests/symlink_roots.rs), minus the 5 Unix-only #257 library_set
 # spelling tests, plus the 6 Windows-only #263 shell-integration tests, plus
