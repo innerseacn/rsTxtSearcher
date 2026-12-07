@@ -481,6 +481,38 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// #275: on Windows a cached verbatim spelling must match an ordinary
+    /// watcher / preview event path, and ownership must still be ranked by the
+    /// *configured* root length — never by the spelling that happened to match.
+    #[cfg(windows)]
+    #[test]
+    fn windows_owner_matches_verbatim_spelling_and_ranks_by_configured_length() {
+        let shallow = PathBuf::from(r"D:\junction");
+        let deep = PathBuf::from(r"D:\junction\deep");
+        // The verbatim entries are what `rootset::spellings` caches from
+        // `canonicalize`; the ordinary entries are the configured roots.
+        let shallow_sp = vec![shallow.clone(), PathBuf::from(r"\\?\D:\real")];
+        let deep_sp = vec![deep.clone(), PathBuf::from(r"\\?\D:\real\deep")];
+        let locals = [
+            (shallow.as_path(), shallow_sp.as_slice()),
+            (deep.as_path(), deep_sp.as_slice()),
+        ];
+
+        // Ordinary spelling of the resolved deep directory: only the verbatim
+        // spellings can match, and the deeper configured root must win.
+        assert_eq!(
+            owner(Path::new(r"D:\real\deep\c.pdf"), locals),
+            Some(1),
+            "verbatim cached spelling matches an ordinary path; longer configured root wins"
+        );
+        assert_eq!(
+            owner(Path::new(r"D:\real\c.pdf"), locals),
+            Some(0),
+            "the shallow root still owns its own paths"
+        );
+        assert_eq!(owner(Path::new(r"D:\elsewhere\c.pdf"), locals), None);
+    }
+
     fn built_index_dir(index_dir: &Path) {
         std::fs::create_dir_all(index_dir).unwrap();
         let index = Index::create_in_dir(index_dir, build_schema()).unwrap();

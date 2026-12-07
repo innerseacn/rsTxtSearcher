@@ -17,14 +17,52 @@
 
 use std::path::{Path, PathBuf};
 
+/// Strip a Windows verbatim (`\\?\`) prefix from a path *spelling* so the
+/// ordinary and canonicalized forms share one identity (#275). `canonicalize`
+/// on Windows returns `\\?\C:\...` / `\\?\UNC\srv\share\...`; without this the
+/// first `Component::Prefix` is `VerbatimDisk` / `VerbatimUNC` and never
+/// compares equal to the ordinary `Disk` / `UNC` prefix of a watcher event.
+///
+/// Pure string transformation — no I/O and no Windows-only API — so it is
+/// unit-testable on every host. `None` means "no verbatim prefix; leave the
+/// spelling untouched". `\\.\` (device namespace) is deliberately not touched.
+#[cfg(any(windows, test))]
+fn strip_verbatim_str(spelling: &str) -> Option<String> {
+    let rest = spelling.strip_prefix(r"\\?\")?;
+    Some(match rest.strip_prefix("UNC\\") {
+        // \\?\UNC\srv\share\... -> \\srv\share\...
+        Some(unc) => format!(r"\\{unc}"),
+        // \\?\C:\... -> C:\...
+        None => rest.to_string(),
+    })
+}
+
+/// Fold one `Component` for identity comparison on Windows: the lowercasing
+/// this module always used, plus verbatim-prefix stripping so a canonicalized
+/// spelling matches an ordinary event spelling (#275). Only a `Prefix` can
+/// carry `\\?\`; `Normal` components never contain a separator byte.
+#[cfg(windows)]
+fn fold_windows_component(component: &std::path::Component<'_>) -> String {
+    let raw = component.as_os_str().to_string_lossy();
+    match component {
+        std::path::Component::Prefix(_) => {
+            strip_verbatim_str(&raw).unwrap_or_else(|| raw.into_owned())
+        }
+        _ => raw.into_owned(),
+    }
+    .to_lowercase()
+}
+
 /// `path` relative to `root`, folded component by component.
 ///
 /// Windows filesystem paths are case-insensitive while `Path::strip_prefix`
 /// compares bytes, so each component is lowercased before comparison (ADR-0006
 /// 决策 6). `Path::components()` also normalises trailing separators and `.`
-/// components away, so `D:\X`, `D:\X\` and `D:\X\.` share one identity. The
-/// remainder keeps the *reported* spelling; only the prefix comparison is
-/// folded. Other platforms compare bytes as before.
+/// components away, so `D:\X`, `D:\X\` and `D:\X\.` share one identity. A
+/// verbatim prefix from `canonicalize` (`\\?\C:\`, `\\?\UNC\srv\share`) is
+/// stripped before comparison so it matches the ordinary spelling of a watcher
+/// event (#275). The remainder keeps the *reported* spelling; only the prefix
+/// comparison is folded. Other platforms compare bytes as before.
 ///
 /// This is the low-level primitive the public identity functions derive from.
 /// It is public because the scanner's hidden / in-place-index component rules
@@ -38,8 +76,8 @@ pub fn relative(path: &Path, root: &Path) -> Option<PathBuf> {
             return None;
         }
         for (path_component, base_component) in path_components.iter().zip(&base_components) {
-            let path_part = path_component.as_os_str().to_string_lossy().to_lowercase();
-            let base_part = base_component.as_os_str().to_string_lossy().to_lowercase();
+            let path_part = fold_windows_component(path_component);
+            let base_part = fold_windows_component(base_component);
             if path_part != base_part {
                 return None;
             }
@@ -151,6 +189,38 @@ pub fn disjoint(roots: &[PathBuf]) -> Result<(), Vec<(PathBuf, PathBuf)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #275: the pure normalization that makes verbatim and ordinary spellings
+    /// share one identity. Runs on every host so the red/green evidence is not
+    /// gated behind a Windows runner; the `cfg(windows)` tests below exercise
+    /// it through the real `Path::components` fold.
+    #[cfg(any(windows, test))]
+    #[test]
+    fn strip_verbatim_str_normalizes_windows_verbatim_prefixes() {
+        assert_eq!(
+            strip_verbatim_str(r"\\?\D:\Docs\a.txt").as_deref(),
+            Some(r"D:\Docs\a.txt"),
+            "verbatim disk -> ordinary disk spelling"
+        );
+        assert_eq!(
+            strip_verbatim_str(r"\\?\UNC\srv\share\a.txt").as_deref(),
+            Some(r"\\srv\share\a.txt"),
+            "verbatim UNC -> ordinary UNC spelling"
+        );
+        assert_eq!(
+            strip_verbatim_str(r"\\?\C:").as_deref(),
+            Some("C:"),
+            "a bare drive prefix is handled too"
+        );
+        // Ordinary spellings are reported as "nothing to strip" (None).
+        assert_eq!(strip_verbatim_str(r"D:\Docs\a.txt"), None);
+        assert_eq!(strip_verbatim_str(r"\\srv\share\a.txt"), None);
+        assert_eq!(
+            strip_verbatim_str(r"\\.\pipe\name"),
+            None,
+            "the device namespace is not a verbatim path"
+        );
+    }
 
     #[test]
     fn relative_returns_remainder_in_reported_spelling() {
@@ -350,6 +420,37 @@ mod tests {
             "watcher / reader routing checks every spelling"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #275: `canonicalize` hands back a verbatim prefix, while watcher events
+    /// carry an ordinary spelling. The two must now be the same identity, so a
+    /// junction / alternate-spelled in-place root is not silently routed to
+    /// the main library.
+    #[cfg(windows)]
+    #[test]
+    fn windows_under_matches_ordinary_path_against_verbatim_spelling() {
+        let ordinary = Path::new(r"D:\Docs");
+        let verbatim = Path::new(r"\\?\D:\Docs");
+        assert!(under(ordinary, verbatim), "ordinary path under a verbatim root");
+        assert!(under(verbatim, ordinary), "verbatim path under an ordinary root");
+        assert!(same(ordinary, verbatim), "both spellings name one directory");
+        assert_eq!(
+            relative(&ordinary.join(r"sub\a.txt"), verbatim),
+            Some(PathBuf::from(r"sub\a.txt")),
+            "the remainder keeps the reported (ordinary) spelling"
+        );
+        assert_eq!(
+            configured_path(&ordinary.join(r"sub\a.txt"), verbatim),
+            Some(verbatim.join(r"sub\a.txt")),
+            "configured_path rewrites onto the configured (verbatim) root"
+        );
+
+        // UNC form: \\?\UNC\srv\share <-> \\srv\share.
+        let unc_ordinary = Path::new(r"\\srv\share");
+        let unc_verbatim = Path::new(r"\\?\UNC\srv\share");
+        assert!(under(&unc_ordinary.join("a.txt"), unc_verbatim));
+        assert!(under(&unc_verbatim.join("a.txt"), unc_ordinary));
+        assert!(same(unc_ordinary, unc_verbatim));
     }
 
     #[cfg(windows)]
