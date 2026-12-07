@@ -52,6 +52,11 @@ fn world(tag: &str) -> World {
 impl World {
     fn scan(&mut self) -> ScanProgress {
         let roots = vec![self.root.clone()];
+        self.scan_roots(&roots)
+    }
+
+    /// Same progress-capturing harness as `scan`, over explicit roots.
+    fn scan_roots(&mut self, roots: &[PathBuf]) -> ScanProgress {
         let mut last = ScanProgress {
             files_seen: 0,
             files_total: None, // #209: candidate total pending in this test harness
@@ -68,7 +73,7 @@ impl World {
             done: false,
         };
         self.scanner
-            .scan(&roots, |p| last = p.clone())
+            .scan(roots, |p| last = p.clone())
             .unwrap();
         self.reader.reload().unwrap();
         last
@@ -280,13 +285,28 @@ fn empty_roots_scan_is_a_noop() {
 #[test]
 fn progress_reports_eta_after_total_hint_known() {
     let mut w = world("eta");
+    // Keep the registry DB — and the transient `meta.db-journal` SQLite writes
+    // next to it during the walk — out of the scan root, exactly as the failure
+    // log already is. The #209 pre-scan and the main walk must judge the same
+    // file set: with the DB inside the root the pre-scan can count a `-journal`
+    // file the walk never sees (`files_total = Some(6)` vs `files_seen = 5`),
+    // which leaves work "remaining" at the final emit and produces a spurious
+    // first-scan ETA. That made this test depend on thread arrival order.
+    let corpus = p(&w, "corpus");
+    fs::create_dir_all(&corpus).unwrap();
     for i in 0..5 {
-        fs::write(p(&w, format!("f{i}.txt")), "内容内容").unwrap();
+        fs::write(corpus.join(format!("f{i}.txt")), "内容内容").unwrap();
     }
-    let first = w.scan();
+    let first = w.scan_roots(std::slice::from_ref(&corpus));
     assert_eq!(first.files_indexed, 5);
-    assert!(first.eta.is_none(), "first scan has no total hint -> eta None");
-    let second = w.scan();
+    // Candidate count == files_seen here, so both pre-scan race outcomes give
+    // the same answer: total landed -> caught up (None); still pending ->
+    // registry hint is 0 on a first scan (None).
+    assert!(
+        first.eta.is_none(),
+        "first scan has no work left against its candidate total -> eta None: {first:?}"
+    );
+    let second = w.scan_roots(&[corpus]);
     assert_eq!(second.files_skipped, 5);
 }
 
