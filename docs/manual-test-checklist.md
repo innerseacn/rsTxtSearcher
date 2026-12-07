@@ -131,6 +131,7 @@
 > 定案 A（#201）的收口阶段。阶段 1（#210）建库、阶段 2（#211）查询/报告 fan-out、阶段 3（#212）agent 双轨已落地；本阶段补齐**写入隔离**——就地 root 的正文/失败账本只进 `<root>/.rstxt-index/{index,meta.db}`，全局库一个行都不建（含只读跳过的 root，绝不回退全局），watcher 按路径把增删事件路由到对应就地库，目录删除=就地索引随目录消失。`RSTXT_HOME=/tmp/rstxt-manual npm run tauri dev`（Windows 原生检出 `D:\dev\rsTxtSearcher`）。隐私与数据落盘位置属自动化难判定项，须人工勾验；WSL 闸门（`cargo test` / `clippy`）只证明代码绿，不证明 Windows 原生窗口的实际结果。V/W/X 三节的 checkbox 仍按各自阶段口径勾验，本节负责收口语义。
 
 - [ ] **#257 Windows junction 拼写下的就地库归属**：把一个就地库根配成 junction 路径，再在同一目标的真实拼写下搜索 / 预览其中一个文件 —— 结果与预览都必须由就地库服务、不回退主库；主库侧若有旧行应已被清掉。触发词：就地库 / junction / 归属。
+- [ ] **#275 Windows verbatim `\\?\` 前缀下的就地库归属**：junction 配就地库根，事件 / 预览路径用普通拼写（`canonicalize` 返回 `\\?\D:\...` 逐字路径时），搜索与预览必须由就地库服务、不回退主库；最长匹配仍按配置拼写长度。触发词：就地库 / junction / 归属 / verbatim。
 
 
 ## AB. Excel 大小上限 50 MiB + 超限本地化提示含 WPS 建议（#217）
