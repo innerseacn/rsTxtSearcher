@@ -1,5 +1,6 @@
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -166,6 +167,13 @@ const COLUMNS: &str =
     "path, ext, category, mtime_i64, size, indexed_at, status, fail_reason, fail_detail, failed_at";
 pub struct Registry {
     conn: rusqlite::Connection,
+    /// #280: the db path, so the scanner can keep its own journal sidecars
+    /// out of the coverage ledger when the data dir sits under a scan root.
+    path: PathBuf,
+    /// #278: whether an explicit `BEGIN ... COMMIT` batch is open on `conn`.
+    /// The flag lives here (not in `Scanner`) so every write path can ask
+    /// without the borrow-only `rusqlite::Transaction` self-reference.
+    in_batch: AtomicBool,
 }
 
 impl Registry {
@@ -177,8 +185,22 @@ impl Registry {
             }
         }
         let conn = rusqlite::Connection::open(path)?;
+        // #278: WAL + NORMAL take the per-file fsync out of the write path.
+        // Best effort: network shares / read-only filesystems can refuse WAL,
+        // in which case SQLite's default rollback journal still works.
+        // #278: NORMAL drops one of the two fsyncs left per batch.
+        // #280: PERSIST keeps the rollback journal file instead of deleting
+        // it after every batch COMMIT — WAL was rejected because a read-only
+        // agent open creates -wal/-shm (#106), while PERSIST leaves only the
+        // same -journal file that a read-only open never touches.
+        let _ = conn.execute_batch("PRAGMA journal_mode=PERSIST;");
+        let _ = conn.execute_batch("PRAGMA synchronous=NORMAL;");
         Self::migrate(&conn)?;
-        Ok(Registry { conn })
+        Ok(Registry {
+            conn,
+            path: path.to_path_buf(),
+            in_batch: AtomicBool::new(false),
+        })
     }
 
     fn migrate(conn: &rusqlite::Connection) -> Result<()> {
@@ -234,6 +256,57 @@ impl Registry {
             )?;
         }
         Ok(())
+    }
+
+    /// #278: open one explicit transaction for a batch of writes. All
+    /// `Registry` writes run on `self.conn`, so once this is open they join
+    /// the transaction without any per-call change. Idempotent.
+    pub fn begin_batch(&self) -> Result<()> {
+        if self.in_batch.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.conn.execute_batch("BEGIN")?;
+        self.in_batch.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Commit the open batch. Idempotent when none is open.
+    pub fn commit_batch(&self) -> Result<()> {
+        if !self.in_batch.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.conn.execute_batch("COMMIT")?;
+        self.in_batch.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Discard the open batch. Idempotent when none is open.
+    pub fn rollback_batch(&self) -> Result<()> {
+        if !self.in_batch.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.conn.execute_batch("ROLLBACK")?;
+        self.in_batch.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn in_batch(&self) -> bool {
+        self.in_batch.load(Ordering::Relaxed)
+    }
+
+    /// The database file this handle owns (#280).
+    pub fn db_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Observed journal mode. #280 uses PERSIST (not WAL): WAL makes a
+    /// read-only agent open create -wal/-shm sidecars, violating #106's
+    /// unchanged-data-dir contract; PERSIST's -journal file is not touched
+    /// by a read-only open.
+    pub fn journal_mode(&self) -> Result<String> {
+        self.conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(Error::from)
     }
 
     /// Insert or replace the record keyed by `path`.
@@ -1514,6 +1587,73 @@ mod tests {
             other => panic!("unexpected error: {other}"),
         }
         assert_eq!(std::fs::read(&p).unwrap(), before, "schema was migrated");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// #280: PERSIST keeps the rollback journal file across commits; a
+    /// read-only agent open must not rewrite it (#106 zero-write contract).
+    #[test]
+    fn open_uses_persist_journal_and_normal_sync() {
+        let p = temp_db("journal");
+        let reg = Registry::open(&p).unwrap();
+        assert_eq!(reg.journal_mode().unwrap(), "persist");
+        let sync: i64 = reg
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 1, "NORMAL");
+
+        let journal = PathBuf::from(format!("{}-journal", p.display()));
+        assert!(journal.exists(), "PERSIST keeps the journal file");
+        let bytes = std::fs::read(&journal).unwrap();
+        let mtime = std::fs::metadata(&journal).unwrap().modified().unwrap();
+        let half = ReadHalf::open_read_only(&p).unwrap();
+        drop(half);
+        assert_eq!(std::fs::read(&journal).unwrap(), bytes, "#106: journal unchanged");
+        assert_eq!(
+            std::fs::metadata(&journal).unwrap().modified().unwrap(),
+            mtime,
+            "#106: journal mtime unchanged"
+        );
+        for suffix in ["wal", "shm"] {
+            assert!(
+                !Path::new(&format!("{}.{suffix}", p.display())).exists(),
+                "no WAL sidecars"
+            );
+        }
+        drop(reg);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    /// #278: one explicit transaction groups writes; rollback discards the
+    /// whole batch, commit keeps it and leaves no open transaction behind.
+    #[test]
+    fn explicit_batch_rolls_back_and_commits() {
+        let p = temp_db("batch");
+        let reg = Registry::open(&p).unwrap();
+        let a = sample("/a.txt");
+        let b = sample("/b.txt");
+
+        reg.begin_batch().unwrap();
+        assert!(reg.in_batch());
+        reg.upsert(&a).unwrap();
+        reg.upsert(&b).unwrap();
+        reg.rollback_batch().unwrap();
+        assert!(!reg.in_batch());
+        assert!(reg.get(&a.path).unwrap().is_none());
+        assert!(reg.get(&b.path).unwrap().is_none());
+
+        reg.begin_batch().unwrap();
+        reg.begin_batch().unwrap(); // idempotent
+        reg.upsert(&a).unwrap();
+        reg.commit_batch().unwrap();
+        reg.commit_batch().unwrap(); // idempotent
+        assert!(!reg.in_batch());
+        assert_eq!(reg.get(&a.path).unwrap(), Some(a.clone()));
+        let fresh = Registry::open(&p).unwrap();
+        assert!(fresh.get(&a.path).unwrap().is_some());
+        assert!(fresh.get(&b.path).unwrap().is_none(), "rolled back row stays absent");
         let _ = std::fs::remove_file(&p);
     }
 }

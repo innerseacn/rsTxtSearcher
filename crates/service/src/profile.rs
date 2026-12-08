@@ -39,7 +39,7 @@ pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// The seven timed stages of one scan pass (真实顺序见 scanner.rs:676-688).
+/// The seven core stages of one scan pass plus the two #282 commit sub-stages (真实顺序见 scanner.rs:676-688).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Stage {
     Walk,
@@ -48,6 +48,10 @@ pub(crate) enum Stage {
     Index,
     Registry,
     Commit,
+    /// #282: time inside `commit_timed` around `indexer.commit()`.
+    CommitTantivy,
+    /// #282: time inside `commit_timed` around `registry.commit_batch()`.
+    CommitSqlite,
     Emit,
 }
 
@@ -60,6 +64,8 @@ impl Stage {
             Stage::Index => "index",
             Stage::Registry => "registry",
             Stage::Commit => "commit",
+            Stage::CommitTantivy => "commit_tantivy",
+            Stage::CommitSqlite => "commit_sqlite",
             Stage::Emit => "emit",
         }
     }
@@ -249,6 +255,8 @@ mod tests {
         profile.record(Stage::Extract, Duration::from_micros(9), Path::new("/corpus/文档/a.txt"));
         profile.record(Stage::Extract, Duration::from_micros(7), Path::new("/corpus/文档/b.rs"));
         profile.record(Stage::Commit, Duration::from_micros(3), Path::new("<commit>"));
+        profile.record(Stage::CommitTantivy, Duration::from_micros(2), Path::new("<commit-tantivy>"));
+        profile.record(Stage::CommitSqlite, Duration::from_micros(1), Path::new("<commit-sqlite>"));
         profile.finish(&roots, Duration::from_millis(1), "complete");
         // A new pass starts with an empty accumulator; the second line must
         // carry only the samples recorded after the first finish.
@@ -270,6 +278,17 @@ mod tests {
         assert!(first.contains("extract[text]:n=1,"), "{first}");
         assert!(first.contains("extract[code]:n=1,"), "{first}");
         assert!(first.contains("commit:n=1,"), "{first}");
+        assert!(first.contains("commit_tantivy:n=1,us=2,"), "{first}");
+        assert!(first.contains("commit_sqlite:n=1,us=1,"), "{first}");
+        let us_of = |line: &str, key: &str| -> u64 {
+            let part = line.split_whitespace().find(|t| t.starts_with(key)).unwrap();
+            part.split(",us=").nth(1).unwrap().split(',').next().unwrap().parse().unwrap()
+        };
+        assert!(
+            us_of(first, "commit_tantivy:n=") + us_of(first, "commit_sqlite:n=")
+                <= us_of(first, "commit:n="),
+            "sub-stages must not exceed the commit total"
+        );
         assert!(first.contains("status=complete"));
         for line in &lines {
             assert!(line.contains("run="), "{line}");

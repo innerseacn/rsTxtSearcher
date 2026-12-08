@@ -300,7 +300,7 @@ impl From<tantivy::TantivyError> for ScanError {
     }
 }
 
-const COMMIT_EVERY: u64 = 200;
+const COMMIT_EVERY: u64 = 1000; // #284: Tantivy commit costs ~1s each; batch less often
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 pub struct Scanner {
@@ -338,6 +338,13 @@ pub struct Scanner {
     /// parent so no constructor signature changes; the gate is read once per
     /// process, and when off every `start` returns `None` (no clock, no alloc).
     profile: ScanProfile,
+    /// #278: true while a `scan_cancellable` pass owns the write path. Only
+    /// batch scans open an explicit SQLite transaction; single-file entry
+    /// points (watcher, forced re-extract) keep their autocommit behaviour
+    /// and simply join a scan's transaction if one is already open.
+    batching: bool,
+    #[cfg(test)]
+    batch_counts: (u32, u32), // (begun, committed) — asserted by #278 tests
 }
 
 /// Which entry point is asking for admission, and therefore whether an
@@ -393,6 +400,9 @@ impl Scanner {
             root_spellings,
             pending_ops: 0,
             failures_log,
+            batching: false,
+            #[cfg(test)]
+            batch_counts: (0, 0),
             local_roots: Vec::new(),
             local_spellings: Vec::new(),
             profile: ScanProfile::new(profile_log),
@@ -411,11 +421,52 @@ impl Scanner {
         }
     }
 
+    /// #278: join the scan's open SQLite transaction before any write.
+    /// Outside a scan batching is off, so this is a no-op and every write
+    /// keeps its historic autocommit behaviour.
+    fn ensure_batch(&mut self) -> Result<(), ScanError> {
+        if !self.batching {
+            return Ok(());
+        }
+        let _was_open = self.registry.in_batch();
+        self.registry.begin_batch().map_err(ScanError::Registry)?;
+        #[cfg(test)]
+        if !_was_open {
+            self.batch_counts.0 += 1;
+        }
+        Ok(())
+    }
+
     /// One commit, timed as the `commit` stage. Used by the periodic gate,
     /// the explicit end-of-scan commit, and the single-file paths alike.
+    /// #278: Tantivy commits first, then the SQLite batch — a crash in
+    /// between leaves an index row without a registry row (self-healing on
+    /// the next mtime+size pass), never the reverse.
     fn commit_timed(&mut self) -> Result<(), ScanError> {
         let start = self.stage_start(Stage::Commit);
-        let result = self.indexer.commit();
+        // #282: keep `commit` as the total; split the two halves with the
+        // same zero-cost gate (off = no clock, no alloc).
+        let tantivy_start = self.stage_start(Stage::CommitTantivy);
+        let mut result: Result<u64, ScanError> = self.indexer.commit().map_err(ScanError::Index);
+        self.stage_finish(Stage::CommitTantivy, tantivy_start, Path::new("<commit-tantivy>"));
+        if self.registry.in_batch() {
+            let sqlite_start = self.stage_start(Stage::CommitSqlite);
+            if result.is_err() {
+                // Tantivy failed: never leave a half-finished SQLite batch behind.
+                let _ = self.registry.rollback_batch();
+            } else {
+                result = self.registry.commit_batch().map_err(ScanError::Registry).map(|()| 0);
+                if result.is_err() {
+                    let _ = self.registry.rollback_batch();
+                } else {
+                    #[cfg(test)]
+                    {
+                        self.batch_counts.1 += 1;
+                    }
+                }
+            }
+            self.stage_finish(Stage::CommitSqlite, sqlite_start, Path::new("<commit-sqlite>"));
+        }
         self.stage_finish(Stage::Commit, start, Path::new("<commit>"));
         result?;
         self.pending_ops = 0;
@@ -511,6 +562,15 @@ impl Scanner {
         // write the same file under two spellings.
         let path = &self.key_for(path);
         let path_str = path.to_string_lossy().into_owned();
+
+        // #280: watcher events bypass `should_skip_file`, so the single-file
+        // admission chain needs the same db-artifact guard as the walk.
+        if is_db_artifact(path, self.registry.db_path()) {
+            if self.registry.get(&path_str)?.is_some() {
+                self.remove_file(path)?;
+            }
+            return Ok(Admit::Ignored);
+        }
 
         // #201 stage 4: a configured in-place root belongs to its own library,
         // never this one. The watcher normally routes its events to that
@@ -732,6 +792,7 @@ impl Scanner {
                 indexed?;
                 // 票 #98: an extractable file leaves the coverage ledger, so a
                 // path is never counted as both unsupported and indexed.
+                self.ensure_batch().map_err(StoreError::scan)?;
                 let registry_start = self.stage_start(Stage::Registry);
                 let registered = (|| -> Result<(), StoreError> {
                     self.registry
@@ -822,6 +883,7 @@ impl Scanner {
     /// in both reports.
     fn record_unsupported(&mut self, path: &Path, mtime: i64, size: i64) -> Result<(), ScanError> {
         let path = &self.key_for(path);
+        self.ensure_batch()?;
         self.registry.record_unsupported(&UnsupportedFile {
             ext: ext_key(path),
             path: path.to_string_lossy().into_owned(),
@@ -841,6 +903,7 @@ impl Scanner {
         // the resolved way would miss the row the walk wrote.
         let path = &self.key_for(path);
         let path_str = path.to_string_lossy().into_owned();
+        self.ensure_batch()?;
         let had = self.registry.remove(&path_str)?;
         // 票 #98: the coverage ledger is swept by the same call, so a deleted
         // file leaves neither report and its extension's count is recomputed.
@@ -884,6 +947,7 @@ impl Scanner {
         // #277: one pass = one log line. Watcher events between scans also
         // enter `update_if_changed`, but their samples are cleared here.
         self.profile.reset();
+        self.batching = true; // #278: one explicit SQLite transaction per 200 ops
         let start = Instant::now();
         let registry_rows = self.registry.list()?;
         let total_hint = registry_rows
@@ -995,7 +1059,9 @@ impl Scanner {
 
         if cancelled {
             // partial walk: committing what we indexed is safe, sweeping is not
-            self.commit_timed()?;
+            let committed = self.commit_timed();
+            self.batching = false;
+            committed?;
             progress.elapsed = start.elapsed();
             absorb_candidate_total(&total_rx, &mut progress);
             progress.refresh_eta(total_hint);
@@ -1057,13 +1123,20 @@ impl Scanner {
         // sweep keeps a long-lived database from drifting away from the
         // drilldown it summarizes.
         let registry_start = self.stage_start(Stage::Registry);
+        self.ensure_batch()?;
         let recomputed = self.registry.recompute_unsupported_counts();
         self.stage_finish(Stage::Registry, registry_start, Path::new("<sweep>"));
-        recomputed?;
+        if let Err(e) = recomputed {
+            let _ = self.registry.rollback_batch();
+            self.batching = false;
+            return Err(e.into());
+        }
 
         progress.unsupported_exts = seen_unsupported_exts.len() as u64;
 
-        self.commit_timed()?;
+        let committed = self.commit_timed();
+        self.batching = false;
+        committed?;
         progress.done = true;
         progress.elapsed = start.elapsed();
         absorb_candidate_total(&total_rx, &mut progress);
@@ -1092,6 +1165,12 @@ impl Scanner {
     /// recognises every spelling of every root, so the walk and the watcher
     /// cannot reach opposite verdicts (#81, #84).
     fn should_skip_file(&self, path: &Path) -> bool {
+        // #280: PERSIST keeps a meta.db-journal beside the registry; the app's
+        // own database artifacts are never corpus, even when the data dir is
+        // inside a scan root (the coverage-report integration tests do this).
+        if is_db_artifact(path, self.registry.db_path()) {
+            return true;
+        }
         let spellings = self.root_spellings();
         should_skip_file_with(
             path,
@@ -1151,6 +1230,7 @@ impl Scanner {
         }
         // 票 #98: a file that failed to extract is never an unsupported one —
         // drop it from the coverage ledger so the two reports stay disjoint.
+        self.ensure_batch()?;
         self.registry.remove_unsupported(&rec.path)?;
         self.registry.upsert(&rec)?;
         self.pending_ops += 1;
@@ -1166,6 +1246,25 @@ impl Scanner {
 /// spelling of the root they have ([`Scanner::root_spellings`], derived from
 /// [`rootset::spellings`]); a path outside all of them is not ours to judge →
 /// `false`.
+/// #280: the registry db and its PERSIST/WAL sidecars are app artifacts,
+/// never corpus — otherwise a data dir placed under a scan root makes a
+/// phantom `db-journal` row appear in the coverage report.
+fn is_db_artifact(path: &Path, db: &Path) -> bool {
+    if path == db {
+        return true;
+    }
+    let (Some(name), Some(other)) = (
+        db.file_name().and_then(|n| n.to_str()),
+        path.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    path.parent() == db.parent()
+        && ["-journal", "-wal", "-shm"]
+            .iter()
+            .any(|suffix| other == format!("{name}{suffix}"))
+}
+
 fn hidden_below<T: AsRef<Path>>(path: &Path, roots: &[T]) -> bool {
     roots.iter().any(|root| {
         rootset::relative(path, root.as_ref()).is_some_and(|rel| {
@@ -1483,6 +1582,22 @@ mod tests {
         ));
     }
 
+    /// #280: the registry db and its sidecars are app artifacts, never corpus
+    /// — including when the data dir is placed under a scan root.
+    #[test]
+    fn db_artifacts_are_never_corpus() {
+        let db = Path::new("/data/.rstxt/meta.db");
+        assert!(is_db_artifact(db, db));
+        for suffix in ["-journal", "-wal", "-shm"] {
+            assert!(is_db_artifact(
+                Path::new(&format!("/data/.rstxt/meta.db{suffix}")),
+                db
+            ));
+        }
+        assert!(!is_db_artifact(Path::new("/data/.rstxt/notes.txt"), db));
+        assert!(!is_db_artifact(Path::new("/other/meta.db-journal"), db));
+    }
+
     /// #201: notify events go straight to `admit()` and never pass the walk's
     /// directory pruning, so the admission chain itself must reject index files
     /// when `skip_hidden = false`.
@@ -1556,6 +1671,8 @@ mod tests {
             "index:n=",
             "registry:n=",
             "commit:n=",
+            "commit_tantivy:n=",
+            "commit_sqlite:n=",
             "emit:n=",
         ] {
             assert!(text.contains(token), "missing {token} in: {text}");
@@ -1798,6 +1915,88 @@ mod tests {
             UpdateOutcome::Ignored
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #278: a full scan batches SQLite writes across the 200-op gate and
+    /// leaves no open transaction; a fresh connection sees every committed row.
+    #[test]
+    fn scan_batches_writes_at_commit_every_boundary() {
+        let base =
+            std::env::temp_dir().join(format!("rstxt-batch-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("corpus");
+        let data = base.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let n = COMMIT_EVERY as usize + 50;
+        for i in 0..n {
+            std::fs::write(root.join(format!("f{i:03}.txt")), "hello world\n").unwrap();
+        }
+        let reg_path = data.join("meta.db");
+        {
+            let registry = Registry::open(&reg_path).unwrap();
+            let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
+            let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+            let cfg = Config {
+                include_roots: vec![root.clone()],
+                ..Default::default()
+            };
+            let mut scanner =
+                Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"));
+            let progress = scanner.scan(std::slice::from_ref(&root), |_| {}).unwrap();
+            assert_eq!(progress.files_indexed, n as u64);
+            assert!(!scanner.registry().in_batch(), "no dangling transaction after scan");
+            assert!(
+                scanner.batch_counts.0 >= 2,
+                "COMMIT_EVERY+50 ops must span more than one batch: {:?}",
+                scanner.batch_counts
+            );
+            assert_eq!(
+                scanner.batch_counts.0, scanner.batch_counts.1,
+                "every begun batch was committed"
+            );
+        }
+        let fresh = Registry::open(&reg_path).unwrap();
+        assert_eq!(fresh.count_files().unwrap(), n, "fresh connection sees all rows");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #278: the single-file entry points (watcher update, watcher-style
+    /// commit, remove, forced re-extract) stay autocommit and never leave an
+    /// open transaction behind.
+    #[test]
+    fn single_file_entry_points_leave_no_open_transaction() {
+        let base =
+            std::env::temp_dir().join(format!("rstxt-batch-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("corpus");
+        let data = base.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let file = root.join("a.txt");
+        std::fs::write(&file, "hello world").unwrap();
+        let reg_path = data.join("meta.db");
+        let registry = Registry::open(&reg_path).unwrap();
+        let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
+        let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+        let cfg = Config {
+            include_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let mut scanner = Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"));
+
+        assert_eq!(scanner.update_if_changed(&file).unwrap(), UpdateOutcome::Indexed);
+        assert!(!scanner.registry().in_batch(), "update_if_changed leaves no tx");
+        scanner.commit().unwrap();
+        assert!(!scanner.registry().in_batch(), "commit leaves no tx");
+        let _ = scanner.reextract_with_password(&file, Some("pw"));
+        assert!(!scanner.registry().in_batch(), "forced re-extract leaves no tx");
+        assert!(scanner.remove_file(&file).unwrap());
+        assert!(!scanner.registry().in_batch(), "remove leaves no tx");
+
+        let fresh = Registry::open(&reg_path).unwrap();
+        assert_eq!(fresh.count_files().unwrap(), 0, "all changes are committed");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

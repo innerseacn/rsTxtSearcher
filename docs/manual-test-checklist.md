@@ -260,3 +260,51 @@
   期望：不新增 `scan-profile.log` 记录；进度条 / 计数 / 失败账 / 搜索结果与开埋点时一致（埋点不改变用户可见行为）。
   实测：`D:\tmp\rstxt-manual-quiet\logs\scan-profile.log` 不存在；`rstxt-agent stats` 与②逐字段相同（`files_indexed=500`、`by_category` 六类目同值、`files_failed=0`、`unsupported_total=0`）；`search profiling --mode precise` 两轮 `total=250`、前 5 条 hits 逐字节相同。**headless proxy 声明**：计数/失败账/搜索结果经 agent CLI 只读核对，进度条观感未逐帧肉眼观察（②日志 `emit:n=21` 证明 emit 阶段仍在跑）。
 
+## AU. SQLite 批提交重跑 profile（#278 / #264 定案 E）
+
+> 定案 E（#264，2026-12-08 二次 grill）：profile 实测 registry 占 43%/65%，根因是每文件 SQLite 自动提交付 fsync；先修写路径、重跑埋点，再开新决策票定 A/B/C。用户裁定 `synchronous=NORMAL` + 200-op 批事务；WAL 实测会让 `rstxt-agent` 只读打开 meta.db 时创建 -wal/-shm，违反 #106 数据目录零写入契约，故弃用。Windows 原生 **release** 二进制从当前 WSL 源码复制到 `D:\tmp\rstxt-verify-src\` 后 MSVC 构建（路径 `target\release\rstxt-app.exe`），两轮由 `run-278-profile.ps1` 驱动，原始输出 `D:\tmp\rstxt-278-profile-results.txt`；候选二次复测 `run-278-profile-gen2.ps1` / `D:\tmp\rstxt-278-profile-results2.txt`。
+
+- [x] **① 真实语料候选轮（触发词：RSTXT_PROFILE / 批事务 / `D:\work\材料`）** — `RSTXT_HOME=D:\tmp\rstxt-278-real`、`RSTXT_PROFILE=1` 跑首轮全量扫描。
+  期望：日志七阶段齐全，run id 与基线 `1796663322291-24240` 不同；registry 阶段的 fsync 开销消失；计数不回归。
+  实测：`run=1796735785551-2292 status=complete`，`files=207 failed=3 unsupported=8` 与基线一致；registry 1357.7→23.9ms，admit 274.5→76.1ms；commit 83.7→191.8ms（SQLite 批提交并入该阶段）；总耗时 3124→2296ms（-26.5%）。
+- [x] **② 生成 500 文件候选轮（触发词：生成样本 / 批事务 / `D:\tmp\rstxt-profile`）** — `RSTXT_HOME=D:\tmp\rstxt-278-gen` 同口径跑一轮，并用 `D:\tmp\rstxt-278-gen2` 复测一次。
+  期望：字段集合与基线 `1796663567204-5276` 一致、run id 不同；`files=500 failed=0 unsupported=0` 不回归。
+  实测：`run=1796736029681-23144` 与 `1796736320232-18532` 均 `status=complete`，`files=500 failed=0 unsupported=0`；registry 3168.3→30.9/24.0ms，admit 172.9→90.8ms；commit 898.1→2813.6/3226.1ms（批提交计入）；总耗时 4910→3648/3912ms（-25.7%/-20.3%）。**验收口径未达标**：`registry+admit+commit` 三段合计真实语料 -83%，生成集仅 -21%~-31%（批提交本身变贵），未到票面 ≥50% 目标；数字如实留作后续 A/B/C 决策票证据。 最终产物（错误路径加固后重新 MSVC 构建）复测 `run=1796737081469-2984`：registry 29.4ms、admit 74.7ms、commit 3216.4ms、总耗时 4109.7ms（-16.3%），证据 `D:\tmp\rstxt-278-profile-results3.txt`，与上述同量级。
+
+## AV. PERSIST journal 重测（#280 / #279 定案 D）
+
+> #280 按裁定把 `Registry::open` 改为 `journal_mode=PERSIST` + `synchronous=NORMAL`，并新增守卫：应用自身的 `meta.db` 与 -journal/-wal/-shm 边车文件永不作语料（否则数据目录位于扫描根内时，覆盖报告会出现幽灵 `db-journal` 行）。WAL 仍因 #106 弃用。`cli_mcp` 只读契约 e2e 保持绿。Windows-native release 从当前 WSL 源码复制到 `D:\tmp\rstxt-verify-src\` 构建，runner `run-280-profile.ps1`，证据 `D:\tmp\rstxt-280-profile-results.txt`。
+- [x] **① 只读契约与覆盖账不回归** — `cli_search_preview_stats_failures_are_json_and_read_only` 与 `coverage_report` 六项全绿；新增单测断言 `journal_mode=persist`、只读打开不改 journal 字节/mtime、db 边车文件不进语料。闸门：665 passed / clippy 0 / npm 71/71 / vendor 零变化，基线 664/663→665/664。
+- [x] **② 两轮 profile 重测与停止判定** — 真实语料 `run=1796739313713-25872`：总耗时 2296→1868.4ms（-18.6%），commit 191.8→194.1ms（无改善）；生成 500 `run=1796739560383-15220`：总耗时 4109.7→4034.5ms（-1.8%），commit 3216.4→3145.2ms（无改善），落在 #278 两轮 3648/4110ms 区间内。
+  **停止**：#280 验收口径（相对 #278 候选总耗时再降 ≥30%、三段合计再降 ≥50%）未达成，按票面「无改善即停、不得静默改 TRUNCATE/WAL/COMMIT_EVERY」条款停止；数字转作 #279 后续 A/B/C 决策证据，不得写成 PASS。
+
+## AW. commit 子阶段归因（#282 / #281 定案 D）
+
+> #282 在 `commit_timed` 内分别计时 Tantivy 与 SQLite 提交，日志新增 `commit_tantivy` / `commit_sqlite` 两个 token，原 `commit` 保留为总计；7 个既有 Stage 名与 `RSTXT_PROFILE` 开关语义不变。Windows-native release 从当前 WSL 源码构建，runner `run-282-profile.ps1`，证据 `D:\tmp\rstxt-282-profile-results.txt`。
+- [x] **① 埋点正确性与零开销** — 开启时一行同时含 `commit` / `commit_tantivy` / `commit_sqlite` 且子阶段之和 ≤ 总计（单测断言）；关闭时整份 `scan-profile.log` 不生成。闸门：665 passed / clippy 0 / npm 71/71 / vendor 零变化，基线保持 665/664。
+- [x] **② 两轮归因结论** — 生成 500 `run=1796741021117-20984`：commit 3263.9ms = `commit_tantivy` 3249.3ms（3 次）+ `commit_sqlite` 14.6ms（3 次），Tantivy 占 **99.6%**；总耗时 4025.3ms，计数 `files=500 failed=0 unsupported=0`。真实 207 `run=1796740775449-24956`：commit 274.8ms = tantivy 264.2 + sqlite 10.6，Tantivy 占 96%；计数 `files=207 failed=3 unsupported=8`，该轮 extract 2440.8ms 波动较大，不据此判断总耗时。
+  **结论**：#278/#280 针对 SQLite 写路径的两轮优化（批事务、PERSIST）没有碰到 commit 的真正成本；后续 A/B/C 必须围绕 Tantivy 提交（频率/段合并/写入量）而不是 SQLite journal。数字转作新 A/B/C 决策票证据。
+
+## AX. 提交频率 1000 与可见性（#284 / #283 定案 D）
+
+> #284 把 `COMMIT_EVERY` 200→1000，500/207 文件样本各只提交一次；watcher drain 仍每批 `commit()`，事件可见性须保持。闸门 665 passed / clippy 0 / npm 71/71 / vendor 零变化，基线保持 665/664。Windows-native release 从当前 WSL 源码构建，runner `run-284-profile.ps1`，证据 `D:\tmp\rstxt-284-profile-results.txt`。
+- [x] **① profile 重测（agent 自动）** — 两样本集 `RSTXT_PROFILE=1`，与 #282 基线逐字段对比。
+  实测：生成 500 `run=1796743588998-3976`，`commit_tantivy` n=3→1、3249.3→2815.4ms，总耗时 4025.3→3713.5ms（-7.7%）；真实 207 `run=1796743343639-1260`，n=2→1、264.2→187.0ms，总耗时 2814.6→1802.4ms（-36%，但该轮 extract 2440.8→1539.4ms 波动大，不可全部归因）。计数 500/0/0 与 207/3/8 均不回归。
+  **验收口径未达标**：生成集总耗时仅 -7.7%，远低于 #284 票面 ≥30%；单次 Tantivy commit 从 1083ms 涨到 2815ms，说明成本随文档数线性增长（约 5.6ms/文档），降频率只省掉每次提交的固定开销。不得写成 PASS；数字转作新 A/B/C 决策票证据。
+- [ ] **② 扫描期间搜索可见性窗口（触发词：COMMIT_EVERY / 全量扫描中搜索 / `D:\work\材料`）** — 在 Windows 原生应用配 `D:\work\材料` 触发首扫，扫描中每几百文件搜一次刚入库的词。期望新文件最多延迟 1000 个可见，不丢；watcher 改动仍秒级可搜。agent 无 GUI，此项需用户在真机勾验。
+
+## AY. Tantivy writer 2 线程 / 64MB（#286 / #285 定案 D）
+
+> #286 只改 `crates/service/src/service.rs:287` 与 `:932` 两处生产构造点（`Indexer::new(index, 2, 64_000_000)`），测试 / agent / app 构造点不动。runner `run-286-profile.ps1`（含 `PeakWorkingSet64` 采样），证据 `D:\tmp\rstxt-286-profile-results.txt` / `...results2.txt`。闸门 665 passed / clippy 0 / npm 71/71 / vendor 零变化，基线 665/664。
+- [x] **① 两轮 profile 可复现改善（触发词：writer / 线程 / 内存预算 / `D:\tmp\rstxt-profile`）** — 同 #284 基线逐字段对比。
+  实测：生成 500 `run=1796745178140-10312` 总耗时 3713.5→2134.6ms（-42.5%）、`commit_tantivy` 2815.4→1323.6ms；复测 `run=1796745434830-25052` 总耗时 1937.7ms（-47.8%）、`commit_tantivy` 1196.6ms。真实 207 `run=1796744932288-26408` 总耗时 1802.4→1657.3ms（-8.1%，extract 波动主导）、`commit_tantivy` 187.0→118.7ms。计数 500/0/0 与 207/3/8 不回归。
+  峰值工作集：生成集 191–208MB、真实集 109MB（#284 未采样，无同口径基线，仅记录绝对值）。
+  **达标**：生成集相对 #284 候选总耗时两轮均降 ≥30%，票面目标达成；真实集降幅受 extract 波动影响较小，不单独作为达标依据。
+- [ ] **② 可见性与内存代价真机确认** — AX ② 的扫描期间可见性窗口 + watcher 即时可搜仍待用户在 Windows 勾验；64MB 预算的常驻内存代价需用户在真机确认可接受。
+
+## AZ. writer 并行度实验（用户追加「继续增加并行度」）
+
+- [x] **① 线程/预算曲线（agent 自动）** — 同一生成 500 样本、runner `run-*-profile.ps1`、证据 `D:\tmp\rstxt-{4t,8t128}-profile-results.txt`。
+  实测：2t/64MB 1937.7–2134.6ms（tantivy 1196.6–1323.6ms，峰值 208MB）→ 4t/64MB 1623.7ms（634.8ms，峰值 212MB）→ 8t/128MB 1525.3ms（484.6ms，峰值 251MB）。8t/64MB 因 Tantivy 每线程 arena ≥15MB 的约束在启动期 panic（无 profile 行），不可用。
+  **结论**：4t/64MB 是收益/内存拐点；8t/128MB 仅再省约 6% 时间却多 39MB 峰值。工作树已回到 4t/64MB，是否保留 8t/128MB 待用户裁定。
+

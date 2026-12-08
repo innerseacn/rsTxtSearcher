@@ -284,7 +284,8 @@ impl Service {
 
         let index = open_or_create_index(&data_dir.join("index"))?;
         let registry = Registry::open(&data_dir.join("meta.db"))?;
-        let indexer = Indexer::new(index, 1, 15_000_000)?;
+        // #285/#286 experiment: 4 threads + 64MB (was 2 threads in #286).
+        let indexer = Indexer::new(index, 4, 64_000_000)?; // #286+exp: 4 threads is the measured sweet spot
         // Declined files are written here so a scan never loses a file without a
         // trace (the meta.db status column follows with #26 E1).
         let global_failures_log = data_dir.join("logs").join("scan-failures.log");
@@ -929,7 +930,8 @@ fn build_local_index(root: &Path, cfg: &Config, failures_log: &Path) -> Result<L
     let registry = Registry::open(&data_dir.join("meta.db"))?;
     // `Index` is an Arc-backed handle: clone it into the writer so the LocalIndex
     // keeps a reader-capable handle for stage 2 without a second open.
-    let indexer = Indexer::new(index.clone(), 1, 15_000_000)?;
+    // #286 experiment: same writer config as the global scanner (4 threads / 64MB).
+    let indexer = Indexer::new(index.clone(), 4, 64_000_000)?; // #286+exp: same 4 threads / 64MB
     // Second connection for report methods: SQLite allows concurrent readers
     // with the scanner's writer, and reports never wait on the scan mutex.
     let report_registry = Registry::open(&data_dir.join("meta.db"))?;
