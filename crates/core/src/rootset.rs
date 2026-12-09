@@ -53,6 +53,23 @@ fn fold_windows_component(component: &std::path::Component<'_>) -> String {
     .to_lowercase()
 }
 
+/// Windows components with the share-root spelling normalized: an ordinary UNC
+/// root (`\\srv\share`) carries a `RootDir` that its verbatim twin
+/// (`\\?\UNC\srv\share`) does not. A `RootDir` directly after a UNC-family
+/// prefix therefore carries no identity — dropping it lets the two spellings
+/// compare equal (#289).
+#[cfg(windows)]
+fn normalized_components(path: &Path) -> Vec<std::path::Component<'_>> {
+    let mut components: Vec<_> = path.components().collect();
+    if components.len() >= 2
+        && fold_windows_component(&components[0]).starts_with(r"\\")
+        && matches!(components[1], std::path::Component::RootDir)
+    {
+        components.remove(1);
+    }
+    components
+}
+
 /// `path` relative to `root`, folded component by component.
 ///
 /// Windows filesystem paths are case-insensitive while `Path::strip_prefix`
@@ -70,8 +87,8 @@ fn fold_windows_component(component: &std::path::Component<'_>) -> String {
 pub fn relative(path: &Path, root: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let path_components: Vec<_> = path.components().collect();
-        let base_components: Vec<_> = root.components().collect();
+        let path_components = normalized_components(path);
+        let base_components = normalized_components(root);
         if path_components.len() < base_components.len() {
             return None;
         }
@@ -451,6 +468,10 @@ mod tests {
         assert!(under(&unc_ordinary.join("a.txt"), unc_verbatim));
         assert!(under(&unc_verbatim.join("a.txt"), unc_ordinary));
         assert!(same(unc_ordinary, unc_verbatim));
+        // #289: the ordinary spelling carries a RootDir the verbatim one lacks;
+        // identical roots must still produce an empty remainder both ways.
+        assert_eq!(relative(unc_ordinary, unc_verbatim), Some(PathBuf::new()));
+        assert_eq!(relative(unc_verbatim, unc_ordinary), Some(PathBuf::new()));
     }
 
     #[cfg(windows)]
