@@ -32,7 +32,7 @@ import {
   type PreviewRender,
   type PreviewSession,
 } from "./preview-session";
-import { renderFailures } from "./failures";
+import { renderFailures, resetFailureNotices } from "./failures";
 import { applyStaticText, feedbackText, getLang, setLang, t, type TKey } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
@@ -1018,6 +1018,9 @@ function wireFailures(): void {
     view.hidden = false;
     badge.classList.add("active");
     badge.setAttribute("aria-expanded", "true");
+    // #272: a reopened drawer starts without the previous session's result
+    // lines (they also clear on ✕; Esc / outside-click only reach this path).
+    resetFailureNotices();
     void renderFailures(close);
   };
   badge.addEventListener("click", () => {

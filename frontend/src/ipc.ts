@@ -295,6 +295,11 @@ export const unindexedFiles = (
 ): Promise<UnindexedFileRow[]> =>
   invoke("unindexed_files", { group, offset, limit: limit ?? null });
 
+/** #272: write the CSV the save dialog returned. The frontend owns the text
+ *  (headers, quoting, BOM); the backend only validates and writes atomically. */
+export const exportCsv = (path: string, content: string): Promise<void> =>
+  invoke("export_csv", { path, content });
+
 export const dataDir = (): Promise<string> => invoke("data_dir");
 
 /** Pointer slots behind the storage rows (票 #52). Both null = no usable
