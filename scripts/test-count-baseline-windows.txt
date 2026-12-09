@@ -1,5 +1,5 @@
-671
-# Windows baseline: observed 671 passed on Windows 11 (cargo test --offline
-# --workspace, 2026-12-09). Linux is 672: the extra test is the Unix-only
-# export symlink regression (#291, #[cfg(unix)]). Keep in sync with
-# test-count-baseline.txt after every batch.
+675
+# Windows baseline: observed 675 passed on Windows 11 (cargo test --offline
+# --workspace, 2026-12-09, merged #272/#288/#289/#291 + #290). Linux is 676:
+# the extra test is the Unix-only export symlink regression (#291, #[cfg(unix)]).
+# Keep in sync with test-count-baseline.txt after every batch.
