@@ -301,6 +301,7 @@ impl From<tantivy::TantivyError> for ScanError {
 }
 
 const COMMIT_EVERY: u64 = 1000; // #284: Tantivy commit costs ~1s each; batch less often
+/// writes serialized while pure parsing runs in parallel.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 pub struct Scanner {
@@ -775,6 +776,20 @@ impl Scanner {
         let extract_start = self.stage_start(Stage::Extract);
         let extracted = rstxt_parsers::extract_with_password(path, password);
         self.stage_finish(Stage::Extract, extract_start, path);
+        self.store_extracted(path, mtime, size, previous, extracted)
+    }
+
+    /// Write an already-extracted result. Single-file entry points reach it
+    /// through `extract_and_store`; kept as a separate step so a future
+    /// executor can hand the pure parsing work to another thread (#287).
+    fn store_extracted(
+        &mut self,
+        path: &Path,
+        mtime: i64,
+        size: i64,
+        previous: Option<FileRecord>,
+        extracted: Result<rstxt_parsers::Extracted, rstxt_parsers::ExtractError>,
+    ) -> Result<UpdateOutcome, StoreError> {
         match extracted {
             Ok(ext) => {
                 let rec = Self::record_for(path, mtime, size);
