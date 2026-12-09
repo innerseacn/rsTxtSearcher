@@ -15,6 +15,36 @@ use crate::query::{self, Node, ParseError};
 use crate::schema::{FIELD_MTIME, FIELD_PATH};
 use std::collections::{HashMap, HashSet};
 use crate::tokenizer;
+use std::time::{Duration, Instant};
+
+/// #290: optional per-stage timings for one query. All fields stay zero unless
+/// the caller opted in through [`search_with_total_multi_profiled`]; the normal
+/// search path allocates nothing and calls no `Instant::now()`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PhaseTimings {
+    /// Query parse + top-level query assembly.
+    pub parse: Duration,
+    /// Recall (n-gram / literal shards) plus relevance ranking.
+    pub recall_rank: Duration,
+    /// Grouping into files, precise-mode verification and doc read-back.
+    pub collect: Duration,
+}
+
+/// Timing of one library inside a fan-out query.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryTiming {
+    /// Wall time of the whole library query.
+    pub total: Duration,
+    pub phases: PhaseTimings,
+}
+
+/// Timings of one fan-out query: one row per library plus the merge/window step.
+#[derive(Debug, Clone, Default)]
+pub struct SearchTimings {
+    pub libraries: Vec<LibraryTiming>,
+    /// Debug-dedup assertion + global sort + windowing.
+    pub merge: Duration,
+}
 
 
 /// Verification budget (#92): the number of candidate shards a precise-mode
@@ -374,13 +404,29 @@ fn literal_search(
     opts: &SearchOptions,
     budget: usize,
 ) -> Result<LiteralSearch, SearchError> {
+    literal_search_timed(searcher, node, opts, budget, None)
+}
+
+/// #290: same as literal_search with optional per-phase timing.
+fn literal_search_timed(
+    searcher: &tantivy::Searcher,
+    node: &Node,
+    opts: &SearchOptions,
+    budget: usize,
+    mut timing: Option<&mut PhaseTimings>,
+) -> Result<LiteralSearch, SearchError> {
+    let t = Instant::now();
     let recall = recall_query(node);
     // Over-fetch by exactly one: that is what makes 「预算耗尽」 decidable rather
     // than a guess at the boundary.
     let mut ranked = rank(searcher, recall.as_ref(), budget.saturating_add(1))?;
     let total_is_lower_bound = ranked.len() > budget;
     ranked.truncate(budget);
+    if let Some(tm) = timing.as_mut() {
+        tm.recall_rank += t.elapsed();
+    }
 
+    let t = Instant::now();
     let atoms = {
         let mut v = Vec::new();
         collect_literals(node, &mut v);
@@ -426,6 +472,9 @@ fn literal_search(
         .skip(opts.offset)
         .take(opts.limit.max(1))
         .collect();
+    if let Some(tm) = timing.as_mut() {
+        tm.collect += t.elapsed();
+    }
     Ok(LiteralSearch {
         hits: window,
         total,
@@ -661,16 +710,64 @@ pub fn search_with_total(
     query_str: &str,
     opts: &SearchOptions,
 ) -> Result<(Vec<Hit>, usize, bool), SearchError> {
+    search_with_total_timed(reader, query_str, opts, None)
+}
+
+/// #290: same as search_with_total with optional per-library timing.
+fn search_with_total_timed(
+    reader: &IndexReader,
+    query_str: &str,
+    opts: &SearchOptions,
+    mut timing: Option<&mut LibraryTiming>,
+) -> Result<(Vec<Hit>, usize, bool), SearchError> {
+    let started = Instant::now();
+    let trimmed = query_str.trim();
+    if trimmed.is_empty() {
+        return Err(SearchError::EmptyQuery);
+    }
+
     if opts.mode == Mode::Precise {
-        let out = literal_path(reader, query_str, opts, VERIFY_BUDGET)?;
+        let t = Instant::now();
+        let node = query::parse(trimmed)?;
+        if let Some(lib) = timing.as_mut() {
+            lib.phases.parse += t.elapsed();
+        }
+        let searcher = reader.searcher();
+        let out = literal_search_timed(
+            &searcher,
+            &node,
+            opts,
+            VERIFY_BUDGET,
+            timing.as_mut().map(|lib| &mut lib.phases),
+        )?;
+        if let Some(lib) = timing {
+            lib.total = started.elapsed();
+        }
         return Ok((out.hits, out.total, out.total_is_lower_bound));
     }
-    let query = compose_query(query_str, opts)?;
+
+    let t = Instant::now();
+    let node = query::parse(trimmed)?;
+    let query = build_top(Some(&node), opts.mode);
+    if let Some(lib) = timing.as_mut() {
+        lib.phases.parse += t.elapsed();
+    }
     let searcher = reader.searcher();
+    let t = Instant::now();
     let (ranked, total) =
         rank_pass(&searcher, query.as_ref(), rank_limit(&searcher, opts), true)?;
+    if let Some(lib) = timing.as_mut() {
+        lib.phases.recall_rank += t.elapsed();
+    }
     let total = total.expect("rank_pass(with_total=true) always yields a total");
+    let t = Instant::now();
     let hits = hits_from_ranked(&searcher, opts, ranked)?;
+    if let Some(lib) = timing.as_mut() {
+        lib.phases.collect += t.elapsed();
+    }
+    if let Some(lib) = timing {
+        lib.total = started.elapsed();
+    }
     Ok((hits, total, false))
 }
 
@@ -721,11 +818,39 @@ pub fn search_with_total_multi(
     query_str: &str,
     opts: &SearchOptions,
 ) -> Result<(Vec<Hit>, usize, bool), SearchError> {
+    search_multi_impl(readers, query_str, opts, None)
+}
+
+/// #290: fan-out query with per-library / per-stage timings.
+pub fn search_with_total_multi_profiled(
+    readers: &[&IndexReader],
+    query_str: &str,
+    opts: &SearchOptions,
+) -> Result<(Vec<Hit>, usize, bool, SearchTimings), SearchError> {
+    let mut timings = SearchTimings::default();
+    let (hits, total, lower_bound) = search_multi_impl(readers, query_str, opts, Some(&mut timings))?;
+    Ok((hits, total, lower_bound, timings))
+}
+
+fn search_multi_impl(
+    readers: &[&IndexReader],
+    query_str: &str,
+    opts: &SearchOptions,
+    mut timing: Option<&mut SearchTimings>,
+) -> Result<(Vec<Hit>, usize, bool), SearchError> {
     if readers.is_empty() {
         return Ok((Vec::new(), 0, false));
     }
     if readers.len() == 1 {
-        return search_with_total(readers[0], query_str, opts);
+        return match timing {
+            Some(tm) => {
+                let mut lib = LibraryTiming::default();
+                let out = search_with_total_timed(readers[0], query_str, opts, Some(&mut lib))?;
+                tm.libraries.push(lib);
+                Ok(out)
+            }
+            None => search_with_total_timed(readers[0], query_str, opts, None),
+        };
     }
     // Each library only needs its own guarded top-SEARCH_GUARD: any library's
     // contribution to the global top-SEARCH_GUARD is at most SEARCH_GUARD rows,
@@ -741,11 +866,20 @@ pub fn search_with_total_multi(
     let mut total = 0usize;
     let mut total_is_lower_bound = false;
     for reader in readers {
-        let (hits, lib_total, lower_bound) = search_with_total(reader, query_str, &per_opts)?;
+        let (hits, lib_total, lower_bound) = match timing.as_mut() {
+            Some(tm) => {
+                let mut lib = LibraryTiming::default();
+                let out = search_with_total_timed(reader, query_str, &per_opts, Some(&mut lib))?;
+                tm.libraries.push(lib);
+                out
+            }
+            None => search_with_total_timed(reader, query_str, &per_opts, None)?,
+        };
         total = total.saturating_add(lib_total);
         total_is_lower_bound |= lower_bound;
         merged.extend(hits);
     }
+    let merge_started = Instant::now();
     // Debug-only guard for the disjointness precondition: in debug builds a
     // caller that violates the invariant fails loudly instead of silently
     // returning a double-counted `total`. Release builds skip the check, so
@@ -776,6 +910,9 @@ pub fn search_with_total_multi(
         .skip(opts.offset)
         .take(opts.limit.max(1))
         .collect();
+    if let Some(tm) = timing {
+        tm.merge = merge_started.elapsed();
+    }
     Ok((hits, total, total_is_lower_bound))
 }
 

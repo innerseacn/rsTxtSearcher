@@ -317,3 +317,11 @@
   **验收口径未达标**：票面要求总耗时两轮均降 ≥30%，实测生成集 -21%、真实集反增 9.9%；extract 阶段未加速，2 worker 复测同样无加速。不得写成 PASS；用户已裁定回退并行实现。 2 worker 复测：生成集 `run=1796823054494-1540` 总 1428.7ms、extract 862.9ms；真实集 `run=1796822810739-25820` 总 1556.5ms、extract 1456.0ms。worker 数从 4 降到 2 仍无 extract 加速，证明瓶颈不在 worker 数；证据 `D:\tmp\rstxt-287w2-profile-results.txt`。 交替 A/B 复测（同一二进制，`RSTXT_EXTRACT_WORKERS` 0/4，顺序 S/P/S/P/S/P，丢弃 S1 冷启动离群）：热轮总耗时 串行 1425.1ms vs 并行 1392.6ms（-2.3%），extract 656.3 vs 664.1ms（+1.2%），commit 643.7 vs 702.9ms（+9.2%），峰值 +15–20MB；证据 `D:\tmp\rstxt-ab-results.txt`。确认并行抽取无收益。
 - [x] **② 取消行为（agent 自动守卫）** — 原并发守卫测试已证明 stop 在批次边界停住并 drain 已派发结果；实现回退后该语义由既有 #55 串行取消测试覆盖，无遗留悬挂事务。
 
+## BB. 搜索链路分阶段埋点（#290 / #265 定案 A）
+
+#290 只埋点 + 实测，不改交互：250ms 遮罩与提交制保持不动。后端 `RSTXT_SEARCH_PROFILE` 开启时写 `<数据目录>/logs/search-profile.log`（每库 parse / recall_rank / collect + merge），前端 `?profile=1` 或 localStorage `rstxt-search-profile` 开启时以 `[search-profile]` console 行记录提交→IPC 响应、project+patch 落地、renderAll；关闭时零额外计时与零日志。闸门 669 passed / clippy 0 / npm build 绿 / node --test 74/74 / vendor 零变化，基线 665/664→669/668。
+- [x] **① 埋点开关与四段数字可观测（触发词：搜索顿挫感 / RSTXT_SEARCH_PROFILE / ?profile=1）** — Windows 原生 release 下同时开后端与前端 gate，跑一次单库查询与一次多库（本地库 ≥1）查询：核对 `search-profile.log` 每个库都有 parse / recall_rank / collect 与 merge 行，DevTools console 有 submit_to_ipc / project_and_patch / render_all 三行；关 gate 后不产生新日志行、无 `[search-profile]` 输出。此 checkbox 只验证埋点可观测，不验证响应流畅度——后者留待数据落地后的优化票。
+  agent 自动化验证（2026-12-09，WSL headless proxy，非 Windows 实机 / 非 DevTools）：`node --test frontend/test/search-profile.test.ts` 3/3 —— `?profile=1` 开启 gate 后 `profileLog` 实测输出 `[search-profile] submit_to_ipc=…us hits=20 total=30` / `project_and_patch=…us` / `render_all=…us` 三行，无 flag 时默认关闭；`cargo test --offline -p rstxt-app search_profile` 3/3 —— env gate 仅无值/`"0"` 关闭、`log_path_at` 落在 `<data dir>/logs/search-profile.log`、`write_to` 样本行含 run/ver/os/q_len/mode/libs/hits/total/wall_ms/merge_us 与 lib0 的 parse/recall_rank/collect 全 token；`cargo test --offline -p rstxt-core profiled_multi` 证明 profiled 结果与 plain 逐字段一致且每库阶段耗时非零。
+  **未覆盖（需 Windows 原生 release 实机）**：真实 IPC 调用产生的 `search-profile.log`、多库逐库行、关 gate 后零输出的端到端对照、DevTools console 实拍。这里只以 headless 代理验证核心可观测性，不冒充 IPC / GUI seam 已验证。
+
+

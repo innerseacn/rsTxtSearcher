@@ -262,6 +262,11 @@ Windows 上把配置拼写保留为显示/主键，但前缀比较按大小写�
 **WPS 系（WPS aliases）**
 `.wps` / `.et` 是 Office 二进制容器的别名，不是新格式：`.wps` 与 `.doc` 同为 CFB + `WordDocument` 流，`.et` 与 `.xls` 同为 CFB + `Workbook` 流（2026-11-01 真实语料 11 + 3 个样本逐个验证）。因此接入方式是**扩白名单**，不是新提取器。#128 起归 `Word`/`Sheet`；老金山私有格式既非 CFB 也非 ZIP，交给容器嗅探回退，仍打不开就保持解析失败（可见、不静默）。
 
+
+## 搜索阶段埋点（#290，2026-12-09）
+
+- **搜索阶段埋点**（search-stage profiling）：可选查询链路计时，后端由 `RSTXT_SEARCH_PROFILE`、前端由 `?profile=1` / localStorage `rstxt-search-profile` 门控。后端写 `<数据目录>/logs/search-profile.log`，逐库记录 parse / recall_rank / collect 与 merge；前端以 `[search-profile]` console 行记录提交→IPC 响应、project+patch 落地、renderAll。与「阶段耗时」（扫描埋点：`RSTXT_PROFILE` / `scan-profile.log`）不同——后者测索引扫描，前者测查询响应。属诊断产物，不是 UI 进度通道；gate 关闭时无额外计时与日志开销。
+- **多库 fan-out**：`search_with_total_multi` 串行遍历 main + 就地库（`crates/core/src/search.rs` 的 `for reader` 循环），总耗时近似各库之和，而非「最慢的库决定」；#290 的 per-library 阶段行用于观测这一成本。
 ## 复刻方案（AnyTXT → rsTxtSearcher）
 
 - 方案文档：docs/research/anytxt-replication-plan.md（2026-10-16 锁定，v1 收口版）

@@ -2,6 +2,7 @@ import { search, type Hit, type SearchOut } from "./ipc";
 import { emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
 import { emptyMessageKey, project, type ResultMeta } from "./result-view";
+import { profileLog, profileStart } from "./search-profile";
 
 export type Mode = "fuzzy" | "precise";
 export type View = "search" | "settings";
@@ -119,10 +120,13 @@ export async function runSearch(): Promise<void> {
     });
     return;
   }
+  const tSubmit = profileStart();
   patch({ loading: true });
   try {
     const res = await invokeSearch();
     if (my !== seq) return;
+    profileLog("submit_to_ipc", tSubmit, ` hits=${res.hits.length} total=${res.total}`);
+    const tLand = profileStart();
     const view = project(res, state.filters, state.sort);
     patch({
       hits: res.hits,
@@ -137,6 +141,7 @@ export async function runSearch(): Promise<void> {
       selectedIndex: -1,
       feedback: hintFor(state.query, state.mode),
     });
+    profileLog("project_and_patch", tLand);
   } catch (e) {
     if (my !== seq) return;
     console.error("search failed", e);

@@ -33,6 +33,7 @@ import {
   type PreviewSession,
 } from "./preview-session";
 import { renderFailures } from "./failures";
+import { profileLog, profileStart } from "./search-profile";
 import { applyStaticText, feedbackText, getLang, setLang, t, type TKey } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
@@ -260,6 +261,7 @@ function renderSearchOverlay(): void {
 }
 
 function renderAll(): void {
+  const t = profileStart();
   table?.render();
   renderMeta();
   renderModeButtons();
@@ -272,6 +274,7 @@ function renderAll(): void {
   renderFilterBar();
   renderFilterChips();
   if (filterOpen) renderFilterPanel();
+  profileLog("render_all", t);
 }
 
 function wireSearchBar(): void {

@@ -12,8 +12,10 @@ use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{FileRecord, FileStatus};
 use rstxt_core::schema::{build_schema, register_tokenizers};
 use rstxt_core::search::{
-    count, search, search_with_total, Hit, SearchError, SearchOptions,
+    count, search, search_with_total, search_with_total_multi,
+    search_with_total_multi_profiled, Hit, SearchError, SearchOptions,
 };
+use std::time::Duration;
 use rstxt_core::shards::FileShard;
 use tantivy::{Index, IndexReader};
 
@@ -268,3 +270,31 @@ fn search_with_total_errors_match_the_old_pair() {
     assert_eq!(e_new.code().as_deref(), Some("parse:unterminated_quote"));
     assert_eq!(e_new.code(), e_count.code());
 }
+#[test]
+fn profiled_multi_matches_plain_and_records_each_library() {
+    let reader = fixtures();
+    let opts = SearchOptions::default();
+    let plain = search_with_total_multi(&[&reader], TERM, &opts).unwrap();
+    let (hits, total, lower, timings) =
+        search_with_total_multi_profiled(&[&reader], TERM, &opts).unwrap();
+
+    // Same semantics — profiling never changes results.
+    assert_eq!(hits.len(), plain.0.len());
+    assert_eq!(
+        hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+        plain.0.iter().map(|h| h.path.as_str()).collect::<Vec<_>>()
+    );
+    assert_eq!(total, plain.1);
+    assert_eq!(lower, plain.2);
+
+    // One row per reader, wall time observed, at least one phase non-zero.
+    assert_eq!(timings.libraries.len(), 1);
+    assert!(timings.libraries[0].total > Duration::ZERO);
+    let phases = timings.libraries[0].phases;
+    assert!(
+        phases.parse > Duration::ZERO
+            || phases.recall_rank > Duration::ZERO
+            || phases.collect > Duration::ZERO
+    );
+}
+

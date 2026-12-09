@@ -1,0 +1,49 @@
+/**
+ * #290: browser-side search telemetry. Mirrors the Rust gate shape:
+ * opt-in via `?profile=1` in the URL or the `rstxt-search-profile`
+ * localStorage key (set to "0" to force off). Read once per page load.
+ * When off, no performance.now() call and no console line.
+ */
+const GATE_KEY = "rstxt-search-profile";
+let cached: boolean | undefined;
+
+function readFlag(): string | null {
+  try {
+    const stored = localStorage.getItem(GATE_KEY);
+    if (stored !== null) return stored;
+  } catch { /* no localStorage (test / non-browser) */ }
+  try {
+    return new URLSearchParams(window.location.search).get("profile");
+  } catch { return null; }
+}
+
+export function searchProfileOn(): boolean {
+  if (cached === undefined) {
+    const flag = readFlag();
+    cached = flag !== null && flag !== "0";
+  }
+  return cached;
+}
+
+export function profileStart(): number {
+  return searchProfileOn() ? performance.now() : 0;
+}
+
+export function formatProfileLine(
+  stage: string,
+  elapsedUs: number,
+  detail = "",
+): string {
+  return `[search-profile] ${stage}=${elapsedUs}us${detail}`;
+}
+
+export function profileLog(stage: string, startedAt: number, detail = ""): void {
+  if (!searchProfileOn()) return;
+  const us = Math.round((performance.now() - startedAt) * 1000);
+  console.info(formatProfileLine(stage, us, detail));
+}
+
+/** Test-only: drop the cached gate so a test can re-read the flag. */
+export function resetProfileGateForTest(): void {
+  cached = undefined;
+}

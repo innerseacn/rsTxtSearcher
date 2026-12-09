@@ -12,8 +12,9 @@ use rstxt_core::preview::{
 use rstxt_core::preview;
 use rstxt_core::query::{explain as explain_query, Clause, ClauseKind};
 use rstxt_core::search::{
-    export_terms, search_with_total_multi as core_search_with_total_multi, Hit, Mode, SearchError,
-    SearchOptions,
+    export_terms, search_with_total_multi as core_search_with_total_multi,
+    search_with_total_multi_profiled as core_search_with_total_multi_profiled,
+    Hit, Mode, SearchError, SearchOptions,
 };
 use rstxt_parsers::table::{
     delimited_rows_window, delimiter_for_ext, workbook_rows_window, RowsWindow,
@@ -26,6 +27,181 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::launch::{self, LaunchMessage};
 
+// ---- #290: search-stage telemetry ----
+//
+// Opt-in through RSTXT_SEARCH_PROFILE (read once per process), mirroring the
+// scan profiler. Off means no new Instant::now(), no allocation and no file
+// I/O beyond the wall clock that already produces elapsed_ms.
+mod search_profile {
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use rstxt_core::search::SearchTimings;
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static INIT: OnceLock<()> = OnceLock::new();
+
+    fn env_enabled(value: Option<&str>) -> bool {
+        value.is_some_and(|v| v != "0")
+    }
+
+    pub(crate) fn enabled() -> bool {
+        INIT.get_or_init(|| {
+            let raw = std::env::var("RSTXT_SEARCH_PROFILE").ok();
+            ENABLED.store(env_enabled(raw.as_deref()), Ordering::Relaxed);
+        });
+        ENABLED.load(Ordering::Relaxed)
+    }
+
+    fn log_path_at(data_dir: &Path) -> PathBuf {
+        data_dir.join("logs").join("search-profile.log")
+    }
+
+    fn default_log_path() -> PathBuf {
+        log_path_at(&rstxt_core::paths::data_dir())
+    }
+
+    fn run_id() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    }
+
+    struct ProfileRow<'a> {
+        query_len: usize,
+        mode: &'a str,
+        library_count: usize,
+        hits: usize,
+        total: usize,
+        wall_ms: u64,
+        timings: &'a SearchTimings,
+    }
+
+    pub(crate) fn write(
+        query_len: usize,
+        mode: &str,
+        library_count: usize,
+        hits: usize,
+        total: usize,
+        wall_ms: u64,
+        timings: &SearchTimings,
+    ) {
+        write_to(
+            &default_log_path(),
+            &ProfileRow {
+                query_len,
+                mode,
+                library_count,
+                hits,
+                total,
+                wall_ms,
+                timings,
+            },
+        );
+    }
+
+    /// Same format with an injected log path so tests never touch the real data dir.
+    fn write_to(log: &Path, row: &ProfileRow) {
+        let Some(parent) = log.parent() else { return; };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log) else {
+            return;
+        };
+        let mut line = format!(
+            "run={} ver={} os={} q_len={} mode={} libs={} hits={} total={} wall_ms={} merge_us={}",
+            run_id(),
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            row.query_len,
+            row.mode,
+            row.library_count,
+            row.hits,
+            row.total,
+            row.wall_ms,
+            row.timings.merge.as_micros(),
+        );
+        for (i, lib) in row.timings.libraries.iter().enumerate() {
+            line.push_str(&format!(
+                " | lib{}={}us:parse={}us,recall_rank={}us,collect={}us",
+                i,
+                lib.total.as_micros(),
+                lib.phases.parse.as_micros(),
+                lib.phases.recall_rank.as_micros(),
+                lib.phases.collect.as_micros(),
+            ));
+        }
+        let _ = writeln!(file, "{}", line);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use rstxt_core::search::{LibraryTiming, PhaseTimings};
+        use std::time::Duration;
+
+        #[test]
+        fn log_path_lands_under_data_dir_logs() {
+            let dir = std::env::temp_dir().join("rstxt-search-profile-path-test");
+            assert_eq!(
+                log_path_at(&dir),
+                dir.join("logs").join("search-profile.log")
+            );
+        }
+
+        #[test]
+        fn env_gate_only_none_and_zero_are_off() {
+            assert!(!env_enabled(None));
+            assert!(!env_enabled(Some("0")));
+            assert!(env_enabled(Some("")));
+            assert!(env_enabled(Some("1")));
+        }
+
+        #[test]
+        fn sample_times_write_every_stage_token() {
+            let dir = std::env::temp_dir().join(format!("rstxt-search-profile-test-{}", run_id()));
+            let log = dir.join("logs").join("search-profile.log");
+            let timings = SearchTimings {
+                libraries: vec![LibraryTiming {
+                    total: Duration::from_millis(12),
+                    phases: PhaseTimings {
+                        parse: Duration::from_micros(100),
+                        recall_rank: Duration::from_millis(8),
+                        collect: Duration::from_millis(3),
+                    },
+                }],
+                merge: Duration::from_micros(250),
+            };
+            write_to(
+                &log,
+                &ProfileRow {
+                    query_len: 4,
+                    mode: "precise",
+                    library_count: 2,
+                    hits: 20,
+                    total: 30,
+                    wall_ms: 15,
+                    timings: &timings,
+                },
+            );
+            let text = std::fs::read_to_string(&log).unwrap();
+            for token in [
+                "run=", "ver=", "os=", "q_len=4", "mode=precise", "libs=2",
+                "hits=20", "total=30", "wall_ms=15", "merge_us=250",
+                "lib0=", "parse=100us", "recall_rank=8000us", "collect=3000us",
+            ] {
+                assert!(text.contains(token), "missing token: {}", token);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
 pub(crate) struct AppState {
     pub service: Mutex<Option<Service>>,
     /// Serializes service restarts (票 #55): two saves in flight must not both
@@ -439,8 +615,32 @@ fn search_payload_multi(
     let opts = build_opts(req);
     let terms = export_terms(&req.query, opts.mode);
     let started = Instant::now();
-    let (hits, total, total_is_lower_bound) =
-        core_search_with_total_multi(readers, &req.query, &opts).map_err(|e| err_payload(&e))?;
+    let (hits, total, total_is_lower_bound, timings) = if search_profile::enabled() {
+        let (hits, total, lower_bound, timings) =
+            core_search_with_total_multi_profiled(readers, &req.query, &opts)
+                .map_err(|e| err_payload(&e))?;
+        (hits, total, lower_bound, Some(timings))
+    } else {
+        let (hits, total, lower_bound) =
+            core_search_with_total_multi(readers, &req.query, &opts)
+                .map_err(|e| err_payload(&e))?;
+        (hits, total, lower_bound, None)
+    };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if let Some(timings) = timings.as_ref() {
+        search_profile::write(
+            req.query.len(),
+            match opts.mode {
+                Mode::Precise => "precise",
+                Mode::Fuzzy => "fuzzy",
+            },
+            readers.len(),
+            hits.len(),
+            total,
+            elapsed_ms,
+            timings,
+        );
+    }
     // Two independent ceilings, one honest flag each:
     // - `hits.len() < total` — the guard cut rows below the match count;
     // - at the cap with a lower-bound total — matches beyond the budget may
@@ -451,7 +651,7 @@ fn search_payload_multi(
         total,
         truncated,
         total_is_lower_bound,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms,
         terms,
     })
 }
