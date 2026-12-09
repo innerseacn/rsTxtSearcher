@@ -7,7 +7,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { csvField, csvText } from "../src/csv.ts";
+import {
+  csvDocument,
+  csvField,
+  csvText,
+  ensureCsvExtension,
+  unindexedExportFileName,
+} from "../src/csv.ts";
 
 test("a field is quoted only when it has to be", () => {
   assert.equal(csvField("plain"), "plain");
@@ -49,5 +55,23 @@ test("row count equals header plus rows — the CSV must not drop or invent rows
 
 test("a header-only export keeps the BOM out of the data", () => {
   const doc = csvText(["列"], []);
-  assert.ok(!doc.startsWith("﻿"), "the BOM is added by csvBlob, not here");
+  assert.ok(!doc.startsWith("﻿"), "the BOM is added by csvDocument, not here");
+});
+test("an exported document carries the BOM once, ahead of the header", () => {
+  const doc = csvDocument(["路径"], [["/a/b.csv"]]);
+  assert.equal(doc.charCodeAt(0), 0xfeff);
+  assert.equal(doc, "\uFEFF路径\r\n/a/b.csv");
+});
+
+test("the export file name is timestamped and path-safe", () => {
+  const at = new Date(2026, 0, 2, 3, 4, 5);
+  assert.equal(unindexedExportFileName("parse", at), "rstxt-unindexed-parse-20260102-030405.csv");
+  assert.equal(unindexedExportFileName("a/b c", at), "rstxt-unindexed-a_b_c-20260102-030405.csv");
+});
+
+test("a missing extension is appended, an existing one is left alone", () => {
+  assert.equal(ensureCsvExtension("/tmp/清单"), "/tmp/清单.csv");
+  assert.equal(ensureCsvExtension("C:\\Users\\me\\导出"), "C:\\Users\\me\\导出.csv");
+  assert.equal(ensureCsvExtension("/tmp/x.csv"), "/tmp/x.csv");
+  assert.equal(ensureCsvExtension("/tmp/x.CSV"), "/tmp/x.CSV");
 });

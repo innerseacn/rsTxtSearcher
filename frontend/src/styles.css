@@ -887,6 +887,27 @@ input[type="checkbox"] { accent-color: var(--accent); }
 }
 .fail-head h1 { font-size: var(--fs-lg); margin: 0; }
 .fail-hint { color: var(--muted); font-size: var(--fs-sm); margin-bottom: var(--sp-2); }
+
+/* #272: export result line — panel level like the reparse result (#173), but
+   the saved path is part of the answer: a copyable chip plus an explicit
+   reveal button. Error keeps the same geometry, only the colour changes. */
+.export-notice { display: flex; align-items: center; gap: var(--sp-2); color: var(--fg); }
+.export-notice.err { color: var(--danger); }
+.export-path {
+  font-family: var(--mono); font-size: var(--fs-xs); line-height: 18px;
+  color: var(--fg); background: var(--input); border: 1px solid var(--border);
+  border-radius: var(--r-sm); padding: 1px 6px;
+  max-width: 330px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  cursor: pointer;
+}
+.export-path:hover { border-color: var(--accent); color: var(--accent); }
+.export-reveal {
+  flex: none; height: 24px; padding: 0 var(--sp-2);
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--input); color: inherit; font-family: inherit;
+  font-size: var(--fs-xs); cursor: pointer;
+}
+.export-reveal:hover { border-color: var(--accent); color: var(--accent); }
 .fail-count { color: var(--muted); font-size: var(--fs-sm); margin-bottom: var(--sp-3); }
 .fail-empty { color: var(--muted); font-size: var(--fs-md); padding: var(--sp-4) 0; }
 .fail-row {
@@ -1067,6 +1088,8 @@ input[type="checkbox"] { accent-color: var(--accent); }
   font-size: var(--fs-xs); font-family: inherit; cursor: pointer;
 }
 .fail-export:hover, .fail-sort:hover { border-color: var(--accent); color: var(--accent); }
+.fail-export:disabled { opacity: 0.45; cursor: not-allowed; }
+.fail-export:disabled:hover { border-color: var(--border); color: var(--muted); }
 .fail-sort.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 .fail-sortbar { display: flex; gap: var(--sp-1); margin: var(--sp-2) 0; }
 .fail-list { display: flex; flex-direction: column; }

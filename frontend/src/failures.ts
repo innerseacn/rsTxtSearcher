@@ -1,4 +1,7 @@
+import { save } from "@tauri-apps/plugin-dialog";
+import { downloadDir, join } from "@tauri-apps/api/path";
 import {
+  exportCsv,
   openFile,
   revealDir,
   reparseGroup,
@@ -9,7 +12,7 @@ import {
   type UnindexedFileRow,
   type UnindexedGroupSummary,
 } from "./ipc";
-import { downloadCsv } from "./csv";
+import { csvDocument, ensureCsvExtension, unindexedExportFileName } from "./csv";
 import { t, type TKey } from "./i18n";
 
 /** Drilldown page size — the backend default page. */
@@ -42,6 +45,19 @@ const GROUP_HINT: Record<string, TKey> = {
  *  when the parse group empties and its whole drilldown disappears. Cleared on
  *  the next reparse and when the panel closes. */
 let reparseSummary: string | null = null;
+
+/** #272: the export result is its own panel-level line, independent of the
+ *  reparse result — both survive `panelRefresh()`, clear when the panel
+ *  closes, and each is replaced by its next same-kind action. */
+type ExportNotice = { kind: "ok" | "err" | "hint"; text: string; path?: string };
+let exportNotice: ExportNotice | null = null;
+
+/** #272/#173: drop the panel-level result lines so a reopened drawer never
+ *  shows a path or a reparse count left over from an earlier session. */
+export function resetFailureNotices(): void {
+  reparseSummary = null;
+  exportNotice = null;
+}
 
 const REASON_KEY: Record<string, TKey> = {
   too_large: "reasonTooLarge",
@@ -98,6 +114,44 @@ function line(text: string, cls = "fail-hint"): HTMLElement {
   el.className = cls;
   el.textContent = text;
   return el;
+}
+
+/** #272: one export result line. The path is the answer the user asked for;
+ *  both the path chip and the explicit button reveal the saved file. */
+function exportErrorText(e: unknown): string {
+  const code = String(e);
+  const key: TKey | undefined =
+    code === "export_not_csv"
+      ? "csvErrNotCsv"
+      : code === "export_too_large"
+        ? "csvErrTooLarge"
+        : code === "export_parent_missing"
+          ? "csvErrParent"
+          : code === "export_reserved_path"
+            ? "csvErrReserved"
+            : undefined;
+  return t("csvExportFailed") + (key ? t(key) : code);
+}
+
+function exportNoticeRow(n: ExportNotice): HTMLElement {
+  const row = document.createElement("div");
+  row.id = "export-result";
+  row.className = n.kind === "err" ? "fail-hint export-notice err" : "fail-hint export-notice";
+  const label = document.createElement("span");
+  label.textContent = n.text;
+  row.appendChild(label);
+  if (n.path) {
+    const path = n.path;
+    const reveal = (): void => void revealDir(path).catch(() => undefined);
+    const chip = document.createElement("span");
+    chip.className = "export-path";
+    chip.textContent = path;
+    chip.title = path;
+    chip.addEventListener("click", reveal);
+    row.appendChild(chip);
+    row.appendChild(button(t("openDir"), reveal, "export-reveal"));
+  }
+  return row;
 }
 
 /** One row of a group's drilldown. The two ledgers share the layout but keep
@@ -270,39 +324,84 @@ function openUnlockModal(f: UnindexedFileRow, refresh: () => void): void {
   input.focus();
 }
 
-/** Per-group CSV: one unpaged fetch so the exported rows equal the count the
- *  group chip shows — the same honesty rule the coverage export had (票 #98). */
-async function exportGroupCsv(group: string): Promise<void> {
-  let rows: UnindexedFileRow[];
+/** Per-group CSV (#272): the save dialog comes first, so a cancelled export
+ *  has zero side effects. Only after a path is chosen do we fetch the full
+ *  group — one unpaged read, so exported rows equal the count on the chip (#98). */
+async function exportGroupCsv(
+  group: string,
+  btn: HTMLButtonElement,
+  refresh: () => void,
+): Promise<void> {
+  // #291: clear the previous result when this action starts, not only after
+  // the dialog resolves — a cancelled export must still retire the old line.
+  exportNotice = null;
+  let picked: string | null;
   try {
-    rows = await unindexedFiles(group, 0, Number.MAX_SAFE_INTEGER);
+    const name = unindexedExportFileName(group, new Date());
+    let defaultPath: string | undefined;
+    try {
+      defaultPath = await join(await downloadDir(), name);
+    } catch {
+      // No resolvable Downloads dir — leave it unset (the dialog picks).
+    }
+    picked = await save({
+      title: t("csvSaveTitle"),
+      defaultPath,
+      filters: [{ name: "CSV", extensions: ["csv"] }],
+    });
   } catch (e) {
-    console.error("unindexed export failed", e);
+    exportNotice = { kind: "err", text: exportErrorText(e) };
+    refresh();
     return;
   }
-  downloadCsv(
-    `rstxt-unindexed-${group}.csv`,
-    [
-      t("csvColPath"),
-      t("csvColExt"),
-      t("csvColReason"),
-      t("csvColDetail"),
-      t("csvColFailedAt"),
-      t("csvColMtime"),
-      t("csvColSize"),
-      t("csvColSeenAt"),
-    ],
-    rows.map((f) => [
-      f.path,
-      extLabel(f.ext),
-      f.reason ?? "",
-      f.detail ?? "",
-      fmtTime(f.failed_at),
-      fmtTime(f.mtime),
-      String(f.size),
-      fmtTime(f.seen_at),
-    ]),
-  );
+  if (!picked) {
+    refresh(); // cancelled: no fetch, no file — but the old result line is gone
+    return;
+  }
+
+  const path = ensureCsvExtension(picked);
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = t("csvExporting");
+  try {
+    const rows = await unindexedFiles(group, 0, Number.MAX_SAFE_INTEGER);
+    if (rows.length === 0) {
+      exportNotice = { kind: "hint", text: t("csvExportEmpty") };
+      return;
+    }
+    await exportCsv(
+      path,
+      csvDocument(
+        [
+          t("csvColPath"),
+          t("csvColExt"),
+          t("csvColReason"),
+          t("csvColDetail"),
+          t("csvColFailedAt"),
+          t("csvColMtime"),
+          t("csvColSize"),
+          t("csvColSeenAt"),
+        ],
+        rows.map((f) => [
+          f.path,
+          extLabel(f.ext),
+          f.reason ?? "",
+          f.detail ?? "",
+          fmtTime(f.failed_at),
+          fmtTime(f.mtime),
+          String(f.size),
+          fmtTime(f.seen_at),
+        ]),
+      ),
+    );
+    exportNotice = { kind: "ok", text: t("csvExported", { n: rows.length }), path };
+  } catch (e) {
+    exportNotice = { kind: "err", text: exportErrorText(e) };
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label ?? t("csvExport");
+    refresh();
+  }
 }
 
 /** #173: force-re-extract the whole parse group. The button disables itself
@@ -358,7 +457,13 @@ async function renderGroupDetail(
   head.className = "fail-section-head";
   const title = document.createElement("h2");
   title.textContent = `${groupLabel(group)} · ${t("groupDrillCount", { n: count })}`;
-  head.append(title, button(t("csvExport"), () => void exportGroupCsv(group), "fail-export"));
+  const exportBtn = button(
+    t("csvExport"),
+    () => void exportGroupCsv(group, exportBtn, panelRefresh),
+    "fail-export",
+  );
+  exportBtn.disabled = count === 0;
+  head.append(title, exportBtn);
   host.appendChild(head);
 
   if (group === "parse" && count > 0) {
@@ -470,10 +575,7 @@ export async function renderFailures(close: () => void): Promise<void> {
   head.className = "fail-head";
   const title = document.createElement("h1");
   title.textContent = t("unindexedTitle");
-  const btnClose = button("✕", () => {
-    reparseSummary = null;
-    close();
-  });
+  const btnClose = button("✕", () => close());
   btnClose.id = "failures-close";
   btnClose.className = "set-close";
   btnClose.setAttribute("aria-label", t("close"));
@@ -530,6 +632,7 @@ export async function renderFailures(close: () => void): Promise<void> {
     resultLine.id = "reparse-result";
     body.appendChild(resultLine);
   }
+  if (exportNotice) body.appendChild(exportNoticeRow(exportNotice));
   body.append(chips, detail);
   drawChips();
   const first = ordered.find((g) => g.key === selected);

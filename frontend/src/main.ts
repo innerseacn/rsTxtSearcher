@@ -32,7 +32,7 @@ import {
   type PreviewRender,
   type PreviewSession,
 } from "./preview-session";
-import { renderFailures } from "./failures";
+import { renderFailures, resetFailureNotices } from "./failures";
 import { profileLog, profileStart } from "./search-profile";
 import { applyStaticText, feedbackText, getLang, setLang, t, type TKey } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
@@ -1009,6 +1009,8 @@ function wireFailures(): void {
   };
   const close = (): void => {
     if (view.hidden || view.classList.contains("closing")) return;
+    // #291: clear on every close path (✕ / Esc / outside click), not on open.
+    resetFailureNotices();
     view.classList.add("closing");
     const seq = ++failuresCloseSeq;
     closeWithExit(view, true, () => {

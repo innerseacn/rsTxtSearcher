@@ -96,6 +96,7 @@ pub fn run() {
             ipc::unlock_file,
             ipc::reparse_group,
             ipc::data_dir,
+            ipc::export_csv,
             ipc::pointer_status,
             ipc::clear_pointer_previous,
             ipc::relocate_storage,
