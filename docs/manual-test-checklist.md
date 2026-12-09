@@ -314,6 +314,6 @@
 
 > #287 曾把 admit 留在主线程、extract 交 worker 有界队列、结果回主线程单点写，并加过两个并发守卫测试；实测无收益后**用户裁定回退并行实现**，仅保留 extract/store 拆分。回退后闸门 665 passed / clippy 0 / npm 71/71 / vendor 零变化，基线复原 665/664。runner `run-287-profile.ps1` / `run-287w2-profile.ps1`，证据 `D:\tmp\rstxt-287-profile-results*.txt`。
 - [x] **① 两轮 profile（agent 自动）** — 生成 500 `run=1796822018104-25280`：总耗时 1623.7→1282.3ms（-21.0%），extract 826.2→830.8ms（无加速），commit 640.0→434.0ms；真实 207 `run=1796821776148-23896`：总耗时 1630.8→1792.4ms（+9.9%），extract 1493.5→1675.4ms（变慢）。计数 500/0/0 与 207/3/8 不回归。
-  **验收口径未达标**：票面要求总耗时两轮均降 ≥30%，实测生成集 -21%、真实集反增 9.9%；extract 阶段未加速，2 worker 复测同样无加速。不得写成 PASS；用户已裁定回退并行实现。 2 worker 复测：生成集 `run=1796823054494-1540` 总 1428.7ms、extract 862.9ms；真实集 `run=1796822810739-25820` 总 1556.5ms、extract 1456.0ms。worker 数从 4 降到 2 仍无 extract 加速，证明瓶颈不在 worker 数；证据 `D:\tmp\rstxt-287w2-profile-results.txt`。
+  **验收口径未达标**：票面要求总耗时两轮均降 ≥30%，实测生成集 -21%、真实集反增 9.9%；extract 阶段未加速，2 worker 复测同样无加速。不得写成 PASS；用户已裁定回退并行实现。 2 worker 复测：生成集 `run=1796823054494-1540` 总 1428.7ms、extract 862.9ms；真实集 `run=1796822810739-25820` 总 1556.5ms、extract 1456.0ms。worker 数从 4 降到 2 仍无 extract 加速，证明瓶颈不在 worker 数；证据 `D:\tmp\rstxt-287w2-profile-results.txt`。 交替 A/B 复测（同一二进制，`RSTXT_EXTRACT_WORKERS` 0/4，顺序 S/P/S/P/S/P，丢弃 S1 冷启动离群）：热轮总耗时 串行 1425.1ms vs 并行 1392.6ms（-2.3%），extract 656.3 vs 664.1ms（+1.2%），commit 643.7 vs 702.9ms（+9.2%），峰值 +15–20MB；证据 `D:\tmp\rstxt-ab-results.txt`。确认并行抽取无收益。
 - [x] **② 取消行为（agent 自动守卫）** — 原并发守卫测试已证明 stop 在批次边界停住并 drain 已派发结果；实现回退后该语义由既有 #55 串行取消测试覆盖，无遗留悬挂事务。
 
