@@ -1,6 +1,5 @@
 671
 # Windows baseline: observed 671 passed on Windows 11 (cargo test --offline
-# --workspace, 2026-12-09, #288/#289). Linux reports the same total; the
-# Unix-only symlink / #257 library_set suites and the Windows-only #263 shell /
-# #275 verbatim suites cancel out at this count. Keep in sync with
+# --workspace, 2026-12-09). Linux is 672: the extra test is the Unix-only
+# export symlink regression (#291, #[cfg(unix)]). Keep in sync with
 # test-count-baseline.txt after every batch.
