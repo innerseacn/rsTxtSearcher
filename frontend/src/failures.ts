@@ -142,15 +142,14 @@ function exportNoticeRow(n: ExportNotice): HTMLElement {
   row.appendChild(label);
   if (n.path) {
     const path = n.path;
+    const reveal = (): void => void revealDir(path).catch(() => undefined);
     const chip = document.createElement("span");
     chip.className = "export-path";
     chip.textContent = path;
     chip.title = path;
-    chip.addEventListener("click", () => void revealDir(path).catch(() => undefined));
+    chip.addEventListener("click", reveal);
     row.appendChild(chip);
-    row.appendChild(
-      button(t("openDir"), () => void revealDir(path).catch(() => undefined), "export-reveal"),
-    );
+    row.appendChild(button(t("openDir"), reveal, "export-reveal"));
   }
   return row;
 }
@@ -333,6 +332,9 @@ async function exportGroupCsv(
   btn: HTMLButtonElement,
   refresh: () => void,
 ): Promise<void> {
+  // #291: clear the previous result when this action starts, not only after
+  // the dialog resolves — a cancelled export must still retire the old line.
+  exportNotice = null;
   let picked: string | null;
   try {
     const name = unindexedExportFileName(group, new Date());
@@ -352,13 +354,15 @@ async function exportGroupCsv(
     refresh();
     return;
   }
-  if (!picked) return; // cancelled: no fetch, no file, no result line
+  if (!picked) {
+    refresh(); // cancelled: no fetch, no file — but the old result line is gone
+    return;
+  }
 
   const path = ensureCsvExtension(picked);
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = t("csvExporting");
-  exportNotice = null;
   try {
     const rows = await unindexedFiles(group, 0, Number.MAX_SAFE_INTEGER);
     if (rows.length === 0) {
@@ -459,7 +463,6 @@ async function renderGroupDetail(
     "fail-export",
   );
   exportBtn.disabled = count === 0;
-  if (count === 0) exportBtn.title = t("csvExportEmpty");
   head.append(title, exportBtn);
   host.appendChild(head);
 
@@ -572,10 +575,7 @@ export async function renderFailures(close: () => void): Promise<void> {
   head.className = "fail-head";
   const title = document.createElement("h1");
   title.textContent = t("unindexedTitle");
-  const btnClose = button("✕", () => {
-    resetFailureNotices();
-    close();
-  });
+  const btnClose = button("✕", () => close());
   btnClose.id = "failures-close";
   btnClose.className = "set-close";
   btnClose.setAttribute("aria-label", t("close"));

@@ -1006,6 +1006,8 @@ function wireFailures(): void {
   };
   const close = (): void => {
     if (view.hidden || view.classList.contains("closing")) return;
+    // #291: clear on every close path (✕ / Esc / outside click), not on open.
+    resetFailureNotices();
     view.classList.add("closing");
     const seq = ++failuresCloseSeq;
     closeWithExit(view, true, () => {
@@ -1018,9 +1020,6 @@ function wireFailures(): void {
     view.hidden = false;
     badge.classList.add("active");
     badge.setAttribute("aria-expanded", "true");
-    // #272: a reopened drawer starts without the previous session's result
-    // lines (they also clear on ✕; Esc / outside-click only reach this path).
-    resetFailureNotices();
     void renderFailures(close);
   };
   badge.addEventListener("click", () => {

@@ -1189,13 +1189,12 @@ fn validate_export(data_dir: &std::path::Path, target: &std::path::Path, bytes: 
     Ok(())
 }
 
-/// Resolve a path that does not exist yet for identity comparison: canonicalize
-/// the parent (it exists — the guard checked) and keep the final name. This is
-/// what makes a symlink / junction alias compare equal to the reserved dir.
+/// Resolve a path for identity comparison by canonicalizing its PARENT only —
+/// never the target itself (#291). An existing target can be a symlink pointing
+/// out of the reserved dir; canonicalizing it would hide the real write location,
+/// which stays at the original spelling. Parent-only still folds symlink /
+/// junction aliases the reserved dir itself may have.
 fn canonical_for_compare(path: &std::path::Path) -> PathBuf {
-    if let Ok(canonical) = path.canonicalize() {
-        return canonical;
-    }
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => parent
             .canonicalize()
@@ -2301,5 +2300,24 @@ fn snippet_payload_marks_stay_inside_the_preview_term_vocabulary() {
             export_csv_to(&data, target.to_str().unwrap(), "x"),
             Err("export_reserved_path".to_string())
         );
+    }
+
+    /// #291: an existing symlink inside index/ pointing outside must not make the
+    /// guard think the write lands outside — the temp file and the final replace
+    /// both happen at the original (reserved) path.
+    #[cfg(unix)]
+    #[test]
+    fn export_rejects_a_symlink_inside_index_pointing_outside() {
+        let (root, data) = export_scratch("export-link-out");
+        std::fs::create_dir_all(data.join("index")).unwrap();
+        let outside = root.join("outside.csv");
+        std::fs::write(&outside, "keep").unwrap();
+        let link = data.join("index").join("x.csv");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert_eq!(
+            export_csv_to(&data, link.to_str().unwrap(), "pwned"),
+            Err("export_reserved_path".to_string())
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "outside file untouched");
     }
 }

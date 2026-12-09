@@ -908,7 +908,6 @@ input[type="checkbox"] { accent-color: var(--accent); }
   font-size: var(--fs-xs); cursor: pointer;
 }
 .export-reveal:hover { border-color: var(--accent); color: var(--accent); }
-.export-notice.err .export-path { color: var(--danger); }
 .fail-count { color: var(--muted); font-size: var(--fs-sm); margin-bottom: var(--sp-3); }
 .fail-empty { color: var(--muted); font-size: var(--fs-md); padding: var(--sp-4) 0; }
 .fail-row {
