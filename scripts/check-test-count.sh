@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# 2026-10 retro #5 — test-count drift check (WARN-ONLY, never blocks).
+# 2026-10 retro #5 — test-count drift check. WARN on increase, FAIL on loss.
 #
 # Runs `cargo test --offline`, sums "N passed" over every "test result:" line
 # and compares against scripts/test-count-baseline.txt (Windows: the -windows
 # file, because the 4 symlink-root tests are Unix-only).
 #   - cargo test itself fails  -> propagate the failure (the gate still fails).
-#   - count drifts             -> warning only; real increments are allowed,
+#   - count increases          -> warning only; real increments are allowed,
 #     but the baseline number must be updated explicitly in the same commit.
+#   - count decreases          -> failure; a suite vanished or a platform gate
+#     silently dropped its tests (2026-12-09 retro).
 #
 # Usage: scripts/check-test-count.sh
 # CI: a step after `cargo test` (emits a GitHub ::warning:: annotation there).
@@ -35,7 +37,17 @@ if [ -z "$baseline" ]; then
   exit 2
 fi
 
-if [ "$actual" != "$baseline" ]; then
+if [ "$actual" -lt "$baseline" ]; then
+  msg="test count LOST: baseline=$baseline actual=$actual — a test suite may have gone missing."
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    echo "::error::$msg"
+  else
+    echo "ERROR: $msg" >&2
+  fi
+  exit 1
+fi
+
+if [ "$actual" -gt "$baseline" ]; then
   msg="test count drift: baseline=$baseline actual=$actual — if intentional, update scripts/test-count-baseline.txt in the same commit."
   if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
     echo "::warning::$msg"
