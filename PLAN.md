@@ -1,6 +1,6 @@
 # rsTxtSearcher — Mac 原生全文搜索（Tantivy 核心）复刻方案
 
-> 状态:已按反馈修订(2026-09-10 第 1 轮:改 Tauri 跨平台壳、~/.rstxt 数据目录)
+> 状态：**历史方案文档**（2026-09-10 第 1 轮定稿：Tauri 跨平台壳 + `~/.rstxt` 数据目录）。本文件保留初始架构与决策的原始措辞，不再维护阶段进度；当前落地状态以 `AGENTS.md` 为准，票据进度见 GitHub issues。下方清单与 v1 范围均为历史基线，不代表当前完成度。
 
 ## Context(为什么做)
 
@@ -114,6 +114,8 @@ rsTxtSearcher/
 - 砍掉/缓做:rar 解压(无纯 Rust 读库)、付费授权体系(原版有,复刻版不做)
 
 ## Steps(实施清单)
+
+> 当前状态核对（2026-12-11）：Step 6 已于 2026-10-22 落地（#113–#116）；Windows 侧 `rstxt://`（#121）/ 自启（#122）/ 右键「在此搜索」（#123）与 NSIS per-user 打包（#126）另见 `AGENTS.md`。macOS 打包/签名与 Linux 发布按 ADR-0006 延期，i18n 落地为 zh/en 双语。原 v1 范围中的 eml 与 zip/7z/tar 归档未纳入，实际抽取范围为文本/代码 + PDF + Office（docx/pptx/xlsx/xls）。
 
 - [x] **Step 0 离线环境准备**:输出工具链安装清单(rustup 一行命令 / 断网 fallback tarball)+ 固定 `Cargo.lock` 版本 + `cargo vendor` crates 清单 + npm tgz 清单;本机验证 `cargo build` 通过（2026-10-01 完成,详见 `scripts/offline-setup.md`:npm 采用 cache 快照路径而非 tgz 清单）
 - [x] **Step 1 项目骨架**:Cargo workspace(app/core/parsers/service)+ Tauri v2 空窗口 + Vite 前端 + IPC 冒烟(ping command)+ 打包冒烟(tauri build)（2026-10-01 完成）
