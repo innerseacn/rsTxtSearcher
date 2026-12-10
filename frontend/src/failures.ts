@@ -2,6 +2,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { downloadDir, join } from "@tauri-apps/api/path";
 import {
   exportCsv,
+  isScannedPdfRow,
   openFile,
   revealDir,
   reparseGroup,
@@ -206,10 +207,11 @@ function unindexedRow(f: UnindexedFileRow, refresh: () => void): HTMLElement {
   }
 
   // #299: a scanned PDF is in the image group through a read-time derivation
-  // from files.no_text_layer, not because the format has no extractor. Say so
-  // on the row, otherwise it reads like another jpg/png that can never be
-  // indexed — and hides the fact that its file name is still searchable.
-  if (f.group === "image" && f.ext.toLowerCase() === "pdf") {
+  // from files.no_text_layer, not because the format has no extractor. The
+  // backend's source marker is the single source of truth here — a group/ext
+  // guess would also tag coverage images (jpg/png with no extractor) and hide
+  // the fact that a scan's file name is still searchable.
+  if (isScannedPdfRow(f)) {
     const note = document.createElement("span");
     note.className = "fail-detail";
     note.textContent = t("scannedPdfNote");

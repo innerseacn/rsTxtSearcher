@@ -129,6 +129,16 @@ export interface UnindexedFileRow {
   detail: string | null;
   failed_at: number | null;
   seen_at: number | null;
+  /** #299: which ledger produced the row — "failed" | "coverage" |
+   *  "no_text_layer". Only "no_text_layer" is an indexed scanned PDF; an
+   *  image with no extractor is "coverage" and is a different kind of file. */
+  source: string;
+}
+
+/** #299: UI 判定口径 —— 只有 no_text_layer 来源才显示「扫描件 / 无文本层」
+ *  说明；image 组里无 extractor 的 coverage 行不算。 */
+export function isScannedPdfRow(row: Pick<UnindexedFileRow, "source">): boolean {
+  return row.source === "no_text_layer";
 }
 
 export interface Config {

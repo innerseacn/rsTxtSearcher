@@ -11,6 +11,7 @@ use rstxt_core::preview::{
 #[cfg(test)]
 use rstxt_core::preview;
 use rstxt_core::query::{explain as explain_query, Clause, ClauseKind};
+use rstxt_core::unindexed::UnindexedSource;
 use rstxt_core::search::{
     export_terms, search_with_total_multi as core_search_with_total_multi,
     search_with_total_multi_profiled as core_search_with_total_multi_profiled,
@@ -388,6 +389,10 @@ pub struct UnindexedFileOut {
     pub failed_at: Option<i64>,
     /// Coverage ledger only: when the scanner last saw the file.
     pub seen_at: Option<i64>,
+    /// #299: which source produced this row — `failed` | `coverage` |
+    /// `no_text_layer`. The UI uses it to tell an indexed scanned PDF apart
+    /// from an image that simply has no extractor.
+    pub source: String,
 }
 
 impl StatusOut {
@@ -1305,6 +1310,16 @@ pub fn unindexed_summary(state: State<'_, AppState>) -> Result<Vec<UnindexedGrou
         .collect())
 }
 
+/// #299: stable IPC string for a row's source ledger. An explicit match keeps
+/// the UI contract in one place; the core enum stays free of serde derives.
+fn unindexed_source_key(source: UnindexedSource) -> &'static str {
+    match source {
+        UnindexedSource::Failed => "failed",
+        UnindexedSource::Coverage => "coverage",
+        UnindexedSource::NoTextLayer => "no_text_layer",
+    }
+}
+
 /// One window of the files behind a clicked panel group (#129). The group's
 /// exact total is the `count` the summary already shipped, so the caller can
 /// page without a second source of truth.
@@ -1342,6 +1357,7 @@ pub fn unindexed_files(
                 detail: f.detail,
                 failed_at: f.failed_at,
                 seen_at: f.seen_at,
+                source: unindexed_source_key(f.source).to_string(),
             }
         })
         .collect())
@@ -1628,6 +1644,16 @@ pub fn restart_app(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unindexed_source_strings_are_stable_for_the_ui() {
+        assert_eq!(unindexed_source_key(UnindexedSource::Failed), "failed");
+        assert_eq!(unindexed_source_key(UnindexedSource::Coverage), "coverage");
+        assert_eq!(
+            unindexed_source_key(UnindexedSource::NoTextLayer),
+            "no_text_layer"
+        );
+    }
 
     #[test]
     fn dto_maps_progress_and_status() {
