@@ -29,6 +29,31 @@ export function profileStart(): number {
   return searchProfileOn() ? performance.now() : 0;
 }
 
+/** #295: the zero-work ping probe alternates before / after the search so the
+ *  "first message after idle is more expensive" effect cannot bias the floor.
+ *  Pure so the sampling policy is testable without a running WebView. */
+export function floorProbeFirst(searchTurn: number): boolean {
+  return searchTurn % 2 === 1;
+}
+
+/** #295: the floor probe is diagnostic only. A rejected ping is swallowed here
+ *  and never reaches the caller's result-state path (no patch, no renderEmpty,
+ *  no rethrow). ping + the success callback are injected so the isolation is
+ *  testable without a WebView — state.ts itself cannot be imported under node
+ *  because it uses bundler-only extensionless specifiers. */
+export async function runFloorProbe(
+  ping: () => Promise<unknown>,
+  onSuccess: (startedAt: number) => void,
+): Promise<void> {
+  const startedAt = profileStart();
+  try {
+    await ping();
+    onSuccess(startedAt);
+  } catch {
+    // Probe failure is invisible by design.
+  }
+}
+
 export function formatProfileLine(
   stage: string,
   elapsedUs: number,
