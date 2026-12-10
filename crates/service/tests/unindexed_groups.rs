@@ -18,9 +18,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use rstxt_core::indexer::Indexer;
-use rstxt_core::registry::Registry;
+use rstxt_core::registry::{FileStatus, Registry};
 use rstxt_core::schema::{build_schema, register_tokenizers};
-use rstxt_core::unindexed::{self, UnindexedGroup};
+use rstxt_core::search::{search, SearchOptions};
+use rstxt_core::unindexed::{self, UnindexedGroup, UnindexedSource};
 use rstxt_service::config::Config;
 use rstxt_service::scanner::Scanner;
 use tantivy::Index;
@@ -28,6 +29,9 @@ use tantivy::Index;
 struct World {
     root: PathBuf,
     scanner: Scanner,
+    /// Kept alongside the scanner so a test can prove the file name is still
+    /// searchable after a scan (#299).
+    index: Index,
 }
 
 fn failure_log(tag: &str) -> PathBuf {
@@ -42,9 +46,13 @@ fn world(tag: &str) -> World {
     let registry = Registry::open(&root.join("meta.db")).unwrap();
     let index = Index::create_in_ram(build_schema());
     register_tokenizers(&index);
-    let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+    let indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
     let scanner = Scanner::new(registry, indexer, Config::default(), failure_log(tag));
-    World { root, scanner }
+    World {
+        root,
+        scanner,
+        index,
+    }
 }
 
 impl World {
@@ -215,4 +223,57 @@ fn a_rescan_that_changes_nothing_leaves_every_group_where_it_was() {
 
     w.scan();
     assert_eq!(w.summary(), first, "an unchanged root re-derives the same groups");
+}
+
+/// #299 (定案 A′): a scanned PDF stays indexed and searchable by file name,
+/// but is visible in the image group with a distinct source marker. A blank
+/// PDF (no image resource) must not be mistaken for a scan, and neither file
+/// enters the coverage ledger.
+#[test]
+fn scanned_pdf_is_searchable_and_joins_the_image_group() {
+    let mut w = world("scanned-pdf");
+    let scan = w.copy_fixture("pdf/image_only.pdf", "扫描件.pdf");
+    let blank = w.copy_fixture("pdf/blank_no_images.pdf", "空白.pdf");
+    let scan_key = scan.to_string_lossy().into_owned();
+    let blank_key = blank.to_string_lossy().into_owned();
+
+    w.scan();
+
+    let rec = w
+        .scanner
+        .registry()
+        .get(&scan_key)
+        .unwrap()
+        .expect("the scan is registered");
+    assert_eq!(rec.status, FileStatus::Indexed);
+    assert!(rec.indexed_at.is_some());
+    assert!(rec.no_text_layer, "the scanner carried the parse signal through");
+    let blank_rec = w.scanner.registry().get(&blank_key).unwrap().unwrap();
+    assert!(!blank_rec.no_text_layer, "no image resource means not a scan");
+
+    // The file name is still searchable — the value 定案 A′ preserves.
+    let reader = w.index.reader().unwrap();
+    let hits = search(&reader, "扫描件.pdf", &SearchOptions::default()).unwrap();
+    assert!(
+        hits.iter().any(|h| h.path == scan_key),
+        "a scanned PDF must still be findable by file name, got {:?}",
+        hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+    );
+
+    let image = w.rows(UnindexedGroup::Image);
+    let image_count = w
+        .summary()
+        .into_iter()
+        .find(|(g, _)| *g == UnindexedGroup::Image)
+        .unwrap()
+        .1;
+    assert_eq!(image.len(), image_count, "count equals drilldown");
+    assert!(image.iter().any(|r| {
+        r.path == scan_key
+            && r.source == UnindexedSource::NoTextLayer
+            && r.seen_at.is_none()
+    }));
+    assert!(image.iter().all(|r| r.path != blank_key));
+
+    assert!(w.coverage_paths().iter().all(|p| !p.ends_with(".pdf")));
 }

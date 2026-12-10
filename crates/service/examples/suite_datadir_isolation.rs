@@ -132,7 +132,7 @@ fn main() {
     let registry = Registry::open(&data_dir.join("meta.db")).expect("rebuilt registry opens");
     let user_version = registry.schema_version().expect("read PRAGMA user_version");
     let rows = registry.list().expect("read registry rows");
-    assert_eq!(user_version, 3, "registry migrated to schema version 3");
+    assert_eq!(user_version, 4, "registry migrated to schema version 4");
     assert_eq!(rows.len(), 2, "both seeded files ingested: {rows:?}");
     for row in &rows {
         assert_eq!(

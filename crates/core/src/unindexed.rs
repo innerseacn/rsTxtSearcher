@@ -12,7 +12,7 @@
 //! | 解析失败 `parse` | failure | `FailReason` other than `Encrypted` |
 //! | 加密 `encrypted` | failure | `FailReason::Encrypted` |
 //! | 压缩包 `archive` | coverage | `category_for_path` → `Category::Archive` |
-//! | 图片 `image` | coverage | `ExtGroup::Image` |
+//! | 图片 `image` | coverage ∪ `files.no_text_layer` | `ExtGroup::Image` ∪ 扫描件 PDF（读时派生，#299） |
 //! | 其它不支持 `other` | coverage | everything else |
 //!
 //! Nothing here writes: no new table, no column, no migration, and the two
@@ -20,6 +20,12 @@
 //! one the user applies — *can I fix this myself?* — encrypted files yes (drop
 //! the password), archives maybe later (expand indexing), images depending on
 //! the OCR switch, everything else no (the software's problem).
+//!
+//! #299 (定案 A′) adds one read-only source to the image group: a scanned
+//! PDF is **indexed** (its file name stays searchable, body empty), so it has
+//! no coverage row. Instead `files.no_text_layer = 1` marks it at extract time
+//! and both `summary()` and `files()` union those rows in. The two ledgers stay
+//! disjoint — a scanned PDF is only in `files`, never in `unsupported_file`.
 //!
 //! `Archive` comes from [`crate::category::category_for_path`] as the ticket
 //! specifies. `Category` has no image variant — images have always been
@@ -53,6 +59,21 @@ pub struct UnindexedFile {
     pub failed_at: Option<i64>,
     /// Coverage ledger only: when the scanner last saw the file.
     pub seen_at: Option<i64>,
+    /// #299: which source produced this row. The image group can hold both a
+    /// no-extractor image (coverage) and an indexed scanned PDF (files), and
+    /// the UI must not present them as the same kind of file.
+    pub source: UnindexedSource,
+}
+
+/// #299: the source of one 未索引文件 row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnindexedSource {
+    /// `files.status = 'failed'` — content we tried to read.
+    Failed,
+    /// `unsupported_file` — a format with no extractor.
+    Coverage,
+    /// `files.no_text_layer = 1` — an indexed scanned PDF (not a second ledger).
+    NoTextLayer,
 }
 
 /// One group of the 「未索引文件」 panel, in display order.
@@ -178,6 +199,11 @@ pub fn summary<R: ReadView + ?Sized>(
         let group = UnindexedGroup::for_ext(&ext.ext);
         counts[UNINDEXED_GROUPS.iter().position(|g| *g == group).unwrap()].1 += ext.count;
     }
+    // #299: scanned PDFs are indexed, not coverage rows. Their signal lives
+    // on files, so the image group unions them in read-time. Count and
+    // drilldown both come from the same two queries (see files()).
+    let image = UNINDEXED_GROUPS.iter().position(|g| *g == UnindexedGroup::Image).unwrap();
+    counts[image].1 += registry.count_no_text_layer()?;
     Ok(counts.into_iter().collect())
 }
 
@@ -210,6 +236,7 @@ pub fn files<R: ReadView + ?Sized>(
                     detail: r.fail_detail,
                     failed_at: r.failed_at,
                     seen_at: None,
+                    source: UnindexedSource::Failed,
                 }
             })
             .collect());
@@ -223,6 +250,42 @@ pub fn files<R: ReadView + ?Sized>(
         .map(|e| e.ext)
         .collect();
     let keys: Vec<&str> = exts.iter().map(String::as_str).collect();
+    if group == UnindexedGroup::Image {
+        // #299: union coverage images with indexed scanned PDFs, sort by
+        // path, then page — so the summary count always equals the number of
+        // rows behind this group, including a scan that is only in files.
+        let mut rows: Vec<UnindexedFile> = registry
+            .list_unsupported_files()?
+            .into_iter()
+            .filter(|f| UnindexedGroup::for_ext(&f.ext) == group)
+            .map(|f| UnindexedFile {
+                path: f.path,
+                ext: f.ext,
+                size: f.size,
+                mtime: f.mtime,
+                group,
+                reason: None,
+                detail: None,
+                failed_at: None,
+                seen_at: Some(f.seen_at),
+                source: UnindexedSource::Coverage,
+            })
+            .collect();
+        rows.extend(registry.list_no_text_layer_files()?.into_iter().map(|f| UnindexedFile {
+            path: f.path,
+            ext: f.ext,
+            size: f.size,
+            mtime: f.mtime_i64,
+            group,
+            reason: None,
+            detail: None,
+            failed_at: None,
+            seen_at: None,
+            source: UnindexedSource::NoTextLayer,
+        }));
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        return Ok(rows.into_iter().skip(offset).take(limit).collect());
+    }
     Ok(registry
         .unsupported_files_in_exts(&keys, offset, limit)?
         .into_iter()
@@ -236,6 +299,7 @@ pub fn files<R: ReadView + ?Sized>(
             detail: None,
             failed_at: None,
             seen_at: Some(f.seen_at),
+            source: UnindexedSource::Coverage,
         })
         .collect())
 }
@@ -271,6 +335,7 @@ mod tests {
                 FileStatus::Failed(_) => Some(1_700_000_100),
                 FileStatus::Indexed => None,
             },
+            no_text_layer: false,
         }
     }
 
@@ -282,6 +347,70 @@ mod tests {
             mtime: 1_700_000_000,
             seen_at: 1_700_000_300,
         }
+    }
+
+    /// #299: a scanned PDF is indexed, so it has no coverage row; the image
+    /// group must still show it, with a count that equals the drilldown and a
+    /// source marker that tells it apart from a no-extractor image.
+    #[test]
+    fn scanned_pdfs_join_the_image_group_without_a_coverage_row() {
+        let p = temp_db("scanned-pdf");
+        let reg = Registry::open(&p).unwrap();
+        let mut scan = record("/a/scanned.pdf", FileStatus::Indexed);
+        scan.ext = "pdf".into();
+        scan.no_text_layer = true;
+        reg.upsert(&scan).unwrap();
+        let mut second = record("/b/another.pdf", FileStatus::Indexed);
+        second.ext = "pdf".into();
+        second.no_text_layer = true;
+        reg.upsert(&second).unwrap();
+        // A blank PDF has an empty body too but no image resource: flag 0.
+        let mut blank = record("/c/blank.pdf", FileStatus::Indexed);
+        blank.ext = "pdf".into();
+        reg.upsert(&blank).unwrap();
+        reg.record_unsupported(&coverage("/d/pic.png", "png")).unwrap();
+
+        let image_count = summary(&reg)
+            .unwrap()
+            .into_iter()
+            .find(|(group, _)| *group == UnindexedGroup::Image)
+            .unwrap()
+            .1;
+        assert_eq!(image_count, 3, "two scans + one coverage image");
+
+        let rows = files(&reg, UnindexedGroup::Image, 0, 100).unwrap();
+        assert_eq!(rows.len(), image_count, "count equals drilldown");
+        assert!(rows.iter().any(|r| {
+            r.path == "/a/scanned.pdf"
+                && r.source == UnindexedSource::NoTextLayer
+                && r.seen_at.is_none()
+                && r.reason.is_none()
+        }));
+        assert!(rows.iter().any(|r| r.path == "/d/pic.png"
+            && r.source == UnindexedSource::Coverage
+            && r.seen_at.is_some()));
+        assert!(rows.iter().all(|r| r.path != "/c/blank.pdf"));
+
+        let covered: Vec<String> = reg
+            .list_unsupported_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        assert!(!covered.iter().any(|x| x.ends_with(".pdf")));
+        assert_eq!(covered, vec!["/d/pic.png"]);
+
+        let mut paged = Vec::new();
+        for page in 0..image_count {
+            paged.extend(
+                files(&reg, UnindexedGroup::Image, page, 1)
+                    .unwrap()
+                    .into_iter()
+                    .map(|f| f.path),
+            );
+        }
+        assert_eq!(paged, vec!["/a/scanned.pdf", "/b/another.pdf", "/d/pic.png"]);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

@@ -24,8 +24,12 @@ Generated files:
                        This is the acid test: the only way to recover the
                        characters is a predefined Adobe CJK CMap table.
   twopage.pdf          Two pages, used for the page-concatenation contract.
-  image_only.pdf       One page with a filled rectangle and no text at all
-                       (stands in for a scanned document).
+  image_only.pdf       One page with a 64x64 image XObject and no text at all
+                       (stands in for a scanned document: pages + empty text
+                       layer + image resource, the #299 three-signal rule).
+  blank_no_images.pdf  A blank page with a font in its resources but no text
+                       and no image XObject - the control that must NOT be
+                       flagged as a scan (#299).
 """
 
 import pathlib
@@ -237,19 +241,55 @@ def make_twopage():
 
 
 def make_image_only():
-    # A filled grey rectangle: a page with no text-showing operator at all.
-    stream = b"0.5 g\n72 700 400 60 re\nf\n"
+    """A real image XObject on an otherwise text-free page (#299).
+
+    The three-signal test needs an actual image resource: a drawn rectangle is
+    only a vector fill and leaves the Document resource inventory empty, which
+    is exactly why the old fixture would have been classified as blank.
+    """
+    raw = b"\x80" * (64 * 64)  # 64x64 DeviceGray, deterministic
+    packed = zlib.compress(raw, 9)
+    stream = b"q 400 0 0 500 72 200 cm /Im0 Do Q\n"
     objects = simple_doc({3: None}, 5)
     objects[3] = (
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
-        "/Resources << >> /Contents 4 0 R >>"
+        "/Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>"
     )
     objects[4] = (
         f"<< /Length {len(stream)} >>\nstream\n".encode("latin-1")
         + stream
         + b"\nendstream"
     )
+    objects[5] = (
+        f"<< /Type /XObject /Subtype /Image /Width 64 /Height 64 "
+        f"/ColorSpace /DeviceGray /BitsPerComponent 8 "
+        f"/Filter /FlateDecode /Length {len(packed)} >>\nstream\n".encode("latin-1")
+        + packed
+        + b"\nendstream"
+    )
     build(OUT / "image_only.pdf", objects)
+
+
+def make_blank_no_images():
+    """A blank page with a text-layer font but no text and no image (#299).
+
+    Distinguishes "empty because it is a scan" from "empty page": poppler and
+    unpdf both extract zero characters from it, but there is no image resource
+    to justify the scanned-PDF group.
+    """
+    stream = b"q Q\n"
+    objects = simple_doc({3: None}, 5)
+    objects[3] = (
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+        "/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+    )
+    objects[4] = (
+        f"<< /Length {len(stream)} >>\nstream\n".encode("latin-1")
+        + stream
+        + b"\nendstream"
+    )
+    objects.update(latin_font(5))
+    build(OUT / "blank_no_images.pdf", objects)
 
 
 def make_many_pages(count=40):
@@ -353,4 +393,5 @@ if __name__ == "__main__":
     make_cjk("cjk_predefined.pdf", with_tounicode=False)
     make_twopage()
     make_image_only()
+    make_blank_no_images()
     make_many_pages()

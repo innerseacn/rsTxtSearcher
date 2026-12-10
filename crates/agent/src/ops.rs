@@ -494,6 +494,7 @@ mod tests {
                 status: rstxt_core::registry::FileStatus::Indexed,
                 fail_detail: None,
                 failed_at: None,
+                no_text_layer: false,
             };
             writer.upsert(&record, body).unwrap();
         }

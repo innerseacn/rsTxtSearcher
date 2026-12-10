@@ -385,6 +385,7 @@ mod tests {
             Ok(Extracted {
                 text: self.0.to_string(),
                 truncated: false,
+                no_text_layer: false,
             })
         }
 
@@ -392,6 +393,7 @@ mod tests {
             Ok(Extracted {
                 text: self.0.to_string(),
                 truncated: false,
+                no_text_layer: false,
             })
         }
     }
@@ -438,12 +440,14 @@ mod tests {
                 Ok(Extracted {
                     text: "fallback".into(),
                     truncated: false,
+                    no_text_layer: false,
                 })
             }
             fn extract_bytes(&self, _b: &[u8], _p: &Path) -> Result<Extracted, ExtractError> {
                 Ok(Extracted {
                     text: "fallback".into(),
                     truncated: false,
+                    no_text_layer: false,
                 })
             }
         }

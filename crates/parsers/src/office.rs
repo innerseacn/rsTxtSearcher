@@ -154,6 +154,7 @@ fn walk_docx_xml(xml: &[u8]) -> Result<Extracted, ExtractError> {
     Ok(Extracted {
         text: paragraphs.join("\n"),
         truncated: false,
+        no_text_layer: false,
     })
 }
 
@@ -246,6 +247,7 @@ pub(crate) fn pptx_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError
     Ok(Extracted {
         text: out,
         truncated: false,
+        no_text_layer: false,
     })
 }
 

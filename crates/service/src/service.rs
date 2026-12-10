@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{self, FileRecord, FileStatus, Registry, UnsupportedExt, UnsupportedFile};
+use rstxt_core::unindexed::UnindexedSource;
 use rstxt_core::rootset;
 use rstxt_core::unindexed::{self, UnindexedFile, UnindexedGroup, UNINDEXED_GROUPS};
 use tantivy::Index;
@@ -537,6 +538,23 @@ impl Service {
         Ok(Self::dedup_by_path(rows, |f| &f.path))
     }
 
+    /// #299: indexed scanned PDFs across all libraries. Not a third ledger:
+    /// the signal lives on files.no_text_layer, and these paths are never in
+    /// unsupported_file because a scanned PDF has an extractor.
+    fn no_text_layer_rows_all(&self) -> Result<Vec<FileRecord>, ServiceError> {
+        let mut rows = if let Some(scanner) = self.scanner_try() {
+            scanner.registry().list_no_text_layer_files()?
+        } else {
+            Vec::new()
+        };
+        for local in &self.local_indexes {
+            let reg = local.report_registry.lock().unwrap_or_else(PoisonError::into_inner);
+            rows.extend(reg.list_no_text_layer_files()?);
+        }
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Self::dedup_by_path(rows, |r| &r.path))
+    }
+
     /// The coverage rollup rebuilt from the merged file rows (not a sum of the
     /// per-library rollups, which would double-count a mirrored path).
     fn unsupported_rollup_all(&self) -> Result<Vec<UnsupportedExt>, ServiceError> {
@@ -573,9 +591,10 @@ impl Service {
                     group: UnindexedGroup::for_fail_reason(reason),
                     reason: Some(reason.as_str()),
                     detail: r.fail_detail,
-                    failed_at: r.failed_at,
-                    seen_at: None,
-                });
+                failed_at: r.failed_at,
+                seen_at: None,
+                source: UnindexedSource::Failed,
+            });
             }
         }
         for f in self.unsupported_rows_all()? {
@@ -590,6 +609,24 @@ impl Service {
                 detail: None,
                 failed_at: None,
                 seen_at: Some(f.seen_at),
+                source: UnindexedSource::Coverage,
+            });
+        }
+        // #299: the image group also holds indexed scanned PDFs. They live
+        // only in files, so they never enter the coverage-ledger rows above
+        // and the two sources cannot double-count one path.
+        for r in self.no_text_layer_rows_all()? {
+            rows.push(UnindexedFile {
+                path: r.path,
+                ext: r.ext,
+                size: r.size,
+                mtime: r.mtime_i64,
+                group: UnindexedGroup::Image,
+                reason: None,
+                detail: None,
+                failed_at: None,
+                seen_at: None,
+                source: UnindexedSource::NoTextLayer,
             });
         }
         rows.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1258,6 +1295,7 @@ mod tests {
             status: FileStatus::Failed(reason),
             fail_detail: Some(format!("detail-{path}")),
             failed_at: Some(200),
+            no_text_layer: false,
         };
         let unsupported = |path: &str, ext: &str| UnsupportedFile {
             ext: ext.to_string(),

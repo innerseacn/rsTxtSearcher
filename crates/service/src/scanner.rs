@@ -792,7 +792,11 @@ impl Scanner {
     ) -> Result<UpdateOutcome, StoreError> {
         match extracted {
             Ok(ext) => {
-                let rec = Self::record_for(path, mtime, size);
+                let mut rec = Self::record_for(path, mtime, size);
+                // #299: carry the scanned-PDF signal from the one parse into
+                // the registry row; no re-parse, and the file is still indexed
+                // by name with an empty body (GLOSSARY 定案 A′).
+                rec.no_text_layer = ext.no_text_layer;
                 // E3/E4 office extractors will return `Vec<FileShard>`; today
                 // every extractor yields one body, so we write a single shard.
                 // The multi-shard path is `Indexer::upsert_shards` — no other
@@ -1221,6 +1225,7 @@ impl Scanner {
             status: FileStatus::Indexed,
             fail_detail: None,
             failed_at: None,
+            no_text_layer: false,
         }
     }
 

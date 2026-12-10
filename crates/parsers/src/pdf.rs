@@ -96,15 +96,32 @@ fn extract_pdf_within(
     let input = bytes.to_vec();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let parsed = unpdf::parse_bytes(&input)
-            .map(|doc| doc.plain_text())
-            .map_err(|e| ExtractError::Parse(e.to_string()));
+        // #299: unpdf's default options leave Document.resources empty
+        // (extract_resources is off since 0.4.0), so the scanned-page signal
+        // has to be requested on this one parse. No second parse, no change
+        // to plain_text() or the CJK mapping — we only keep the resource
+        // inventory that the same pass already builds.
+        let parsed = unpdf::parse_bytes_with_options(
+            &input,
+            unpdf::ParseOptions::new().with_resources(true),
+        )
+        .map(|doc| {
+            let text = doc.plain_text();
+            // Three signals: a scanned PDF has pages, no text layer, and at
+            // least one image resource. A blank PDF has no image, so it is
+            // NOT mistaken for a scan (#299 three-signal rule).
+            let no_text_layer = doc.page_count() > 0
+                && text.trim().is_empty()
+                && doc.resources.values().any(|r| r.is_image());
+            (text, no_text_layer)
+        })
+        .map_err(|e| ExtractError::Parse(e.to_string()));
         let _ = tx.send(parsed);
     });
 
     match rx.recv_timeout(timeout) {
         Ok(result) => {
-            let text = result?;
+            let (text, no_text_layer) = result?;
             // All or nothing: a PDF past the ceiling is declined, never
             // shortened. Truncating here would only discard a tail the parse
             // has already paid for, and would do it invisibly (#51).
@@ -114,6 +131,7 @@ fn extract_pdf_within(
             Ok(Extracted {
                 text,
                 truncated: false,
+                no_text_layer,
             })
         }
         Err(_) => Err(ExtractError::Timeout),
@@ -364,6 +382,30 @@ mod tests {
         let out = extract_fixture("image_only.pdf");
         assert_eq!(out.text.trim(), "", "got {:?}", out.text);
         assert!(!out.truncated);
+        // #299: pages + empty text + an image resource is a scanned PDF.
+        assert!(out.no_text_layer, "the scan signal must survive extraction");
+    }
+
+    /// #299: the three-signal rule distinguishes a scan from a blank page.
+    /// `blank_no_images.pdf` has a font but no image XObject and no text, so
+    /// the third signal is missing and the flag stays false.
+    #[test]
+    fn blank_pdf_without_images_is_not_a_scan() {
+        let out = extract_fixture("blank_no_images.pdf");
+        assert_eq!(out.text.trim(), "", "got {:?}", out.text);
+        assert!(!out.no_text_layer, "no image resource means not a scan");
+        assert!(!out.truncated);
+    }
+
+    /// A PDF with a real text layer is never a scan, however many images it
+    /// also embeds (the first signal — empty text — fails).
+    #[test]
+    fn text_layer_pdf_is_not_a_scan() {
+        for name in ["latin_plain.pdf", "cjk_tounicode.pdf", "cjk_predefined.pdf"] {
+            let out = extract_fixture(name);
+            assert!(!out.text.trim().is_empty(), "{name} must have text");
+            assert!(!out.no_text_layer, "{name} has a text layer");
+        }
     }
 
     #[test]

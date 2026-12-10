@@ -68,6 +68,7 @@ fn fixture(tag: &str) -> (IndexReader, PathBuf) {
                     status: FileStatus::Indexed,
                     fail_detail: None,
                     failed_at: None,
+                    no_text_layer: false,
                 },
                 content,
             )

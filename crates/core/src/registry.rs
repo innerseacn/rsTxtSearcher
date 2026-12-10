@@ -28,6 +28,11 @@ pub struct FileRecord {
     /// and on failure rows written before this column existed (票 #98), which
     /// the panel renders as unknown rather than inventing a date for.
     pub failed_at: Option<i64>,
+    /// #299: a scanned PDF (pages + no text layer + image resources). Kept on
+    /// the indexed files row — never in the coverage ledger — so the file name
+    /// stays searchable while the 未索引文件 panel can still show it in the
+    /// image group. Only PDF rows may set this; every other format is 0.
+    pub no_text_layer: bool,
 }
 
 /// One extension the scanner keeps meeting and cannot extract, rolled up
@@ -157,14 +162,15 @@ impl From<std::io::Error> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Schema version this crate writes **and** the read half understands
-/// (`unsupported_ext` / `unsupported_file` + `files.failed_at`, 票 #98).
+/// (`unsupported_ext` / `unsupported_file` + `files.failed_at` from 票 #98,
+/// plus `files.no_text_layer` from #299).
 /// A read-only open refuses anything older; it never migrates.
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 4;
 
 /// Column order shared by `row_to_record` and every SELECT in this module —
 /// one list so a new column cannot be added to one query and forgotten in another.
 const COLUMNS: &str =
-    "path, ext, category, mtime_i64, size, indexed_at, status, fail_reason, fail_detail, failed_at";
+    "path, ext, category, mtime_i64, size, indexed_at, status, fail_reason, fail_detail, failed_at, no_text_layer";
 pub struct Registry {
     conn: rusqlite::Connection,
     /// #280: the db path, so the scanner can keep its own journal sidecars
@@ -255,6 +261,17 @@ impl Registry {
                 PRAGMA user_version = 3;",
             )?;
         }
+        if version < 4 {
+            // #299 (定案 A′): a read-only derived signal for scanned PDFs.
+            // The file stays in files (name searchable, empty body) and is NOT
+            // written to unsupported_file/unsupported_ext, so the two ledgers
+            // remain disjoint. Existing rows default to 0 — no backfill and no
+            // re-index needed.
+            conn.execute_batch(
+                "ALTER TABLE files ADD COLUMN no_text_layer INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version = 4;",
+            )?;
+        }
         Ok(())
     }
 
@@ -311,13 +328,19 @@ impl Registry {
 
     /// Insert or replace the record keyed by `path`.
     pub fn upsert(&self, record: &FileRecord) -> Result<()> {
+        // #299 write-point invariant: only a PDF row may carry the signal.
+        assert!(
+            !record.no_text_layer || record.ext.eq_ignore_ascii_case("pdf"),
+            "no_text_layer is only valid on a pdf row (got ext={})",
+            record.ext
+        );
         let (status_key, reason_key) = match record.status {
             FileStatus::Indexed => ("indexed", None),
             FileStatus::Failed(reason) => ("failed", Some(reason.as_str())),
         };
         self.conn.execute(
-            "INSERT INTO files(path, ext, category, mtime_i64, size, indexed_at, status, fail_reason, fail_detail, failed_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO files(path, ext, category, mtime_i64, size, indexed_at, status, fail_reason, fail_detail, failed_at, no_text_layer)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(path) DO UPDATE SET
                ext = excluded.ext,
                category = excluded.category,
@@ -327,7 +350,8 @@ impl Registry {
                status = excluded.status,
                fail_reason = excluded.fail_reason,
                fail_detail = excluded.fail_detail,
-               failed_at = excluded.failed_at",
+               failed_at = excluded.failed_at,
+               no_text_layer = excluded.no_text_layer",
             rusqlite::params![
                 record.path,
                 record.ext,
@@ -338,7 +362,8 @@ impl Registry {
                 status_key,
                 reason_key,
                 record.fail_detail,
-                record.failed_at
+                record.failed_at,
+                record.no_text_layer as i64
             ],
         )?;
         Ok(())
@@ -555,6 +580,16 @@ impl Registry {
         self.reader().count_unsupported_files()
     }
 
+    /// See [`ReadHalf::count_no_text_layer`].
+    pub fn count_no_text_layer(&self) -> Result<usize> {
+        self.reader().count_no_text_layer()
+    }
+
+    /// See [`ReadHalf::list_no_text_layer_files`].
+    pub fn list_no_text_layer_files(&self) -> Result<Vec<FileRecord>> {
+        self.reader().list_no_text_layer_files()
+    }
+
     /// See [`ReadHalf::schema_version`].
     pub fn schema_version(&self) -> Result<i64> {
         self.reader().schema_version()
@@ -654,6 +689,7 @@ impl<'a> ReadHalf<'a> {
             status,
             fail_detail,
             failed_at: row.get(9)?,
+            no_text_layer: row.get::<_, i64>(10)? != 0,
         })
     }
 
@@ -913,6 +949,27 @@ impl<'a> ReadHalf<'a> {
         Ok(out)
     }
 
+    /// #299: how many indexed rows carry the scanned-PDF signal. Used by the
+    /// image group's read-time derivation; the count always equals the
+    /// drilldown from list_no_text_layer_files.
+    pub fn count_no_text_layer(&self) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM files WHERE no_text_layer = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// #299: path-ordered scanned-PDF rows behind the image group. These live
+    /// only in files (never in the coverage ledger), so the two ledgers stay
+    /// disjoint and the panel can merge them without double-counting.
+    pub fn list_no_text_layer_files(&self) -> Result<Vec<FileRecord>> {
+        self.collect(&format!(
+            "SELECT {COLUMNS} FROM files WHERE no_text_layer = 1 ORDER BY path ASC"
+        ))
+    }
+
     /// How many files the coverage report holds in total.
     pub fn count_unsupported_files(&self) -> Result<usize> {
         let n: i64 = self
@@ -974,7 +1031,78 @@ mod tests {
             status: FileStatus::Indexed,
             fail_detail: None,
             failed_at: None,
+            no_text_layer: false,
         }
+    }
+
+    /// #299: the flag round-trips through upsert, the read half, and the two
+    /// derived queries, and an upsert back to false clears it.
+    #[test]
+    fn no_text_layer_roundtrips_and_can_be_cleared() {
+        let p = temp_db("no-text-layer");
+        let reg = Registry::open(&p).unwrap();
+        let mut scan = sample("/a/scanned.pdf");
+        scan.ext = "pdf".into();
+        scan.category = "pdf".into();
+        scan.no_text_layer = true;
+        reg.upsert(&scan).unwrap();
+
+        assert_eq!(reg.get(&scan.path).unwrap(), Some(scan.clone()));
+        assert_eq!(reg.count_no_text_layer().unwrap(), 1);
+        assert_eq!(reg.list_no_text_layer_files().unwrap(), vec![scan.clone()]);
+        assert_eq!(reg.schema_version().unwrap(), 4);
+
+        scan.no_text_layer = false;
+        reg.upsert(&scan).unwrap();
+        assert_eq!(reg.count_no_text_layer().unwrap(), 0);
+        assert!(reg.list_no_text_layer_files().unwrap().is_empty());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// #299 write-point invariant: only a PDF row may carry the signal.
+    #[test]
+    #[should_panic(expected = "no_text_layer is only valid on a pdf row")]
+    fn no_text_layer_on_a_non_pdf_is_rejected() {
+        let p = temp_db("bad-flag");
+        let reg = Registry::open(&p).unwrap();
+        let mut bad = sample("/a/notes.md");
+        bad.no_text_layer = true;
+        reg.upsert(&bad).unwrap();
+    }
+
+    /// #299 migration 3 -> 4: an existing database keeps every row and the
+    /// new column defaults to 0 — no backfill, no re-index, no data loss.
+    #[test]
+    fn migration_from_version_3_defaults_the_flag_without_touching_rows() {
+        let p = temp_db("v3-migration");
+        {
+            let conn = rusqlite::Connection::open(&p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (
+                    path TEXT PRIMARY KEY NOT NULL,
+                    ext TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    mtime_i64 INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    indexed_at INTEGER,
+                    status TEXT NOT NULL DEFAULT 'indexed',
+                    fail_reason TEXT,
+                    fail_detail TEXT,
+                    failed_at INTEGER
+                 );
+                 INSERT INTO files(path, ext, category, mtime_i64, size, indexed_at)
+                 VALUES('/old/notes.md', 'md', 'text', 100, 20, 50);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let reg = Registry::open(&p).unwrap();
+        assert_eq!(reg.schema_version().unwrap(), 4);
+        let old = reg.get("/old/notes.md").unwrap().expect("row survived migration");
+        assert!(!old.no_text_layer, "legacy rows default to 0");
+        assert_eq!(old.size, 20);
+        assert_eq!(reg.count_no_text_layer().unwrap(), 0);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
@@ -986,11 +1114,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
 
         let r1 = Registry::open(&p).unwrap();
-        assert_eq!(r1.schema_version().unwrap(), 3);
+        assert_eq!(r1.schema_version().unwrap(), 4);
         drop(r1);
 
         let r2 = Registry::open(&p).unwrap();
-        assert_eq!(r2.schema_version().unwrap(), 3);
+        assert_eq!(r2.schema_version().unwrap(), 4);
         assert_eq!(r2.list().unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
@@ -1276,7 +1404,7 @@ mod tests {
         }
 
         let reg = Registry::open(&p).unwrap();
-        assert_eq!(reg.schema_version().unwrap(), 3);
+        assert_eq!(reg.schema_version().unwrap(), 4);
         let legacy = reg.get("/legacy/a.txt").unwrap().unwrap();
         assert_eq!(legacy.status, FileStatus::Indexed, "pre-migration rows read as indexed");
         assert_eq!(legacy.size, 12);
@@ -1498,7 +1626,7 @@ mod tests {
         }
 
         let reg = Registry::open(&p).unwrap();
-        assert_eq!(reg.schema_version().unwrap(), 3);
+        assert_eq!(reg.schema_version().unwrap(), 4);
         let legacy = reg.get("/legacy/broken.pdf").unwrap().unwrap();
         assert_eq!(legacy.status, FileStatus::Failed(FailReason::Parse));
         assert_eq!(

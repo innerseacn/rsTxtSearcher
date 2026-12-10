@@ -186,6 +186,7 @@ fn xlsx_bytes_to_text(input: &[u8], max_chars: usize) -> Result<Extracted, Extra
     Ok(Extracted {
         text,
         truncated: false,
+        no_text_layer: false,
     })
 }
 
@@ -224,6 +225,7 @@ fn xls_bytes_to_text(input: &[u8], max_chars: usize) -> Result<Extracted, Extrac
     Ok(Extracted {
         text,
         truncated: false,
+        no_text_layer: false,
     })
 }
 
