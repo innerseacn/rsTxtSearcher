@@ -3,7 +3,7 @@ import { search, type Hit, type SearchOut } from "./ipc";
 import { emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
 import { emptyMessageKey, project, type ResultMeta } from "./result-view";
-import { floorProbeFirst, profileLog, profileStart, searchProfileOn } from "./search-profile";
+import { floorProbeFirst, profileLog, profileStart, runFloorProbe, searchProfileOn } from "./search-profile";
 
 export type Mode = "fuzzy" | "precise";
 export type View = "search" | "settings";
@@ -107,8 +107,13 @@ async function invokeSearch(): Promise<SearchOut> {
   return search({ query: state.query, mode: state.mode });
 }
 
-/** #295: the zero-work command used as the IPC transport floor probe. */
-const ping = (): Promise<string> => invoke("ping");
+/** #295: isolated diagnostic probe — a failed ping never touches result state. */
+async function probeFloor(): Promise<void> {
+  await runFloorProbe(
+    () => invoke("ping"),
+    (t) => profileLog("ipc_floor", t),
+  );
+}
 
 /** Fresh search (filters/mode/query change): replaces the whole result set. */
 export async function runSearch(): Promise<void> {
@@ -137,11 +142,7 @@ export async function runSearch(): Promise<void> {
   // before / after the search so "first message after idle" cannot bias it.
   const gate = searchProfileOn();
   const pingFirst = gate && floorProbeFirst(++pingTurn);
-  if (pingFirst) {
-    const tFloor = profileStart();
-    await ping();
-    profileLog("ipc_floor", tFloor);
-  }
+  if (pingFirst) await probeFloor();
 
   const tSubmit = profileStart();
   patch({ loading: true });
@@ -175,11 +176,7 @@ export async function runSearch(): Promise<void> {
       // list is committed to, not a post-paint timestamp.
       requestAnimationFrame(() => profileLog("result_painted", tSubmit));
     }
-    if (gate && !pingFirst) {
-      const tFloor = profileStart();
-      await ping();
-      profileLog("ipc_floor", tFloor);
-    }
+    if (gate && !pingFirst) await probeFloor();
   } catch (e) {
     if (my !== seq) return;
     console.error("search failed", e);

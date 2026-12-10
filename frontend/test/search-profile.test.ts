@@ -1,7 +1,7 @@
 /** #290: 前端分阶段埋点的输出格式与默认开关回归。 */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { floorProbeFirst, formatProfileLine, profileLog, resetProfileGateForTest, searchProfileOn } from "../src/search-profile.ts";
+import { floorProbeFirst, formatProfileLine, profileLog, resetProfileGateForTest, runFloorProbe, searchProfileOn } from "../src/search-profile.ts";
 
 test("formatProfileLine 带阶段名、微秒数与可选明细", () => {
   assert.equal(formatProfileLine("submit_to_ipc", 1234), "[search-profile] submit_to_ipc=1234us");
@@ -22,6 +22,17 @@ test("#295 运输地板探针前后交替采样", () => {
   assert.equal(floorProbeFirst(2), false);
   assert.equal(floorProbeFirst(3), true);
   assert.equal(floorProbeFirst(4), false);
+});
+
+test("#295 ping reject 被探针吞掉，绝不进入结果态路径", async () => {
+  let reached = 0;
+  await runFloorProbe(
+    () => Promise.reject(new Error("ipc down")),
+    () => { reached++; },
+  );
+  assert.equal(reached, 0, "rejected ping must not reach the success/log path");
+  await runFloorProbe(() => Promise.resolve("pong"), () => { reached++; });
+  assert.equal(reached, 1, "a successful ping still logs exactly once");
 });
 
 test("无 flag 时默认关闭（node 环境无 window/localStorage）", () => {

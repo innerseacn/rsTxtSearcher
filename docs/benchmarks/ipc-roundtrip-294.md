@@ -26,10 +26,10 @@
 ### 2.2 前端（`?profile=1` 或 localStorage `rstxt-search-profile=1`）
 
 - `submit_to_ipc` 保留作总量（起点与 detail 不变）；新增两行：
-  - `dispatch` — `patch({loading:true})` 落地到 `invokeSearch()` 之前，剥离 loading 态渲染；
+  - `dispatch` — 从 `tSubmit`（`patch({loading:true})` 之前取）起算、到 `invokeSearch()` 调用前，**只量 loading 态 patch 的渲染耗时**；
   - `ipc_roundtrip` — `invokeSearch()` 起到 resolve。
   - 恒等式：`submit_to_ipc ≈ dispatch + ipc_roundtrip`。
-- `ipc_floor` — gate 开时 `invoke("ping")` 的往返（零工作量命令）。与搜索**前后交替**采样：`floorProbeFirst(turn)` 奇数轮 ping 在搜索前、偶数轮在搜索后，剥离「空闲后第一条更贵」对地板的系统性偏差。
+- `ipc_floor` — gate 开时 `invoke("ping")` 的往返（零工作量命令）。与搜索**前后交替**采样：`floorProbeFirst(turn)` 奇数轮 ping 在搜索前、偶数轮在搜索后，剥离「空闲后第一条更贵」对地板的系统性偏差。探针失败被吞掉，绝不进入结果态的 `patch` / `renderEmpty`（`runFloorProbe`）。
 - 新增阶段的纯策略有单测（`frontend/test/search-profile.test.ts`）；交替函数的纯性质可在无 WebView 环境验证。
 
 ## 3. 预声明判决阈值（#294 定案，先于数据固定）
