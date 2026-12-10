@@ -175,6 +175,7 @@ fn record(path: &str, size: i64, ordinal: usize) -> FileRecord {
         status: FileStatus::Indexed,
         fail_detail: None,
         failed_at: None,
+        no_text_layer: false,
     }
 }
 

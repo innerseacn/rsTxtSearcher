@@ -71,6 +71,7 @@ fn indexed(path: &Path, category: &str, size: i64) -> FileRecord {
         status: FileStatus::Indexed,
         fail_detail: None,
         failed_at: None,
+        no_text_layer: false,
     }
 }
 
@@ -98,6 +99,7 @@ fn seed(tag: &str) -> Fixture {
         status: FileStatus::Failed(FailReason::Parse),
         fail_detail: Some("bad bytes".into()),
         failed_at: Some(1_700_000_200),
+        no_text_layer: false,
     };
 
     let index_dir = dir.join("index");
@@ -284,7 +286,7 @@ fn cli_search_preview_stats_failures_are_json_and_read_only() {
     assert_eq!(value["files_indexed"], 2);
     assert_eq!(value["files_failed"], 1);
     assert_eq!(value["unsupported_total"], 1);
-    assert_eq!(value["schema_version"], 3);
+    assert_eq!(value["schema_version"], 4);
     assert_eq!(value["failed_by_reason"][0]["key"], "parse");
 
     // failures — the five 未索引 groups (票 #129/#147), plus a group drilldown.

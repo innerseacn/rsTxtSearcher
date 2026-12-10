@@ -215,7 +215,10 @@ const zh = {
   unlockGone: "文件已不存在或不可读",
   unlockError: "解锁失败：",
   hintArchive: "压缩包暂不展开：包内文件不会进入索引。",
-  hintImage: "图片暂不做文字识别，不进索引。",
+  hintImage: "图片暂不做文字识别，不进索引；扫描件 PDF 按文件名可搜，正文为空。",
+  // #299: a scanned PDF sits in the image group by read-time derivation, not
+  // because it has no extractor — the row says so explicitly.
+  scannedPdfNote: "扫描件 / 无文本层：正文为空，但文件名仍可搜索。",
   hintOther: "暂无对应格式的抽取器。",
   groupDrillCount: "{n} 个文件",
   openFailed: "打开失败：",
@@ -565,7 +568,10 @@ const en: Record<TKey, string> = {
   unlockGone: "The file no longer exists or is unreadable",
   unlockError: "Unlock failed: ",
   hintArchive: "Archives are not expanded yet: files inside them stay out of the index.",
-  hintImage: "Images get no text recognition yet and stay out of the index.",
+  hintImage: "Images get no text recognition yet and stay out of the index. Scanned PDFs stay searchable by file name with an empty body.",
+  // #299: a scanned PDF sits in the image group by read-time derivation, not
+  // because it has no extractor — the row says so explicitly.
+  scannedPdfNote: "Scanned PDF / no text layer: empty body, but the file name is still searchable.",
   hintOther: "No extractor for this format yet.",
   groupDrillCount: "{n} files",
   openFailed: "Open failed: ",

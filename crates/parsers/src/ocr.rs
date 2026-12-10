@@ -332,6 +332,7 @@ mod extractor {
         Extracted {
             text: output.text,
             truncated: false,
+            no_text_layer: false,
         }
     }
 

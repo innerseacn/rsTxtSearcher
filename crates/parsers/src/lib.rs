@@ -66,6 +66,12 @@ pub struct Extracted {
     /// ceiling rather than shortening it (#51), because a truncated PDF is
     /// indistinguishable from a complete one once it sits in the index.
     pub truncated: bool,
+    /// #299: a PDF with pages, an empty text layer and image resources — a
+    /// scanned document. The signal comes from the same parse that produced
+    /// `text` (no second parse) and lets the registry keep the file indexed by
+    /// name while the 未索引文件 panel shows it in the image group. Every
+    /// other extractor leaves this false.
+    pub no_text_layer: bool,
 }
 
 #[derive(Debug)]
@@ -273,6 +279,7 @@ fn decode(bytes: &[u8]) -> Result<Extracted, ExtractError> {
         return Ok(Extracted {
             text: String::new(),
             truncated: false,
+            no_text_layer: false,
         });
     }
     // BOM first — UTF-16 BOMs contain NUL bytes and must not be sniffed out
@@ -281,6 +288,7 @@ fn decode(bytes: &[u8]) -> Result<Extracted, ExtractError> {
         return Ok(Extracted {
             text,
             truncated: false,
+            no_text_layer: false,
         });
     }
     // v1 policy: BOM-less UTF-16 (NUL in the window) is rejected as binary
@@ -295,6 +303,7 @@ fn decode(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     Ok(Extracted {
         text: text.into_owned(),
         truncated: false,
+        no_text_layer: false,
     })
 }
 
@@ -610,6 +619,7 @@ mod tests {
                 Ok(Extracted {
                     text: "never observed".into(),
                     truncated: false,
+                    no_text_layer: false,
                 })
             },
             Duration::ZERO,
@@ -632,6 +642,7 @@ mod tests {
                 Ok(Extracted {
                     text: "never observed".into(),
                     truncated: false,
+                    no_text_layer: false,
                 })
             },
             Duration::from_millis(50),

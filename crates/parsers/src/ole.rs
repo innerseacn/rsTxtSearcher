@@ -200,6 +200,7 @@ pub(crate) fn doc_cfb_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractEr
     Ok(Extracted {
         text: clean_doc_text(&raw),
         truncated: false,
+        no_text_layer: false,
     })
 }
 
@@ -396,6 +397,7 @@ pub(crate) fn ppt_cfb_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractEr
     Ok(Extracted {
         text: scan_ppt_records(&data)?,
         truncated: false,
+        no_text_layer: false,
     })
 }
 

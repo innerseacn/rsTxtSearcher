@@ -265,6 +265,7 @@ mod tests {
             status: FileStatus::Indexed,
             fail_detail: None,
             failed_at: None,
+            no_text_layer: false,
         }
     }
 
@@ -391,6 +392,7 @@ mod tests {
             status: FileStatus::Indexed,
             fail_detail: None,
             failed_at: None,
+            no_text_layer: false,
         };
         indexer.upsert(&rec, "正文 ABC").unwrap();
         indexer.commit().unwrap();

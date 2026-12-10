@@ -37,6 +37,8 @@
 
 
 
+- [ ] **#299 扫描件 PDF / 无文本层 / 图片组（非 UI：user_version 3→4 迁移 + 扫描/索引语义）**：Windows 原生 release 产物（`npm run tauri build`；devUrl 不算）用临时 `RSTXT_HOME` 扫一份扫描件 PDF 与一份空白 PDF（`fixtures/corpus/pdf/image_only.pdf` 与 `blank_no_images.pdf` 可作样本），并另拿一个 user_version 3 的旧库先启动升级再扫。期望：①扫描件 PDF 按**文件名仍可搜**、正文为空；②「未索引文件」→ 图片组出现该行并标注「扫描件 / 无文本层」，chip 计数与下钻行数一致（翻页不重不漏）；③空白 PDF 不出现在图片组；④两份 PDF 都不出现在 coverage 账本，图片组无 jpg/png 被误标；⑤迁移后旧库既有行与计数无回归，非 PDF 文件的 `no_text_layer` 恒 0。
+
 ## C. 待办（暂缓，等条件）
 
 - [ ] UI 截图审计轮（等本清单 A/B 全绿后再排）

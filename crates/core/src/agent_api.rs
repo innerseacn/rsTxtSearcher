@@ -407,6 +407,7 @@ mod tests {
                 FileStatus::Failed(_) => Some(1_700_000_200),
                 FileStatus::Indexed => None,
             },
+            no_text_layer: false,
         }
     }
 

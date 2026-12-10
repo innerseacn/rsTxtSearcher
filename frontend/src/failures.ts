@@ -205,6 +205,17 @@ function unindexedRow(f: UnindexedFileRow, refresh: () => void): HTMLElement {
     main.appendChild(detail);
   }
 
+  // #299: a scanned PDF is in the image group through a read-time derivation
+  // from files.no_text_layer, not because the format has no extractor. Say so
+  // on the row, otherwise it reads like another jpg/png that can never be
+  // indexed — and hides the fact that its file name is still searchable.
+  if (f.group === "image" && f.ext.toLowerCase() === "pdf") {
+    const note = document.createElement("span");
+    note.className = "fail-detail";
+    note.textContent = t("scannedPdfNote");
+    main.appendChild(note);
+  }
+
   const btns = document.createElement("div");
   btns.className = "fail-btns";
   if (f.group === "encrypted") {

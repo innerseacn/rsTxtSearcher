@@ -1953,6 +1953,7 @@ mod tests {
                         status: FileStatus::Indexed,
                         fail_detail: None,
                         failed_at: None,
+                        no_text_layer: false,
                     },
                     body,
                 )
@@ -2144,6 +2145,7 @@ fn guard_reader(n: usize) -> tantivy::IndexReader {
                     status: FileStatus::Indexed,
                     fail_detail: None,
                     failed_at: None,
+                    no_text_layer: false,
                 },
                 "护栏样本",
             )

@@ -46,6 +46,7 @@ fn record_for(path: &Path, mtime_override: Option<i64>) -> FileRecord {
         status: FileStatus::Indexed,
         fail_detail: None,
         failed_at: None,
+        no_text_layer: false,
     }
 }
 

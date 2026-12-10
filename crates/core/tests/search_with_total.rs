@@ -33,6 +33,7 @@ fn record(path: &str, ext: &str, category: &str, mtime: i64) -> FileRecord {
         status: FileStatus::Indexed,
         fail_detail: None,
         failed_at: None,
+        no_text_layer: false,
     }
 }
 
