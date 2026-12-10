@@ -2068,22 +2068,27 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
   nameEl.id = "preview-name";
   nameEl.title = path;
   nameEl.textContent = path.split("/").pop() || path;
+  meta.appendChild(nameEl);
+
+  // #268 定案 A：目录与两条说明占满按钮下方的整行，作为 .preview-top 的兄弟
+  // 节点构建（窄屏的 .preview-top{flex-wrap:wrap} 因此只作用于第一行按钮组）。
   const pathEl = document.createElement("span");
   pathEl.id = "preview-path";
   pathEl.title = path;
   pathEl.textContent = path;
-  meta.append(nameEl, pathEl);
+  const secondRow: HTMLElement[] = [pathEl];
   if (ext === "pdf") {
     const note = document.createElement("span");
+    note.id = "preview-text-note";
     note.className = "preview-note";
     note.textContent = t("pdfTextLayerNote");
-    meta.appendChild(note);
+    secondRow.push(note);
   }
   const sourceNote = document.createElement("span");
   sourceNote.id = "preview-source-note";
   sourceNote.className = "preview-note";
   sourceNote.hidden = true;
-  meta.appendChild(sourceNote);
+  secondRow.push(sourceNote);
 
   // hit navigation (票 #89 C): ⌃ / n/m / ⌄ — F3 and Shift+F3 mirror the buttons.
   const nav = document.createElement("div");
@@ -2168,7 +2173,7 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
     mkBtn("text", "previewModeText");
   }
   top.append(meta, ...(viewToggle ? [viewToggle] : []), nav, btns);
-  actions.append(top, buildPreviewTools(view), report);
+  actions.append(top, ...secondRow, buildPreviewTools(view), report);
   pane.appendChild(actions);
 
   const toolPanel = document.createElement("div");

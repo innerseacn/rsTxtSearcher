@@ -553,6 +553,11 @@ input:focus-visible,
   font-size: var(--fs-xs); color: var(--muted); opacity: 0.85;
   margin-top: 2px;
 }
+/* #268 定案 A：目录 + 两条说明移出 .preview-meta，作为 .preview-top 的兄弟节点
+   独占第二行，占满按钮下方的整栏宽度。display:block 让 #preview-path 既有的
+   nowrap/ellipsis 按整栏生效；hidden 契约由全局 [hidden]{display:none!important} 保证。 */
+#preview-path, .preview-note { display: block; width: 100%; }
+#preview-path { margin-top: 2px; }
 .preview-nav { flex: none; display: flex; align-items: center; gap: var(--sp-1); }
 #preview-nav-count {
   min-width: 44px; text-align: center;
