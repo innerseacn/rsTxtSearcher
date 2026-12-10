@@ -595,7 +595,14 @@ input:focus-visible,
    here, while the line numbers stay pinned to the left edge (sticky). */
 #preview-body {
   flex: 1; min-height: 0; overflow: auto;
-  padding: var(--sp-3) 0 var(--sp-5);
+  padding: 0 0 var(--sp-5);
+}
+/* 顶部留白交由首行前的 spacer 承担（票 #266）：初始仍是 12px，滚动后随内容
+   滚走，表头 sticky top:0 才能贴紧工具栏下边缘，不在上方露缝。 */
+#preview-body::before {
+  content: "";
+  display: block;
+  height: var(--sp-3);
 }
 #preview-body, .pl .lt { font-family: var(--mono); font-size: var(--fs-sm); }
 /* 行盒随内容撑开（#135）：块级 flex 行默认只有容器宽，长行横滚时 sticky 的
