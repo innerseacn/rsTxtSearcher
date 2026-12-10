@@ -414,7 +414,7 @@ function buildHelpPanel(): void {
   }
   pop.appendChild(ul);
 
-  for (const key of ["helpPriority", "helpFullwidth"] as const) {
+  for (const key of ["helpPriority", "helpFullwidth", "helpSpace", "helpMatchScope"] as const) {
     const note = document.createElement("div");
     note.className = "sh-note";
     note.textContent = t(key);
