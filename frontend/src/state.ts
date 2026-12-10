@@ -63,20 +63,27 @@ export const state: AppState = {
   feedback: null,
 };
 
-type Listener = () => void;
+/** Which `AppState` keys a `patch` actually changed (reference/value inequality). */
+export type StateChange = Partial<Record<keyof AppState, true>>;
+
+type Listener = (changed: StateChange) => void;
 const listeners: Listener[] = [];
 
 export function subscribe(fn: Listener): void {
   listeners.push(fn);
 }
 
-function notify(): void {
-  for (const fn of listeners) fn();
+function notify(changed: StateChange): void {
+  for (const fn of listeners) fn(changed);
 }
 
 export function patch(p: Partial<AppState>): void {
+  const changed: StateChange = {};
+  for (const k of Object.keys(p) as (keyof AppState)[]) {
+    if (state[k] !== p[k]) changed[k] = true;
+  }
   Object.assign(state, p);
-  notify();
+  notify(changed);
 }
 
 let seq = 0;
@@ -142,6 +149,11 @@ export async function runSearch(): Promise<void> {
       feedback: hintFor(state.query, state.mode),
     });
     profileLog("project_and_patch", tLand);
+    if (tSubmit && typeof requestAnimationFrame !== "undefined") {
+      // rAF runs just before the next paint: this is the frame the result
+      // list is committed to, not a post-paint timestamp.
+      requestAnimationFrame(() => profileLog("result_painted", tSubmit));
+    }
   } catch (e) {
     if (my !== seq) return;
     console.error("search failed", e);
@@ -179,9 +191,8 @@ export function cycleSort(key: SortKey): void {
 
 /** 筛选条件唯一的写入口：改完立刻重算视图行，**不发 IPC**（票 #73）。 */
 export function setFilters(next: FilterState): void {
-  state.filters = next;
   const view = project(searchOut(), next, state.sort);
-  patch({ rows: view.rows, meta: view.meta, selectedIndex: -1 });
+  patch({ filters: next, rows: view.rows, meta: view.meta, selectedIndex: -1 });
 }
 
 /** 清空全部筛选条件。结果集本身不变，只是视图回到全量。 */

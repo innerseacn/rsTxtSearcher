@@ -47,6 +47,7 @@ import {
   subscribe,
   type Mode,
   type SortKey,
+  type StateChange,
 } from "./state";
 import { formatMeta } from "./result-view";
 import {
@@ -275,6 +276,70 @@ function renderAll(): void {
   renderFilterChips();
   if (filterOpen) renderFilterPanel();
   profileLog("render_all", t);
+}
+
+/** #293 follow-up: coalesce preview re-highlights and run them after the
+ *  result list has painted. A newer search replaces the pending one; the
+ *  deferred pass reads the latest `state.terms`. */
+let previewRefreshTimer: number | undefined;
+let previewIdleHandle: number | undefined;
+function schedulePreviewRefresh(): void {
+  const w = window as unknown as {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    cancelIdleCallback?: (h: number) => void;
+  };
+  if (previewIdleHandle !== undefined) {
+    w.cancelIdleCallback?.(previewIdleHandle);
+    previewIdleHandle = undefined;
+  }
+  window.clearTimeout(previewRefreshTimer);
+  const run = (): void => {
+    previewRefreshTimer = undefined;
+    previewIdleHandle = undefined;
+    const t = profileStart();
+    refreshPreviewHighlight();
+    applyPreviewI18n();
+    profileLog("preview_deferred", t);
+  };
+  if (typeof w.requestIdleCallback === "function") {
+    previewIdleHandle = w.requestIdleCallback(run, { timeout: 200 });
+  } else {
+    previewRefreshTimer = window.setTimeout(run, 0);
+  }
+}
+
+/** #293 B: render only the groups whose inputs changed, instead of the full
+ *  `renderAll` on every `patch`. `changed` comes from `state.patch`. */
+function renderChanged(c: StateChange): void {
+  const t = profileStart();
+  const tableDataTouched =
+    c.rows || c.hits || c.selectedIndex || c.meta || c.sort ||
+    c.total || c.totalIsLowerBound || c.truncated || c.elapsedMs;
+  if (tableDataTouched) {
+    const tt = profileStart();
+    table?.render();
+    renderSortHeads();
+    profileLog("render_table", tt);
+  }
+  // Loading only flips the meta suffix + overlay; the table keeps its rows.
+  if (tableDataTouched || c.loading) renderMeta();
+  if (c.terms || c.hits) {
+    // Result list first: preview highlight is deferred off the critical path.
+    schedulePreviewRefresh();
+  }
+  if (c.mode) renderModeButtons();
+  if (c.feedback) renderFeedback();
+  if (c.loading) renderSearchOverlay();
+  if (c.filters) {
+    renderFilterBar();
+    renderFilterChips();
+    if (filterOpen) renderFilterPanel();
+  } else if (c.hits && filterOpen) {
+    // The ext list/counts are derived from the result set, so a new search
+    // must refresh the open panel even when the filter state did not change.
+    renderFilterPanel();
+  }
+  profileLog("render_changed", t);
 }
 
 function wireSearchBar(): void {
@@ -749,7 +814,7 @@ function onFilterWrapLeave(): void {
 
 /** 唯一筛选入口的开合与标签事件。桌面 hover：hover 打开 + 点击锁定(pin)；点外部 /
  *  Esc / 遮罩 / 跨断点收起（锁定态同样收起）。窄屏 / 触屏 / 键盘（click 的
- *  detail===0）回退点击开抽屉与 toggle。勾选走 setFilters → renderAll，不开合——
+ *  detail===0）回退点击开抽屉与 toggle。勾选走 setFilters → renderChanged，不开合——
  *  「勾选立即生效且浮层不关」。外部点击用 composedPath（#174/#175：浮层内自摘节点
  *  重建 DOM 时不误关）。相邻胶囊即时切换分支已随三入口一并删除。 */
 function wireFilterPanel(): void {
@@ -1075,6 +1140,8 @@ type PreviewTool = "hits" | "dist" | "phrase";
 let previewTool: PreviewTool | null = null;
 /** Signature of the last tool-panel render — skips rebuilds on nav-only changes. */
 let previewToolSig = "";
+/** #293 A: signature of the last hit projection — skips O(units×terms) rescans. */
+let previewI18nSig = "";
 /** Hit-list buttons in render order, for the current-match ring. */
 let previewHitButtons: HTMLButtonElement[] = [];
 /** Cap the rendered hit / co-occurrence entries; every count stays whole. */
@@ -1177,13 +1244,26 @@ function previewRowHtml(no: number, line: string): string {
   return `<div class="pl"><span class="ln">${no}</span><span class="lt">${highlightLine(line, state.terms)}</span></div>`;
 }
 
+/** #293 A: cached line split, keyed by session identity + text length + row count. */
+let pvLinesCache: { session: PreviewSession; rowCount: number; textLen: number; lines: string[] } | null = null;
+
+function previewLinesFor(session: PreviewSession): string[] {
+  const c = pvLinesCache;
+  if (c && c.session === session && c.rowCount === session.rowCount && c.textLen === session.text.length) {
+    return c.lines;
+  }
+  const lines = previewLines(session.text);
+  pvLinesCache = { session, rowCount: session.rowCount, textLen: session.text.length, lines };
+  return lines;
+}
+
 /** Re-renders every row from `session.text`; keeps the scroll position. */
 function renderPreviewRows(session: PreviewSession): void {
   const body = pvBody();
   if (!body) return;
   const scrollTop = body.scrollTop;
   const scrollLeft = body.scrollLeft;
-  const lines = previewLines(session.text);
+  const lines = previewLinesFor(session);
   body.innerHTML = lines.map((line, i) => previewRowHtml(i + 1, line)).join("");
   renderedTerms = state.terms;
   body.scrollTop = scrollTop;
@@ -1258,6 +1338,52 @@ function renderTableRows(session: PreviewSession): void {
   renderedTerms = state.terms;
   body.scrollTop = scrollTop;
   body.scrollLeft = scrollLeft;
+  markCurrentMatch();
+  syncHeaderRowControl(session);
+}
+
+/** #293 A: terms changed but the row structure did not — rewrite only each
+ *  text line's highlight span instead of rebuilding the whole pane. Falls back
+ *  to a full render when the row count drifted. */
+function rehighlightPreviewRows(session: PreviewSession): void {
+  const body = pvBody();
+  if (!body) return;
+  const lines = previewLinesFor(session);
+  if (body.children.length !== lines.length) {
+    renderPreviewRows(session);
+    return;
+  }
+  const terms = state.terms;
+  for (let i = 0; i < lines.length; i++) {
+    const row = body.children[i] as HTMLElement | undefined;
+    const lt = row?.children[1] as HTMLElement | undefined;
+    if (lt) lt.innerHTML = highlightLine(lines[i], terms);
+  }
+  renderedTerms = terms;
+  markCurrentMatch();
+}
+
+/** #293 A: table-mode counterpart — rewrite each data cell's highlight, keep
+ *  the grid. Falls back to a full render when the row/column shape drifted. */
+function rehighlightTableRows(session: PreviewSession): void {
+  const body = pvBody();
+  if (!body) return;
+  const table = body.querySelector<HTMLTableElement>(".pv-table");
+  const tbody = table?.tBodies[0];
+  if (!tbody || tbody.rows.length !== session.rows.length) {
+    renderTableRows(session);
+    return;
+  }
+  const terms = state.terms;
+  for (let i = 0; i < session.rows.length; i++) {
+    const cells = session.rows[i];
+    const tr = tbody.rows[i];
+    for (let j = 0; j < cells.length; j++) {
+      const td = tr.cells[j + 1];
+      if (td) td.innerHTML = highlightLine(cells[j], terms);
+    }
+  }
+  renderedTerms = terms;
   markCurrentMatch();
   syncHeaderRowControl(session);
 }
@@ -1774,6 +1900,19 @@ function applyPreviewI18n(): void {
     previewLang = lang;
     previewToolSig = "";
   }
+  // #293 A: the hit projection is O(units×terms); only recompute when the
+  // language, terms or loaded preview content actually changed.
+  const sig = [
+    lang,
+    state.terms.join("\u0001"),
+    pv?.path ?? "",
+    pv?.eof ? "e" : "",
+    pv?.mode ?? "",
+    pv?.rowCount ?? 0,
+    pv?.rows.length ?? 0,
+  ].join("|");
+  if (sig === previewI18nSig) return;
+  previewI18nSig = sig;
   refreshPreviewTool(collectPreviewHits());
 }
 
@@ -1885,11 +2024,11 @@ function refreshPreviewHighlight(): void {
   if (pv.mode === "table") {
     if (pv.rows.length === 0) return;
     pvMatch = -1;
-    renderTableRows(pv);
+    rehighlightTableRows(pv);
   } else {
     if (pv.text === "") return;
     pvMatch = -1;
-    renderPreviewRows(pv);
+    rehighlightPreviewRows(pv);
   }
   if (pvMarks().length > 0) pvShowMatch(0);
   else renderPreviewNav();
@@ -1907,6 +2046,8 @@ async function showPreview(path: string, ext: string, mode?: "text" | "table"): 
   window.clearTimeout(pvFindTimer);
   previewTool = null;
   previewToolSig = "";
+  previewI18nSig = "";
+  pvLinesCache = null;
   previewHitButtons = [];
   const canTable = TABLE_EXTS.has(ext.toLowerCase());
   const view: "text" | "table" = mode ?? (canTable ? "table" : "text");
@@ -2312,7 +2453,7 @@ async function renderStatus(): Promise<void> {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
-  subscribe(renderAll);
+  subscribe(renderChanged);
   void (async () => {
     try {
       const cfg: Config = await configGet();
