@@ -1,8 +1,9 @@
+import { invoke } from "@tauri-apps/api/core";
 import { search, type Hit, type SearchOut } from "./ipc";
 import { emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
 import { emptyMessageKey, project, type ResultMeta } from "./result-view";
-import { profileLog, profileStart } from "./search-profile";
+import { floorProbeFirst, profileLog, profileStart, searchProfileOn } from "./search-profile";
 
 export type Mode = "fuzzy" | "precise";
 export type View = "search" | "settings";
@@ -87,6 +88,8 @@ export function patch(p: Partial<AppState>): void {
 }
 
 let seq = 0;
+/** #295: alternates the transport-floor probe before / after the search. */
+let pingTurn = 0;
 
 /** 当前结果集投影的输入（`SearchOut` 形状，供 `project` 在排序/筛选重算时复用）。 */
 function searchOut(): SearchOut {
@@ -103,6 +106,9 @@ function searchOut(): SearchOut {
 async function invokeSearch(): Promise<SearchOut> {
   return search({ query: state.query, mode: state.mode });
 }
+
+/** #295: the zero-work command used as the IPC transport floor probe. */
+const ping = (): Promise<string> => invoke("ping");
 
 /** Fresh search (filters/mode/query change): replaces the whole result set. */
 export async function runSearch(): Promise<void> {
@@ -127,10 +133,25 @@ export async function runSearch(): Promise<void> {
     });
     return;
   }
+  // #295 transport floor: a zero-work ping round trip, sampled alternately
+  // before / after the search so "first message after idle" cannot bias it.
+  const gate = searchProfileOn();
+  const pingFirst = gate && floorProbeFirst(++pingTurn);
+  if (pingFirst) {
+    const tFloor = profileStart();
+    await ping();
+    profileLog("ipc_floor", tFloor);
+  }
+
   const tSubmit = profileStart();
   patch({ loading: true });
+  // dispatch = loading-state render; ipc_roundtrip = the invoke itself.
+  // submit_to_ipc stays the total: dispatch + ipc_roundtrip.
+  profileLog("dispatch", tSubmit);
   try {
+    const tInvoke = profileStart();
     const res = await invokeSearch();
+    profileLog("ipc_roundtrip", tInvoke);
     if (my !== seq) return;
     profileLog("submit_to_ipc", tSubmit, ` hits=${res.hits.length} total=${res.total}`);
     const tLand = profileStart();
@@ -153,6 +174,11 @@ export async function runSearch(): Promise<void> {
       // rAF runs just before the next paint: this is the frame the result
       // list is committed to, not a post-paint timestamp.
       requestAnimationFrame(() => profileLog("result_painted", tSubmit));
+    }
+    if (gate && !pingFirst) {
+      const tFloor = profileStart();
+      await ping();
+      profileLog("ipc_floor", tFloor);
     }
   } catch (e) {
     if (my !== seq) return;

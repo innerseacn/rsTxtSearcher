@@ -29,6 +29,13 @@ export function profileStart(): number {
   return searchProfileOn() ? performance.now() : 0;
 }
 
+/** #295: the zero-work ping probe alternates before / after the search so the
+ *  "first message after idle is more expensive" effect cannot bias the floor.
+ *  Pure so the sampling policy is testable without a running WebView. */
+export function floorProbeFirst(searchTurn: number): boolean {
+  return searchTurn % 2 === 1;
+}
+
 export function formatProfileLine(
   stage: string,
   elapsedUs: number,

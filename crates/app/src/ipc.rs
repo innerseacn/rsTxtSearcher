@@ -72,37 +72,24 @@ mod search_profile {
             .as_millis()
     }
 
-    struct ProfileRow<'a> {
-        query_len: usize,
-        mode: &'a str,
-        library_count: usize,
-        hits: usize,
-        total: usize,
-        wall_ms: u64,
-        timings: &'a SearchTimings,
+    pub(crate) struct ProfileRow<'a> {
+        pub(crate) query_len: usize,
+        pub(crate) mode: &'a str,
+        pub(crate) library_count: usize,
+        pub(crate) hits: usize,
+        pub(crate) total: usize,
+        pub(crate) wall_ms: u64,
+        pub(crate) timings: &'a SearchTimings,
+        // #295: four extra segments appended at the end of the existing line.
+        // #290 tokens above keep their names, order and meaning unchanged.
+        pub(crate) reload_us: u64,
+        pub(crate) opts_us: u64,
+        pub(crate) hits_us: u64,
+        pub(crate) serde_us: u64,
     }
 
-    pub(crate) fn write(
-        query_len: usize,
-        mode: &str,
-        library_count: usize,
-        hits: usize,
-        total: usize,
-        wall_ms: u64,
-        timings: &SearchTimings,
-    ) {
-        write_to(
-            &default_log_path(),
-            &ProfileRow {
-                query_len,
-                mode,
-                library_count,
-                hits,
-                total,
-                wall_ms,
-                timings,
-            },
-        );
+    pub(crate) fn write(row: ProfileRow<'_>) {
+        write_to(&default_log_path(), &row);
     }
 
     /// Same format with an injected log path so tests never touch the real data dir.
@@ -137,6 +124,12 @@ mod search_profile {
                 lib.phases.collect.as_micros(),
             ));
         }
+        // #295: append-only — existing tokens (and the per-library segments)
+        // stay byte-identical; any old parser keeps working.
+        line.push_str(&format!(
+            " | reload_us={} opts_us={} hits_us={} serde_us={}",
+            row.reload_us, row.opts_us, row.hits_us, row.serde_us,
+        ));
         let _ = writeln!(file, "{}", line);
     }
 
@@ -188,6 +181,10 @@ mod search_profile {
                     total: 30,
                     wall_ms: 15,
                     timings: &timings,
+                    reload_us: 120,
+                    opts_us: 30,
+                    hits_us: 45,
+                    serde_us: 80,
                 },
             );
             let text = std::fs::read_to_string(&log).unwrap();
@@ -195,9 +192,24 @@ mod search_profile {
                 "run=", "ver=", "os=", "q_len=4", "mode=precise", "libs=2",
                 "hits=20", "total=30", "wall_ms=15", "merge_us=250",
                 "lib0=", "parse=100us", "recall_rank=8000us", "collect=3000us",
+                "reload_us=120", "opts_us=30", "hits_us=45", "serde_us=80",
             ] {
                 assert!(text.contains(token), "missing token: {}", token);
             }
+            // #295: append-only — the four new tokens are the line tail, and
+            // the #290 prefix (run= … libN=…) keeps its exact order.
+            let tail = " | reload_us=120 opts_us=30 hits_us=45 serde_us=80";
+            assert!(
+                text.trim_end().ends_with(tail),
+                "new tokens must be the line tail: {}",
+                text
+            );
+            let prefix = &text[..text.find(" | reload_us=").unwrap()];
+            assert!(
+                prefix.starts_with("run=") && prefix.contains("lib0="),
+                "#290 prefix changed: {}",
+                prefix
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -592,8 +604,13 @@ pub fn platform() -> &'static str {
 #[tauri::command]
 pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, String> {
     let readers = state.readers.lock().map_err(|_| "reader lock poisoned")?;
+    // #295: opt-in only — gate off runs no extra Instant::now().
+    let reload_started = search_profile::enabled().then(Instant::now);
     readers.reload_all();
-    search_payload_multi(&readers.all(), &req)
+    let reload_us = reload_started
+        .map(|s| s.elapsed().as_micros() as u64)
+        .unwrap_or(0);
+    search_payload_multi(&readers.all(), &req, reload_us)
 }
 
 /// Body of [`search`] split out so the guard/truncation contract is testable
@@ -601,7 +618,7 @@ pub fn search(state: State<'_, AppState>, req: SearchReq) -> Result<SearchOut, S
 /// (#69); `truncated` is honest — `hits.len() < total` means the guard cut.
 #[cfg(test)]
 fn search_payload(reader: &tantivy::IndexReader, req: &SearchReq) -> Result<SearchOut, String> {
-    search_payload_multi(&[reader], req)
+    search_payload_multi(&[reader], req, 0)
 }
 
 /// #201 stage 2: fan the query out to the main + N in-place readers, merge by
@@ -611,11 +628,18 @@ fn search_payload(reader: &tantivy::IndexReader, req: &SearchReq) -> Result<Sear
 fn search_payload_multi(
     readers: &[&tantivy::IndexReader],
     req: &SearchReq,
+    reload_us: u64,
 ) -> Result<SearchOut, String> {
+    let profiled = search_profile::enabled();
+    let opts_started = profiled.then(Instant::now);
     let opts = build_opts(req);
     let terms = export_terms(&req.query, opts.mode);
+    let opts_us = opts_started
+        .map(|s| s.elapsed().as_micros() as u64)
+        .unwrap_or(0);
+    // started / elapsed_ms keep the #290 meaning: core query ONLY.
     let started = Instant::now();
-    let (hits, total, total_is_lower_bound, timings) = if search_profile::enabled() {
+    let (hits, total, total_is_lower_bound, timings) = if profiled {
         let (hits, total, lower_bound, timings) =
             core_search_with_total_multi_profiled(readers, &req.query, &opts)
                 .map_err(|e| err_payload(&e))?;
@@ -627,33 +651,54 @@ fn search_payload_multi(
         (hits, total, lower_bound, None)
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    if let Some(timings) = timings.as_ref() {
-        search_profile::write(
-            req.query.len(),
-            match opts.mode {
-                Mode::Precise => "precise",
-                Mode::Fuzzy => "fuzzy",
-            },
-            readers.len(),
-            hits.len(),
-            total,
-            elapsed_ms,
-            timings,
-        );
-    }
+
+    // #295: these segments sit outside the #290 core-query window.
+    let hits_started = profiled.then(Instant::now);
+    let hit_rows: Vec<HitOut> = hits.iter().map(HitOut::from).collect();
+    let hits_us = hits_started
+        .map(|s| s.elapsed().as_micros() as u64)
+        .unwrap_or(0);
     // Two independent ceilings, one honest flag each:
     // - `hits.len() < total` — the guard cut rows below the match count;
     // - at the cap with a lower-bound total — matches beyond the budget may
     //   still exist, so the cap may be hiding rows (never a silent cut).
     let truncated = hits.len() < total || (hits.len() >= SEARCH_GUARD && total_is_lower_bound);
-    Ok(SearchOut {
-        hits: hits.iter().map(HitOut::from).collect(),
+    let out = SearchOut {
+        hits: hit_rows,
         total,
         truncated,
         total_is_lower_bound,
         elapsed_ms,
         terms,
-    })
+    };
+    // Upper bound on wire cost of this exact response: serialize once and drop
+    // the bytes. Gate off skips the branch entirely — no allocation.
+    let serde_us = if profiled {
+        let s = Instant::now();
+        let _ = serde_json::to_vec(&out);
+        s.elapsed().as_micros() as u64
+    } else {
+        0
+    };
+    if let Some(timings) = timings.as_ref() {
+        search_profile::write(search_profile::ProfileRow {
+            query_len: req.query.len(),
+            mode: match opts.mode {
+                Mode::Precise => "precise",
+                Mode::Fuzzy => "fuzzy",
+            },
+            library_count: readers.len(),
+            hits: hits.len(),
+            total,
+            wall_ms: elapsed_ms,
+            timings,
+            reload_us,
+            opts_us,
+            hits_us,
+            serde_us,
+        });
+    }
+    Ok(out)
 }
 
 // ---- 查询解释（票 #75 / #146 分支 A）----
@@ -2397,7 +2442,7 @@ fn snippet_payload_marks_stay_inside_the_preview_term_vocabulary() {
         let single = search_payload(&main, &req).unwrap();
         assert_eq!(single.total, 2);
 
-        let merged = search_payload_multi(&[&main, &local], &req).unwrap();
+        let merged = search_payload_multi(&[&main, &local], &req, 0).unwrap();
         assert_eq!(merged.total, 4, "disjoint libraries: main(2) + local(2) = 4");
         assert_eq!(merged.hits.len(), 4);
         let mut paths: Vec<String> = merged.hits.iter().map(|h| h.path.clone()).collect();
@@ -2407,7 +2452,7 @@ fn snippet_payload_marks_stay_inside_the_preview_term_vocabulary() {
         assert_eq!(paths.len(), before, "the same path must not appear twice");
 
         // A single-reader ReaderSet is identical to the pre-fan-out payload.
-        let degenerate = search_payload_multi(&[&main], &req).unwrap();
+        let degenerate = search_payload_multi(&[&main], &req, 0).unwrap();
         assert_eq!(degenerate.total, single.total);
         assert_eq!(degenerate.hits.len(), single.hits.len());
         assert!(!degenerate.truncated);

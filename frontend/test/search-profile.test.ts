@@ -1,7 +1,7 @@
 /** #290: 前端分阶段埋点的输出格式与默认开关回归。 */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formatProfileLine, profileLog, resetProfileGateForTest, searchProfileOn } from "../src/search-profile.ts";
+import { floorProbeFirst, formatProfileLine, profileLog, resetProfileGateForTest, searchProfileOn } from "../src/search-profile.ts";
 
 test("formatProfileLine 带阶段名、微秒数与可选明细", () => {
   assert.equal(formatProfileLine("submit_to_ipc", 1234), "[search-profile] submit_to_ipc=1234us");
@@ -9,6 +9,19 @@ test("formatProfileLine 带阶段名、微秒数与可选明细", () => {
     formatProfileLine("render_all", 7, " rows=20"),
     "[search-profile] render_all=7us rows=20",
   );
+});
+
+test("#295 新阶段名沿用既有行格式", () => {
+  for (const stage of ["dispatch", "ipc_roundtrip", "ipc_floor"]) {
+    assert.equal(formatProfileLine(stage, 7), "[search-profile] " + stage + "=7us");
+  }
+});
+
+test("#295 运输地板探针前后交替采样", () => {
+  assert.equal(floorProbeFirst(1), true);
+  assert.equal(floorProbeFirst(2), false);
+  assert.equal(floorProbeFirst(3), true);
+  assert.equal(floorProbeFirst(4), false);
 });
 
 test("无 flag 时默认关闭（node 环境无 window/localStorage）", () => {
