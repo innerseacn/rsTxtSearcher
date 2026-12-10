@@ -51,7 +51,8 @@
 ## E. Windows 原生首跑（2026-11，ADR-0006）
 
 - 已知限制（不在本轮验收）：>260 字符长路径、被 Office 独占锁定的文件（显示 failed 行即可）、`\\wsl$\` / WSL 内文件索引、UNC 网络盘的实时监控。
-- [ ] **E-12（#263 / #192 定案 A）右键/协议/自启注册表值不含 `\\\\?\\` 前缀**：应用内切换一次右键开关（或语言）让 `context_menu_apply` 重写后，读 `HKCU\\Software\\Classes\\Directory\\shell\\rsTxtSearcher\\command` 与 `...\\Directory\\Background\\shell\\rsTxtSearcher\\command`，值应为 `"<普通绝对路径>\\rstxt-app.exe" --path "%1"` / `"%V"`；右键 `D:\\work\\材料\\旧工作总结` → 显示更多选项 → 在此搜索不再弹「Windows 无法访问指定设备、路径或文件」并正常打开；只读检查 `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\rsTxtSearcher` 与 `HKCU\\Software\\Classes\\rstxt\\shell\\open\\command` 亦无前缀。
+- [x] **E-12（#263 / #192 定案 A）右键/协议/自启注册表值不含 `\\\\?\\` 前缀**：应用内切换一次右键开关（或语言）让 `context_menu_apply` 重写后，读 `HKCU\\Software\\Classes\\Directory\\shell\\rsTxtSearcher\\command` 与 `...\\Directory\\Background\\shell\\rsTxtSearcher\\command`，值应为 `"<普通绝对路径>\\rstxt-app.exe" --path "%1"` / `"%V"`；右键 `D:\\work\\材料\\旧工作总结` → 显示更多选项 → 在此搜索不再弹「Windows 无法访问指定设备、路径或文件」并正常打开；只读检查 `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\rsTxtSearcher` 与 `HKCU\\Software\\Classes\\rstxt\\shell\\open\\command` 亦无前缀。
+  验证记录（2026-12-10，用户本人 Windows 原生实机 + 只读脚本 scripts/verify-e12-192.ps1，证据 D:\tmp\rstxt-192-e12\e12-summary.txt / e12-full.log）：两棵 command 均 PASS 且无 \\?\ 前缀（Directory = "D:\dev\rsTxtSearcher\target\debug\rstxt-app.exe" --path "%1"，Background 对应 %V）；右键 D:\work\材料\旧工作总结 →「显示更多选项」→「在此搜索」用户实机回报 PASS，不再弹「无法访问指定设备、路径或文件」；rstxt 协议键 PASS 且无前缀（当前指向临时验证构建 D:\tmp\rstxt-verify-target\release\rstxt-app.exe，与 #192 无关）。HKCU\...\Run\rsTxtSearcher 为 MISSING —— 自启当前关闭、没有值可验，按「无前缀」记 N/A；用户 2026-12-10 明确指示在此状态下勾选本项并关闭 #192，非 agent 代填 PASS。
 
 
 ## F. 扫描问题归类（2026-11-01 真实语料修复，#127–#130）
