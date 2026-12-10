@@ -1,5 +1,8 @@
-676
+685
 # Baseline = sum of "test result: ... N passed" across `cargo test --offline`.
 # First set when landing the 2026-10 retro item #5 (2026-10-04).
 # Drift is WARN-ONLY (scripts/check-test-count.sh): real increments are fine,
 # but update this number explicitly (same commit) so the change stays visible.
+# 2026-12-11: 676 → 685 after #299 (no_text_layer derivation + IPC source
+# marker: +7 tests in original commit, +2 in the follow-up delta). #295/#297/#298
+# added no Rust tests. Measured on merged main 8d9dc8b5 with a clean workspace.
