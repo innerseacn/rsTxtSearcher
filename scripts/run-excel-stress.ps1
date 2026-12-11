@@ -106,9 +106,9 @@ $rows = @()
 $roundNo = 0
 foreach ($s in $sampleRows) {
   $testName = if ($s.kind -eq "xlsx") {
-    "sheet::tests::million_row_xlsx_completes_within_timeout"
+    "sheet::tests::stress_xlsx_completes_within_timeout"
   } else {
-    "sheet::tests::million_row_xls_completes_within_timeout"
+    "sheet::tests::stress_xls_completes_within_timeout"
   }
   # Per-group round counter: round 1 is THIS group's cold start and is dropped in Agg.
   # $roundNo is only a unique sequence number used in log file names.
