@@ -49,15 +49,20 @@ function Say($msg) {
 
 # The generator emits `bytes`, NOT `size_mib` (see generate-excel-stress.py).
 # Derive the 50/100/200 MiB tier from the byte count here — the single source of
-# truth for grouping, log names, results.tsv and $rows. Invalid samples are
-# skipped with a loud error instead of silently collapsing into one null group.
+# truth for grouping, log names, results.tsv and $rows. The xls writer uses a
+# fixed 65536 rows and can land a few MiB above its target (e.g. the 200 MiB
+# workbook is ~201 MiB), so map to the NEAREST tier with a 5 MiB / 5% tolerance
+# instead of requiring an exact round. Truly invalid samples are still skipped
+# with a loud error instead of silently collapsing into one null group.
 function Get-SampleSize($bytes) {
-  $size = [int][math]::Round([double]$bytes / 1MB, 0)
-  if ($size -ne 50 -and $size -ne 100 -and $size -ne 200) {
-    Say "ERROR: cannot derive 50/100/200 MiB tier from bytes=$bytes (rounded to $size MiB); skipping sample"
+  $mib = [double]$bytes / 1MB
+  $tier = [int](@(50, 100, 200) | Sort-Object { [math]::Abs($_ - $mib) } | Select-Object -First 1)
+  $tolerance = [math]::Max(5.0, $tier * 0.05)
+  if ([math]::Abs($mib - $tier) -gt $tolerance) {
+    Say "ERROR: cannot derive 50/100/200 MiB tier from bytes=$bytes ($([math]::Round($mib, 1)) MiB); skipping sample"
     return $null
   }
-  return $size
+  return $tier
 }
 
 Say "OutDir=$OutDir Repo=$Repo Rounds=$Rounds"
