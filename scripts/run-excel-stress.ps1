@@ -103,7 +103,9 @@ foreach ($s in $sampleRows) {
   } else {
     "sheet::tests::million_row_xls_completes_within_timeout"
   }
-  for ($r = 1; $r -le $Rounds; $r++) {
+  # Per-group round counter: round 1 is THIS group's cold start and is dropped in Agg.
+  # $roundNo is only a unique sequence number used in log file names.
+  for ($round = 1; $round -le $Rounds; $round++) {
     $roundNo++
     Remove-Item Env:\RSTXT_STRESS_XLSX -ErrorAction SilentlyContinue
     Remove-Item Env:\RSTXT_STRESS_XLS  -ErrorAction SilentlyContinue
@@ -137,13 +139,15 @@ foreach ($s in $sampleRows) {
       }
     }
     $peakMiB = [math]::Round($peak / 1MB, 1)
-    Add-Content -Path $resultsFile -Value ("$roundNo `t$($s.kind) `t$($s.size_mib) `t$($s.bytes) `t$elapsed `t$peakMiB `t$chars `t$gate")
-    $rows += [pscustomobject]@{ round=$roundNo; kind=$s.kind; size=$s.size_mib; elapsed=[double]$elapsed; peak=$peakMiB; chars=[double]$chars; gate=$gate }
-    Say ("round $roundNo $($s.kind) $($s.size_mib)MiB gate=$gate chars=$chars elapsed_ms=$elapsed peak_mib=$peakMiB")
+    Add-Content -Path $resultsFile -Value ("$round `t$($s.kind) `t$($s.size_mib) `t$($s.bytes) `t$elapsed `t$peakMiB `t$chars `t$gate")
+    $rows += [pscustomobject]@{ round=$round; kind=$s.kind; size=$s.size_mib; elapsed=[double]$elapsed; peak=$peakMiB; chars=[double]$chars; gate=$gate }
+    Say ("seq $roundNo / group round $round $($s.kind) $($s.size_mib)MiB gate=$gate chars=$chars elapsed_ms=$elapsed peak_mib=$peakMiB")
   }
 }
 
-# ---- 5. aggregate (drop first round = cold start) ----
+# ---- 5. aggregate (drop each group's first round = cold start) ----
+# `round` is now per-group (1..Rounds), so `round -ne 1` drops EVERY group's cold
+# start rather than only the first row of the whole run.
 function Agg($kind, $size) {
   $set = @($rows | Where-Object { $_.kind -eq $kind -and $_.size -eq $size -and $_.round -ne 1 -and $_.elapsed -gt 0 })
   if ($set.Count -eq 0) { return $null }
@@ -163,12 +167,15 @@ $lines = @()
 $lines += "# Excel 上限压测汇总 (#271/#300) — PROPOSED，待 agent 读本文件确认"
 $lines += ""
 $lines += "平台: Windows 11 原生 release (MSVC, target\release\deps\rstxt_parsers-*.exe)"
-$lines += "采集: 每组 $Rounds 轮，丢弃第 1 轮；gates 预放开 (file=250MiB, chars=2e9, timeout=1800s)"
+$lines += "采集: 每组 $Rounds 轮；round 为组内轮次（各组从 1 重新计数），丢弃各组第 1 轮（冷启动）"
+$lines += "gate 预放开 (file=250MiB, chars=2e9, timeout=1800s) 仅为让压测跑完并产出指标，不参与达标判定"
 $lines += "生成: python3 scripts/generate-excel-stress.py --all --dir <OutDir>\samples"
 $lines += ""
-$lines += "kind  size  n  elapsed_max_ms  peak_max_mib  chars_max  gate_hit"
+$lines += "kind  size  n  elapsed_max_ms  peak_max_mib  chars_max  gate_hit  note"
 foreach ($a in $aggs) {
-  $lines += ("{0}  {1}  {2}  {3}  {4}  {5}  {6}" -f $a.kind,$a.size,$a.n,$a.elapsed_max_ms,$a.peak_max_mib,$a.chars_max,$a.gate_hit)
+  $note = ""
+  if ($a.n -lt 3) { $note = "未出（轮数不足，保留 $($a.n) 轮）" }
+  $lines += ("{0}  {1}  {2}  {3}  {4}  {5}  {6}  {7}" -f $a.kind,$a.size,$a.n,$a.elapsed_max_ms,$a.peak_max_mib,$a.chars_max,$a.gate_hit,$note)
 }
 $lines += ""
 
@@ -178,12 +185,48 @@ $maxChars = 0.0
 $maxMs = 0.0
 foreach ($a in $aggs) { if ($a.chars_max -gt $maxChars) { $maxChars = $a.chars_max }; if ($a.elapsed_max_ms -gt $maxMs) { $maxMs = $a.elapsed_max_ms } }
 
-$ok100 = $true
-foreach ($a in $aggs) { if ($a.size -eq 100 -and ($a.gate_hit -or $a.peak_max_mib -gt 2 * $basePeak)) { $ok100 = $false } }
-$ok200 = $ok100
-foreach ($a in $aggs) { if ($a.size -eq 200 -and ($a.gate_hit -or $a.peak_max_mib -gt 3 * $basePeak)) { $ok200 = $false } }
+# 达标判定：只用实测数值，不用 gate_hit。
+# gate 预放开（file=250MiB / chars=2e9 / timeout=1800s）只是让压测跑完并产出
+# 原始指标；gate=none 是预期观测值，不能冒充「未撞 20M chars / 120s」。
+function Get-Agg($kind, $size) {
+  foreach ($a in $aggs) { if ($a.kind -eq $kind -and $a.size -eq $size) { return $a } }
+  return $null
+}
+function Test-Qualifies($agg, $peakMultiplier, $base) {
+  if ($null -eq $agg -or $agg.n -lt 3) { return $false }
+  if ($agg.chars_max -gt 20000000) { return $false }
+  if ($agg.elapsed_max_ms -gt 120000) { return $false }
+  if ($base -le 0 -or $agg.peak_max_mib -gt ($peakMultiplier * $base)) { return $false }
+  return $true
+}
 
-$fileVerdict = if ($ok200) { "200 MiB" } elseif ($ok100) { "100 MiB" } else { "50 MiB (负结果: 达标条件未满足)" }
+$missing = $false
+$insufficient = $false
+$fail100 = $false
+$fail200 = $false
+foreach ($kind in @("xlsx", "xls")) {
+  $a100 = Get-Agg $kind 100
+  $a200 = Get-Agg $kind 200
+  if ($null -eq $a100 -or $null -eq $a200) { $missing = $true; continue }
+  if ($a100.n -lt 3 -or $a200.n -lt 3) { $insufficient = $true; continue }
+  if (-not (Test-Qualifies $a100 2 $basePeak)) { $fail100 = $true }
+  if (-not (Test-Qualifies $a200 3 $basePeak)) { $fail200 = $true }
+}
+
+if ($basePeak -le 0) {
+  $fileVerdict = "未出（缺基线）"
+} elseif ($missing) {
+  $fileVerdict = "未出（缺 100/200 MiB 档位数据）"
+} elseif ($insufficient) {
+  $fileVerdict = "未出（轮数不足）"
+} elseif ($fail100) {
+  $fileVerdict = "50 MiB（负结果：100 MiB 档达标条件未满足）"
+} elseif ($fail200) {
+  $fileVerdict = "100 MiB（200 MiB 档达标条件未满足）"
+} else {
+  $fileVerdict = "200 MiB"
+}
+
 $charsVerdict = if ($maxChars -gt 20000000) { [math]::Round([math]::Min($maxChars * 1.5, 60000000)) } else { 20000000 }
 $timeoutVerdict = if (($maxMs / 1000) -gt 120) { [math]::Round([math]::Min(($maxMs / 1000) * 1.5, 300)) } else { 120 }
 
@@ -192,8 +235,27 @@ $lines += "PROPOSED chars      : $charsVerdict"
 $lines += "PROPOSED timeout(s) : $timeoutVerdict"
 $lines += ""
 $lines += "基线峰值 $basePeak MiB；chars 实测最大 $maxChars；耗时实测最大 $maxMs ms。"
+$lines += "达标判定（仅按实测值）：100 MiB 需 chars ≤ 20,000,000 且 elapsed ≤ 120,000ms 且 peak ≤ 基线×2；200 MiB 另需 peak ≤ 基线×3。"
+$lines += "gate_hit 只是测量期观测列（三闸已预放开，gate=none 是预期），不参与达标判定；轮数不足 / 缺基线 / 缺档位标「未出」，不脑补正/负结果。"
+$lines += ""
+$lines += "达标判定明细（chars ≤ 20M / elapsed ≤ 120000ms / peak ≤ 基线×N）："
+foreach ($kind in @("xlsx", "xls")) {
+  foreach ($size in @(100, 200)) {
+    $a = Get-Agg $kind $size
+    if ($null -eq $a) { $lines += "$kind $size : 无数据 → 未出"; continue }
+    if ($a.n -lt 3) { $lines += "$kind $size : 保留 $($a.n) 轮 (<3) → 未出（轮数不足）"; continue }
+    $mult = if ($size -eq 100) { 2 } else { 3 }
+    $reasons = @()
+    if ($a.chars_max -gt 20000000) { $reasons += "chars=$($a.chars_max)>20M" }
+    if ($a.elapsed_max_ms -gt 120000) { $reasons += "elapsed=$($a.elapsed_max_ms)ms>120000ms" }
+    if ($basePeak -le 0) { $reasons += "peak 未判（缺基线）" }
+    elseif ($a.peak_max_mib -gt ($mult * $basePeak)) { $reasons += "peak=$($a.peak_max_mib)>$([math]::Round($mult * $basePeak, 1))MiB" }
+    if ($reasons.Count -eq 0) { $lines += "$kind $size MiB : 达标（peak ≤ 基线×$mult）" }
+    else { $lines += "$kind $size MiB : 未达标 - " + ($reasons -join "; ") }
+  }
+}
+$lines += ""
 $lines += "本脚本只做机械计算；agent 核对 results.tsv 与本文件后写 docs/benchmarks/excel-limit-271.md。"
-$lines += "任一 gate_hit=true 或字节数/轮数不足 → 对应档位按负结果处理。"
 $lines | Set-Content -Path $summaryFile
 
 Say "DONE. Read $summaryFile"

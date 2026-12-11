@@ -53,16 +53,18 @@ powershell -ExecutionPolicy Bypass -File scripts\run-excel-stress.ps1
 # 可选：-Repo D:\dev\rsTxtSearcher -OutDir D:\tmp\rstxt-excel-stress-xxx -Rounds 4
 \`\`\`
 
-runner 自包含：生成样本 → \`cargo test --release -p rstxt-parsers --lib --no-run\` 取测试可执行文件路径 → 每个样本 × \`Rounds\` 轮直接跑对应 ignored 测试，轮询测试进程的 \`PeakWorkingSet64\`，解析 \`[sheet-stress]\` 行 → 写：
+runner 自包含：生成样本 → \`cargo test --release -p rstxt-parsers --lib --no-run\` 取测试可执行文件路径 → 每个样本 × \`Rounds\` 轮直接跑对应 ignored 测试（\`round\` 为组内轮次，各组从 1 重新计数；\`$roundNo\` 只作日志文件名唯一序号），轮询测试进程的 \`PeakWorkingSet64\`，解析 \`[sheet-stress]\` 行 → 写：
 
 | 文件 | 内容 |
 |---|---|
-| \`<OutDir>\results.tsv\` | 逐轮：round / kind / size_mib / bytes / elapsed_ms / peak_mib / chars / gate |
-| \`<OutDir>\summary.txt\` | 汇总 + **PROPOSED** 判决（机械套用第 2 节规则，待 agent 确认） |
+| \`<OutDir>\results.tsv\` | 逐轮：round（组内轮次，各组从 1 起）/ kind / size_mib / bytes / elapsed_ms / peak_mib / chars / gate |
+| \`<OutDir>\summary.txt\` | 汇总 + **PROPOSED** 判决（按第 2 节实测数值规则机械计算；gate_hit 仅为观测列，待 agent 确认） |
 | \`<OutDir>\logs\` | 每轮 stdout/stderr |
 | \`<OutDir>\harness.log\` | 运行轨迹 |
 
 测量时三道闸被预放开（\`RSTXT_SHEET_MAX_FILE_BYTES=262144000\`、\`_MAX_EXTRACTED_CHARS=2000000000\`、\`_TIMEOUT_SECS=1800\`），以便观察原始耗时/内存/字符数；生产默认值不变。平台必须是 Windows 11 原生 MSVC release 的测试二进制（非 WSLg、非 devUrl）。
+
+runner 的达标判定只按实测数值，**不用 gate_hit**：gate 预放开只是让压测跑完并产出指标的测量手段，\`gate=none\` 不能冒充「未撞 20M chars / 120s」。file 档位要求 100 MiB 两个扩展名样本均满足 \`chars ≤ 20,000,000\`、\`elapsed ≤ 120,000ms\`、\`peak ≤ 50 MiB 基线×2\`；200 MiB 另需 \`peak ≤ 基线×3\`。汇总丢弃各组组内第 1 轮（冷启动）后，某组保留轮数 < 3 标「未出（轮数不足）」；缺 50 MiB 基线（\`basePeak=0\`）标「未出（缺基线）」，均不脑补正/负结果。
 
 ## 6. 数据（待填 — 未拿到 Windows 实测前保持空白）
 
@@ -71,10 +73,10 @@ runner 自包含：生成样本 → \`cargo test --release -p rstxt-parsers --li
 | round | kind | size_mib | bytes | elapsed_ms | peak_mib | chars | gate |
 |---|---|---:|---:|---:|---:|---:|---|
 
-### 6.2 汇总（丢弃首轮，模板 — 待填）
+### 6.2 汇总（丢弃各组首轮冷启动，模板 — 待填）
 
-| kind | size | n | elapsed_max_ms | peak_max_mib | chars_max | gate_hit |
-|---|---|---:|---:|---:|---:|---|
+| kind | size | n | elapsed_max_ms | peak_max_mib | chars_max | gate_hit | note |
+|---|---|---:|---:|---:|---:|---:|---|
 
 ## 7. 判决（未出）
 
