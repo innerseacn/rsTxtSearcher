@@ -47,6 +47,19 @@ function Say($msg) {
   Add-Content -Path (Join-Path $OutDir "harness.log") -Value $line
 }
 
+# The generator emits `bytes`, NOT `size_mib` (see generate-excel-stress.py).
+# Derive the 50/100/200 MiB tier from the byte count here — the single source of
+# truth for grouping, log names, results.tsv and $rows. Invalid samples are
+# skipped with a loud error instead of silently collapsing into one null group.
+function Get-SampleSize($bytes) {
+  $size = [int][math]::Round([double]$bytes / 1MB, 0)
+  if ($size -ne 50 -and $size -ne 100 -and $size -ne 200) {
+    Say "ERROR: cannot derive 50/100/200 MiB tier from bytes=$bytes (rounded to $size MiB); skipping sample"
+    return $null
+  }
+  return $size
+}
+
 Say "OutDir=$OutDir Repo=$Repo Rounds=$Rounds"
 if (-not (Test-Path $Repo)) { throw "Repo not found: $Repo" }
 
@@ -78,8 +91,11 @@ if ($LASTEXITCODE -ne 0) { throw "generation failed: $genOut" }
 $sampleRows = @()
 foreach ($line in ($genOut | Where-Object { "$_" -match '^\{' })) {
   $j = "$line" | ConvertFrom-Json
+  $size = Get-SampleSize $j.bytes
+  if ($null -eq $size) { continue }
+  $j | Add-Member -NotePropertyName size -NotePropertyValue $size -Force
   $sampleRows += $j
-  Say ("sample " + $j.kind + " " + $j.size_mib + "MiB -> " + $j.path + " bytes=" + $j.bytes)
+  Say ("sample " + $j.kind + " " + $size + "MiB -> " + $j.path + " bytes=" + $j.bytes)
 }
 if ($sampleRows.Count -ne 6) { throw "expected 6 samples (2 kinds x 3 sizes), got $($sampleRows.Count)" }
 
@@ -105,6 +121,7 @@ Write-Utf8Text $resultsFile ("round`t`kind`size_mib`bytes`elapsed_ms`peak_mib`ch
 $rows = @()
 $roundNo = 0
 foreach ($s in $sampleRows) {
+  $size = $s.size
   $testName = if ($s.kind -eq "xlsx") {
     "sheet::tests::stress_xlsx_completes_within_timeout"
   } else {
@@ -121,8 +138,8 @@ foreach ($s in $sampleRows) {
     $env:RSTXT_SHEET_MAX_EXTRACTED_CHARS = "2000000000"
     $env:RSTXT_SHEET_TIMEOUT_SECS        = "1800"
 
-    $outFile = Join-Path $logDir ("r" + $roundNo + "-" + $s.kind + $s.size_mib + ".out")
-    $errFile = Join-Path $logDir ("r" + $roundNo + "-" + $s.kind + $s.size_mib + ".err")
+    $outFile = Join-Path $logDir ("r" + $roundNo + "-" + $s.kind + $size + ".out")
+    $errFile = Join-Path $logDir ("r" + $roundNo + "-" + $s.kind + $size + ".err")
     $proc = Start-Process -FilePath $script:testExe `
       -ArgumentList @("--exact", $testName, "--ignored", "--nocapture") `
       -RedirectStandardOutput $outFile -RedirectStandardError $errFile `
@@ -146,9 +163,12 @@ foreach ($s in $sampleRows) {
       }
     }
     $peakMiB = [math]::Round($peak / 1MB, 1)
-    Add-Utf8Line $resultsFile ("$round `t$($s.kind) `t$($s.size_mib) `t$($s.bytes) `t$elapsed `t$peakMiB `t$chars `t$gate")
-    $rows += [pscustomobject]@{ round=$round; kind=$s.kind; size=$s.size_mib; elapsed=[double]$elapsed; peak=$peakMiB; chars=[double]$chars; gate=$gate }
-    Say ("seq $roundNo / group round $round $($s.kind) $($s.size_mib)MiB gate=$gate chars=$chars elapsed_ms=$elapsed peak_mib=$peakMiB")
+    # A nonzero test ExitCode is fatal for this round: keep it observable in
+    # results.tsv as gate=failed but exclude it from the measured aggregation.
+    if ($proc.ExitCode -ne 0) { $gate = "failed" }
+    Add-Utf8Line $resultsFile ("$round `t$($s.kind) `t$($size) `t$($s.bytes) `t$elapsed `t$peakMiB `t$chars `t$gate")
+    $rows += [pscustomobject]@{ round=$round; kind=$s.kind; size=$size; elapsed=[double]$elapsed; peak=$peakMiB; chars=[double]$chars; gate=$gate }
+    Say ("seq $roundNo / group round $round $($s.kind) $($size)MiB gate=$gate chars=$chars elapsed_ms=$elapsed peak_mib=$peakMiB")
   }
 }
 
@@ -156,14 +176,15 @@ foreach ($s in $sampleRows) {
 # `round` is now per-group (1..Rounds), so `round -ne 1` drops EVERY group's cold
 # start rather than only the first row of the whole run.
 function Agg($kind, $size) {
-  $set = @($rows | Where-Object { $_.kind -eq $kind -and $_.size -eq $size -and $_.round -ne 1 -and $_.elapsed -gt 0 })
+  $groupRows = @($rows | Where-Object { $_.kind -eq $kind -and $_.size -eq $size })
+  $set = @($groupRows | Where-Object { $_.round -ne 1 -and $_.elapsed -gt 0 -and $_.gate -eq "none" })
   if ($set.Count -eq 0) { return $null }
   return [pscustomobject]@{
     kind=$kind; size=$size; n=$set.Count
     elapsed_max_ms=($set | Measure-Object -Property elapsed -Maximum).Maximum
     peak_max_mib=($set | Measure-Object -Property peak -Maximum).Maximum
     chars_max=($set | Measure-Object -Property chars -Maximum).Maximum
-    gate_hit=(@($set | Where-Object { $_.gate -ne "none" }).Count -gt 0)
+    gate_hit=(@($groupRows | Where-Object { $_.gate -ne "none" }).Count -gt 0)
   }
 }
 $aggs = @()
