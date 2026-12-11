@@ -1,6 +1,6 @@
-681
-# Windows baseline: 681 = Linux 685 − 4 Unix-only tests (the export symlink
+682
+# Windows baseline: 682 = Linux 686 − 4 Unix-only tests (the export symlink
 # regression #291 plus three other #[cfg(unix)] tests). Last Windows observation
-# was 675 on 2026-12-09; this batch (#293/#295/#297/#298/#299) has no Windows-only
-# cargo tests, so the delta follows the Linux count. Keep in sync with
+# was 675 on 2026-12-09; #293/#295/#297/#298/#299/#300 have no Windows-only cargo
+# tests, so the delta follows the Linux count. Keep in sync with
 # test-count-baseline.txt after every batch.
