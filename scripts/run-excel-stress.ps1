@@ -34,6 +34,13 @@ New-Item -ItemType Directory -Force -Path $samples, $logDir | Out-Null
 $resultsFile = Join-Path $OutDir "results.tsv"
 $summaryFile = Join-Path $OutDir "summary.txt"
 
+# Windows PowerShell 5.1 defaults Set/Add-Content to ANSI, which garbles the CJK
+# verdict text below. Write both result files explicitly as UTF-8 (no BOM) so the
+# agent reading summary.txt / results.tsv gets reliable bytes.
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+function Write-Utf8Text([string]$path, [string]$text) { [System.IO.File]::WriteAllText($path, $text, $utf8NoBom) }
+function Add-Utf8Line([string]$path, [string]$text) { [System.IO.File]::AppendAllText($path, $text + [Environment]::NewLine, $utf8NoBom) }
+
 function Say($msg) {
   $line = "[" + (Get-Date -Format "HH:mm:ss") + "] " + $msg
   Write-Host $line
@@ -94,7 +101,7 @@ try {
 } finally { Pop-Location }
 
 # ---- 4. rounds ----
-"round`t`kind`size_mib`bytes`elapsed_ms`peak_mib`chars`gate" | Set-Content -Path $resultsFile
+Write-Utf8Text $resultsFile ("round`t`kind`size_mib`bytes`elapsed_ms`peak_mib`chars`gate" + [Environment]::NewLine)
 $rows = @()
 $roundNo = 0
 foreach ($s in $sampleRows) {
@@ -139,7 +146,7 @@ foreach ($s in $sampleRows) {
       }
     }
     $peakMiB = [math]::Round($peak / 1MB, 1)
-    Add-Content -Path $resultsFile -Value ("$round `t$($s.kind) `t$($s.size_mib) `t$($s.bytes) `t$elapsed `t$peakMiB `t$chars `t$gate")
+    Add-Utf8Line $resultsFile ("$round `t$($s.kind) `t$($s.size_mib) `t$($s.bytes) `t$elapsed `t$peakMiB `t$chars `t$gate")
     $rows += [pscustomobject]@{ round=$round; kind=$s.kind; size=$s.size_mib; elapsed=[double]$elapsed; peak=$peakMiB; chars=[double]$chars; gate=$gate }
     Say ("seq $roundNo / group round $round $($s.kind) $($s.size_mib)MiB gate=$gate chars=$chars elapsed_ms=$elapsed peak_mib=$peakMiB")
   }
@@ -200,25 +207,42 @@ function Test-Qualifies($agg, $peakMultiplier, $base) {
   return $true
 }
 
-$missing = $false
-$insufficient = $false
+# All six groups (xlsx/xls x 50/100/200 MiB) must exist AND keep >=3 rounds.
+# In particular the 50 MiB BASELINE group is checked too: a 1-2 round baseline
+# must not feed the 2x/3x thresholds and produce a positive verdict. Any short
+# group -> 未出, never a positive/negative result.
+$missingBaseParts = @()
+$missingTierParts = @()
+$insufficientParts = @()
+foreach ($kind in @("xlsx", "xls")) {
+  $a50 = Get-Agg $kind 50
+  if ($null -eq $a50) { $missingBaseParts += "$kind/50MiB" }
+  elseif ($a50.n -lt 3) { $insufficientParts += "$kind/50MiB 保留 $($a50.n) 轮" }
+  foreach ($size in @(100, 200)) {
+    $a = Get-Agg $kind $size
+    if ($null -eq $a) { $missingTierParts += "$kind/$($size)MiB" }
+    elseif ($a.n -lt 3) { $insufficientParts += "$kind/$($size)MiB 保留 $($a.n) 轮" }
+  }
+}
+
 $fail100 = $false
 $fail200 = $false
 foreach ($kind in @("xlsx", "xls")) {
   $a100 = Get-Agg $kind 100
   $a200 = Get-Agg $kind 200
-  if ($null -eq $a100 -or $null -eq $a200) { $missing = $true; continue }
-  if ($a100.n -lt 3 -or $a200.n -lt 3) { $insufficient = $true; continue }
+  if ($null -eq $a100 -or $null -eq $a200) { continue }
+  if ($a100.n -lt 3 -or $a200.n -lt 3) { continue }
   if (-not (Test-Qualifies $a100 2 $basePeak)) { $fail100 = $true }
   if (-not (Test-Qualifies $a200 3 $basePeak)) { $fail200 = $true }
 }
 
-if ($basePeak -le 0) {
-  $fileVerdict = "未出（缺基线）"
-} elseif ($missing) {
-  $fileVerdict = "未出（缺 100/200 MiB 档位数据）"
-} elseif ($insufficient) {
-  $fileVerdict = "未出（轮数不足）"
+if ($basePeak -le 0 -or $missingBaseParts.Count -gt 0) {
+  $detail = if ($missingBaseParts.Count -gt 0) { "（缺基线：$($missingBaseParts -join '；')）" } else { "（缺基线）" }
+  $fileVerdict = "未出$detail"
+} elseif ($missingTierParts.Count -gt 0) {
+  $fileVerdict = "未出（缺 100/200 MiB 档位数据：$($missingTierParts -join '；')）"
+} elseif ($insufficientParts.Count -gt 0) {
+  $fileVerdict = "未出（轮数不足：$($insufficientParts -join '；')）"
 } elseif ($fail100) {
   $fileVerdict = "50 MiB（负结果：100 MiB 档达标条件未满足）"
 } elseif ($fail200) {
@@ -227,18 +251,38 @@ if ($basePeak -le 0) {
   $fileVerdict = "200 MiB"
 }
 
-$charsVerdict = if ($maxChars -gt 20000000) { [math]::Round([math]::Min($maxChars * 1.5, 60000000)) } else { 20000000 }
-$timeoutVerdict = if (($maxMs / 1000) -gt 120) { [math]::Round([math]::Min(($maxMs / 1000) * 1.5, 300)) } else { 120 }
+# chars/timeout numbers are only meaningful when ALL six groups have data,
+# every group kept >=3 rounds and a baseline exists. Anything short gets the
+# same 未出 verdict as file, so no number is emitted on incomplete data.
+$dataComplete = (($basePeak -gt 0) -and ($missingBaseParts.Count -eq 0) -and ($missingTierParts.Count -eq 0) -and ($insufficientParts.Count -eq 0))
+if ($dataComplete) {
+  $charsVerdict = if ($maxChars -gt 20000000) { [math]::Round([math]::Min($maxChars * 1.5, 60000000)) } else { 20000000 }
+  $timeoutVerdict = if (($maxMs / 1000) -gt 120) { [math]::Round([math]::Min(($maxMs / 1000) * 1.5, 300)) } else { 120 }
+} else {
+  $charsVerdict = "未出（缺数据 / 轮数不足）"
+  $timeoutVerdict = "未出（缺数据 / 轮数不足）"
+}
 
 $lines += "PROPOSED file bytes : $fileVerdict"
 $lines += "PROPOSED chars      : $charsVerdict"
 $lines += "PROPOSED timeout(s) : $timeoutVerdict"
 $lines += ""
-$lines += "基线峰值 $basePeak MiB；chars 实测最大 $maxChars；耗时实测最大 $maxMs ms。"
+if ($dataComplete) {
+  $lines += "基线峰值 $basePeak MiB；chars 实测最大 $maxChars；耗时实测最大 $maxMs ms。"
+} else {
+  $lines += "数据未齐备（缺档 / 轮数不足 / 缺基线）：不输出基线峰值 / chars / 耗时数值，PROPOSED 三项均为未出。"
+}
 $lines += "达标判定（仅按实测值）：100 MiB 需 chars ≤ 20,000,000 且 elapsed ≤ 120,000ms 且 peak ≤ 基线×2；200 MiB 另需 peak ≤ 基线×3。"
 $lines += "gate_hit 只是测量期观测列（三闸已预放开，gate=none 是预期），不参与达标判定；轮数不足 / 缺基线 / 缺档位标「未出」，不脑补正/负结果。"
 $lines += ""
 $lines += "达标判定明细（chars ≤ 20M / elapsed ≤ 120000ms / peak ≤ 基线×N）："
+$lines += "50 MiB 基线（2×/3× 阈值来源，同样要求每组 ≥3 轮）："
+foreach ($kind in @("xlsx", "xls")) {
+  $a = Get-Agg $kind 50
+  if ($null -eq $a) { $lines += "$kind 50 MiB : 无数据 → 未出（缺基线）"; continue }
+  if ($a.n -lt 3) { $lines += "$kind 50 MiB : 保留 $($a.n) 轮 (<3) → 未出（轮数不足，基线不可用）"; continue }
+  $lines += "$kind 50 MiB : 保留 $($a.n) 轮，peak_max=$($a.peak_max_mib) MiB（基线候选）"
+}
 foreach ($kind in @("xlsx", "xls")) {
   foreach ($size in @(100, 200)) {
     $a = Get-Agg $kind $size
@@ -256,6 +300,6 @@ foreach ($kind in @("xlsx", "xls")) {
 }
 $lines += ""
 $lines += "本脚本只做机械计算；agent 核对 results.tsv 与本文件后写 docs/benchmarks/excel-limit-271.md。"
-$lines | Set-Content -Path $summaryFile
+Write-Utf8Text $summaryFile (($lines -join [Environment]::NewLine) + [Environment]::NewLine)
 
 Say "DONE. Read $summaryFile"

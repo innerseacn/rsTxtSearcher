@@ -64,7 +64,9 @@ runner 自包含：生成样本 → \`cargo test --release -p rstxt-parsers --li
 
 测量时三道闸被预放开（\`RSTXT_SHEET_MAX_FILE_BYTES=262144000\`、\`_MAX_EXTRACTED_CHARS=2000000000\`、\`_TIMEOUT_SECS=1800\`），以便观察原始耗时/内存/字符数；生产默认值不变。平台必须是 Windows 11 原生 MSVC release 的测试二进制（非 WSLg、非 devUrl）。
 
-runner 的达标判定只按实测数值，**不用 gate_hit**：gate 预放开只是让压测跑完并产出指标的测量手段，\`gate=none\` 不能冒充「未撞 20M chars / 120s」。file 档位要求 100 MiB 两个扩展名样本均满足 \`chars ≤ 20,000,000\`、\`elapsed ≤ 120,000ms\`、\`peak ≤ 50 MiB 基线×2\`；200 MiB 另需 \`peak ≤ 基线×3\`。汇总丢弃各组组内第 1 轮（冷启动）后，某组保留轮数 < 3 标「未出（轮数不足）」；缺 50 MiB 基线（\`basePeak=0\`）标「未出（缺基线）」，均不脑补正/负结果。
+runner 的达标判定只按实测数值，**不用 gate_hit**：gate 预放开只是让压测跑完并产出指标的测量手段，\`gate=none\` 不能冒充「未撞 20M chars / 120s」。file 档位要求 100 MiB 两个扩展名样本均满足 \`chars ≤ 20,000,000\`、\`elapsed ≤ 120,000ms\`、\`peak ≤ 50 MiB 基线×2\`；200 MiB 另需 \`peak ≤ 基线×3\`。汇总丢弃各组组内第 1 轮（冷启动）后，**六个组（xlsx/xls × 50/100/200 MiB，含 50 MiB 基线组）每组都要求保留轮数 ≥ 3**；任一组不足标「未出（轮数不足：kind/size MiB 保留 N 轮）」，不据此给出正/负结果——轮数不足的基线组不得用来算 2×/3× 阈值。缺 50 MiB 基线（\`basePeak=0\`）标「未出（缺基线）」，缺 100/200 MiB 档位标「未出（缺档位数据）」。轮数不足 / 缺基线 / 缺档位时，chars 与 timeout 的 PROPOSED 也一并标「未出（缺数据 / 轮数不足）」，只在六组数据齐备时才按第 2 节公式输出数值。
+
+results.tsv 与 summary.txt 均以显式 UTF-8（无 BOM）写出，避免 PowerShell 5.1 默认 ANSI 把中文判决写成乱码。
 
 ## 6. 数据（待填 — 未拿到 Windows 实测前保持空白）
 
