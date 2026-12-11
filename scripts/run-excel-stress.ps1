@@ -109,10 +109,17 @@ Push-Location $Repo
 try {
   if (-not $SkipBuild) {
     Say "cargo test --release --no-run"
-    & cargo test --offline -p rstxt-parsers --release --lib --no-run --message-format=json 2>$null |
-      ForEach-Object { if ("$_" -match '^\{') { $_ | ConvertFrom-Json } } |
-      Where-Object { $_.reason -eq "compiler-artifact" -and $_.profile.test -and $_.executable } |
-      ForEach-Object { $script:testExe = $_.executable }
+    # PS 5.1 with ErrorActionPreference=Stop turns cargo's stderr progress into a
+    # terminating NativeCommandError. Keep the global strict setting, but let the
+    # native compiler write progress while we capture only its JSON stdout.
+    $savedEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      & cargo test --offline -p rstxt-parsers --release --lib --no-run --message-format=json 2>$null |
+        ForEach-Object { if ("$_" -match '^\{') { $_ | ConvertFrom-Json } } |
+        Where-Object { $_.reason -eq "compiler-artifact" -and $_.profile.test -and $_.executable } |
+        ForEach-Object { $script:testExe = $_.executable }
+    } finally { $ErrorActionPreference = $savedEap }
     if ($LASTEXITCODE -ne 0 -or -not $script:testExe -or -not (Test-Path $script:testExe)) {
       throw "release test binary build failed"
     }
