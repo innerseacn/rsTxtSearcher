@@ -15,6 +15,12 @@
 //! - wall-clock > 120 s  → abandoned ([`ExtractError::Timeout`])
 //! - extracted text > 20 M chars → declined ([`ExtractError::TooLarge`])
 //!
+//! Those defaults are the production values. [`SheetLimits`] resolves all
+//! three once per entry point and lets stress runs / advanced users override
+//! them via `RSTXT_SHEET_MAX_FILE_BYTES`, `RSTXT_SHEET_MAX_EXTRACTED_CHARS`
+//! and `RSTXT_SHEET_TIMEOUT_SECS` (#271/#300). An override never truncates:
+//! an over-limit workbook still fails with `TooLarge` / `Timeout`.
+//!
 //! None of them truncates: a declined spreadsheet produces no index entry,
 //! matching the PDF path's all-or-nothing contract.
 //!
@@ -52,6 +58,54 @@ const SHEET_MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// is declined, never shortened.
 const SHEET_MAX_EXTRACTED_CHARS: usize = 20_000_000;
 
+/// The three extraction gates, resolved once per entry point. Defaults are the
+/// hard constants above; the env overrides exist for stress runs and advanced
+/// users (the same pattern as `crate::pdf::effective_pdf_timeout`), not for
+/// the UI — config.toml / settings page are a separate ticket. (#271/#300)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SheetLimits {
+    pub(crate) max_file_bytes: u64,
+    pub(crate) max_extracted_chars: usize,
+    pub(crate) timeout: Duration,
+}
+
+impl SheetLimits {
+    /// Resolve from explicit values, falling back to the production constants
+    /// when a value is absent or non-positive. Pure so it can be unit-tested
+    /// without mutating process-wide env.
+    pub(crate) fn resolve(
+        max_file_bytes: Option<u64>,
+        max_extracted_chars: Option<usize>,
+        timeout_secs: Option<u64>,
+    ) -> Self {
+        Self {
+            max_file_bytes: max_file_bytes
+                .filter(|&v| v > 0)
+                .unwrap_or(SHEET_MAX_FILE_BYTES),
+            max_extracted_chars: max_extracted_chars
+                .filter(|&v| v > 0)
+                .unwrap_or(SHEET_MAX_EXTRACTED_CHARS),
+            timeout: timeout_secs
+                .filter(|&v| v > 0)
+                .map(Duration::from_secs)
+                .unwrap_or(SHEET_TIMEOUT),
+        }
+    }
+
+    /// The values a real extraction runs under: defaults + env overrides.
+    pub(crate) fn from_env() -> Self {
+        Self::resolve(
+            env_value("RSTXT_SHEET_MAX_FILE_BYTES"),
+            env_value("RSTXT_SHEET_MAX_EXTRACTED_CHARS"),
+            env_value("RSTXT_SHEET_TIMEOUT_SECS"),
+        )
+    }
+}
+
+fn env_value<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok().and_then(|s| s.parse().ok())
+}
+
 // ---- public entry points (called from dispatch.rs) ----
 
 /// Does this path name a binary workbook (xlsx/xls/et)? The registry asks this
@@ -70,12 +124,19 @@ pub(crate) fn extract_sheet_file_with_password(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
-    if std::fs::metadata(path)?.len() > SHEET_MAX_FILE_BYTES {
+    let limits = SheetLimits::from_env();
+    if std::fs::metadata(path)?.len() > limits.max_file_bytes {
         return Err(ExtractError::TooLarge);
     }
     let bytes = std::fs::read(path)?;
     let kind = declared_kind(path)?;
-    extract_workbook(&bytes, kind, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT, password)
+    extract_workbook(
+        &bytes,
+        kind,
+        limits.max_extracted_chars,
+        limits.timeout,
+        password,
+    )
 }
 
 pub(crate) fn extract_sheet_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
@@ -88,8 +149,15 @@ pub(crate) fn extract_sheet_bytes_with_password(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
+    let limits = SheetLimits::from_env();
     let kind = declared_kind(path)?;
-    extract_workbook(bytes, kind, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT, password)
+    extract_workbook(
+        bytes,
+        kind,
+        limits.max_extracted_chars,
+        limits.timeout,
+        password,
+    )
 }
 
 /// The declared kind, or `Unsupported` when no workbook extractor owns the
@@ -153,7 +221,8 @@ fn spawn_parse(
 #[cfg(test)]
 fn extract_xlsx_file(path: &Path) -> Result<Extracted, ExtractError> {
     let bytes = std::fs::read(path)?;
-    extract_xlsx_within(&bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT)
+    let limits = SheetLimits::from_env();
+    extract_xlsx_within(&bytes, limits.max_extracted_chars, limits.timeout)
 }
 
 fn extract_xlsx_within(
@@ -195,7 +264,8 @@ fn xlsx_bytes_to_text(input: &[u8], max_chars: usize) -> Result<Extracted, Extra
 #[cfg(test)]
 fn extract_xls_file(path: &Path) -> Result<Extracted, ExtractError> {
     let bytes = std::fs::read(path)?;
-    extract_xls_within(&bytes, SHEET_MAX_EXTRACTED_CHARS, SHEET_TIMEOUT)
+    let limits = SheetLimits::from_env();
+    extract_xls_within(&bytes, limits.max_extracted_chars, limits.timeout)
 }
 
 fn extract_xls_within(
@@ -956,46 +1026,122 @@ mod tests {
     }
 
 
+    /// Report one stress round as a single machine-readable line. A gate hit
+    /// is a measurement (#271/#300), not a test failure: the runner reads the
+    /// `gate=` token to learn which gate bit first. The harness pre-clears the
+    /// file gate, so `TooLarge` here means the char gate.
+    fn report_stress_round(
+        kind: &str,
+        path: &str,
+        bytes: u64,
+        started: std::time::Instant,
+        result: Result<Extracted, ExtractError>,
+    ) -> Result<Extracted, ExtractError> {
+        let elapsed_ms = started.elapsed().as_millis();
+        let (chars, gate) = match &result {
+            Ok(out) => (out.text.chars().count(), "none"),
+            Err(ExtractError::TooLarge) => (0, "chars"),
+            Err(ExtractError::Timeout) => (0, "timeout"),
+            Err(_) => (0, "parse"),
+        };
+        println!(
+            "[sheet-stress] kind={kind} path={path} bytes={bytes} chars={chars} elapsed_ms={elapsed_ms} gate={gate}"
+        );
+        result
+    }
+
     #[test]
-    #[ignore = "needs a generated 1M-row xlsx; see docs/manual-test-checklist.md"]
+    #[ignore = "needs a generated large xlsx; see docs/benchmarks/excel-limit-271.md"]
     fn million_row_xlsx_completes_within_timeout() {
         let path = std::env::var("RSTXT_STRESS_XLSX")
-            .expect("RSTXT_STRESS_XLSX must point at a generated 1M-row xlsx");
-        let out = extract_xlsx_file(std::path::Path::new(&path)).expect("1M-row xlsx must extract");
-        assert!(out.text.lines().count() >= 1_000_000, "expected >= 1M rows");
-        assert!(!out.truncated);
+            .expect("RSTXT_STRESS_XLSX must point at a generated large xlsx");
+        let bytes = std::fs::metadata(&path).expect("stat stress xlsx").len();
+        let started = std::time::Instant::now();
+        let result = extract_xlsx_file(std::path::Path::new(&path));
+        match report_stress_round("xlsx", &path, bytes, started, result) {
+            Ok(out) => {
+                assert!(out.text.lines().count() >= 1_000_000, "expected >= 1M rows");
+                assert!(!out.truncated);
+            }
+            Err(err) => assert!(
+                matches!(err, ExtractError::TooLarge | ExtractError::Timeout),
+                "stress xlsx must only fail at a gate, got {err:?}"
+            ),
+        }
     }
 
     #[test]
-    #[ignore = "needs a generated 1M-row xls; see docs/manual-test-checklist.md"]
+    #[ignore = "needs a generated large xls; see docs/benchmarks/excel-limit-271.md"]
     fn million_row_xls_completes_within_timeout() {
         let path = std::env::var("RSTXT_STRESS_XLS")
-            .expect("RSTXT_STRESS_XLS must point at a generated 1M-row xls");
-        let out = extract_xls_file(std::path::Path::new(&path)).expect("1M-row xls must extract");
-        assert!(out.text.lines().count() >= 1_000_000, "expected >= 1M rows");
-        assert!(!out.truncated);
+            .expect("RSTXT_STRESS_XLS must point at a generated large xls");
+        let bytes = std::fs::metadata(&path).expect("stat stress xls").len();
+        let started = std::time::Instant::now();
+        let result = extract_xls_file(std::path::Path::new(&path));
+        match report_stress_round("xls", &path, bytes, started, result) {
+            Ok(out) => {
+                assert!(out.text.lines().count() >= 1_000_000, "expected >= 1M rows");
+                assert!(!out.truncated);
+            }
+            Err(err) => assert!(
+                matches!(err, ExtractError::TooLarge | ExtractError::Timeout),
+                "stress xls must only fail at a gate, got {err:?}"
+            ),
+        }
     }
 
-    // ---- file-size gate: 50 MiB, shared by xlsx / xls / et -----------------
+    // ---- gate defaults + sparse boundary (xlsx / xls / et share one gate) --
 
     #[test]
     fn sheet_max_file_bytes_is_50_mib() {
+        // Production defaults stay hard constants. #271/#300 made no number
+        // change: no Windows release stress data has landed yet, see
+        // docs/benchmarks/excel-limit-271.md. The env overrides are additive.
         assert_eq!(SHEET_MAX_FILE_BYTES, 50 * 1024 * 1024);
         assert_eq!(SHEET_MAX_FILE_BYTES, 52_428_800);
-        // Only the byte gate moves: the char and time budgets stay put.
         assert_eq!(SHEET_MAX_EXTRACTED_CHARS, 20_000_000);
         assert_eq!(SHEET_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(
+            SheetLimits::resolve(None, None, None),
+            SheetLimits {
+                max_file_bytes: SHEET_MAX_FILE_BYTES,
+                max_extracted_chars: SHEET_MAX_EXTRACTED_CHARS,
+                timeout: SHEET_TIMEOUT,
+            }
+        );
+    }
+
+    #[test]
+    fn sheet_limits_env_overrides_and_invalid_values() {
+        let limits = SheetLimits::resolve(Some(200 * 1024 * 1024), Some(60_000_000), Some(300));
+        assert_eq!(limits.max_file_bytes, 209_715_200);
+        assert_eq!(limits.max_extracted_chars, 60_000_000);
+        assert_eq!(limits.timeout, Duration::from_secs(300));
+        // Non-positive values fall back; a gate can never be disabled by env.
+        assert_eq!(
+            SheetLimits::resolve(Some(0), None, None).max_file_bytes,
+            SHEET_MAX_FILE_BYTES
+        );
+        assert_eq!(
+            SheetLimits::resolve(None, Some(0), None).max_extracted_chars,
+            SHEET_MAX_EXTRACTED_CHARS
+        );
+        assert_eq!(
+            SheetLimits::resolve(None, None, Some(0)).timeout,
+            SHEET_TIMEOUT
+        );
     }
 
     /// `.et` is dispatched as `SheetFormat::Xls`, so all three extensions
     /// reach the same gate in [`extract_sheet_file`] before `declared_kind`
     /// picks a parser. Sparse files pin the exact byte boundary without
-    /// materializing 50 MiB of fixture bytes. The at-limit files are
-    /// deliberately all zeros — this proves the *size gate* admits exactly
-    /// 50 MiB and rejects 50 MiB + 1; indexing a real padded workbook is a
-    /// Windows manual-test item, not something a zero file can show.
+    /// materializing hundreds of MiB of fixture bytes. The at-limit files are
+    /// deliberately all zeros — this proves the *size gate* admits exactly the
+    /// resolved limit and rejects limit + 1; indexing a real padded workbook is
+    /// a Windows release stress item, not something a zero file can show.
     #[test]
     fn sheet_file_size_gate_boundary_is_shared_by_xlsx_xls_and_et() {
+        let limit = SheetLimits::from_env().max_file_bytes;
         let dir = std::env::temp_dir().join(format!("rstxt-sheet-limit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create the temp size-gate dir");
@@ -1004,21 +1150,21 @@ mod tests {
             let path = dir.join(name);
 
             let f = std::fs::File::create(&path).expect("create sparse file");
-            f.set_len(SHEET_MAX_FILE_BYTES + 1).expect("set sparse length");
+            f.set_len(limit + 1).expect("set sparse length");
             drop(f);
             assert_eq!(
                 extract_sheet_file(&path).unwrap_err(),
                 ExtractError::TooLarge,
-                "{name} at 50 MiB + 1 must be declined"
+                "{name} at byte limit + 1 must be declined"
             );
 
             let f = std::fs::File::create(&path).expect("truncate sparse file");
-            f.set_len(SHEET_MAX_FILE_BYTES).expect("set sparse length");
+            f.set_len(limit).expect("set sparse length");
             drop(f);
             let result = extract_sheet_file(&path);
             assert!(
                 !matches!(result, Err(ExtractError::TooLarge)),
-                "{name} at exactly 50 MiB must pass the size gate, got {result:?}"
+                "{name} at exactly the byte limit must pass the size gate, got {result:?}"
             );
         }
 
