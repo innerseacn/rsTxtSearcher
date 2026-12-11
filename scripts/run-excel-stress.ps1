@@ -175,9 +175,13 @@ foreach ($s in $sampleRows) {
       }
     }
     $peakMiB = [math]::Round($peak / 1MB, 1)
-    # A nonzero test ExitCode is fatal for this round: keep it observable in
-    # results.tsv as gate=failed but exclude it from the measured aggregation.
-    if ($proc.ExitCode -ne 0) { $gate = "failed" }
+    # A failed test is fatal for this round: keep it observable in results.tsv
+    # as gate=failed but exclude it from the measured aggregation. PS 5.1 can
+    # leave Start-Process.ExitCode null, and `$null -ne 0` is true, so check the
+    # authoritative test-result line in stdout as well as a real exit code.
+    $ec = $proc.ExitCode
+    $testFailed = (Select-String -Path $outFile -Pattern 'test result: FAILED|1 failed').Count -gt 0
+    if (($null -ne $ec -and $ec -ne 0) -or $testFailed) { $gate = "failed" }
     Add-Utf8Line $resultsFile ("$round `t$($s.kind) `t$($size) `t$($s.bytes) `t$elapsed `t$peakMiB `t$chars `t$gate")
     $rows += [pscustomobject]@{ round=$round; kind=$s.kind; size=$size; elapsed=[double]$elapsed; peak=$peakMiB; chars=[double]$chars; gate=$gate }
     Say ("seq $roundNo / group round $round $($s.kind) $($size)MiB gate=$gate chars=$chars elapsed_ms=$elapsed peak_mib=$peakMiB")
