@@ -13,7 +13,7 @@
 //! Three gates keep a hostile or enormous workbook from taking the scan down:
 //! - file size > 50 MiB → declined unread ([`ExtractError::TooLarge`])
 //! - wall-clock > 120 s  → abandoned ([`ExtractError::Timeout`])
-//! - extracted text > 20 M chars → declined ([`ExtractError::TooLarge`])
+//! - extracted text > 60 M chars → declined ([`ExtractError::TooLarge`])
 //!
 //! Those defaults are the production values. [`SheetLimits`] resolves all
 //! three once per entry point and lets stress runs / advanced users override
@@ -50,13 +50,21 @@ use crate::{run_with_timeout, ExtractError, Extracted};
 /// Wall-clock ceiling for extracting one workbook.
 const SHEET_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Largest workbook read from disk at all. Oversized workbooks are declined
+/// Largest .xlsx workbook read from disk. Oversized workbooks are declined
 /// rather than cut — a half-read xlsx/xls is corrupt.
 const SHEET_MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Largest .xls (and `.et`, which dispatches as `SheetFormat::Xls`) workbook.
+/// Windows release stress data: 100 MiB xls extracted 50.07M chars in 0.73s
+/// with a 690 MiB peak vs the 50 MiB baseline's 380.5 MiB — inside the 2×
+/// memory ceiling. 200 MiB xls hit 102.5M chars and a 1612 MiB peak, so it is
+/// NOT admitted by default. Per-extension split ruled after #271/#300.
+const SHEET_MAX_XLS_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
 /// Character ceiling on the *extracted* text of one workbook. Past it the file
-/// is declined, never shortened.
-const SHEET_MAX_EXTRACTED_CHARS: usize = 20_000_000;
+/// is declined, never shortened. Raised from 20M to 60M from measured data:
+/// even a 50 MiB xlsx produces 43.86M chars.
+const SHEET_MAX_EXTRACTED_CHARS: usize = 60_000_000;
 
 /// The three extraction gates, resolved once per entry point. Defaults are the
 /// hard constants above; the env overrides exist for stress runs and advanced
@@ -65,6 +73,7 @@ const SHEET_MAX_EXTRACTED_CHARS: usize = 20_000_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SheetLimits {
     pub(crate) max_file_bytes: u64,
+    pub(crate) max_xls_file_bytes: u64,
     pub(crate) max_extracted_chars: usize,
     pub(crate) timeout: Duration,
 }
@@ -78,10 +87,10 @@ impl SheetLimits {
         max_extracted_chars: Option<usize>,
         timeout_secs: Option<u64>,
     ) -> Self {
+        let bytes = max_file_bytes.filter(|&v| v > 0);
         Self {
-            max_file_bytes: max_file_bytes
-                .filter(|&v| v > 0)
-                .unwrap_or(SHEET_MAX_FILE_BYTES),
+            max_file_bytes: bytes.unwrap_or(SHEET_MAX_FILE_BYTES),
+            max_xls_file_bytes: bytes.unwrap_or(SHEET_MAX_XLS_FILE_BYTES),
             max_extracted_chars: max_extracted_chars
                 .filter(|&v| v > 0)
                 .unwrap_or(SHEET_MAX_EXTRACTED_CHARS),
@@ -89,6 +98,15 @@ impl SheetLimits {
                 .filter(|&v| v > 0)
                 .map(Duration::from_secs)
                 .unwrap_or(SHEET_TIMEOUT),
+        }
+    }
+
+    /// The byte ceiling for one declared workbook format. An explicit env
+    /// override applies to every format; otherwise xls/et get their own limit.
+    pub(crate) fn max_file_bytes_for(&self, declared: SheetFormat) -> u64 {
+        match declared {
+            SheetFormat::Xlsx => self.max_file_bytes,
+            SheetFormat::Xls => self.max_xls_file_bytes,
         }
     }
 
@@ -125,11 +143,11 @@ pub(crate) fn extract_sheet_file_with_password(
     password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
     let limits = SheetLimits::from_env();
-    if std::fs::metadata(path)?.len() > limits.max_file_bytes {
+    let kind = declared_kind(path)?;
+    if std::fs::metadata(path)?.len() > limits.max_file_bytes_for(kind) {
         return Err(ExtractError::TooLarge);
     }
     let bytes = std::fs::read(path)?;
-    let kind = declared_kind(path)?;
     extract_workbook(
         &bytes,
         kind,
@@ -1093,35 +1111,30 @@ mod tests {
     // ---- gate defaults + sparse boundary (xlsx / xls / et share one gate) --
 
     #[test]
-    fn sheet_max_file_bytes_is_50_mib() {
-        // Production defaults stay hard constants. #271/#300 made no number
-        // change: no Windows release stress data has landed yet, see
-        // docs/benchmarks/excel-limit-271.md. The env overrides are additive.
+    fn sheet_default_gates_follow_windows_release_measurements() {
+        // #271/#300 Windows 11 release measurements: xlsx stays at 50 MiB;
+        // xls/et admit up to 100 MiB (50.07M chars / 0.73s / 690 MiB peak);
+        // chars 60M because even a 50 MiB xlsx produces 43.86M chars.
         assert_eq!(SHEET_MAX_FILE_BYTES, 50 * 1024 * 1024);
-        assert_eq!(SHEET_MAX_FILE_BYTES, 52_428_800);
-        assert_eq!(SHEET_MAX_EXTRACTED_CHARS, 20_000_000);
+        assert_eq!(SHEET_MAX_XLS_FILE_BYTES, 100 * 1024 * 1024);
+        assert_eq!(SHEET_MAX_EXTRACTED_CHARS, 60_000_000);
         assert_eq!(SHEET_TIMEOUT, Duration::from_secs(120));
-        assert_eq!(
-            SheetLimits::resolve(None, None, None),
-            SheetLimits {
-                max_file_bytes: SHEET_MAX_FILE_BYTES,
-                max_extracted_chars: SHEET_MAX_EXTRACTED_CHARS,
-                timeout: SHEET_TIMEOUT,
-            }
-        );
+        let limits = SheetLimits::resolve(None, None, None);
+        assert_eq!(limits.max_file_bytes_for(SheetFormat::Xlsx), 52_428_800);
+        assert_eq!(limits.max_file_bytes_for(SheetFormat::Xls), 104_857_600);
     }
 
     #[test]
     fn sheet_limits_env_overrides_and_invalid_values() {
         let limits = SheetLimits::resolve(Some(200 * 1024 * 1024), Some(60_000_000), Some(300));
         assert_eq!(limits.max_file_bytes, 209_715_200);
+        assert_eq!(limits.max_xls_file_bytes, 209_715_200);
         assert_eq!(limits.max_extracted_chars, 60_000_000);
         assert_eq!(limits.timeout, Duration::from_secs(300));
         // Non-positive values fall back; a gate can never be disabled by env.
-        assert_eq!(
-            SheetLimits::resolve(Some(0), None, None).max_file_bytes,
-            SHEET_MAX_FILE_BYTES
-        );
+        let fallback = SheetLimits::resolve(Some(0), None, None);
+        assert_eq!(fallback.max_file_bytes, SHEET_MAX_FILE_BYTES);
+        assert_eq!(fallback.max_xls_file_bytes, SHEET_MAX_XLS_FILE_BYTES);
         assert_eq!(
             SheetLimits::resolve(None, Some(0), None).max_extracted_chars,
             SHEET_MAX_EXTRACTED_CHARS
@@ -1132,22 +1145,28 @@ mod tests {
         );
     }
 
-    /// `.et` is dispatched as `SheetFormat::Xls`, so all three extensions
-    /// reach the same gate in [`extract_sheet_file`] before `declared_kind`
-    /// picks a parser. Sparse files pin the exact byte boundary without
+    /// `.et` is dispatched as `SheetFormat::Xls`, so it shares the xls byte
+    /// gate while `.xlsx` keeps its own. Sparse files pin each format's exact
+    /// boundary without
     /// materializing hundreds of MiB of fixture bytes. The at-limit files are
     /// deliberately all zeros — this proves the *size gate* admits exactly the
     /// resolved limit and rejects limit + 1; indexing a real padded workbook is
     /// a Windows release stress item, not something a zero file can show.
     #[test]
-    fn sheet_file_size_gate_boundary_is_shared_by_xlsx_xls_and_et() {
-        let limit = SheetLimits::from_env().max_file_bytes;
+    fn sheet_file_size_gate_boundary_is_per_format() {
+        let limits = SheetLimits::from_env();
         let dir = std::env::temp_dir().join(format!("rstxt-sheet-limit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create the temp size-gate dir");
 
         for name in ["boundary.xlsx", "boundary.xls", "boundary.et"] {
             let path = dir.join(name);
+            let expected = if name.ends_with(".xlsx") {
+                SheetFormat::Xlsx
+            } else {
+                SheetFormat::Xls
+            };
+            let limit = limits.max_file_bytes_for(expected);
 
             let f = std::fs::File::create(&path).expect("create sparse file");
             f.set_len(limit + 1).expect("set sparse length");
