@@ -5,6 +5,15 @@
 //! single copy lives here. Core stays serde-free — `Preview` and friends are
 //! plain enums/structs, and each adapter maps them onto its own wire DTO
 //! (`ipc.rs::PreviewOut`, `agent::model::PreviewOut`).
+//!
+//! This module is the one interface for "preview a path" (`#305` / `#311`):
+//! the text seam ([`preview_of`]) and the table-window seam
+//! ([`preview_table_of`]) share [`PreviewSource`] / [`PreviewReason`] and the
+//! same ownership routing ([`crate::library_set::LibrarySet`]). The table seam
+//! owns the whole source/budget/fallback decision; cell splitting is injected
+//! via [`TableWindowParser`] because core cannot depend on `rstxt-parsers`.
+
+use std::time::Duration;
 
 use crate::category::{category_for_path, is_delimited_sheet, Category};
 use crate::indexer::get_stored_content;
@@ -166,6 +175,292 @@ fn read_disk_chunk(path: &str, offset: u64) -> Result<DiskChunk, ChunkError> {
         next_offset: if eof { None } else { Some(offset + end as u64) },
         eof,
     })
+}
+
+// ---- table preview windows (票 #90; seam unified in #305/#311) ----
+//
+// The table view used to re-implement source classification, the file budget
+// and the snapshot fallback in the IPC adapter. The whole decision now lives
+// in this seam — on the same `PreviewSource` / `PreviewReason` taxonomy the
+// text preview uses — so "preview a path" has one core interface and one test
+// surface. Cell splitting is the one part that cannot live in core: workbook
+// parsing needs `calamine` (rstxt-parsers depends on core, not the reverse),
+// so the caller injects a [`TableWindowParser`] and core owns everything else.
+
+/// Rows shipped per table-preview window (票 #90): enough to overscan a tall
+/// viewport so scrolling stays ahead of the fetch, small enough that one
+/// window stays tens of KB even for wide sheets.
+pub const TABLE_WINDOW_ROWS: usize = 500;
+/// Workbook reparse budget for one table window. Extraction may take 120s
+/// once; an on-demand preview must not pin the request that long.
+pub const TABLE_WINDOW_TIMEOUT: Duration = Duration::from_secs(20);
+/// Delimited files larger than this fall back to the snapshot — the same
+/// ceiling the workbook extractor uses. A bigger csv is not going to render
+/// as a table anyway.
+pub const TABLE_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// A `[start_row, start_row + max_rows)` slice of a sheet grid, independent of
+/// the parser that produced it (core cannot depend on `rstxt-parsers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRows {
+    /// Cell strings per row; rows may differ in width — ragged rows stay
+    /// index-aligned (the frontend pads, nothing collapses).
+    pub rows: Vec<Vec<String>>,
+    /// Row index for the next window; `None` = the sheet ends inside this one.
+    pub next_row: Option<usize>,
+}
+
+/// The cell-splitting capability injected by the caller (the app wires this to
+/// `rstxt-parsers::table`). Everything around it — source choice, file budget,
+/// UTF-8 / snapshot fallback and the reason — stays in this seam, so the text
+/// and table previews cannot drift apart.
+pub trait TableWindowParser {
+    /// Separator of a delimited sheet extension (csv → `,`, tsv → `\t`).
+    fn delimiter_for_ext(&self, ext: &str) -> Option<char>;
+    /// Quote-aware window of a delimited sheet.
+    fn delimited_rows_window(
+        &self,
+        text: &str,
+        delim: char,
+        start: usize,
+        max_rows: usize,
+    ) -> TableRows;
+    /// Window of a binary workbook reparsed from `bytes`; `None` when the
+    /// reparse failed (corrupt, past the char ceiling, timed out) — the seam
+    /// then serves the index-time snapshot as `Unreadable`.
+    fn workbook_rows_window(
+        &self,
+        bytes: &[u8],
+        ext: &str,
+        start: usize,
+        max_rows: usize,
+        timeout: Duration,
+    ) -> Option<TableRows>;
+}
+
+/// One window of the preview table view, adapter-agnostic. Same source
+/// taxonomy as [`Preview`]; each wire adapter maps it field-for-field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TablePreview {
+    /// Cell strings per row; rows may differ in width — the frontend pads,
+    /// nothing collapses.
+    pub rows: Vec<Vec<String>>,
+    /// Row index for the next window; absent at eof.
+    pub next_offset: Option<u64>,
+    pub eof: bool,
+    pub source: PreviewSource,
+    /// Only when `source: snapshot`.
+    pub reason: Option<PreviewReason>,
+}
+
+/// Table-window preview of `path` on one reader (the caller routes ownership).
+///
+/// csv/tsv are byte text — read from disk, split quote-aware (`Disk`);
+/// workbooks are containers — reparsed from the disk bytes as `Extract`
+/// (ADR-0004's own table reparse). Anything unreadable / undecodable /
+/// unreparsable serves the index-time body as `Snapshot` with the *shared*
+/// [`PreviewReason`]. Every source windows — no one-shot — so scrolling past
+/// a fallback keeps working.
+pub fn preview_table_of<P: TableWindowParser>(
+    parser: &P,
+    reader: &tantivy::IndexReader,
+    path: &str,
+    offset: Option<u64>,
+) -> TablePreview {
+    let start = offset.unwrap_or(0) as usize;
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if let Some(delim) = parser.delimiter_for_ext(&ext) {
+        match read_table_text(path) {
+            Ok(text) => from_window(
+                parser.delimited_rows_window(&text, delim, start, TABLE_WINDOW_ROWS),
+                PreviewSource::Disk,
+                None,
+            ),
+            Err(reason) => snapshot_window(parser, reader, path, delim, start, reason),
+        }
+    } else {
+        match read_table_bytes(path) {
+            Ok(bytes) => match parser.workbook_rows_window(
+                &bytes,
+                &ext,
+                start,
+                TABLE_WINDOW_ROWS,
+                TABLE_WINDOW_TIMEOUT,
+            ) {
+                Some(window) => from_window(window, PreviewSource::Extract, None),
+                // A workbook that indexed once can still fail to reparse
+                // (corrupted since, past the char ceiling): the index-time
+                // copy is the readable one.
+                None => snapshot_window(
+                    parser,
+                    reader,
+                    path,
+                    '\t',
+                    start,
+                    PreviewReason::Unreadable,
+                ),
+            },
+            Err(reason) => snapshot_window(parser, reader, path, '\t', start, reason),
+        }
+    }
+}
+
+/// Byte text for the delimited table path; `Err` is the snapshot reason.
+fn read_table_text(path: &str) -> Result<String, PreviewReason> {
+    let bytes = read_table_bytes(path)?;
+    String::from_utf8(bytes).map_err(|_| PreviewReason::NonUtf8)
+}
+
+/// Bytes for the table path under [`TABLE_MAX_FILE_BYTES`]; `Err` is the
+/// snapshot reason.
+fn read_table_bytes(path: &str) -> Result<Vec<u8>, PreviewReason> {
+    let meta = std::fs::metadata(path).map_err(|_| PreviewReason::Unreadable)?;
+    if meta.len() > TABLE_MAX_FILE_BYTES {
+        return Err(PreviewReason::Unreadable);
+    }
+    std::fs::read(path).map_err(|_| PreviewReason::Unreadable)
+}
+
+/// Window of the index-time body parsed as a delimited sheet: csv/tsv keep
+/// their delimiter, a workbook's stored lines are tab-joined. No body stored
+/// → an empty grid, but still the honest source + reason.
+fn snapshot_window<P: TableWindowParser>(
+    parser: &P,
+    reader: &tantivy::IndexReader,
+    path: &str,
+    delim: char,
+    start: usize,
+    reason: PreviewReason,
+) -> TablePreview {
+    match get_stored_content(reader, path) {
+        Some(text) => from_window(
+            parser.delimited_rows_window(&text, delim, start, TABLE_WINDOW_ROWS),
+            PreviewSource::Snapshot,
+            Some(reason),
+        ),
+        None => TablePreview {
+            rows: Vec::new(),
+            next_offset: None,
+            eof: true,
+            source: PreviewSource::Snapshot,
+            reason: Some(reason),
+        },
+    }
+}
+
+fn from_window(
+    window: TableRows,
+    source: PreviewSource,
+    reason: Option<PreviewReason>,
+) -> TablePreview {
+    TablePreview {
+        next_offset: window.next_row.map(|row| row as u64),
+        eof: window.next_row.is_none(),
+        rows: window.rows,
+        source,
+        reason,
+    }
+}
+
+/// Test-only parser: cell splitting is not the seam under test here (the real
+/// parsers own it), so this reproduces just enough of the `RowsWindow`
+/// contract to assert the source / budget / fallback decisions. `pub(crate)`
+/// so `library_set` ownership tests can drive the same seam.
+#[cfg(test)]
+pub(crate) struct TestTableParser;
+
+#[cfg(test)]
+impl TableWindowParser for TestTableParser {
+    fn delimiter_for_ext(&self, ext: &str) -> Option<char> {
+        match ext {
+            "csv" => Some(','),
+            "tsv" => Some('\t'),
+            _ => None,
+        }
+    }
+
+    fn delimited_rows_window(
+        &self,
+        text: &str,
+        delim: char,
+        start: usize,
+        max_rows: usize,
+    ) -> TableRows {
+        split_delimited(text, delim, start, max_rows)
+    }
+
+    fn workbook_rows_window(
+        &self,
+        bytes: &[u8],
+        _ext: &str,
+        start: usize,
+        max_rows: usize,
+        _timeout: Duration,
+    ) -> Option<TableRows> {
+        // A stub container: magic header followed by a delimited body. A real
+        // workbook that fails to reparse (the Unreadable snapshot branch) is
+        // any file that does not carry this header.
+        let body = bytes.strip_prefix(b"TESTXLSX\n")?;
+        Some(split_delimited(
+            &String::from_utf8_lossy(body),
+            '\t',
+            start,
+            max_rows,
+        ))
+    }
+}
+
+#[cfg(test)]
+fn split_delimited(text: &str, delim: char, start: usize, max_rows: usize) -> TableRows {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut all: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    cell.push('"');
+                }
+                '"' => in_quotes = false,
+                _ => cell.push(c),
+            }
+            continue;
+        }
+        match c {
+            '"' if cell.is_empty() => in_quotes = true,
+            c if c == delim => row.push(std::mem::take(&mut cell)),
+            '\n' | '\r' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut cell));
+                all.push(std::mem::take(&mut row));
+            }
+            _ => cell.push(c),
+        }
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        all.push(row);
+    }
+    let next_row = if all.len() > start + max_rows {
+        Some(start + max_rows)
+    } else {
+        None
+    };
+    TableRows {
+        rows: all.into_iter().skip(start).take(max_rows).collect(),
+        next_row,
+    }
 }
 
 // ---- preview source & chunks (票 #89 = A/C/D backend half; ADR-0004) ----
@@ -389,5 +684,136 @@ mod tests {
         let out = preview_of(&reader, &p, None);
         assert_eq!(out.source, PreviewSource::Disk, "csv is line-oriented text");
         assert_eq!(out.text.as_deref(), Some("fresh,磁盘,内容\n"), "disk wins over the index");
+    }
+
+    // ---- table preview seam (票 #305/#311): same taxonomy, one pipeline ----
+
+    fn table_grid(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|row| row.iter().map(|s| s.to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn table_preview_serves_delimited_text_from_disk() {
+        let dir = scratch("table-csv");
+        let path = dir.join("名单.csv");
+        std::fs::write(&path, "姓名,备注\n张三,\"负责,索引\"\n").unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("table-csv-index", &[]);
+
+        let out = preview_table_of(&TestTableParser, &reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Disk, "shared taxonomy with text preview");
+        assert_eq!(out.reason, None);
+        assert!(out.eof && out.next_offset.is_none());
+        assert_eq!(
+            out.rows,
+            table_grid(&[&["姓名", "备注"], &["张三", "负责,索引"]])
+        );
+    }
+
+    #[test]
+    fn table_preview_windows_advance_by_offset_and_end_exactly_at_eof() {
+        let dir = scratch("table-window");
+        let path = dir.join("big.csv");
+        let body: String = (0..TABLE_WINDOW_ROWS + 2)
+            .map(|i| format!("r{i},v{i}\n"))
+            .collect();
+        std::fs::write(&path, &body).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("table-window-index", &[]);
+
+        let first = preview_table_of(&TestTableParser, &reader, &p, None);
+        assert_eq!(first.source, PreviewSource::Disk);
+        assert_eq!(first.rows.len(), TABLE_WINDOW_ROWS);
+        assert!(!first.eof);
+        assert_eq!(first.next_offset, Some(TABLE_WINDOW_ROWS as u64));
+
+        let second = preview_table_of(&TestTableParser, &reader, &p, first.next_offset);
+        assert_eq!(second.rows.len(), 2);
+        assert!(second.eof && second.next_offset.is_none());
+        assert_eq!(second.rows[0], ["r500".to_string(), "v500".to_string()]);
+
+        let past = preview_table_of(&TestTableParser, &reader, &p, Some(10_000));
+        assert!(past.rows.is_empty() && past.eof && past.next_offset.is_none());
+    }
+
+    #[test]
+    fn table_preview_reparses_a_workbook_from_disk_as_extract() {
+        // ADR-0004: the table view reparses the container from disk rather
+        // than reusing the stored body; the seam reports that as `extract`.
+        let dir = scratch("table-xlsx");
+        let path = dir.join("book.xlsx");
+        std::fs::write(&path, "TESTXLSX\n编号\t姓名\n1\t张伟\n").unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("table-xlsx-index", &[(&p, "stored,body\n")]);
+
+        let out = preview_table_of(&TestTableParser, &reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Extract);
+        assert_eq!(out.reason, None);
+        assert!(out.eof && out.next_offset.is_none());
+        assert_eq!(out.rows, table_grid(&[&["编号", "姓名"], &["1", "张伟"]]));
+    }
+
+    #[test]
+    fn table_preview_windows_the_snapshot_with_the_shared_reason() {
+        let dir = scratch("table-ghost");
+        let p = dir.join("gone.xlsx").to_string_lossy().to_string();
+        let body = "编号\t姓名\n1\t张三\n";
+        let reader = preview_reader("table-ghost-index", &[(&p, body)]);
+
+        let out = preview_table_of(&TestTableParser, &reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+        assert!(out.eof && out.next_offset.is_none());
+        assert_eq!(out.rows, table_grid(&[&["编号", "姓名"], &["1", "张三"]]));
+
+        // Snapshots window too — a body past one window keeps advancing.
+        let big: String = (0..TABLE_WINDOW_ROWS + 1)
+            .map(|i| format!("r{i}\t索引\n"))
+            .collect();
+        let p2 = dir.join("gone-big.xlsx").to_string_lossy().to_string();
+        let reader2 = preview_reader("table-ghost-big-index", &[(&p2, &big)]);
+        let first = preview_table_of(&TestTableParser, &reader2, &p2, None);
+        assert_eq!(first.source, PreviewSource::Snapshot);
+        assert_eq!(first.rows.len(), TABLE_WINDOW_ROWS);
+        assert_eq!(first.next_offset, Some(TABLE_WINDOW_ROWS as u64));
+
+        // Nothing on disk and nothing in the index: empty grid, same honesty.
+        let missing = dir.join("never.xlsx").to_string_lossy().to_string();
+        let out = preview_table_of(&TestTableParser, &reader, &missing, None);
+        assert!(out.rows.is_empty() && out.eof);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+    }
+
+    #[test]
+    fn table_preview_non_utf8_csv_windows_the_decoded_snapshot() {
+        let dir = scratch("table-gbk");
+        let path = dir.join("gbk.csv");
+        std::fs::write(&path, [0xD6u8, 0xD0, 0xCE, 0xC4, b',', b'x']).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("table-gbk-index", &[(&p, "中文,x\n")]);
+
+        let out = preview_table_of(&TestTableParser, &reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::NonUtf8));
+        assert_eq!(out.rows, table_grid(&[&["中文", "x"]]));
+    }
+
+    #[test]
+    fn table_preview_oversize_delimited_file_falls_back_to_the_snapshot() {
+        let dir = scratch("table-oversize");
+        let path = dir.join("huge.csv");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(TABLE_MAX_FILE_BYTES + 1).unwrap(); // sparse: no bytes written
+        drop(file);
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("table-oversize-index", &[(&p, "a,b\n")]);
+
+        let out = preview_table_of(&TestTableParser, &reader, &p, None);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+        assert_eq!(out.rows, table_grid(&[&["a", "b"]]));
     }
 }
