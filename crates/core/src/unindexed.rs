@@ -76,6 +76,20 @@ pub enum UnindexedSource {
     NoTextLayer,
 }
 
+impl UnindexedSource {
+    /// The single derivation of the source marker that crosses IPC to the UI
+    /// (#306/#312, building on #299). Both the IPC DTO and the UI's "scanned
+    /// PDF" check read this one enum — no caller re-guesses the ledger from a
+    /// group or extension.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnindexedSource::Failed => "failed",
+            UnindexedSource::Coverage => "coverage",
+            UnindexedSource::NoTextLayer => "no_text_layer",
+        }
+    }
+}
+
 /// One group of the 「未索引文件」 panel, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnindexedGroup {
@@ -302,6 +316,85 @@ pub fn files<R: ReadView + ?Sized>(
             source: UnindexedSource::Coverage,
         })
         .collect())
+}
+
+/// #306/#312: the single coverage-report Module. One Interface — the unified
+/// deep read model ([`UnindexedFile`] across both ledgers and all libraries) —
+/// produces the three views the report needs: the group summary, a paged
+/// drilldown window, and the unpaged export rows. All three share the same
+/// [`UnindexedGroup`] key and [`UnindexedFile`] row contract, so a chip count,
+/// the rows behind it and the CSV exported from it can never drift apart.
+///
+/// The rows are the only thing held; every view is derived from them. That is
+/// the point of the consolidation: the panel's IPC commands become thin
+/// projections of this one type instead of each re-assembling its own DTO from
+/// a different query. Group order stays [`UNINDEXED_GROUPS`] and the source
+/// marker stays [`UnindexedSource`] — neither is re-derived by a caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageReport {
+    rows: Vec<UnindexedFile>,
+}
+
+impl CoverageReport {
+    /// The one constructor: take the unified rows, fix their canonical path
+    /// order once, and derive every view from them.
+    pub fn new(mut rows: Vec<UnindexedFile>) -> Self {
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        Self { rows }
+    }
+
+    /// Build the Module from a single injectable [`ReadView`] — the internal
+    /// seam (#147/#306) that lets a writable [`crate::registry::Registry`] and
+    /// a read-only half run the same grouping code without either owning a
+    /// second copy of the queries. The five groups partition the read model,
+    /// so collecting all of them yields the exact unified row set.
+    pub fn from_view<R: ReadView + ?Sized>(registry: &R) -> crate::registry::Result<Self> {
+        let mut rows = Vec::new();
+        for group in UNINDEXED_GROUPS {
+            rows.extend(files(registry, group, 0, usize::MAX)?);
+        }
+        Ok(Self::new(rows))
+    }
+
+    /// View 1 — the five headline counts, in display order. Derived from the
+    /// same rows the drilldown and export page over, so each count is exactly
+    /// the size of what is behind its chip.
+    pub fn summary(&self) -> Vec<(UnindexedGroup, usize)> {
+        let mut counts: [(UnindexedGroup, usize); 5] = UNINDEXED_GROUPS.map(|g| (g, 0));
+        for row in &self.rows {
+            let idx = UNINDEXED_GROUPS
+                .iter()
+                .position(|g| *g == row.group)
+                .expect("every row carries one of the five groups");
+            counts[idx].1 += 1;
+        }
+        counts.into_iter().collect()
+    }
+
+    /// View 2 — one path-ordered window of a group's rows (the drilldown under
+    /// a clicked chip).
+    pub fn page(&self, group: UnindexedGroup, offset: usize, limit: usize) -> Vec<UnindexedFile> {
+        self.rows
+            .iter()
+            .filter(|r| r.group == group)
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// View 3 — every row of a group, for CSV export (no paging). The export
+    /// is exactly the set the drilldown pages through, from the same Module
+    /// and the same row contract — never a second query with a looser filter.
+    pub fn export_rows(&self, group: UnindexedGroup) -> Vec<UnindexedFile> {
+        self.page(group, 0, usize::MAX)
+    }
+
+    /// The unified rows (read-only), for callers that aggregate across groups
+    /// rather than paging one of them.
+    pub fn rows(&self) -> &[UnindexedFile] {
+        &self.rows
+    }
 }
 
 #[cfg(test)]
@@ -582,5 +675,102 @@ mod tests {
         ] {
             assert_eq!(UnindexedGroup::for_path(Path::new(name)), want, "{name}");
         }
+    }
+
+    // ---- #306/#312: the single coverage-report Module ----
+
+    fn row(path: &str, group: UnindexedGroup, source: UnindexedSource) -> UnindexedFile {
+        UnindexedFile {
+            path: path.into(),
+            ext: "pdf".into(),
+            size: 1,
+            mtime: 2,
+            group,
+            reason: None,
+            detail: None,
+            failed_at: None,
+            seen_at: None,
+            source,
+        }
+    }
+
+    /// The three views are one contract: the summary count of a group equals
+    /// both its paged drilldown and its unpaged export, and paging merely
+    /// partitions the export set. The source marker is derived from the one
+    /// enum so no view re-guesses it.
+    #[test]
+    fn report_three_views_share_one_contract() {
+        let report = CoverageReport::new(vec![
+            row("/z/scan.pdf", UnindexedGroup::Image, UnindexedSource::NoTextLayer),
+            row("/a/pic.png", UnindexedGroup::Image, UnindexedSource::Coverage),
+            row("/b/broken.pdf", UnindexedGroup::Parse, UnindexedSource::Failed),
+        ]);
+
+        let summary = report.summary();
+        let want: Vec<(UnindexedGroup, usize)> = UNINDEXED_GROUPS
+            .iter()
+            .zip([1usize, 0, 0, 2, 0])
+            .map(|(g, n)| (*g, n))
+            .collect();
+        assert_eq!(summary, want, "display order, one row per path");
+
+        for (group, count) in summary {
+            let page = report.page(group, 0, 100);
+            let exported = report.export_rows(group);
+            assert_eq!(page.len(), count, "drilldown size equals its chip count");
+            assert_eq!(exported, page, "export is the whole drilldown, same contract");
+
+            let paged: Vec<String> = (0..count)
+                .flat_map(|i| report.page(group, i, 1).into_iter().map(|r| r.path))
+                .collect();
+            assert_eq!(
+                paged,
+                exported.iter().map(|r| r.path.clone()).collect::<Vec<_>>(),
+                "paging partitions the export set, path-ordered"
+            );
+        }
+
+        assert_eq!(
+            report
+                .export_rows(UnindexedGroup::Image)
+                .iter()
+                .map(|r| (r.path.as_str(), r.source.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("/a/pic.png", "coverage"),
+                ("/z/scan.pdf", "no_text_layer"),
+            ],
+            "the two image sources stay distinct through the one Module"
+        );
+    }
+
+    /// ReadView stays an internal seam: the Module can be built from a
+    /// writable registry exactly as the live queries are, and the derived
+    /// views agree with them.
+    #[test]
+    fn report_from_view_matches_live_queries() {
+        let p = temp_db("report-view");
+        let reg = Registry::open(&p).unwrap();
+        reg.upsert(&record(
+            "/a/locked.doc",
+            FileStatus::Failed(FailReason::Encrypted),
+        ))
+        .unwrap();
+        reg.record_unsupported(&coverage("/b/one.zip", "zip")).unwrap();
+
+        let report = CoverageReport::from_view(&reg).unwrap();
+        assert_eq!(report.summary(), summary(&reg).unwrap());
+        for group in UNINDEXED_GROUPS {
+            assert_eq!(report.page(group, 0, 100), files(&reg, group, 0, 100).unwrap());
+            assert_eq!(report.export_rows(group), files(&reg, group, 0, usize::MAX).unwrap());
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn source_marker_strings_are_stable() {
+        assert_eq!(UnindexedSource::Failed.as_str(), "failed");
+        assert_eq!(UnindexedSource::Coverage.as_str(), "coverage");
+        assert_eq!(UnindexedSource::NoTextLayer.as_str(), "no_text_layer");
     }
 }

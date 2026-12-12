@@ -11,12 +11,14 @@ use rstxt_core::preview::{
 #[cfg(test)]
 use rstxt_core::preview;
 use rstxt_core::query::{explain as explain_query, Clause, ClauseKind};
-use rstxt_core::unindexed::UnindexedSource;
 use rstxt_core::search::{
     export_terms, search_with_total_multi as core_search_with_total_multi,
     search_with_total_multi_profiled as core_search_with_total_multi_profiled,
     Hit, Mode, SearchError, SearchOptions,
 };
+use rstxt_core::unindexed::CoverageReport;
+#[cfg(test)]
+use rstxt_core::unindexed::UnindexedSource;
 use rstxt_parsers::table::{
     delimited_rows_window, delimiter_for_ext, workbook_rows_window, RowsWindow,
 };
@@ -1322,16 +1324,17 @@ pub fn unsupported_files(
 
 /// The 未索引文件 panel's five headline counts (#129), always all five groups
 /// in display order (解析失败 / 加密 / 压缩包 / 图片 / 其它不支持) — zero
-/// counts are real facts, not omissions. Derived read-time from the two
-/// ledgers; no count borrows from another.
+/// counts are real facts, not omissions. A projection of the coverage-report
+/// Module's summary view, read-time from the two ledgers; no count borrows
+/// from another.
 #[tauri::command]
 pub fn unindexed_summary(state: State<'_, AppState>) -> Result<Vec<UnindexedGroupOut>, String> {
     let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
     let Some(s) = slot.as_ref() else {
         return Ok(Vec::new());
     };
-    Ok(s.unindexed_summary()
-        .map_err(|e| e.to_string())?
+    Ok(coverage_report(s)?
+        .summary()
         .into_iter()
         .map(|(group, count)| UnindexedGroupOut {
             key: group.as_str().to_string(),
@@ -1340,19 +1343,55 @@ pub fn unindexed_summary(state: State<'_, AppState>) -> Result<Vec<UnindexedGrou
         .collect())
 }
 
-/// #299: stable IPC string for a row's source ledger. An explicit match keeps
-/// the UI contract in one place; the core enum stays free of serde derives.
-fn unindexed_source_key(source: UnindexedSource) -> &'static str {
-    match source {
-        UnindexedSource::Failed => "failed",
-        UnindexedSource::Coverage => "coverage",
-        UnindexedSource::NoTextLayer => "no_text_layer",
+/// Build the one coverage-report Module from the Service's unified deep read
+/// model (#306/#312). The five groups partition the same row set; collecting
+/// them here means the summary, the paged drilldown and the CSV export all
+/// derive from this single Module instead of each re-assembling its own DTO.
+/// The service lock is taken once for the whole build.
+fn coverage_report(s: &Service) -> Result<CoverageReport, String> {
+    let mut rows = Vec::new();
+    for group in rstxt_core::UNINDEXED_GROUPS {
+        rows.extend(
+            s.unindexed_files(group, 0, usize::MAX)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(CoverageReport::new(rows))
+}
+
+/// A limit at or above this asks for every row of a group (the export path in
+/// failures.ts uses Number.MAX_SAFE_INTEGER); a smaller one is a drilldown
+/// page. Both go through the same Module: export uses its unpaged view, the
+/// drilldown its paged one, so the two sets can never drift.
+const UNINDEXED_EXPORT_ALL: usize = 1_000_000_000;
+
+/// Project one row of the coverage-report Module to its IPC DTO. The source
+/// marker is read from the single UnindexedSource enum, never re-guessed from
+/// the group or extension (#299/#306).
+fn unindexed_file_out(f: rstxt_core::UnindexedFile) -> UnindexedFileOut {
+    let name = std::path::Path::new(&f.path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| f.path.clone());
+    UnindexedFileOut {
+        name,
+        path: f.path,
+        ext: f.ext,
+        group: f.group.as_str().to_string(),
+        size: f.size,
+        mtime: f.mtime,
+        reason: f.reason.map(str::to_string),
+        detail: f.detail,
+        failed_at: f.failed_at,
+        seen_at: f.seen_at,
+        source: f.source.as_str().to_string(),
     }
 }
 
-/// One window of the files behind a clicked panel group (#129). The group's
-/// exact total is the `count` the summary already shipped, so the caller can
-/// page without a second source of truth.
+/// One window of the files behind a clicked panel group (#129), or every row
+/// when the caller asks for the export set. Both are views of the same Module:
+/// the caller pages without a second source of truth, and the CSV written by
+/// the UI is exactly the export view of this same row set.
 #[tauri::command]
 pub fn unindexed_files(
     state: State<'_, AppState>,
@@ -1366,31 +1405,14 @@ pub fn unindexed_files(
     let Some(s) = slot.as_ref() else {
         return Ok(Vec::new());
     };
-    let rows = s
-        .unindexed_files(parsed, offset.unwrap_or(0), limit.unwrap_or(UNSUPPORTED_PAGE_LIMIT))
-        .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .map(|f| {
-            let name = std::path::Path::new(&f.path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| f.path.clone());
-            UnindexedFileOut {
-                name,
-                path: f.path,
-                ext: f.ext,
-                group: f.group.as_str().to_string(),
-                size: f.size,
-                mtime: f.mtime,
-                reason: f.reason.map(str::to_string),
-                detail: f.detail,
-                failed_at: f.failed_at,
-                seen_at: f.seen_at,
-                source: unindexed_source_key(f.source).to_string(),
-            }
-        })
-        .collect())
+    let report = coverage_report(s)?;
+    let limit = limit.unwrap_or(UNSUPPORTED_PAGE_LIMIT);
+    let rows = if limit >= UNINDEXED_EXPORT_ALL {
+        report.export_rows(parsed)
+    } else {
+        report.page(parsed, offset.unwrap_or(0), limit)
+    };
+    Ok(rows.into_iter().map(unindexed_file_out).collect())
 }
 
 #[tauri::command]
@@ -1676,13 +1698,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unindexed_source_strings_are_stable_for_the_ui() {
-        assert_eq!(unindexed_source_key(UnindexedSource::Failed), "failed");
-        assert_eq!(unindexed_source_key(UnindexedSource::Coverage), "coverage");
-        assert_eq!(
-            unindexed_source_key(UnindexedSource::NoTextLayer),
-            "no_text_layer"
-        );
+    fn unindexed_projection_reads_the_single_source_enum() {
+        fn row(source: UnindexedSource) -> rstxt_core::UnindexedFile {
+            rstxt_core::UnindexedFile {
+                path: "/dir/x.pdf".into(),
+                ext: "pdf".into(),
+                size: 1,
+                mtime: 2,
+                group: rstxt_core::UnindexedGroup::Image,
+                reason: None,
+                detail: None,
+                failed_at: None,
+                seen_at: None,
+                source,
+            }
+        }
+        for (source, want) in [
+            (UnindexedSource::Failed, "failed"),
+            (UnindexedSource::Coverage, "coverage"),
+            (UnindexedSource::NoTextLayer, "no_text_layer"),
+        ] {
+            let out = unindexed_file_out(row(source));
+            assert_eq!(out.source, want, "one enum drives the IPC marker");
+            assert_eq!(out.group, "image");
+            assert_eq!(out.name, "x.pdf");
+        }
     }
 
     #[test]

@@ -18,6 +18,10 @@ import { t, type TKey } from "./i18n";
 
 /** Drilldown page size — the backend default page. */
 const DRILL_PAGE = 50;
+/** Export asks for every row of a group in one shot. A limit this large is
+ *  the backend's signal to use the coverage Module's unpaged export view, so
+ *  the CSV is the exact set the drilldown pages over (#306/#312). */
+const EXPORT_ALL_ROWS = Number.MAX_SAFE_INTEGER;
 /** A unix-seconds timestamp we cannot place (pre-#98 failure rows). */
 const UNKNOWN_TIME = "—";
 
@@ -377,7 +381,7 @@ async function exportGroupCsv(
   btn.disabled = true;
   btn.textContent = t("csvExporting");
   try {
-    const rows = await unindexedFiles(group, 0, Number.MAX_SAFE_INTEGER);
+    const rows = await unindexedFiles(group, 0, EXPORT_ALL_ROWS);
     if (rows.length === 0) {
       exportNotice = { kind: "hint", text: t("csvExportEmpty") };
       return;
