@@ -29,7 +29,7 @@ B（只调常量）、C（流式分块）、D（按扩展名差异化）不采�
 | \`crates/parsers/src/sheet.rs\` | 新增 \`SheetLimits { max_file_bytes, max_extracted_chars, timeout }\` + \`resolve()\`（纯函数，默认常量 + 显式覆盖）+ \`from_env()\`（读 env）。\`extract_sheet_file_with_password\` / \`extract_sheet_bytes_with_password\` / 两个 \`#[cfg(test)]\` 单格式入口共用同一解析结果。 |
 | env | \`RSTXT_SHEET_MAX_FILE_BYTES\` / \`RSTXT_SHEET_MAX_EXTRACTED_CHARS\` / \`RSTXT_SHEET_TIMEOUT_SECS\`。仿 \`pdf.rs:effective_pdf_timeout\`：缺失、非数字、≤0 一律回落硬常量，闸门不可被 env 关掉。 |
 | 测试 | \`sheet_max_file_bytes_is_50_mib\` 仍钉死 50 MiB / 20M / 120s 默认值；新增 \`sheet_limits_env_overrides_and_invalid_values\`；稀疏边界测试用 \`SheetLimits::from_env().max_file_bytes\` 动态取限（恰好通过 / +1 拒绝），.xlsx/.xls/.et 三扩展名共用，保留 CJK 断言的既有测试不动。 |
-| 压测钩子 | 两个 \`#[ignore]\` 测试继续用 \`RSTXT_STRESS_XLSX\` / \`RSTXT_STRESS_XLS\`，额外打印一行 \`[sheet-stress] kind=… bytes=… chars=… elapsed_ms=… gate=…\`；撞闸是测量值不是测试失败（Parse/Unsupported 仍失败）。 |
+| 压测钩子 | 两个 \`#[ignore]\` 测试继续用 \`RSTXT_STRESS_XLSX\` / \`RSTXT_STRESS_XLS\`，额外打印一行 \`[sheet-stress] {JSON measurement record}\`（字段契约由 \`crates/parsers/src/excel_verdict.rs\` 的 \`MeasurementRecord\` 单一持有；生成器 \`_sample_record()\` 只产 path/kind/bytes，禁止再加 size_mib）；撞闸是测量值不是测试失败（Parse/Unsupported 仍失败）。 |
 
 零填充稀疏文件只能证明闸门数值，不能证明真实 100/200 MiB 工作簿可被索引；这一风险由第 5 节的真实工作簿压测承担（见第 7 节）。
 
@@ -53,12 +53,13 @@ powershell -ExecutionPolicy Bypass -File scripts\run-excel-stress.ps1
 # 可选：-Repo D:\dev\rsTxtSearcher -OutDir D:\tmp\rstxt-excel-stress-xxx -Rounds 4
 \`\`\`
 
-runner 自包含：生成样本 → \`cargo test --release -p rstxt-parsers --lib --no-run\` 取测试可执行文件路径 → 每个样本 × \`Rounds\` 轮直接跑对应 ignored 测试（\`round\` 为组内轮次，各组从 1 重新计数；\`$roundNo\` 只作日志文件名唯一序号），轮询测试进程的 \`PeakWorkingSet64\`，解析 \`[sheet-stress]\` 行 → 写：
+runner 自包含：生成样本 → \`cargo test --release -p rstxt-parsers --lib --no-run\` 取测试可执行文件路径 → 每个样本 × \`Rounds\` 轮直接跑对应 ignored 测试（\`round\` 为组内轮次，各组从 1 重新计数；\`$roundNo\` 只作日志文件名唯一序号），轮询测试进程的 \`PeakWorkingSet64\`，用 \`ConvertFrom-Json\` 收集 \`[sheet-stress]\` 记录并补 round/peak_mib 写入 \`input.json\`，再调 Rust 判决 CLI \`excel-verdict\` 产出两个结果文件（档位派生、判决规则、UTF-8 无 BOM 写出全部收在 \`excel_verdict.rs\`，PowerShell 只做采集 adapter）→ 写：
 
 | 文件 | 内容 |
 |---|---|
 | \`<OutDir>\results.tsv\` | 逐轮：round（组内轮次，各组从 1 起）/ kind / size_mib / bytes / elapsed_ms / peak_mib / chars / gate |
 | \`<OutDir>\summary.txt\` | 汇总 + **PROPOSED** 判决（按第 2 节实测数值规则机械计算；gate_hit 仅为观测列，待 agent 确认） |
+| \`<OutDir>\input.json\` | 收集到的 measurement vectors（Rust 判决 CLI 的输入） |
 | \`<OutDir>\logs\` | 每轮 stdout/stderr |
 | \`<OutDir>\harness.log\` | 运行轨迹 |
 
