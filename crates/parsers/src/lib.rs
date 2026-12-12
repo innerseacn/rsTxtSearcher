@@ -24,6 +24,8 @@ const DETAIL_CAP: usize = 200;
 mod container;
 mod crypto;
 mod dispatch;
+/// #309: shared Excel stress measurement record + pre-declared verdict rules.
+pub mod excel_verdict;
 pub mod ocr;
 mod office;
 mod ole;

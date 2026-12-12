@@ -16,7 +16,12 @@ Usage:
   python3 scripts/generate-excel-stress.py --kind xls  --size-mib 200 --out D:\tmp\stress\xls200.xls
   python3 scripts/generate-excel-stress.py --all --dir D:\tmp\stress
 
-Exit status 0 on success; prints one JSON line with path/bytes/rows/cells/chars_est.
+Exit status 0 on success; prints one JSON line per sample.
+
+Shared record contract (#303/#309): the fields path/kind/bytes are owned by
+crates/parsers/src/excel_verdict.rs::SampleRecord and are built by _sample_record
+below -- do not add a size_mib field here. Rust derives the 50/100/200 MiB tier
+from bytes; rows/cells/chars_est are diagnostics and ignored by the runner.
 """
 
 import argparse
@@ -44,6 +49,25 @@ ALPHABET = (
 
 def cell_text(rng, length):
     return "".join(rng.choices(ALPHABET, k=length))
+
+
+# ------------------------------------------------------------ shared record
+def _sample_record(path, kind, **extra):
+    """Build the shared sample record from one place (see SampleRecord in Rust).
+
+    Only path/kind/bytes form the cross-language contract. Rust derives
+    size_mib from bytes, so adding a size_mib field here would reintroduce
+    exactly the field drift #303 removes.
+    """
+    kind = str(kind).lower()
+    if kind not in ("xlsx", "xls"):
+        raise ValueError("kind must be xlsx or xls, got " + repr(kind))
+    nbytes = path.stat().st_size
+    if nbytes <= 0:
+        raise ValueError("empty sample: " + str(path))
+    rec = {"path": str(path), "kind": kind, "bytes": nbytes}
+    rec.update(extra)
+    return rec
 
 
 # ------------------------------------------------------------------- xlsx
@@ -99,10 +123,10 @@ def gen_xlsx(path, target_bytes, cols, cell_chars, seed):
                 if rows >= max_rows:
                     raise RuntimeError("xlsx row cap reached before target size")
             sheet.write("</sheetData></worksheet>\n".encode("utf-8"))
-    return {
-        "path": str(path), "kind": "xlsx", "bytes": path.stat().st_size,
-        "rows": rows, "cells": rows * cols, "chars_est": rows * cols * cell_chars,
-    }
+    return _sample_record(
+        path, "xlsx",
+        rows=rows, cells=rows * cols, chars_est=rows * cols * cell_chars,
+    )
 
 
 # -------------------------------------------------------------------- xls
@@ -234,10 +258,10 @@ def gen_xls(path, target_bytes, cols, seed):
     sheet = stream(nrows, cell_chars)
     globals_stream, _sheet_at = of.workbook_stream("Sheet1")
     write_cfb_large(path, [("Workbook", globals_stream + sheet)])
-    return {
-        "path": str(path), "kind": "xls", "bytes": path.stat().st_size,
-        "rows": nrows, "cells": nrows * cols, "chars_est": nrows * cols * cell_chars,
-    }
+    return _sample_record(
+        path, "xls",
+        rows=nrows, cells=nrows * cols, chars_est=nrows * cols * cell_chars,
+    )
 
 
 def main(argv=None):
