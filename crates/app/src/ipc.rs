@@ -1347,8 +1347,9 @@ pub fn unindexed_summary(state: State<'_, AppState>) -> Result<Vec<UnindexedGrou
 /// model (#306/#312). The five groups partition the same row set; collecting
 /// them here means the summary, the paged drilldown and the CSV export all
 /// derive from this single Module instead of each re-assembling its own DTO.
-/// One `unindexed_rows_all` read gives all three views the same snapshot: a
-/// scan starting mid-build cannot mix groups from different states.
+/// When a scan owns the scanner the Service returns no rows (the panel shows
+/// its Busy line); otherwise one read feeds all three views from the same row
+/// set.
 fn coverage_report(s: &Service) -> Result<CoverageReport, String> {
     let rows = s.unindexed_rows_all().map_err(|e| e.to_string())?;
     Ok(CoverageReport::new(rows))

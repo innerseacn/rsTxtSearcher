@@ -580,6 +580,12 @@ impl Service {
     /// mapped with the exact group rules of `rstxt_core::unindexed` (so the
     /// summary and the drilldown cannot drift), one row per path.
     pub fn unindexed_rows_all(&self) -> Result<Vec<UnindexedFile>, ServiceError> {
+        // #312: a scan in flight must answer with no rows rather than a mixed
+        // half-written snapshot (failed/unsupported fall back to cache but
+        // no_text_layer_rows_all returns empty while the scanner is held).
+        if self.scanner_try().is_none() {
+            return Ok(Vec::new());
+        }
         let mut rows = Vec::new();
         for r in self.failed_rows_all()? {
             if let FileStatus::Failed(reason) = r.status {
