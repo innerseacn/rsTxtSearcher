@@ -33,7 +33,7 @@ import {
   type PreviewSession,
 } from "./preview-session";
 import { renderFailures, resetFailureNotices } from "./failures";
-import { profileLog, profileStart } from "./search-profile";
+import { traced } from "./search-profile";
 import { applyStaticText, feedbackText, getLang, setLang, t, type TKey } from "./i18n";
 import { openSettings, refreshSettingsStatus } from "./settings";
 import {
@@ -262,20 +262,20 @@ function renderSearchOverlay(): void {
 }
 
 function renderAll(): void {
-  const t = profileStart();
-  table?.render();
-  renderMeta();
-  renderModeButtons();
-  renderSortHeads();
-  // keep the preview highlight in sync with the semantic terms of new results
-  refreshPreviewHighlight();
-  applyPreviewI18n();
-  renderFeedback();
-  renderSearchOverlay();
-  renderFilterBar();
-  renderFilterChips();
-  if (filterOpen) renderFilterPanel();
-  profileLog("render_all", t);
+  traced("render_all", () => {
+    table?.render();
+    renderMeta();
+    renderModeButtons();
+    renderSortHeads();
+    // keep the preview highlight in sync with the semantic terms of new results
+    refreshPreviewHighlight();
+    applyPreviewI18n();
+    renderFeedback();
+    renderSearchOverlay();
+    renderFilterBar();
+    renderFilterChips();
+    if (filterOpen) renderFilterPanel();
+  });
 }
 
 /** #293 follow-up: coalesce preview re-highlights and run them after the
@@ -296,10 +296,10 @@ function schedulePreviewRefresh(): void {
   const run = (): void => {
     previewRefreshTimer = undefined;
     previewIdleHandle = undefined;
-    const t = profileStart();
-    refreshPreviewHighlight();
-    applyPreviewI18n();
-    profileLog("preview_deferred", t);
+    traced("preview_deferred", () => {
+      refreshPreviewHighlight();
+      applyPreviewI18n();
+    });
   };
   if (typeof w.requestIdleCallback === "function") {
     previewIdleHandle = w.requestIdleCallback(run, { timeout: 200 });
@@ -311,35 +311,35 @@ function schedulePreviewRefresh(): void {
 /** #293 B: render only the groups whose inputs changed, instead of the full
  *  `renderAll` on every `patch`. `changed` comes from `state.patch`. */
 function renderChanged(c: StateChange): void {
-  const t = profileStart();
-  const tableDataTouched =
-    c.rows || c.hits || c.selectedIndex || c.meta || c.sort ||
-    c.total || c.totalIsLowerBound || c.truncated || c.elapsedMs;
-  if (tableDataTouched) {
-    const tt = profileStart();
-    table?.render();
-    renderSortHeads();
-    profileLog("render_table", tt);
-  }
-  // Loading only flips the meta suffix + overlay; the table keeps its rows.
-  if (tableDataTouched || c.loading) renderMeta();
-  if (c.terms || c.hits) {
-    // Result list first: preview highlight is deferred off the critical path.
-    schedulePreviewRefresh();
-  }
-  if (c.mode) renderModeButtons();
-  if (c.feedback) renderFeedback();
-  if (c.loading) renderSearchOverlay();
-  if (c.filters) {
-    renderFilterBar();
-    renderFilterChips();
-    if (filterOpen) renderFilterPanel();
-  } else if (c.hits && filterOpen) {
-    // The ext list/counts are derived from the result set, so a new search
-    // must refresh the open panel even when the filter state did not change.
-    renderFilterPanel();
-  }
-  profileLog("render_changed", t);
+  traced("render_changed", () => {
+    const tableDataTouched =
+      c.rows || c.hits || c.selectedIndex || c.meta || c.sort ||
+      c.total || c.totalIsLowerBound || c.truncated || c.elapsedMs;
+    if (tableDataTouched) {
+      traced("render_table", () => {
+        table?.render();
+        renderSortHeads();
+      });
+    }
+    // Loading only flips the meta suffix + overlay; the table keeps its rows.
+    if (tableDataTouched || c.loading) renderMeta();
+    if (c.terms || c.hits) {
+      // Result list first: preview highlight is deferred off the critical path.
+      schedulePreviewRefresh();
+    }
+    if (c.mode) renderModeButtons();
+    if (c.feedback) renderFeedback();
+    if (c.loading) renderSearchOverlay();
+    if (c.filters) {
+      renderFilterBar();
+      renderFilterChips();
+      if (filterOpen) renderFilterPanel();
+    } else if (c.hits && filterOpen) {
+      // The ext list/counts are derived from the result set, so a new search
+      // must refresh the open panel even when the filter state did not change.
+      renderFilterPanel();
+    }
+  });
 }
 
 function wireSearchBar(): void {

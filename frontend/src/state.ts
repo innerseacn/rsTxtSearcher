@@ -3,7 +3,7 @@ import { search, type Hit, type SearchOut } from "./ipc";
 import { emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
 import { emptyMessageKey, project, type ResultMeta } from "./result-view";
-import { floorProbeFirst, profileLog, profileStart, runFloorProbe, searchProfileOn } from "./search-profile";
+import { beginSearchTrace } from "./search-profile";
 
 export type Mode = "fuzzy" | "precise";
 export type View = "search" | "settings";
@@ -88,8 +88,6 @@ export function patch(p: Partial<AppState>): void {
 }
 
 let seq = 0;
-/** #295: alternates the transport-floor probe before / after the search. */
-let pingTurn = 0;
 
 /** 当前结果集投影的输入（`SearchOut` 形状，供 `project` 在排序/筛选重算时复用）。 */
 function searchOut(): SearchOut {
@@ -105,14 +103,6 @@ function searchOut(): SearchOut {
 
 async function invokeSearch(): Promise<SearchOut> {
   return search({ query: state.query, mode: state.mode });
-}
-
-/** #295: isolated diagnostic probe — a failed ping never touches result state. */
-async function probeFloor(): Promise<void> {
-  await runFloorProbe(
-    () => invoke("ping"),
-    (t) => profileLog("ipc_floor", t),
-  );
 }
 
 /** Fresh search (filters/mode/query change): replaces the whole result set. */
@@ -138,45 +128,35 @@ export async function runSearch(): Promise<void> {
     });
     return;
   }
-  // #295 transport floor: a zero-work ping round trip, sampled alternately
-  // before / after the search so "first message after idle" cannot bias it.
-  const gate = searchProfileOn();
-  const pingFirst = gate && floorProbeFirst(++pingTurn);
-  if (pingFirst) await probeFloor();
+  // #302: the facade owns gate, stage naming, timing and the alternating
+  // floor probe; call sites only supply the ping adapter and business work.
+  const trace = beginSearchTrace(() => invoke("ping"));
+  await trace.floorBefore();
 
-  const tSubmit = profileStart();
-  patch({ loading: true });
-  // dispatch = loading-state render; ipc_roundtrip = the invoke itself.
-  // submit_to_ipc stays the total: dispatch + ipc_roundtrip.
-  profileLog("dispatch", tSubmit);
+  trace.dispatch(() => { patch({ loading: true }); });
   try {
-    const tInvoke = profileStart();
-    const res = await invokeSearch();
-    profileLog("ipc_roundtrip", tInvoke);
+    const res = await trace.ipc(() => invokeSearch());
     if (my !== seq) return;
-    profileLog("submit_to_ipc", tSubmit, ` hits=${res.hits.length} total=${res.total}`);
-    const tLand = profileStart();
-    const view = project(res, state.filters, state.sort);
-    patch({
-      hits: res.hits,
-      rows: view.rows,
-      meta: view.meta,
-      truncated: res.truncated,
-      totalIsLowerBound: res.total_is_lower_bound,
-      total: res.total,
-      elapsedMs: res.elapsed_ms,
-      terms: res.terms,
-      loading: false,
-      selectedIndex: -1,
-      feedback: hintFor(state.query, state.mode),
+    trace.submitted(res.hits.length, res.total);
+    trace.project(() => {
+      const view = project(res, state.filters, state.sort);
+      patch({
+        hits: res.hits,
+        rows: view.rows,
+        meta: view.meta,
+        truncated: res.truncated,
+        totalIsLowerBound: res.total_is_lower_bound,
+        total: res.total,
+        elapsedMs: res.elapsed_ms,
+        terms: res.terms,
+        loading: false,
+        selectedIndex: -1,
+        feedback: hintFor(state.query, state.mode),
+      });
     });
-    profileLog("project_and_patch", tLand);
-    if (tSubmit && typeof requestAnimationFrame !== "undefined") {
-      // rAF runs just before the next paint: this is the frame the result
-      // list is committed to, not a post-paint timestamp.
-      requestAnimationFrame(() => profileLog("result_painted", tSubmit));
-    }
-    if (gate && !pingFirst) await probeFloor();
+    // rAF runs just before the next paint: the committed result frame.
+    trace.resultPainted();
+    await trace.floorAfter();
   } catch (e) {
     if (my !== seq) return;
     console.error("search failed", e);
