@@ -10,7 +10,7 @@
 //   m 一律是「后端说命中」数（truncated 形态的 m = total）
 //   rows.length 是「筛选 + 排序后」的显示行数，三者互不串用。
 import { applyFilters, type FilterState } from "./filters.ts";
-import type { Hit, SearchOut } from "./ipc.ts";
+import type { Hit } from "./ipc.ts";
 import { t } from "./i18n.ts";
 import type { SortSpec } from "./state.ts";
 
@@ -26,6 +26,19 @@ export type ResultMeta =
   | { kind: "truncated"; n: number; m: number }
   | { kind: "filtered"; n: number; m: number }
   | { kind: "total"; n: number; ms: number };
+
+/** 投影的领域结果输入（接线缝的形状，由「结果」这个概念决定，而非由 wire 决定）。
+ *  与 IPC 传输 DTO 解耦：wire 转 domain 只发生在 ipc.ts 的 search() 一处。
+ *  AppState 与 IPC adapter 返回的 ResultInput 都结构化满足本接口，
+ *  所以重算视图时直接把 state 交给 project，不再从领域态重建传输 DTO。 */
+export interface ResultInput {
+  hits: Hit[];
+  total: number;
+  truncated: boolean;
+  totalIsLowerBound: boolean;
+  elapsedMs: number;
+  terms: string[];
+}
 
 export interface Projection {
   rows: Hit[];
@@ -68,10 +81,10 @@ function viewRows(hits: Hit[], sort: SortSpec | null, filters: FilterState): Hit
 }
 
 /** 一次投影：后端结果 + 筛选 + 排序 → 视图行与计数形态。 */
-export function project(res: SearchOut, filters: FilterState, sort: SortSpec | null): Projection {
+export function project(res: ResultInput, filters: FilterState, sort: SortSpec | null): Projection {
   const rows = viewRows(res.hits, sort, filters);
   let meta: ResultMeta;
-  if (res.total_is_lower_bound) {
+  if (res.totalIsLowerBound) {
     meta = { kind: "lowerBound", n: res.total };
   } else if (res.truncated) {
     // 取回数是 hits.length，不是筛选后的 rows.length（票 #260 错标修复）。
@@ -79,7 +92,7 @@ export function project(res: SearchOut, filters: FilterState, sort: SortSpec | n
   } else if (rows.length < res.hits.length) {
     meta = { kind: "filtered", n: rows.length, m: res.hits.length };
   } else {
-    meta = { kind: "total", n: res.total, ms: res.elapsed_ms };
+    meta = { kind: "total", n: res.total, ms: res.elapsedMs };
   }
   return { rows, meta };
 }
