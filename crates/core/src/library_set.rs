@@ -38,7 +38,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::agent_api::{open_index_reader, AgentError, DataPaths};
-use crate::preview::{preview_of as core_preview_of, Preview};
+use crate::preview::{
+    preview_of as core_preview_of, preview_table_of as core_preview_table_of, Preview,
+    TablePreview, TableWindowParser,
+};
 use crate::rootset;
 
 /// Why one local library could not be opened. Only `Missing` is severity-by-
@@ -208,13 +211,28 @@ impl LibrarySet {
     pub fn preview_of(&self, path: &str, offset: Option<u64>) -> Preview {
         core_preview_of(self.reader_for(path), path, offset)
     }
+
+    /// The table twin of [`LibrarySet::preview_of`]: the *same* path→library
+    /// decision, then the shared core table seam on the owning reader only.
+    /// `#305` / `#311` require ownership to cover table preview too — a table
+    /// window must never fall back to another library's body. The parser is
+    /// injected by the caller (core cannot depend on `rstxt-parsers`); source,
+    /// budget and reason semantics stay in [`crate::preview`].
+    pub fn preview_table_of<P: TableWindowParser>(
+        &self,
+        parser: &P,
+        path: &str,
+        offset: Option<u64>,
+    ) -> TablePreview {
+        core_preview_table_of(parser, self.reader_for(path), path, offset)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::indexer::Indexer;
-    use crate::preview::PreviewSource;
+    use crate::preview::{PreviewReason, PreviewSource};
     use crate::registry::{FileRecord, FileStatus};
     use crate::schema::{build_schema, register_tokenizers};
     use tantivy::Index;
@@ -303,6 +321,33 @@ mod tests {
         assert_eq!(out.source, PreviewSource::Extract);
         assert!(out.text.is_none(), "the owning library has no body — stay empty");
         assert!(out.eof && out.next_offset.is_none(), "one-shot contract unchanged");
+    }
+
+    /// #305/#311: table preview routes by the *same* owner as text preview.
+    /// The file is absent on disk so the seam serves the owning library's
+    /// stored body as a snapshot; the main library's body must not leak in.
+    #[test]
+    fn table_preview_uses_the_same_owner_as_text_preview() {
+        let shared = "/private/secret.csv";
+        let main = reader_with(&[(shared, "MAIN 不能泄露,xx\n")]);
+        let local = reader_with(&[(shared, "本地,正文\n")]);
+        let owned = set(main, vec![("/private", local)]);
+
+        let out = owned.preview_table_of(&crate::preview::TestTableParser, shared, None);
+        assert_eq!(out.source, PreviewSource::Snapshot);
+        assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+        assert_eq!(
+            out.rows,
+            vec![vec!["本地".to_string(), "正文".to_string()]],
+            "table preview must read the owning library, not main"
+        );
+
+        // No body in the owner → empty grid, never main's body (privacy).
+        let main = reader_with(&[(shared, "MAIN 不能泄露,xx\n")]);
+        let local = reader_with(&[]);
+        let no_body = set(main, vec![("/private", local)]);
+        let out = no_body.preview_table_of(&crate::preview::TestTableParser, shared, None);
+        assert!(out.rows.is_empty(), "no body in the owner stays empty for table too");
     }
 
     #[test]
