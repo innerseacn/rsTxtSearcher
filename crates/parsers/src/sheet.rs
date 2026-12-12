@@ -492,6 +492,7 @@ fn extract_xls_file_within(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::excel_verdict::{Gate, MeasurementRecord, SheetKind};
     use std::io::Read;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1049,7 +1050,7 @@ mod tests {
     /// `gate=` token to learn which gate bit first. The harness pre-clears the
     /// file gate, so `TooLarge` here means the char gate.
     fn report_stress_round(
-        kind: &str,
+        kind: SheetKind,
         path: &str,
         bytes: u64,
         started: std::time::Instant,
@@ -1057,13 +1058,27 @@ mod tests {
     ) -> Result<Extracted, ExtractError> {
         let elapsed_ms = started.elapsed().as_millis();
         let (chars, gate) = match &result {
-            Ok(out) => (out.text.chars().count(), "none"),
-            Err(ExtractError::TooLarge) => (0, "chars"),
-            Err(ExtractError::Timeout) => (0, "timeout"),
-            Err(_) => (0, "parse"),
+            Ok(out) => (out.text.chars().count(), Gate::None),
+            Err(ExtractError::TooLarge) => (0, Gate::Chars),
+            Err(ExtractError::Timeout) => (0, Gate::Timeout),
+            Err(_) => (0, Gate::Parse),
+        };
+        // #309: one JSON line in the SHARED record shape. The PowerShell
+        // adapter adds round + peak_mib (both serde-defaulted) and never
+        // scrapes key=value tokens out of stdout.
+        let rec = MeasurementRecord {
+            kind,
+            bytes,
+            chars: chars as u64,
+            elapsed_ms: elapsed_ms as u64,
+            gate,
+            round: 0,
+            peak_mib: 0.0,
+            path: path.to_string(),
         };
         println!(
-            "[sheet-stress] kind={kind} path={path} bytes={bytes} chars={chars} elapsed_ms={elapsed_ms} gate={gate}"
+            "[sheet-stress] {}",
+            serde_json::to_string(&rec).expect("serialize shared measurement record")
         );
         result
     }
@@ -1076,7 +1091,7 @@ mod tests {
         let bytes = std::fs::metadata(&path).expect("stat stress xlsx").len();
         let started = std::time::Instant::now();
         let result = extract_xlsx_file(std::path::Path::new(&path));
-        match report_stress_round("xlsx", &path, bytes, started, result) {
+        match report_stress_round(SheetKind::Xlsx, &path, bytes, started, result) {
             Ok(out) => {
                 assert!(out.text.lines().count() > 0, "expected extracted content");
                 assert!(!out.truncated);
@@ -1096,7 +1111,7 @@ mod tests {
         let bytes = std::fs::metadata(&path).expect("stat stress xls").len();
         let started = std::time::Instant::now();
         let result = extract_xls_file(std::path::Path::new(&path));
-        match report_stress_round("xls", &path, bytes, started, result) {
+        match report_stress_round(SheetKind::Xls, &path, bytes, started, result) {
             Ok(out) => {
                 assert!(out.text.lines().count() > 0, "expected extracted content");
                 assert!(!out.truncated);
