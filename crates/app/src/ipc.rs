@@ -1347,15 +1347,10 @@ pub fn unindexed_summary(state: State<'_, AppState>) -> Result<Vec<UnindexedGrou
 /// model (#306/#312). The five groups partition the same row set; collecting
 /// them here means the summary, the paged drilldown and the CSV export all
 /// derive from this single Module instead of each re-assembling its own DTO.
-/// The service lock is taken once for the whole build.
+/// One `unindexed_rows_all` read gives all three views the same snapshot: a
+/// scan starting mid-build cannot mix groups from different states.
 fn coverage_report(s: &Service) -> Result<CoverageReport, String> {
-    let mut rows = Vec::new();
-    for group in rstxt_core::UNINDEXED_GROUPS {
-        rows.extend(
-            s.unindexed_files(group, 0, usize::MAX)
-                .map_err(|e| e.to_string())?,
-        );
-    }
+    let rows = s.unindexed_rows_all().map_err(|e| e.to_string())?;
     Ok(CoverageReport::new(rows))
 }
 

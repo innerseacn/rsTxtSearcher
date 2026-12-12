@@ -579,7 +579,7 @@ impl Service {
     /// Every 未索引 file across both ledgers and all libraries, path-ordered,
     /// mapped with the exact group rules of `rstxt_core::unindexed` (so the
     /// summary and the drilldown cannot drift), one row per path.
-    fn unindexed_rows_all(&self) -> Result<Vec<UnindexedFile>, ServiceError> {
+    pub fn unindexed_rows_all(&self) -> Result<Vec<UnindexedFile>, ServiceError> {
         let mut rows = Vec::new();
         for r in self.failed_rows_all()? {
             if let FileStatus::Failed(reason) = r.status {
