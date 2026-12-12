@@ -1,14 +1,14 @@
 {
   "_comment": [
-    "One committed spec for two implementations of the config-save consequence table (decision #255, exec #261).",
-    "root_identity: replays `rootset::same` (Rust) and `sameRoot` (front-end, config-transition.ts) on both OS semantics.",
-    "transitions: the ordered effects of one save. `old` is the caller's baseline (backend: config.toml on disk;",
-    "settings page: the Config it loaded when the drawer opened). Overrides are laid on top of the platform defaults.",
+    "One committed spec for the config-save consequence table (decision #304, exec #310).",
+    "The Rust test `transition_vectors_cover_every_effect_and_replay_here` is the only replay: `ConfigTransition::classify`",
+    "is the single rule table, and `config_set` returns its executed plan to the settings page.",
+    "root_identity: replays `rootset::same` on both OS semantics; the front-end has no second root-identity rule.",
+    "transitions: the ordered effects of one save. `old` is the on-disk baseline; overrides are laid on platform defaults.",
     "`expect` is the POSIX result; `expect_windows` overrides it where rootset::same folds case per component.",
-    "Effect names are wire names from Effect::as_str / ConfigEffect.",
-    "`defaults` is the one committed mirror of Rust `Config::default()` (the whole serialized Config):",
-    "the Rust test `vector_defaults_match_config_default` asserts byte-equality with the real default, and",
-    "the front-end builds its DEFAULTS from it — neither side can drift silently.",
+    "Effect names are wire names from Effect::as_str; the front-end reads them from the returned plan.",
+    "`defaults` is the committed mirror of Rust `Config::default()` (the whole serialized Config);",
+    "the Rust test `vector_defaults_match_config_default` asserts byte-equality with the real default.",
     "An override value of \"$default\" means 'the committed default of this field', resolved by both consumers."
   ],
   "defaults": {
