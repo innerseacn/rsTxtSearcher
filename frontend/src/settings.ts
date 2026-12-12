@@ -1,10 +1,10 @@
+import { invoke } from "@tauri-apps/api/core";
 import { ask, open as pickDirectory } from "@tauri-apps/plugin-dialog";
 import {
   autostartGet,
   autostartSet,
   platform,
   configGet,
-  configSet,
   hotkeyCheck,
   type HotkeyCheckStatus,
   dataDir,
@@ -18,7 +18,7 @@ import {
   type Config,
 } from "./ipc";
 import { applyStaticText, setLang, t, type TKey } from "./i18n";
-import { classifyConfigSet, sameRoot, type ConfigEffect } from "./config-transition";
+import { savedTipKey, type ConsequencePlan } from "./config-transition";
 
 const IV_KEYS: Record<string, TKey> = {
   "30min": "iv30m",
@@ -27,15 +27,6 @@ const IV_KEYS: Record<string, TKey> = {
   "4h": "iv4h",
   daily: "ivDaily",
 };
-
-/** Notice text for a completed save, driven solely by the classify plan
- *  (#261): an in-place library switch outranks everything (it needs an app
- *  restart), then a service rebuild, otherwise the plain 「已保存」. */
-function savedTipKey(plan: ConfigEffect[]): TKey {
-  if (plan.includes("local_index_restart_prompt")) return "localIndexSavedRestart";
-  if (plan.includes("service_restart")) return "savedServiceRestart";
-  return "savedTip";
-}
 
 // #169: saveForm re-enters openSettings after every save, so a window-capture
 // keydown listener added per form would stack. Keep one detach handle and drop
@@ -214,9 +205,31 @@ export function refreshSettingsStatus(): void {
   if (span) void loadStatus(span);
 }
 
+/** Display-only key for a scan root: fold separators / `.`, and case on
+ *  Windows, so a stored local root that was merely respelled still lights its
+ *  toggle. This is a presentation affordance, *not* the consequence root rule
+ *  — that is `rootset::same` on the backend, and its decision (whether to
+ *  raise the restart notice) now arrives in the executed plan. */
+function localRootKey(path: string, os: string): string {
+  const win = os === "windows";
+  const absolute = win
+    ? /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\")
+    : path.startsWith("/");
+  const pieces = path.split(win ? /[\\/]+/ : /\/+/).filter((s) => s !== "");
+  const parts: string[] = [];
+  pieces.forEach((piece, i) => {
+    if (piece === ".") {
+      if (!absolute && i === 0) parts.push(".");
+      return;
+    }
+    parts.push(win ? piece.toLowerCase() : piece);
+  });
+  return (absolute ? "/" : "") + parts.join("/");
+}
+
 export async function openSettings(
   onSaved: () => void,
-  opts?: { saved?: boolean; plan?: ConfigEffect[] },
+  opts?: { saved?: boolean; plan?: ConsequencePlan },
 ): Promise<void> {
   // #169: a save re-enters openSettings; drop the previous form's capture
   // listener before any await so it can never stack or keep swallowing keys.
@@ -270,7 +283,7 @@ export async function openSettings(
   // #250: a save that switched libraries must keep the restart notice across
   // the post-save form rebuild — a plain 「已保存」 would hide the one action
   // that makes the switch take effect.
-  if (opts?.saved) savedSpan.textContent = t(savedTipKey(opts.plan ?? []));
+  if (opts?.saved) savedSpan.textContent = t(savedTipKey(opts.plan));
   const errSpan = document.createElement("span");
   errSpan.id = "set-err";
   saveBar.append(saveBtn, savedSpan, errSpan);
@@ -293,7 +306,9 @@ export async function openSettings(
   // represented by a toggle, so drop it instead of silently persisting an
   // invalid subset on save.
   const localRoots = new Set(
-    cfg.local_index_roots.filter((r) => roots.some((root) => sameRoot(root, r, os))),
+    cfg.local_index_roots.filter((r) =>
+      roots.some((root) => localRootKey(root, os) === localRootKey(r, os)),
+    ),
   );
   const list = document.createElement("ul");
   list.id = "roots-list";
@@ -883,17 +898,15 @@ export async function openSettings(
     applyStaticText();
   };
 
-  const saveForm = async (): Promise<ConfigEffect[]> => {
+  const saveForm = async (): Promise<ConsequencePlan> => {
     errSpan.textContent = "";
     savedSpan.textContent = "";
     const next = buildNext();
-    await configSet(next);
-    // #261: the same table the backend just executed picks the notice. The
-    // baseline is this drawer's snapshot (`cfg`), not `old` from disk — the UI
-    // can only describe what the user changed relative to the form it showed.
-    // Root identity is shared with `rootset::same`, so a respelled root never
-    // raises the restart prompt.
-    const plan = classifyConfigSet(cfg, next, os);
+    // #304: config_set returns the exact plan the backend just executed —
+    // ordered effects, wire names and ADR sources included. The notice comes
+    // from that plan; this page no longer re-derives consequences from the
+    // form (which could not see the on-disk baseline anyway).
+    const plan = await invoke<ConsequencePlan>("config_set", { cfg: next });
     savedSpan.textContent = t(savedTipKey(plan));
     applyUi(next);
     onSaved();

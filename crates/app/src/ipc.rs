@@ -20,7 +20,9 @@ use rstxt_core::search::{
 use rstxt_parsers::table::{
     delimited_rows_window, delimiter_for_ext, workbook_rows_window, RowsWindow,
 };
-use rstxt_service::config::{self, Config, ConfigTransition, Effect, SaveCommand};
+use rstxt_service::config::{
+    self, Config, ConfigTransition, Consequences, Effect, SaveCommand,
+};
 use rstxt_service::scanner::{ScanProgress, UpdateOutcome};
 use rstxt_service::service::{ReparseError, Service, ServiceStatus, UnlockError};
 use serde::{Deserialize, Serialize};
@@ -1088,6 +1090,38 @@ pub fn config_get(state: State<'_, AppState>) -> Result<Config, String> {
     config::load(&state.config_path).map_err(|e| e.to_string())
 }
 
+/// One step the backend actually executed for a save (#304). `effect` is the
+/// `Effect::as_str` wire name and `source` the `EffectSource::label` — ADR-0005
+/// and ADR-0002 stay encoded as sources, never re-inferred by the UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConsequenceStepOut {
+    pub effect: String,
+    pub source: String,
+}
+
+/// The ordered consequence plan `config_set` executed (#304). This is the one
+/// plan the settings page reads its notice from; there is no second classifier
+/// on the front-end.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConsequencePlanOut {
+    pub effects: Vec<ConsequenceStepOut>,
+}
+
+impl ConsequencePlanOut {
+    fn from_plan(plan: &Consequences) -> Self {
+        ConsequencePlanOut {
+            effects: plan
+                .steps()
+                .iter()
+                .map(|step| ConsequenceStepOut {
+                    effect: step.effect.as_str().to_string(),
+                    source: step.source.label().to_string(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// #250: turn the raw `config_set` payload into the config to persist.
 ///
 /// `Config` has a container-level `#[serde(default)]`, so deserializing a
@@ -1126,7 +1160,7 @@ pub async fn config_set(
     app: AppHandle,
     state: State<'_, AppState>,
     cfg: serde_json::Value,
-) -> Result<(), String> {
+) -> Result<ConsequencePlanOut, String> {
     let old = config::load(&state.config_path).unwrap_or_default();
     let payload = cfg; // the wire name is `cfg`; keep it distinct from the typed value
     let cfg = config_from_payload(&payload, &old)?;
@@ -1192,7 +1226,10 @@ pub async fn config_set(
             Effect::AppRestart => {}
         }
     }
-    Ok(())
+    // #304: hand the exact plan we just executed back to the caller. The
+    // settings page reads its saved notice from this, not from a local
+    // re-classification of the form values.
+    Ok(ConsequencePlanOut::from_plan(&plan))
 }
 
 // ---- hotkey pre-check (#170) ----
@@ -1698,6 +1735,41 @@ mod tests {
             unindexed_source_key(UnindexedSource::NoTextLayer),
             "no_text_layer"
         );
+    }
+
+    #[test]
+    fn dto_maps_the_executed_consequence_plan() {
+        // #304: the IPC result carries the ordered effects and their ADR
+        // sources from the one rule table — the front-end must not re-derive
+        // either from the form values.
+        let old = Config::default();
+        let new = Config {
+            hotkey: "CommandOrControl+K".into(),
+            language: config::Language::En,
+            local_index_roots: vec![PathBuf::from("/data")],
+            ..Default::default()
+        };
+        let plan = ConfigTransition::classify(&old, &new, SaveCommand::ConfigSet);
+        let out = ConsequencePlanOut::from_plan(&plan);
+        assert_eq!(
+            out.effects.iter().map(|s| s.effect.as_str()).collect::<Vec<_>>(),
+            vec![
+                "hotkey_rebind",
+                "context_menu",
+                "save",
+                "tray_relabel",
+                "local_index_restart_prompt",
+            ],
+            "wire names and order come from the executed plan"
+        );
+        assert_eq!(out.effects[0].source, "ADR-0005 §6");
+        assert_eq!(out.effects[1].source, "config diff");
+
+        let relocate = ConfigTransition::classify(&old, &new, SaveCommand::RelocateStorage);
+        let out = ConsequencePlanOut::from_plan(&relocate);
+        assert_eq!(out.effects.len(), 1);
+        assert_eq!(out.effects[0].effect, "app_restart");
+        assert_eq!(out.effects[0].source, "ADR-0002");
     }
 
     #[test]
