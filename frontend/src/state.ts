@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { search, type Hit, type SearchOut } from "./ipc";
+import { search, type Hit } from "./ipc";
 import { emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
-import { emptyMessageKey, project, type ResultMeta } from "./result-view";
+import { emptyMessageKey, project, type ResultInput, type ResultMeta } from "./result-view";
 import { beginSearchTrace } from "./search-profile";
 
 export type Mode = "fuzzy" | "precise";
@@ -89,19 +89,7 @@ export function patch(p: Partial<AppState>): void {
 
 let seq = 0;
 
-/** 当前结果集投影的输入（`SearchOut` 形状，供 `project` 在排序/筛选重算时复用）。 */
-function searchOut(): SearchOut {
-  return {
-    hits: state.hits,
-    total: state.total,
-    truncated: state.truncated,
-    total_is_lower_bound: state.totalIsLowerBound,
-    elapsed_ms: state.elapsedMs,
-    terms: state.terms,
-  };
-}
-
-async function invokeSearch(): Promise<SearchOut> {
+async function invokeSearch(): Promise<ResultInput> {
   return search({ query: state.query, mode: state.mode });
 }
 
@@ -145,9 +133,9 @@ export async function runSearch(): Promise<void> {
         rows: view.rows,
         meta: view.meta,
         truncated: res.truncated,
-        totalIsLowerBound: res.total_is_lower_bound,
+        totalIsLowerBound: res.totalIsLowerBound,
         total: res.total,
-        elapsedMs: res.elapsed_ms,
+        elapsedMs: res.elapsedMs,
         terms: res.terms,
         loading: false,
         selectedIndex: -1,
@@ -183,7 +171,7 @@ export function cycleSort(key: SortKey): void {
   const cur = state.sort;
   const next: SortSpec | null =
     cur && cur.key === key ? (cur.asc ? null : { key, asc: true }) : { key, asc: false };
-  const view = project(searchOut(), state.filters, next);
+  const view = project(state, state.filters, next);
   patch({
     sort: next,
     rows: view.rows,
@@ -194,7 +182,7 @@ export function cycleSort(key: SortKey): void {
 
 /** 筛选条件唯一的写入口：改完立刻重算视图行，**不发 IPC**（票 #73）。 */
 export function setFilters(next: FilterState): void {
-  const view = project(searchOut(), next, state.sort);
+  const view = project(state, next, state.sort);
   patch({ filters: next, rows: view.rows, meta: view.meta, selectedIndex: -1 });
 }
 

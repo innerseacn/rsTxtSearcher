@@ -7,8 +7,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { emptyFilters, type FilterState } from "../src/filters.ts";
-import type { Hit, SearchOut } from "../src/ipc.ts";
-import { emptyMessageKey, formatMeta, project } from "../src/result-view.ts";
+import type { Hit } from "../src/ipc.ts";
+import { emptyMessageKey, formatMeta, project, type ResultInput } from "../src/result-view.ts";
 import { setLang } from "../src/i18n.ts";
 
 function hit(name: string, over: Partial<Hit> = {}): Hit {
@@ -24,12 +24,13 @@ function hit(name: string, over: Partial<Hit> = {}): Hit {
   };
 }
 
-function out(
+/** 直接构造领域结果输入（不再伪造 wire DTO）。 */
+function input(
   hits: Hit[],
   total: number,
   { truncated = false, lower = false, ms = 5 }: { truncated?: boolean; lower?: boolean; ms?: number } = {},
-): SearchOut {
-  return { hits, total, truncated, total_is_lower_bound: lower, elapsed_ms: ms, terms: [] };
+): ResultInput {
+  return { hits, total, truncated, totalIsLowerBound: lower, elapsedMs: ms, terms: [] };
 }
 
 function nameFilter(pattern: string): FilterState {
@@ -38,7 +39,7 @@ function nameFilter(pattern: string): FilterState {
 
 test("truncated + filter: 取回数 / 命中数 / 筛选后行数互不串用", () => {
   const hits = Array.from({ length: 500 }, (_, i) => hit(`${i < 3 ? "keep" : "drop"}-${i}`));
-  const view = project(out(hits, 20000, { truncated: true }), nameFilter("keep"), {
+  const view = project(input(hits, 20000, { truncated: true }), nameFilter("keep"), {
     key: "name",
     asc: true,
   });
@@ -49,42 +50,42 @@ test("truncated + filter: 取回数 / 命中数 / 筛选后行数互不串用", 
 
 test("lowerBound 压过 truncated：total 是下界时不冒充精确数", () => {
   const hits = [hit("a"), hit("b")];
-  const view = project(out(hits, 42, { truncated: true, lower: true }), emptyFilters(), null);
+  const view = project(input(hits, 42, { truncated: true, lower: true }), emptyFilters(), null);
   assert.deepEqual(view.meta, { kind: "lowerBound", n: 42 });
 });
 
 test("truncated 优先于 filtered", () => {
   const hits = [hit("keep-a"), hit("drop-b")];
-  const view = project(out(hits, 900, { truncated: true }), nameFilter("keep"), null);
+  const view = project(input(hits, 900, { truncated: true }), nameFilter("keep"), null);
   assert.equal(view.rows.length, 1);
   assert.deepEqual(view.meta, { kind: "truncated", n: 2, m: 900 });
 });
 
 test("filtered：n = 筛选后行数，m = 取回数", () => {
   const hits = Array.from({ length: 10 }, (_, i) => hit(`${i % 2 === 0 ? "keep" : "drop"}-${i}`));
-  const view = project(out(hits, 10), nameFilter("keep"), null);
+  const view = project(input(hits, 10), nameFilter("keep"), null);
   assert.equal(view.rows.length, 5);
   assert.deepEqual(view.meta, { kind: "filtered", n: 5, m: 10 });
 });
 
 test("filtered 归零仍报筛选形态（不是 0 命中）", () => {
   const hits = [hit("a"), hit("b")];
-  const view = project(out(hits, 2), nameFilter("zzz"), null);
+  const view = project(input(hits, 2), nameFilter("zzz"), null);
   assert.equal(view.rows.length, 0);
   assert.deepEqual(view.meta, { kind: "filtered", n: 0, m: 2 });
 });
 
 test("total：普通命中数 + 耗时", () => {
   const hits = [hit("a"), hit("b")];
-  const view = project(out(hits, 2, { ms: 37 }), emptyFilters(), null);
+  const view = project(input(hits, 2, { ms: 37 }), emptyFilters(), null);
   assert.deepEqual(view.meta, { kind: "total", n: 2, ms: 37 });
 });
 
 test("本地排序方向与平分兜底（同分不退后端顺序）", () => {
   const hits = [hit("b"), hit("a"), hit("c", { name: "a", path: "/docs/a-2" })];
-  const asc = project(out(hits, 3), emptyFilters(), { key: "name", asc: true });
+  const asc = project(input(hits, 3), emptyFilters(), { key: "name", asc: true });
   assert.deepEqual(asc.rows.map((h) => h.path), ["/docs/a", "/docs/a-2", "/docs/b"]);
-  const desc = project(out(hits, 3), emptyFilters(), { key: "name", asc: false });
+  const desc = project(input(hits, 3), emptyFilters(), { key: "name", asc: false });
   assert.deepEqual(desc.rows.map((h) => h.path), ["/docs/b", "/docs/a", "/docs/a-2"]);
 });
 

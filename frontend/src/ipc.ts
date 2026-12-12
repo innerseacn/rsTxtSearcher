@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import type { ResultInput } from "./result-view.ts";
 
 export interface Hit {
   path: string;
@@ -14,7 +15,9 @@ export interface Hit {
   ext_group: string;
 }
 
-export interface SearchOut {
+/** Tauri search 命令的 wire 形状（serde snake_case），仅供 IPC adapter 内部使用。
+ *  领域侧一律只看 ResultInput；两者之间的转换只发生在 search() 一次。 */
+interface SearchOutWire {
   hits: Hit[];
   total: number;
   /** True when the backend cut the result set at its guard (#70): `hits.length`
@@ -163,8 +166,18 @@ export interface Config {
   context_menu: boolean;
 }
 
-export const search = (req: SearchReq): Promise<SearchOut> =>
-  invoke("search", { req });
+/** wire 转 domain 的唯一发生点：投影与 state 都不再接触 snake_case DTO。 */
+export async function search(req: SearchReq): Promise<ResultInput> {
+  const wire = await invoke<SearchOutWire>("search", { req });
+  return {
+    hits: wire.hits,
+    total: wire.total,
+    truncated: wire.truncated,
+    totalIsLowerBound: wire.total_is_lower_bound,
+    elapsedMs: wire.elapsed_ms,
+    terms: wire.terms,
+  };
+}
 
 /** Where the preview text came from (票 #89, ADR-0004): byte-chunked disk read,
  *  the indexed extraction of a container format (by design), or the index-time
