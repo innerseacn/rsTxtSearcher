@@ -1,8 +1,11 @@
-686
+706
 # Baseline = sum of "test result: ... N passed" across `cargo test --offline`.
 # First set when landing the 2026-10 retro item #5 (2026-10-04).
 # Drift is WARN-ONLY (scripts/check-test-count.sh): real increments are fine,
 # but update this number explicitly (same commit) so the change stays visible.
 # 2026-12-11: 676 → 685 after #299 (no_text_layer derivation + IPC source
 # marker); 685 → 686 after #300 (sheet_limits_env_overrides_and_invalid_values).
-# Measured on merged main 3aaa1550 with a clean workspace.
+# 2026-12-12: 686 → 706 after the 6-ticket architecture-deepening batch
+# (#308/#309/#310/#311/#312/#313: tracing facade, Excel verdict CLI,
+# config consequence plan, preview seam, coverage module, result projection).
+# Measured on merged main a7d1cf42 with a clean workspace.
