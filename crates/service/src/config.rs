@@ -1,6 +1,7 @@
 //! Minimal `config.toml` (Q2a): scan roots, exclusion rules, interval.
 //! Loaded by the service now; read/written by the settings page in Step 5.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -82,6 +83,10 @@ pub enum Language {
 /// 文件剪枝继续走 `config::*` 而不出现第二份硬编码定义。
 pub use rstxt_core::library_layout::{local_index_dir, LOCAL_INDEX_DIR_NAME};
 
+/// One entry of the config.toml [plugins.<id>] section (#315/#319). The type
+/// lives with the host so config and process share a single settings shape.
+pub use rstxt_plugins::PluginConfig;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -128,6 +133,11 @@ pub struct Config {
     /// No field-level `#[serde(default)]` here on purpose: that would fall back
     /// to `String::default()` (`""`) and erase the default.
     pub hotkey: String,
+    /// #319: discovered plugins are off until enabled here; options are
+    /// passed through to the sidecar per request. Changing this rebuilds the
+    /// service (scan_relevant_eq) so the injected format table is refreshed.
+    #[serde(default)]
+    pub plugins: BTreeMap<String, PluginConfig>,
 }
 
 /// The ADR-0005 default global hotkey, in Tauri `global-shortcut` accelerator
@@ -171,7 +181,7 @@ impl Config {
         }
     }
 
-    /// The five scan fields whose change rebuilds the service, compared as a
+    /// The six scan fields whose change rebuilds the service, compared as a
     /// unit. Everything else is UI-only, a watcher flip, or an explicit app
     /// restart — the full list of consequences lives in
     /// [`ConfigTransition::classify`], which is the only place allowed to
@@ -185,6 +195,7 @@ impl Config {
             && self.exclude_patterns == other.exclude_patterns
             && self.skip_hidden == other.skip_hidden
             && self.scan_interval == other.scan_interval
+            && self.plugins == other.plugins
     }
 }
 
@@ -236,6 +247,7 @@ impl Default for Config {
             theme: Theme::default(),
             language: Language::default(),
             hotkey: DEFAULT_HOTKEY.to_string(),
+            plugins: BTreeMap::new(),
         }
     }
 }
@@ -1119,6 +1131,7 @@ preview_wrap = false
             theme: Theme::Dark,
             preview_wrap: false,
             context_menu: !old.context_menu,
+            plugins: BTreeMap::new(),
         };
         let plan = ConfigTransition::classify(&old, &new, SaveCommand::ConfigSet);
         assert_eq!(

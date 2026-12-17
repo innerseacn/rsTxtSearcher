@@ -164,7 +164,24 @@ export interface Config {
   preview_wrap: boolean;
   /** Explorer right-click "Search here" entry (票 #123, Windows-only). */
   context_menu: boolean;
+  /** #319: discovered plugins are off until enabled here; option values are
+   *  opaque to the host and passed through to the sidecar. */
+  plugins?: Record<string, { enabled: boolean; options: Record<string, string> }>;
 }
+
+/** #319: one first-party plugin as seen by the settings page. */
+export interface PluginInfo {
+  id: string;
+  version: string;
+  protocol_version: number;
+  extensions: string[];
+  no_text_layer: boolean;
+  options: { key: string; kind: string; default: string | null }[];
+  enabled: boolean;
+  values: Record<string, string>;
+}
+
+export const pluginList = (): Promise<PluginInfo[]> => invoke("plugin_list");
 
 /** wire 转 domain 的唯一发生点：投影与 state 都不再接触 snake_case DTO。 */
 export async function search(req: SearchReq): Promise<ResultInput> {

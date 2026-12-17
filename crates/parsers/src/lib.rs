@@ -42,10 +42,11 @@ pub mod table;
 /// registry adapter is gated so a default build links no OCR engine at all.
 pub const OCR_FEATURE_ENABLED: bool = cfg!(feature = "ocr");
 
-/// The format table is normally an implementation detail; the OCR integration
-/// ticket constructs one with an engine installed, so expose it with the gate.
-#[cfg(feature = "ocr")]
-pub use dispatch::ExtractorRegistry;
+/// The format table and the Extractor trait are the injection seam: the
+/// service assembles a registry at startup (built-ins + plugin path claims)
+/// and installs it via install_registry. Unconditional since #319 —
+/// rstxt-plugins implements Extractor for its claim-only entry.
+pub use dispatch::{default_registry, Extractor, ExtractorRegistry, PathClaim};
 
 /// #130: real encrypted-sample builders for other crates' tests (the #129
 /// fixtures only prove detection — their payloads are random and cannot
@@ -190,12 +191,27 @@ impl ExtractError {
     }
 }
 
-/// The process-wide format table. Built once; it is a handful of boxed
-/// zero-sized extractors, so the one-time cost is irrelevant next to the work
-/// each call does.
-fn registry() -> &'static dispatch::ExtractorRegistry {
-    static REGISTRY: std::sync::OnceLock<dispatch::ExtractorRegistry> = std::sync::OnceLock::new();
-    REGISTRY.get_or_init(dispatch::default_registry)
+/// The process-wide format table. Built from default_registry() on first
+/// use, then replaceable at each service start (#319/#324); the built-ins are
+/// a handful of boxed zero-sized extractors, so the cost is irrelevant next
+/// to the work each call does.
+fn table() -> &'static std::sync::RwLock<dispatch::ExtractorRegistry> {
+    static REGISTRY: std::sync::OnceLock<std::sync::RwLock<dispatch::ExtractorRegistry>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::RwLock::new(dispatch::default_registry()))
+}
+
+/// Replace the process-wide format table. A replaceable RwLock (not a one-shot
+/// OnceLock::set) is required because a settings save rebuilds the service
+/// in-process and the enabled-plugin set may have changed (#319/#324).
+pub fn install_registry(registry: dispatch::ExtractorRegistry) {
+    *table().write().unwrap_or_else(|p| p.into_inner()) = registry;
+}
+
+/// Run f against the current table; the read guard lives for the whole call.
+fn with_registry<R>(f: impl FnOnce(&dispatch::ExtractorRegistry) -> R) -> R {
+    let guard = table().read().unwrap_or_else(|p| p.into_inner());
+    f(&guard)
 }
 
 /// Run one parse on a worker thread; `Err(Timeout)` once `timeout` passes.
@@ -227,12 +243,12 @@ where
 
 /// Extract text from a file on disk (category-checked, capped read).
 pub fn extract(path: &Path) -> Result<Extracted, ExtractError> {
-    registry().extract(path)
+    with_registry(|r| r.extract(path))
 }
 
 /// Extract text from in-memory bytes; `path` only steers dispatch.
 pub fn extract_bytes(bytes: &[u8], path: &Path) -> Result<Extracted, ExtractError> {
-    registry().extract_bytes(bytes, path)
+    with_registry(|r| r.extract_bytes(bytes, path))
 }
 
 /// [`extract`] with an unlock password (#130). `None` behaves exactly like
@@ -243,7 +259,7 @@ pub fn extract_with_password(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
-    registry().extract_with_password(path, password)
+    with_registry(|r| r.extract_with_password(path, password))
 }
 
 /// [`extract_bytes`] with an unlock password; see [`extract_with_password`].
@@ -252,7 +268,7 @@ pub fn extract_bytes_with_password(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
-    registry().extract_bytes_with_password(bytes, path, password)
+    with_registry(|r| r.extract_bytes_with_password(bytes, path, password))
 }
 
 /// Does this file have an extraction path? The single source of truth for
@@ -260,7 +276,14 @@ pub fn extract_bytes_with_password(
 /// caller. csv/tsv, xls/xlsx, docx/pptx, doc/ppt and pdf count;
 /// ods/eml/archives do not.
 pub fn is_extractable(path: &Path) -> bool {
-    registry().is_extractable(path)
+    with_registry(|r| r.is_extractable(path))
+}
+
+/// Does a built-in extractor own this path? Plugin claims are deliberately
+/// excluded (#324 A1.1): a claimed path with no built-in body is not an
+/// Unsupported file, it is an empty body waiting for derived text.
+pub fn has_builtin_extractor(path: &Path) -> bool {
+    with_registry(|r| r.has_builtin(path))
 }
 
 fn extract_text_file(path: &Path) -> Result<Extracted, ExtractError> {

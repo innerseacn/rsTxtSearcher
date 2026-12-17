@@ -1,0 +1,12 @@
+[package]
+name = "rstxt-plugins"
+version.workspace = true
+description = "Extension plugin host: manifest discovery, sidecar process, derived-text seam"
+edition.workspace = true
+
+[dependencies]
+rstxt-core = { path = "../core" }
+rstxt-parsers = { path = "../parsers" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.1.6"

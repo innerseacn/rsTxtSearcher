@@ -14,6 +14,7 @@ import {
   restartApp,
   revealDir,
   scanNow,
+  pluginList,
   serviceStatus,
   type Config,
 } from "./ipc";
@@ -735,6 +736,69 @@ export async function openSettings(
   const ctxHint = document.createElement("div");
   ctxHint.className = "set-hint";
   ctxHint.textContent = t("contextMenuHint");
+  // #319: first-party plugins are auto-discovered but default off. The
+  // settings page owns the enable switch and the manifest-declared options;
+  // the host never interprets option values.
+  const pluginRows: {
+    id: string;
+    enabled: HTMLInputElement;
+    values: Map<string, HTMLInputElement>;
+  }[] = [];
+  void pluginList()
+    .then((plugins) => {
+      const hint = document.createElement("div");
+      hint.className = "set-hint";
+      hint.textContent = t("pluginsHint");
+      innerSvc.appendChild(hint);
+      if (plugins.length === 0) {
+        const none = document.createElement("div");
+        none.className = "set-hint";
+        none.textContent = t("pluginsNone");
+        innerSvc.appendChild(none);
+        return;
+      }
+      for (const p of plugins) {
+        const card = document.createElement("div");
+        card.className = "set-row";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.id = "plugin-" + p.id + "-enabled";
+        chk.checked = p.enabled;
+        const lbl = document.createElement("label");
+        lbl.htmlFor = chk.id;
+        lbl.textContent = p.id + " v" + p.version;
+        card.append(chk, lbl);
+        innerSvc.appendChild(card);
+        const vals = new Map<string, HTMLInputElement>();
+        for (const decl of p.options) {
+          const row = document.createElement("div");
+          row.className = "set-row";
+          const input = document.createElement("input");
+          input.type =
+            decl.kind === "bool" || decl.kind === "boolean"
+              ? "checkbox"
+              : decl.kind === "number" || decl.kind === "int" || decl.kind === "float"
+                ? "number"
+                : "text";
+          input.id = "plugin-" + p.id + "-" + decl.key;
+          if (input.type === "checkbox") {
+            input.checked = (p.values[decl.key] ?? decl.default ?? "false") === "true";
+          } else {
+            input.value = p.values[decl.key] ?? decl.default ?? "";
+          }
+          const lab = document.createElement("label");
+          lab.htmlFor = input.id;
+          lab.textContent = decl.key;
+          row.append(lab, input);
+          innerSvc.appendChild(row);
+          vals.set(decl.key, input);
+        }
+        pluginRows.push({ id: p.id, enabled: chk, values: vals });
+      }
+    })
+    .catch(() => {
+      // Discovery failure must not disable the rest of the settings form.
+    });
   const svcRow = document.createElement("div");
   svcRow.className = "set-row";
   const statusSpan = document.createElement("span");
@@ -876,6 +940,26 @@ export async function openSettings(
     // carry the value loaded at open through untouched so saving here never
     // resets it.
     preview_wrap: cfg.preview_wrap,
+    // #319: absent means "keep stored plugin settings"; an explicit map is a
+    // real replacement, built only when discovery actually produced rows.
+    ...(pluginRows.length > 0
+      ? {
+          plugins: Object.fromEntries(
+            pluginRows.map((row) => [
+              row.id,
+              {
+                enabled: row.enabled.checked,
+                options: Object.fromEntries(
+                  [...row.values].map(([k, input]) => [
+                    k,
+                    input.type === "checkbox" ? String(input.checked) : input.value,
+                  ]),
+                ),
+              },
+            ]),
+          ),
+        }
+      : {}),
   });
 
   const initialJson = JSON.stringify(buildNext());

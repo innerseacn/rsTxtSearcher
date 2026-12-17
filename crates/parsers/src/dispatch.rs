@@ -14,6 +14,7 @@
 //! scanner relies on.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use rstxt_core::category::{
     category_for_path, is_delimited_sheet, is_doc, is_docx, is_ppt, is_pptx, Category,
@@ -60,15 +61,25 @@ pub trait Extractor: Send + Sync {
     }
 }
 
-/// Format table: category → the extractors registered for it, in priority order.
+/// A pure-path admission claim from a first-party plugin (#319/#324).
+/// Claims are NOT Extractors: they only answer "should the scanner bother",
+/// never supply a built-in body. Derived text comes from the plugin host.
+pub trait PathClaim: Send + Sync {
+    fn handles(&self, path: &Path) -> bool;
+}
+
+/// Format table: category to the extractors registered for it, in priority
+/// order, plus path-only plugin claims kept strictly out of extraction.
 pub struct ExtractorRegistry {
     entries: Vec<(Category, Box<dyn Extractor>)>,
+    claims: Vec<Arc<dyn PathClaim>>,
 }
 
 impl ExtractorRegistry {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            claims: Vec::new(),
         }
     }
 
@@ -77,6 +88,17 @@ impl ExtractorRegistry {
     pub fn register(&mut self, cat: Category, ext: Box<dyn Extractor>) -> &mut Self {
         self.entries.push((cat, ext));
         self
+    }
+
+    /// Add a path-level admission claim without adding an extraction path.
+    pub fn register_claim(&mut self, claim: Arc<dyn PathClaim>) -> &mut Self {
+        self.claims.push(claim);
+        self
+    }
+
+    /// Is there a built-in extractor for this path? Plugin claims do not count.
+    pub fn has_builtin(&self, path: &Path) -> bool {
+        self.find(path).is_some()
     }
 
     /// The extractor that owns `path`, if any. Pure path inspection.
@@ -130,7 +152,7 @@ impl ExtractorRegistry {
     /// Does this file have an extraction path? The single source of truth for
     /// "should the scanner bother".
     pub fn is_extractable(&self, path: &Path) -> bool {
-        self.find(path).is_some()
+        self.has_builtin(path) || self.claims.iter().any(|claim| claim.handles(path))
     }
 }
 

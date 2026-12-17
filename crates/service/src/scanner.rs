@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rstxt_core::category::category_for_path;
@@ -14,6 +15,7 @@ use rstxt_core::registry::{
 };
 use rstxt_core::rootset;
 use rstxt_core::shards::FileShard;
+use rstxt_plugins::PluginHost;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::config::{self, Config};
@@ -344,6 +346,11 @@ pub struct Scanner {
     /// points (watcher, forced re-extract) keep their autocommit behaviour
     /// and simply join a scan's transaction if one is already open.
     batching: bool,
+    /// #319/#324: first-party plugin host. Claim-only path admission lives in
+    /// the injected format table; derived text comes from this host and is
+    /// aggregated into shards by store_extracted. None in local-index
+    /// scanners and in all existing tests (byte-identical behaviour).
+    plugins: Option<Arc<PluginHost>>,
     #[cfg(test)]
     batch_counts: (u32, u32), // (begun, committed) — asserted by #278 tests
 }
@@ -401,6 +408,7 @@ impl Scanner {
             root_spellings,
             pending_ops: 0,
             failures_log,
+            plugins: None,
             batching: false,
             #[cfg(test)]
             batch_counts: (0, 0),
@@ -484,6 +492,30 @@ impl Scanner {
         self.local_spellings = roots.iter().map(|r| rootset::spellings(r)).collect();
         self.local_roots = roots;
         self
+    }
+
+    /// #319: attach the first-party plugin host. Claim-only path predicates
+    /// are injected into the parsers registry at service startup; this handle is
+    /// only the derived-text seam used by store_extracted.
+    pub(crate) fn with_plugins(mut self, host: Arc<PluginHost>) -> Self {
+        self.plugins = Some(host);
+        self
+    }
+
+    /// Mark the start of a real scan batch: plugin processes stay alive across
+    /// files and are stopped once, at the end of the batch (#315/#324).
+    pub(crate) fn begin_plugin_batch(&mut self) {
+        if let Some(host) = &self.plugins {
+            host.begin_batch();
+        }
+    }
+
+    /// Never called from commit()/maybe_commit(): the watcher and the periodic
+    /// batch gate also commit, which would kill a plugin mid-scan.
+    pub(crate) fn end_plugin_batch(&mut self) {
+        if let Some(host) = &self.plugins {
+            host.end_batch();
+        }
     }
 
     /// The one place a path becomes a registry/index key (票 #84).
@@ -774,7 +806,23 @@ impl Scanner {
         password: Option<&str>,
     ) -> Result<UpdateOutcome, StoreError> {
         let extract_start = self.stage_start(Stage::Extract);
-        let extracted = rstxt_parsers::extract_with_password(path, password);
+        let mut extracted = rstxt_parsers::extract_with_password(path, password);
+        // #324 A1.1: a claimed path with no built-in extractor has an empty
+        // built-in body by design. It is NOT an Unsupported file and must not
+        // reach the coverage ledger before the derived-text seam runs.
+        if matches!(extracted, Err(rstxt_parsers::ExtractError::Unsupported))
+            && self
+                .plugins
+                .as_ref()
+                .map(|host| host.claims(path))
+                .unwrap_or(false)
+        {
+            extracted = Ok(rstxt_parsers::Extracted {
+                text: String::new(),
+                truncated: false,
+                no_text_layer: false,
+            });
+        }
         self.stage_finish(Stage::Extract, extract_start, path);
         self.store_extracted(path, mtime, size, previous, extracted)
     }
@@ -797,11 +845,58 @@ impl Scanner {
                 // the registry row; no re-parse, and the file is still indexed
                 // by name with an empty body (GLOSSARY 定案 A′).
                 rec.no_text_layer = ext.no_text_layer;
-                // E3/E4 office extractors will return `Vec<FileShard>`; today
-                // every extractor yields one body, so we write a single shard.
-                // The multi-shard path is `Indexer::upsert_shards` — no other
-                // change needed in the scanner.
-                let shards = vec![FileShard::single(&ext.text)];
+
+                // #319/#324: derived text comes from a separate seam, never
+                // from an Extractor entry. Call it only for plugin-claimed
+                // paths with no built-in body (images, or no_text_layer PDFs).
+                // Derived shards take ordinal 0 so preview keeps showing them.
+                let mut shards: Vec<FileShard> = Vec::new();
+                if let Some(host) = &self.plugins {
+                    // #324 A1.3: derive only when there is no built-in body.
+                    // A claimed text/Office path has real built-in text and
+                    // must not be re-derived, even if its extension is listed.
+                    let is_scan_pdf = category_for_path(path)
+                        == rstxt_core::category::Category::Pdf
+                        && ext.no_text_layer;
+                    let no_builtin_body =
+                        !rstxt_parsers::has_builtin_extractor(path) || is_scan_pdf;
+                    if host.claims(path) && no_builtin_body {
+                        let derived = match host.derive(path) {
+                            Ok(segments) => segments,
+                            Err(err) => {
+                                let reason = err.fail_reason().unwrap_or(FailReason::Parse);
+                                let err_rec = Self::record_for(path, mtime, size);
+                                let registry_start = self.stage_start(Stage::Registry);
+                                let registered = self
+                                    .record_failure(
+                                        err_rec,
+                                        reason,
+                                        err.fail_detail(),
+                                        previous.as_ref(),
+                                    )
+                                    .map_err(StoreError::scan);
+                                self.stage_finish(Stage::Registry, registry_start, path);
+                                registered?;
+                                self.log_failure(path, &err);
+                                return Ok(UpdateOutcome::Failed);
+                            }
+                        };
+                        for seg in derived {
+                            shards.push(FileShard {
+                                ordinal: shards.len() as u32,
+                                label: seg.label,
+                                text: seg.text,
+                            });
+                        }
+                    }
+                }
+                // Built-in body follows derived shards. Empty for plugin-only
+                // paths, which keeps the two #98 ledgers disjoint (#324).
+                shards.push(FileShard {
+                    ordinal: shards.len() as u32,
+                    label: String::new(),
+                    text: ext.text,
+                });
                 let index_start = self.stage_start(Stage::Index);
                 let indexed = self
                     .indexer

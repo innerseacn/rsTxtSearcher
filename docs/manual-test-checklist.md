@@ -332,3 +332,8 @@
   **仍未覆盖**：DevTools console 的 `[search-profile]` 实拍；前端 console 行由上面的 WSL headless 测试 3/3 验证，未在 Windows GUI 中人工查看。
 
 
+
+## BC. 扩展索引插件宿主 seam（#319 / #324 定案）
+
+- [ ] **① 自动发现、默认关闭、启用后重建索引（触发词：插件 / plugins / 设置页启用 / 服务重启 / 派生文本；改动文件 crates/plugins/、crates/parsers/src/lib.rs、crates/service/src/scanner.rs、crates/service/src/service.rs）** — Windows 原生 release 用临时 RSTXT_HOME 与一个自研 sidecar 插件目录 RSTXT_HOME/plugins/<id>/（manifest.toml + 可执行文件），先不启用：图片与扫描 PDF 不产生派生文本、不写 files 行也不写 coverage；设置页勾选启用后保存（提示「已保存，服务已按新设置重启」），再扫一张含中文的 PNG 与一份扫描件 PDF。期望：OCR 文字可精确/模糊搜到、命中片段来自派生 shard、预览显示派生文本，且结果仍是一文件一行；查询阶段不启动插件进程，RSTXT_HOME/logs/plugins.log 无新增行。
+- [ ] **② 插件诊断不进 #98 账本（触发词：plugins.log / 握手 / protocol_version / 失败面板）** — 把 manifest 的 protocol_version 改成与宿主不一致后启用并扫描：期望 RSTXT_HOME/logs/plugins.log 出现 faulted 诊断行，「失败与覆盖度」面板不出现该图片/扫描件的失败行、coverage 计数不增加；修回版本并重启后可正常派生。

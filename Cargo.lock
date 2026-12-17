@@ -3784,6 +3784,7 @@ version = "0.1.0"
 dependencies = [
  "rstxt-core",
  "rstxt-parsers",
+ "rstxt-plugins",
  "rstxt-service",
  "serde",
  "serde_json",
@@ -3837,6 +3838,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rstxt-plugins"
+version = "0.1.0"
+dependencies = [
+ "rstxt-core",
+ "rstxt-parsers",
+ "serde",
+ "serde_json",
+ "toml 1.1.6+spec-1.1.0",
+]
+
+[[package]]
 name = "rstxt-service"
 version = "0.1.0"
 dependencies = [
@@ -3844,6 +3856,7 @@ dependencies = [
  "notify",
  "rstxt-core",
  "rstxt-parsers",
+ "rstxt-plugins",
  "serde",
  "serde_json",
  "tantivy",

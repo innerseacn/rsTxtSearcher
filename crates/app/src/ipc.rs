@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -1040,6 +1041,51 @@ pub fn config_get(state: State<'_, AppState>) -> Result<Config, String> {
     config::load(&state.config_path).map_err(|e| e.to_string())
 }
 
+/// One discovered first-party plugin for the settings page (#319). The
+/// manifest supplies option declarations; config.toml supplies the enabled
+/// flag and the current values, both round-tripped through Config.
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginOut {
+    pub id: String,
+    pub version: String,
+    pub protocol_version: u32,
+    pub extensions: Vec<String>,
+    pub no_text_layer: bool,
+    pub options: Vec<rstxt_plugins::manifest::OptionDecl>,
+    pub enabled: bool,
+    pub values: BTreeMap<String, String>,
+}
+
+#[tauri::command]
+pub fn plugin_list(state: State<'_, AppState>) -> Result<Vec<PluginOut>, String> {
+    let cfg = config::load(&state.config_path).unwrap_or_default();
+    let data_dir = state
+        .config_path
+        .parent()
+        .ok_or("config has no parent")?
+        .to_path_buf();
+    let discovered = rstxt_plugins::discover(
+        &data_dir.join("plugins"),
+        &data_dir.join("logs").join("plugins.log"),
+    );
+    Ok(discovered
+        .into_iter()
+        .map(|d| {
+            let saved = cfg.plugins.get(&d.manifest.id);
+            PluginOut {
+                id: d.manifest.id.clone(),
+                version: d.manifest.version.clone(),
+                protocol_version: d.manifest.protocol_version,
+                extensions: d.manifest.claims.extensions.clone(),
+                no_text_layer: d.manifest.claims.no_text_layer,
+                options: d.manifest.options.clone(),
+                enabled: saved.map(|s| s.enabled).unwrap_or(false),
+                values: saved.map(|s| s.options.clone()).unwrap_or_default(),
+            }
+        })
+        .collect())
+}
+
 /// One step the backend actually executed for a save (#304). `effect` is the
 /// `Effect::as_str` wire name and `source` the `EffectSource::label` — ADR-0005
 /// and ADR-0002 stay encoded as sources, never re-inferred by the UI.
@@ -1092,6 +1138,14 @@ fn config_from_payload(payload: &serde_json::Value, old: &Config) -> Result<Conf
         // disk. Never `if is_empty() { old }` — that would also undo a real
         // clear.
         None => cfg.local_index_roots = old.local_index_roots.clone(),
+    }
+    // #319: same keep-vs-clear contract for plugin settings. An older front
+    // end that omits plugins must not silently disable installed plugins.
+    match payload.get("plugins") {
+        Some(value) => {
+            cfg.plugins = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        }
+        None => cfg.plugins = old.plugins.clone(),
     }
     Ok(cfg)
 }

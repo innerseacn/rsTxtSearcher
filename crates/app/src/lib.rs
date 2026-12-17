@@ -82,6 +82,7 @@ pub fn run() {
             ipc::preview_table,
             ipc::config_get,
             ipc::config_set,
+            ipc::plugin_list,
             ipc::hotkey_check,
             ipc::autostart_get,
             ipc::autostart_set,

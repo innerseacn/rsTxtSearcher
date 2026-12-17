@@ -266,6 +266,32 @@ impl Service {
 
         std::fs::create_dir_all(data_dir)?;
 
+        // #319/#324: inject the format table from built-ins plus the path
+        // claims of enabled first-party plugins. A replaceable table (not a
+        // one-shot OnceLock) is required because config_set rebuilds the
+        // service in-process when the enabled set changes.
+        let plugins_log = data_dir.join("logs").join("plugins.log");
+        let discovered = rstxt_plugins::discover(&data_dir.join("plugins"), &plugins_log);
+        let claims: Vec<rstxt_plugins::PluginClaim> = discovered
+            .iter()
+            .filter(|d| {
+                cfg.plugins
+                    .get(&d.manifest.id)
+                    .map(|s| s.enabled)
+                    .unwrap_or(false)
+            })
+            .map(|d| rstxt_plugins::PluginClaim::new(&d.manifest))
+            .collect();
+        let plugin_host = Arc::new(rstxt_plugins::PluginHost::new(discovered, &cfg.plugins, plugins_log));
+        let mut format_table = rstxt_parsers::default_registry();
+        // #324 A1.1: claims are path predicates, NOT Extractors. They only
+        // make is_extractable answer true; no plugin enters the built-in
+        // find()/extract() path, so one-file-one-Extracted stays intact.
+        for claim in claims {
+            format_table.register_claim(Arc::new(claim));
+        }
+        rstxt_parsers::install_registry(format_table);
+
         // Same derived-pair pre-flight as `setup_state`: start_in is also
         // entered directly (service restart after settings save, tests), and
         // the registry open below must see a wiped baseline on mismatch.
@@ -299,7 +325,8 @@ impl Service {
             )
             // stage 4: never index a configured in-place root into the global
             // library; stale rows from older builds are swept on the first scan.
-            .with_local_roots(local_roots.clone()),
+            .with_local_roots(local_roots.clone())
+            .with_plugins(plugin_host.clone()),
         ));
         let scanning = Arc::new(AtomicBool::new(false));
         let last_progress = Arc::new(Mutex::new(None));
@@ -934,7 +961,11 @@ fn run_scan(
     };
     {
         let mut guard = scanner.lock().unwrap_or_else(PoisonError::into_inner);
+        // #319/#324: the real batch boundary is here, not at commit() — the
+        // watcher and the 200-op gate also commit and would kill a plugin.
+        guard.begin_plugin_batch();
         let result = guard.scan_cancellable(roots, stop, &emit);
+        guard.end_plugin_batch();
         if let Ok(final_progress) = result {
             emit(&final_progress);
         }
