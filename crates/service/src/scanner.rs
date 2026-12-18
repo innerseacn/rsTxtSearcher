@@ -2269,4 +2269,406 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    fn scanner_for_host(
+        base: &std::path::Path,
+        host: Arc<PluginHost>,
+    ) -> (Scanner, tantivy::IndexReader, PathBuf) {
+        let corpus = base.join("corpus");
+        let data = base.join("data");
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let registry = Registry::open(&data.join("meta.db")).unwrap();
+        let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
+        let reader = index.reader().unwrap();
+        let indexer = Indexer::new(index.clone(), 1, 15_000_000).unwrap();
+        let cfg = Config { include_roots: vec![corpus.clone()], ..Default::default() };
+        let scanner = Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"))
+            .with_plugins(host);
+        (scanner, reader, corpus)
+    }
+
+    fn scanner_with_plugin(
+        base: &std::path::Path,
+        plugins: &[(&str, &str, &str)],
+    ) -> (Scanner, tantivy::IndexReader, PathBuf) {
+        let (host, _log) = plugin_host_for(base, plugins);
+        scanner_for_host(base, host)
+    }
+
+    fn fresh_registry(base: &std::path::Path) -> Registry {
+        Registry::open(&base.join("data").join("meta.db")).unwrap()
+    }
+
+    /// #320: an image with no built-in extractor, claimed by a plugin, gets
+    /// derived text as the leading labeled shard. Snippet and preview read
+    /// that shard through the unchanged core APIs.
+    #[test]
+    fn derived_text_is_leading_labeled_shard_and_is_searchable() {
+        let base = std::env::temp_dir()
+            .join(format!("rstxt-derived-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (mut scanner, reader, corpus) =
+            scanner_with_plugin(&base, &[("ocr", "ok", "派生正文关键词")]);
+        let file = corpus.join("shot.rstxtimg");
+        std::fs::write(&file, b"not readable as text").unwrap();
+        let path = file.to_string_lossy().into_owned();
+
+        assert_eq!(
+            scanner.extract_and_store(&file, 1, 20, None, None)
+                .unwrap_or_else(|_| panic!("extract_and_store failed")),
+            UpdateOutcome::Indexed
+        );
+        scanner.commit().unwrap();
+        reader.reload().unwrap();
+
+        let shards = rstxt_core::indexer::get_stored_shards(&reader, &path, 16).unwrap();
+        assert_eq!(shards.len(), 2, "{shards:?}");
+        assert_eq!(shards[0].ordinal, 0);
+        assert_eq!(shards[0].label, "ocr", "source label is the plugin id");
+        assert_eq!(shards[0].text, "派生正文关键词");
+        assert_eq!(shards[1].ordinal, 1);
+        assert_eq!(shards[1].label, "");
+        assert_eq!(shards[1].text, "", "image has no built-in body");
+        assert_eq!(
+            rstxt_core::indexer::get_stored_content(&reader, &path).as_deref(),
+            Some("派生正文关键词")
+        );
+
+        let snip = rstxt_core::search::snippet_for_path(
+            &reader,
+            &path,
+            "派生正文",
+            &rstxt_core::search::SearchOptions::default(),
+        )
+        .unwrap()
+        .expect("derived shard matches");
+        assert!(snip.text.contains("派生正文"), "{:?}", snip.text);
+        assert!(!snip.highlights.is_empty());
+
+        let reg = fresh_registry(&base);
+        let rec = reg.get(&path).unwrap().unwrap();
+        assert_eq!(rec.status, FileStatus::Indexed);
+        assert!(!rec.no_text_layer);
+        assert_eq!(reg.count_unsupported_files().unwrap(), 0, "no coverage row");
+        assert!(reg.list_failed().unwrap().is_empty(), "no failure row");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #320/#324: a scanned PDF with no_text_layer=1 is filtered on the
+    /// already-extracted signal, never re-parsed; its derived text drives
+    /// preview + snippet from the leading shard.
+    #[test]
+    fn scanned_pdf_derived_text_drives_preview_and_snippet() {
+        let base = std::env::temp_dir()
+            .join(format!("rstxt-derived-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (mut scanner, reader, corpus) =
+            scanner_with_plugin(&base, &[("ocr", "ok", "扫描件派生正文")]);
+        let file = corpus.join("scan.pdf");
+        std::fs::write(&file, b"%PDF-1.4 fake").unwrap();
+        let path = file.to_string_lossy().into_owned();
+
+        let outcome = scanner
+            .store_extracted(
+                &file,
+                1,
+                13,
+                None,
+                Ok(rstxt_parsers::Extracted {
+                    text: String::new(),
+                    truncated: false,
+                    no_text_layer: true,
+                }),
+            )
+            .unwrap_or_else(|_| panic!("store_extracted failed"));
+        assert_eq!(outcome, UpdateOutcome::Indexed);
+        scanner.commit().unwrap();
+        reader.reload().unwrap();
+
+        let shards = rstxt_core::indexer::get_stored_shards(&reader, &path, 16).unwrap();
+        assert_eq!(shards.len(), 2, "{shards:?}");
+        assert_eq!(shards[0].ordinal, 0);
+        assert_eq!(shards[0].label, "ocr");
+        assert_eq!(shards[0].text, "扫描件派生正文");
+        assert_eq!(shards[1].ordinal, 1);
+        assert_eq!(shards[1].label, "");
+        assert_eq!(shards[1].text, "");
+
+        let preview = rstxt_core::preview::preview_of(&reader, &path, None);
+        assert_eq!(preview.source, rstxt_core::preview::PreviewSource::Extract);
+        assert_eq!(preview.text.as_deref(), Some("扫描件派生正文"));
+        let snip = rstxt_core::search::snippet_for_path(
+            &reader,
+            &path,
+            "扫描件",
+            &rstxt_core::search::SearchOptions::default(),
+        )
+        .unwrap()
+        .expect("derived shard matches");
+        assert!(snip.text.contains("扫描件"), "{:?}", snip.text);
+
+        let reg = fresh_registry(&base);
+        let rec = reg.get(&path).unwrap().unwrap();
+        assert_eq!(rec.status, FileStatus::Indexed);
+        assert!(rec.no_text_layer, "scan signal carried into the files row");
+        assert_eq!(reg.count_unsupported_files().unwrap(), 0, "never a coverage row");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #320: with several plugins claiming one path, shards stack in discovery
+    /// order (id-sorted) and each keeps its own id label.
+    #[test]
+    fn multiple_plugins_keep_stable_shard_order_and_labels() {
+        let base = std::env::temp_dir()
+            .join(format!("rstxt-derived-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (mut scanner, reader, corpus) = scanner_with_plugin(
+            &base,
+            &[("alpha", "ok", "甲派生"), ("beta", "ok", "乙派生")],
+        );
+        let file = corpus.join("many.rstxtimg");
+        std::fs::write(&file, b"image bytes").unwrap();
+        let path = file.to_string_lossy().into_owned();
+
+        assert_eq!(
+            scanner.extract_and_store(&file, 1, 11, None, None)
+                .unwrap_or_else(|_| panic!("extract_and_store failed")),
+            UpdateOutcome::Indexed
+        );
+        scanner.commit().unwrap();
+        reader.reload().unwrap();
+
+        let shards = rstxt_core::indexer::get_stored_shards(&reader, &path, 16).unwrap();
+        assert_eq!(shards.len(), 3, "{shards:?}");
+        let got: Vec<(i64, &str, &str)> = shards
+            .iter()
+            .map(|s| (s.ordinal, s.label.as_str(), s.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(0, "alpha", "甲派生"), (1, "beta", "乙派生"), (2, "", "")]
+        );
+        for id in ["alpha", "beta"] {
+            let dir = base.join("plugins").join(id);
+            assert_eq!(
+                mock_plugin_support::read_lines(&dir, "requests.log").len(),
+                1,
+                "{id} derived exactly once"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #320/#316: an unknown engine code falls back to Parse, the detail
+    /// carries the plugin id, and the failed row never shares the coverage
+    /// ledger with the unsupported row that existed for the same path.
+    #[test]
+    fn plugin_unknown_code_falls_back_to_parse_without_coverage_overlap() {
+        let base = std::env::temp_dir().join(format!("rstxt-derived-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let corpus = base.join("corpus");
+        let data = base.join("data");
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let file = corpus.join("shot.rstxtimg");
+        std::fs::write(&file, b"image bytes").unwrap();
+        let path = file.to_string_lossy().into_owned();
+
+        // Before a plugin claims the path it is an unsupported file.
+        {
+            let registry = Registry::open(&data.join("meta.db")).unwrap();
+            let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
+            let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+            let cfg = Config { include_roots: vec![corpus.clone()], ..Default::default() };
+            let mut scanner = Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"));
+            assert_eq!(
+                scanner.extract_and_store(&file, 1, 11, None, None)
+                .unwrap_or_else(|_| panic!("extract_and_store failed")),
+                UpdateOutcome::Unsupported
+            );
+            scanner.commit().unwrap();
+        }
+        let reg = fresh_registry(&base);
+        assert_eq!(reg.count_unsupported_files().unwrap(), 1);
+        assert_eq!(reg.count_failed().unwrap(), 0);
+
+        // A plugin now claims the path and reports an unknown error code.
+        let (mut scanner, reader, plugin_corpus) =
+            scanner_with_plugin(&base, &[("ocr", "error_unknown", "")]);
+        let file = plugin_corpus.join("shot.rstxtimg");
+        assert_eq!(
+            scanner.extract_and_store(&file, 1, 11, None, None)
+                .unwrap_or_else(|_| panic!("extract_and_store failed")),
+            UpdateOutcome::Failed
+        );
+        scanner.commit().unwrap();
+        reader.reload().unwrap();
+
+        let reg = fresh_registry(&base);
+        let rec = reg.get(&path).unwrap().unwrap();
+        assert_eq!(rec.status, FileStatus::Failed(FailReason::Parse), "unknown code -> Parse");
+        assert_eq!(rec.fail_detail.as_deref(), Some("[ocr] WHAT: unknown code"));
+        assert_eq!(reg.count_failed().unwrap(), 1);
+        assert_eq!(reg.count_unsupported_files().unwrap(), 0, "two ledgers stay disjoint");
+        assert!(reg.list_unsupported_exts().unwrap().is_empty());
+        assert!(reg.list_unsupported_files().unwrap().is_empty());
+        assert!(
+            rstxt_core::indexer::get_stored_shards(&reader, &path, 16).is_none(),
+            "a failed file is never indexed"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #320/#324 invariant: a claimed text/Office/PDF path that still has a
+    /// built-in body never reaches derive, and its single-shard shape, preview
+    /// and snippet are byte-for-byte the built-in ones.
+    #[test]
+    fn built_in_bodies_are_never_derived_and_keep_single_shard_shape() {
+        let base = std::env::temp_dir()
+            .join(format!("rstxt-no-derive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let plugins_root = base.join("plugins");
+        let dir = mock_plugin_support::install_mock_plugin(&plugins_root, "ocr", "ok");
+        mock_plugin_support::set_reply(&dir, "SHOULD_NOT_APPEAR");
+        let manifest = std::fs::read_to_string(dir.join("manifest.toml")).unwrap();
+        std::fs::write(
+            dir.join("manifest.toml"),
+            manifest.replace(
+                r#"extensions = ["rstxtimg", "pdf"]"#,
+                r#"extensions = ["txt", "pdf", "docx"]"#,
+            ),
+        )
+        .unwrap();
+        let log = base.join("logs").join("plugins.log");
+        let discovered = rstxt_plugins::discover(&plugins_root, &log);
+        let settings = std::collections::BTreeMap::from([(
+            "ocr".to_string(),
+            rstxt_plugins::PluginConfig { enabled: true, ..Default::default() },
+        )]);
+        let host = Arc::new(PluginHost::new(discovered, &settings, log));
+        let (mut scanner, reader, corpus) = scanner_for_host(&base, host);
+
+        let txt = corpus.join("a.txt");
+        let pdf = corpus.join("b.pdf");
+        let docx = corpus.join("c.docx");
+        std::fs::write(&txt, "北京天安门 普通文本").unwrap();
+        std::fs::write(&pdf, b"%PDF-1.4 fake").unwrap();
+        std::fs::write(&docx, b"PK fake").unwrap();
+        let txt_path = txt.to_string_lossy().into_owned();
+        let pdf_path = pdf.to_string_lossy().into_owned();
+        let docx_path = docx.to_string_lossy().into_owned();
+
+        assert_eq!(
+            scanner.extract_and_store(&txt, 1, 30, None, None)
+                .unwrap_or_else(|_| panic!("extract_and_store failed")),
+            UpdateOutcome::Indexed
+        );
+        for (file, body) in [(&pdf, "PDF 文本层正文"), (&docx, "Office 正文")] {
+            assert_eq!(
+                scanner
+                    .store_extracted(
+                        file,
+                        1,
+                        9,
+                        None,
+                        Ok(rstxt_parsers::Extracted {
+                            text: body.to_string(),
+                            truncated: false,
+                            no_text_layer: false,
+                        }),
+                    )
+                    .unwrap_or_else(|_| panic!("store_extracted failed")),
+                UpdateOutcome::Indexed
+            );
+        }
+        scanner.commit().unwrap();
+        reader.reload().unwrap();
+
+        assert!(
+            mock_plugin_support::read_lines(&dir, "requests.log").is_empty(),
+            "built-in bodies never call derive"
+        );
+        assert!(mock_plugin_support::read_lines(&dir, "starts.log").is_empty());
+
+        for (path, body, query) in [
+            (txt_path.as_str(), "北京天安门 普通文本", "北京"),
+            (pdf_path.as_str(), "PDF 文本层正文", "正文"),
+            (docx_path.as_str(), "Office 正文", "正文"),
+        ] {
+            let shards = rstxt_core::indexer::get_stored_shards(&reader, path, 16).unwrap();
+            assert_eq!(shards.len(), 1, "{path}: {shards:?}");
+            assert_eq!(shards[0].ordinal, 0);
+            assert_eq!(shards[0].label, "");
+            assert_eq!(shards[0].text, body);
+            let snip = rstxt_core::search::snippet_for_path(
+                &reader,
+                path,
+                query,
+                &rstxt_core::search::SearchOptions::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(snip.text.contains(body), "{path}: {:?}", snip.text);
+        }
+
+        let txt_preview = rstxt_core::preview::preview_of(&reader, &txt_path, None);
+        assert_eq!(txt_preview.source, rstxt_core::preview::PreviewSource::Disk);
+        assert_eq!(txt_preview.text.as_deref(), Some("北京天安门 普通文本"));
+        let pdf_preview = rstxt_core::preview::preview_of(&reader, &pdf_path, None);
+        assert_eq!(pdf_preview.text.as_deref(), Some("PDF 文本层正文"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #320 invariant: with no plugin host attached at all, the built-in path
+    /// keeps the exact single-shard shape, preview and snippet.
+    #[test]
+    fn no_plugin_text_file_keeps_legacy_single_shard_shape() {
+        let base = std::env::temp_dir()
+            .join(format!("rstxt-no-plugin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let corpus = base.join("corpus");
+        let data = base.join("data");
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let file = corpus.join("a.txt");
+        std::fs::write(&file, "北京天安门 普通文本").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let registry = Registry::open(&data.join("meta.db")).unwrap();
+        let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
+        let reader = index.reader().unwrap();
+        let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+        let cfg = Config { include_roots: vec![corpus], ..Default::default() };
+        let mut scanner = Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"));
+        assert_eq!(
+            scanner.extract_and_store(&file, 1, 30, None, None)
+                .unwrap_or_else(|_| panic!("extract_and_store failed")),
+            UpdateOutcome::Indexed
+        );
+        scanner.commit().unwrap();
+        reader.reload().unwrap();
+
+        let shards = rstxt_core::indexer::get_stored_shards(&reader, &path, 16).unwrap();
+        assert_eq!(shards.len(), 1, "{shards:?}");
+        assert_eq!(shards[0].ordinal, 0);
+        assert_eq!(shards[0].label, "");
+        assert_eq!(shards[0].text, "北京天安门 普通文本");
+        assert_eq!(
+            rstxt_core::indexer::get_stored_content(&reader, &path).as_deref(),
+            Some("北京天安门 普通文本")
+        );
+        let preview = rstxt_core::preview::preview_of(&reader, &path, None);
+        assert_eq!(preview.source, rstxt_core::preview::PreviewSource::Disk);
+        assert_eq!(preview.text.as_deref(), Some("北京天安门 普通文本"));
+        let snip = rstxt_core::search::snippet_for_path(
+            &reader,
+            &path,
+            "北京",
+            &rstxt_core::search::SearchOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(snip.text.contains("北京天安门 普通文本"), "{:?}", snip.text);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }
