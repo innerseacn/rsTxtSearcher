@@ -43,8 +43,8 @@
 
 本会话实际执行结果（Windows 原生 PowerShell，经 `/mnt/c` 互操作）：
 
-- `-SelfTest`：**54 / 54 项 `SELFTEST ok`，`SELFTEST RESULT: PASS`，退出码 0**
-  （覆盖：13 张样本与 5 类数量；理想引擎下每样本 `char_acc = 1.0`、竖排顺序 1.0、表格召回 1.0 且粘连词 0、低对比度行召回 1.0；退化引擎下 `char_acc` 精确等于 `1 − 1/len`、竖排顺序降到 0.75、表格召回降到 0.8889、出现 1 个粘连词；判档函数真值表——含**延迟 2500 ms 时质量全达标仍 `pass=false`**；预声明判决分支 8 组（fast 达标→fast、fast 与 best 都达标→fast、fast 未跑→未出、fast 未达标而 best 未跑→未出、仅 best 达标→best、两档均跑且均未达标→escalate、都未跑→未出、fast 质量达标但延迟未过→不得定档）；`-ExtraDir` 的数组合并不丢记录，且合并后的 `manifest.json` 为纯文本 JSON（无 `PSPath` 等 provider 元数据））。
+- `-SelfTest`：**63 / 63 项 `SELFTEST ok`，`SELFTEST RESULT: PASS`，退出码 0**
+  （覆盖：13 张样本与 5 类数量；理想引擎下每样本 `char_acc = 1.0`、竖排顺序 1.0、表格召回 1.0 且粘连词 0、低对比度行召回 1.0；退化引擎下 `char_acc` 精确等于 `1 − 1/len`、竖排顺序降到 0.75、表格召回降到 0.8889、出现 1 个粘连词；判档函数真值表——含**延迟 2500 ms 时质量全达标仍 `pass=false`**；**运行有效性**（非零 exit / 空 TSV → 未出，绝不当成 `char_acc=0` 的质量失败）；预声明判决分支真值表（fast 达标→fast、fast 与 best 都达标→fast、fast 未跑→未出、fast 未达标而 best 未跑→未出、fast 运行错误→未出、仅 best 达标→best、两档均有效且质量均未达标→escalate、都未跑→未出、质量达标仅延迟未过→`pending_latency` 不自动换引擎、fast 延迟未过而 best 达标→best）；`-ExtraDir` 的数组合并不丢记录，且合并后的 `manifest.json` 为纯文本 JSON（无 `PSPath` 等 provider 元数据））。
 - `-GenerateOnly`：13 张 PNG + `manifest.json`，退出码 0（样本大小见 §3）；带 `-ExtraDir` 时 14 条、`manifest.json` 18,469 B（[实测]）。
 - 缺 `-TesseractExe` 的正式调用：退出码 1，报错「TesseractExe is required ... Nothing was measured.」，不写任何结果数字。
 - 人工目检渲染样本（`zh_screenshot_01`、`zh_screenshot_03`、`vertical_01`、`vertical_03`、`table_01`、`lowcontrast_01`、`a4_scan_01`）：无豆腐块、无裁切；竖排四列按右→左排布、列内自上而下；表格网格线与文字不重叠；低对比度 `#777777` on `#8A8A8A` 肉眼可辨但偏暗（符合设计）。
@@ -152,13 +152,13 @@
 
 ## 6. 预声明判决（供执行票自验）
 
-规则在跑之前写死（`Get-TierVerdict` 判「档是否达标」，`Get-Decision` 判「验收口径」，均有自检真值表），判完不改：
+规则在跑之前写死（`Get-TierVerdict` 判「档是否达标」，`Get-Decision` 判「验收口径」，均有自检真值表），判完不改。档位只有「已跑且每次调用 exit=0 且有词级 TSV 输出」才算**可判**；运行错误按未出处理，绝不当成质量未达标：
 
-1. 四项质量阈值（中文截图 / 竖排 / 表格含不粘连 / 低对比度）**且** 1080p P50 ≤ 2000 ms 全达标 → 验收口径定 **`tessdata_fast`** 档（fast 达标即定档，不要求 best 也跑过）；
-2. `fast` 已实跑且未达标、**`tessdata_best`** 质量阈值 + 延迟全达标 → 验收口径定 **`tessdata_best`** 档，并记模型体积代价（纸面：`chi_sim` best 13,077,423 B vs fast 2,469,156 B；三件套合计实测字节由脚本记录到 `spike-results.json`）；
-3. **两档均已实跑且均未达标** → 回 #318 定案改评第二引擎（Paddle，须先闭合许可）；
-4. 任一档未实际运行且没有「已跑且达标」的档（例如 fast 未达标而 best 未跑、或两档都没跑）→ 判 **未出**，不定档、**不输出 escalate**（未跑档位不得被当作「不达标」）；
-5. 质量项全达标但延迟未过的档不算达标，判决文本里会记「质量项达标但 1080p P50 未过 2000 ms」，不得据此定档。
+1. `fast` 可判且四项质量阈值（中文截图 / 竖排 / 表格含不粘连 / 低对比度）**且** 1080p P50 ≤ 2000 ms 全达标 → 验收口径定 **`tessdata_fast`** 档（fast 达标即定档，不要求 best 也跑过）；
+2. `fast` 未达标 / 未出，**`tessdata_best`** 可判且质量阈值 + 延迟全达标 → 验收口径定 **`tessdata_best`** 档，并记模型体积代价（纸面：`chi_sim` best 13,077,423 B vs fast 2,469,156 B；三件套合计实测字节由脚本记录到 `spike-results.json`；fast 未出时记「fast 未出无基线」）；
+3. **两档均可判且质量阈值均未达标** → 回 #318 定案改评第二引擎（Paddle，须先闭合许可）；
+4. 未跑或运行错误（exit ≠ 0 / 空 TSV）的档位按 **未出 / 运行错误**，不参与判档；没有「已跑且达标」的档 → 判 **未出**，不定档、**不输出 escalate**（未出档位不得被当作「不达标」）；
+5. 质量项全达标但延迟未过的档不算达标 → 判 **`pending_latency`（未定档）**，文本记「质量项达标但 1080p P50 未过 2000 ms」；spec 无「仅延迟未过」的换引擎分支，**不自动回 #318 改评**；另一档未出时同样 `pending_latency`，待补齐后重跑。
 
 **当前判决：未出（未定档，阻塞 #323）。** `summary.md` / `spike-results.json` 生成后，把 §5 两张「实测」列与这里的判决填上，再把判决写进 #323 的验收节。
 
@@ -213,7 +213,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spike.ps1 `
 ```powershell
 # 在 Windows PowerShell 5.1 下（经 /mnt/c 互操作执行）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spike.ps1 -SelfTest
-# -> 54 checks ok, SELFTEST RESULT: PASS, exit 0
+# -> 63 checks ok, SELFTEST RESULT: PASS, exit 0
 
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spike.ps1 -GenerateOnly
 # -> 13 PNG + manifest.json, exit 0

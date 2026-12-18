@@ -519,6 +519,20 @@ function Get-TsvLines($words) {
 
 function Get-TsvText($words) { return ((Get-TsvLines $words) -join " ") }
 
+# A tier is usable only when every invocation exited 0 AND the analysed TSV
+# carries word-level rows. A wrong --tessdata-dir, a missing DLL or a crashed
+# engine shows up here and must be reported as an environment/run error (未出)
+# — never scored as char_acc 0, which would masquerade as "quality failed".
+function Get-RunErrors([string]$id, $exitCodes, [string]$tsvPath) {
+  $errs = New-Object System.Collections.ArrayList
+  for ($i = 0; $i -lt $exitCodes.Count; $i++) {
+    if ($exitCodes[$i] -ne 0) { [void]$errs.Add(("{0} run {1}: exit {2}" -f $id, ($i + 1), $exitCodes[$i])) }
+  }
+  $words = @(Read-TsvWords $tsvPath)
+  if ($words.Count -eq 0) { [void]$errs.Add(("{0}: no word-level TSV output" -f $id)) }
+  return @($errs)
+}
+
 # ---------------------------------------------------------------------------
 # Metrics
 # ---------------------------------------------------------------------------
@@ -712,9 +726,31 @@ function Invoke-TesseractRun([string]$exe, [string]$img, [string]$outBase, [stri
   $argLine = '"{0}" "{1}" -l {2} --tessdata-dir "{3}" --psm 3 tsv' -f $img, $outBase, $script:Langs, $tessdata
   $stdout = "$outBase.stdout.txt"
   $stderr = "$outBase.stderr.txt"
+
+  # System.Diagnostics.Process (not Start-Process -PassThru): Windows PowerShell
+  # 5.1 leaves `$proc.ExitCode` empty on Start-Process results, which would turn
+  # a non-zero engine exit into a blank code. Async readers drain the pipes so a
+  # verbose engine cannot deadlock while we poll the peak working set.
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $exe
+  $psi.Arguments = $argLine
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $proc = Start-Process -FilePath $exe -ArgumentList $argLine -PassThru -NoNewWindow `
-            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+  try { [void]$proc.Start() }
+  catch {
+    $sw.Stop()
+    Write-Utf8 $stdout ""
+    Write-Utf8 $stderr ("failed to start: " + $_.Exception.Message)
+    return @{ exit_code = -1; ms = 0.0; peak_mb = 0.0; tsv = "$outBase.tsv"; stderr = $stderr }
+  }
+  $outTask = $proc.StandardOutput.ReadToEndAsync()
+  $errTask = $proc.StandardError.ReadToEndAsync()
   $peak = 0L
   while (-not $proc.HasExited) {
     try {
@@ -725,8 +761,17 @@ function Invoke-TesseractRun([string]$exe, [string]$img, [string]$outBase, [stri
   }
   $proc.WaitForExit()
   $sw.Stop()
+  $exitCode = $proc.ExitCode
+  $proc.Dispose()
+
+  $outText = ""; $errText = ""
+  try { $outText = $outTask.GetAwaiter().GetResult() } catch { }
+  try { $errText = $errTask.GetAwaiter().GetResult() } catch { }
+  Write-Utf8 $stdout $outText
+  Write-Utf8 $stderr $errText
+
   return @{
-    exit_code = $proc.ExitCode
+    exit_code = $exitCode
     ms        = [Math]::Round($sw.Elapsed.TotalMilliseconds, 1)
     peak_mb   = [Math]::Round($peak / 1MB, 1)
     tsv       = "$outBase.tsv"
@@ -754,6 +799,7 @@ function Get-TierMetrics($samples, [string]$tier, [string]$exe, [string]$tessdat
   $latencies = New-Object System.Collections.ArrayList       # 1920x1080 images only
   $latenciesPortrait = New-Object System.Collections.ArrayList
   $latenciesA4 = New-Object System.Collections.ArrayList
+  $tierErrors = New-Object System.Collections.ArrayList
 
   foreach ($s in $samples) {
     $img = if ([System.IO.Path]::IsPathRooted($s.image)) { $s.image } else { Join-Path $OutDir $s.image }
@@ -771,6 +817,7 @@ function Get-TierMetrics($samples, [string]$tier, [string]$exe, [string]$tessdat
       if ($res.exit_code -ne 0) { Say ("  ! " + $tier + "/" + $s.id + " run " + $r + " exit=" + $res.exit_code) }
     }
     $words = Read-TsvWords $tsvForMetrics
+    foreach ($e in (Get-RunErrors $s.id $exitCodes $tsvForMetrics)) { [void]$tierErrors.Add($e) }
     $m = Measure-Sample $s $words
     $m.latency_ms_median = Get-Percentile $ms 0.5
     $m.latency_ms_min    = ($ms | Measure-Object -Minimum).Minimum
@@ -812,6 +859,8 @@ function Get-TierMetrics($samples, [string]$tier, [string]$exe, [string]$tessdat
 
   return [ordered]@{
     ran = $true
+    valid = ($tierErrors.Count -eq 0)
+    errors = @($tierErrors)
     tessdata_dir = $tessdata
     samples_scored = $perImage.Count
     per_image = @($perImage)
@@ -865,44 +914,73 @@ function Get-TierVerdict($tierResult) {
   }
 }
 
-# Pre-declared decision rule (#322 step 4 / doc §6). A tier that never ran is
-# "未出" — it must not be reported as passing, and a missing tier must not turn
-# "fast failed" into "both tiers failed" (escalate).
+# Pre-declared decision rule (#322 step 4 / doc §6). A tier is "usable" only
+# when it actually ran AND every invocation exited 0 with word-level output
+# (Get-RunErrors): an engine/environment error is 未出, never a 0-accuracy
+# failure. A tier that never ran is 未出 — it is never a pass and never turns
+# into "both tiers failed" -> escalate. A tier whose quality items pass but
+# whose 1080p P50 misses the latency gate gets its own pending branch; #318
+# has no engine-swap ruling for that case, so it must not be called a quality
+# failure.
 function Get-Decision($verdicts, $tiers) {
-  $fastRan = [bool]($tiers.Contains("fast") -and $tiers["fast"].ran)
-  $bestRan = [bool]($tiers.Contains("best") -and $tiers["best"].ran)
-  $fastV = if ($fastRan) { $verdicts["fast"] } else { $null }
-  $bestV = if ($bestRan) { $verdicts["best"] } else { $null }
+  $fastUsable = [bool]($tiers.Contains("fast") -and $tiers["fast"].ran -and $tiers["fast"].valid)
+  $bestUsable = [bool]($tiers.Contains("best") -and $tiers["best"].ran -and $tiers["best"].valid)
+  $fastV = if ($fastUsable) { $verdicts["fast"] } else { $null }
+  $bestV = if ($bestUsable) { $verdicts["best"] } else { $null }
+  $fastPass = [bool]($fastV -and $fastV.pass)
+  $bestPass = [bool]($bestV -and $bestV.pass)
+  $fastLatencyOnly = [bool]($fastV -and $fastV.quality_pass -and (-not $fastV.latency_pass))
+  $bestLatencyOnly = [bool]($bestV -and $bestV.quality_pass -and (-not $bestV.latency_pass))
+
+  $stateOf = {
+    param([string]$k, [bool]$usable, $v)
+    if ($usable) {
+      if ($v.quality_pass -and (-not $v.latency_pass)) {
+        return ($k + " 质量项达标但 1080p P50 未过 " + $script:LatencyGateMs + " ms")
+      }
+      if ($v.quality_pass) { return ($k + " 已实测达标") }
+      return ($k + " 已实测质量未达标")
+    }
+    $t = if ($tiers.Contains($k)) { $tiers[$k] } else { $null }
+    if ($t -and $t.ran) {
+      $firstErr = if ($t.errors -and $t.errors.Count -gt 0) { [string]$t.errors[0] } else { "无有效输出" }
+      return ($k + " 运行错误/未出（" + $firstErr + "）")
+    }
+    $why = if ($t -and $t.reason) { [string]$t.reason } else { "未运行" }
+    return ($k + " 未出（" + $why + "）")
+  }
 
   $decision = "未出"
   $text = ""
-  if ($fastRan -and $fastV.pass) {
+  if ($fastPass) {
     $decision = "tessdata_fast"
     $text = "验收口径定为 tessdata_fast 档（四项质量阈值全达标，1080p P50 ≤ $($script:LatencyGateMs) ms）"
-  } elseif ($fastRan -and $bestRan -and $bestV.pass) {
+  } elseif ($bestPass) {
     $decision = "tessdata_best"
-    $delta = $tiers["best"].model_total_bytes - $tiers["fast"].model_total_bytes
-    $text = "验收口径定为 tessdata_best 档（fast 未达标、best 四项质量阈值 + 延迟达标）；模型体积代价 " + $delta + " B"
-  } elseif ($fastRan -and $bestRan) {
-    $decision = "escalate"
-    $text = "两档均未达标 → 回 #318 改评第二引擎（Paddle，须先闭合许可）"
-  } else {
-    $missing = @()
-    if (-not $fastRan) { $missing += "fast" }
-    if (-not $bestRan) { $missing += "best" }
-    $text = "未出：档位 " + ($missing -join " / ") + " 未实际运行，无法判档"
-    if ($fastRan) { $text += "（fast 已实测未达标）" }
-    if ($bestRan) { $text += "（best 已实测未达标）" }
-  }
-
-  # Quality without latency is not a pass, but it must not disappear silently.
-  $notes = @()
-  foreach ($k in @("fast", "best")) {
-    if ($verdicts.Contains($k) -and $verdicts[$k].quality_pass -and -not $verdicts[$k].latency_pass) {
-      $notes += ($k + " 质量项达标但 1080p P50 未过 " + $script:LatencyGateMs + " ms")
+    $fastState = & $stateOf "fast" $fastUsable $fastV
+    $bestBytes = $tiers["best"].model_total_bytes
+    if ($tiers.Contains("fast") -and $tiers["fast"].model_total_bytes) {
+      $cost = "模型体积代价 " + ($bestBytes - $tiers["fast"].model_total_bytes) + " B（fast " +
+              $tiers["fast"].model_total_bytes + " B → best " + $bestBytes + " B）"
+    } else {
+      $cost = "模型体积代价 " + $bestBytes + " B（best 三件套合计；fast 未出无基线）"
     }
+    $text = "验收口径定为 tessdata_best 档（" + $fastState + "；best 四项质量阈值 + 延迟达标）；" + $cost
+  } elseif ($fastUsable -and $bestUsable -and ($fastLatencyOnly -or $bestLatencyOnly)) {
+    $decision = "pending_latency"
+    $text = "未定档（延迟未过）：" + (& $stateOf "fast" $fastUsable $fastV) + "；" + (& $stateOf "best" $bestUsable $bestV) +
+            "。spec 没有「质量达标仅延迟未过」的换引擎分支，不自动回 #318 改评"
+  } elseif ($fastUsable -and $bestUsable) {
+    $decision = "escalate"
+    $text = "两档质量阈值均未达标 → 回 #318 改评第二引擎（Paddle，须先闭合许可）"
+  } elseif ($fastLatencyOnly -or $bestLatencyOnly) {
+    $decision = "pending_latency"
+    $text = "未定档（延迟未过）：" + (& $stateOf "fast" $fastUsable $fastV) + "；" + (& $stateOf "best" $bestUsable $bestV) +
+            "。另一档未出，不自动回 #318 改评，待补齐后重跑"
+  } else {
+    $decision = "未出"
+    $text = "未出：无法判档（" + (& $stateOf "fast" $fastUsable $fastV) + "；" + (& $stateOf "best" $bestUsable $bestV) + "）"
   }
-  if ($notes.Count -gt 0) { $text += "；" + ($notes -join "；") }
   return @{ decision = $decision; text = $text }
 }
 
@@ -1043,6 +1121,18 @@ function Invoke-SelfTest {
   Check "degraded table recall" ($m.cell_recall -lt 1.0) ("recall=" + $m.cell_recall)
   Check "degraded table straddle" ($m.straddle_words -gt 0) ("straddle=" + $m.straddle_words)
 
+  # --- run validity: non-zero exit / empty TSV is an environment error (未出),
+  #     never a 0-accuracy quality failure ---
+  $okTsv = Join-Path $root "zh_screenshot_01-perfect.tsv"
+  $runErrs = @(Get-RunErrors "s1" @(0, 0, 0) $okTsv)
+  Check "run validity clean" ($runErrs.Count -eq 0) ("errors=" + $runErrs.Count)
+  $runErrs = @(Get-RunErrors "s1" @(0, 1, 0) $okTsv)
+  Check "run validity nonzero exit" (($runErrs.Count -eq 1) -and ($runErrs[0] -match "exit 1")) ("errors=" + ($runErrs -join "; "))
+  $emptyTsv = Join-Path $root "empty.tsv"
+  Write-Utf8 $emptyTsv ("level`tpage_num`tblock_num`tpar_num`tline_num`tword_num`tleft`ttop`twidth`theight`tconf`ttext`r`n")
+  $runErrs = @(Get-RunErrors "s1" @(0) $emptyTsv)
+  Check "run validity empty tsv" (($runErrs.Count -eq 1) -and ($runErrs[0] -match "no word-level TSV")) ("errors=" + ($runErrs -join "; "))
+
   # --- verdict rule on synthetic tiers ---
   $makeTier = {
     param($zh, $vert, $tab, $strad, $low, $latency = 1200)
@@ -1067,13 +1157,13 @@ function Invoke-SelfTest {
   $verdict = Get-TierVerdict (& $makeTier 0.96 0.85 0.92 0 0.79)
   Check "verdict lowcontrast-fail" (-not $verdict.pass) ("pass=" + $verdict.pass)
 
-  # --- pre-declared decision rule: a tier that never ran is 未出, never a pass
-  #     and never an escalate ---
+  # --- pre-declared decision rule: a tier that never ran / errored is 未出,
+  #     never a pass and never an escalate; latency-only gets its own branch ---
   $tierStub = {
-    param([bool]$fastRan, [bool]$bestRan, [int]$fastBytes = 4000, [int]$bestBytes = 6000)
+    param([bool]$fastRan, [bool]$bestRan, [bool]$fastValid = $true, [bool]$bestValid = $true, [int]$fastBytes = 4000, [int]$bestBytes = 6000)
     $st = [ordered]@{
-      fast = @{ ran = $fastRan; model_total_bytes = $fastBytes }
-      best = @{ ran = $bestRan; model_total_bytes = $bestBytes }
+      fast = @{ ran = $fastRan; valid = $fastValid; model_total_bytes = $fastBytes }
+      best = @{ ran = $bestRan; valid = $bestValid; model_total_bytes = $bestBytes }
     }
     return $st
   }
@@ -1086,17 +1176,28 @@ function Invoke-SelfTest {
   $d = Get-Decision @{ fast = $passV; best = $passV } (& $tierStub $true $true)
   Check "decision fast-beats-best" ($d.decision -eq "tessdata_fast") ("decision=" + $d.decision)
   $d = Get-Decision @{ best = $passV } (& $tierStub $false $true)
-  Check "decision fast-not-run is 未出" ($d.decision -eq "未出") ("decision=" + $d.decision)
+  Check "decision best-only pass is best" (($d.decision -eq "tessdata_best") -and ($d.text -match "fast 未出")) ("decision=" + $d.decision + " text=" + $d.text)
   $d = Get-Decision @{ fast = $failV } (& $tierStub $true $false)
   Check "decision fast-fail best-not-run is 未出" ($d.decision -eq "未出") ("decision=" + $d.decision)
+  $d = Get-Decision @{ fast = $failV } (& $tierStub $true $false $false $true)
+  Check "decision invalid-fast best-not-run is 未出" ($d.decision -eq "未出") ("decision=" + $d.decision)
+  $d = Get-Decision @{ fast = $failV } (& $tierStub $true $true $false $true)
+  Check "decision invalid-fast best-fail is 未出 not escalate" ($d.decision -eq "未出") ("decision=" + $d.decision)
   $d = Get-Decision @{ fast = $failV; best = $passV } (& $tierStub $true $true)
-  Check "decision only-best-pass" ($d.decision -eq "tessdata_best") ("decision=" + $d.decision + " text=" + $d.text)
+  Check "decision only-best-pass" (($d.decision -eq "tessdata_best") -and ($d.text -match "fast 已实测质量未达标")) ("decision=" + $d.decision + " text=" + $d.text)
   $d = Get-Decision @{ fast = $failV; best = $failV } (& $tierStub $true $true)
   Check "decision both-fail escalates" ($d.decision -eq "escalate") ("decision=" + $d.decision)
   $d = Get-Decision @{} (& $tierStub $false $false)
   Check "decision none-ran is 未出" ($d.decision -eq "未出") ("decision=" + $d.decision)
   $d = Get-Decision @{ fast = $latFailV; best = $failV } (& $tierStub $true $true)
-  Check "decision latency-fail is not a pass" ($d.decision -ne "tessdata_fast" -and $d.decision -ne "tessdata_best") ("decision=" + $d.decision)
+  Check "decision latency-only is pending_latency" ($d.decision -eq "pending_latency") ("decision=" + $d.decision)
+  Check "decision pending_latency never claims both failed" ($d.text -notmatch "两档") ("text=" + $d.text)
+  $d = Get-Decision @{ fast = $latFailV; best = $latFailV } (& $tierStub $true $true)
+  Check "decision both latency-only is pending_latency" ($d.decision -eq "pending_latency") ("decision=" + $d.decision)
+  $d = Get-Decision @{ fast = $latFailV; best = $passV } (& $tierStub $true $true)
+  Check "decision fast latency-fail best-pass is best" ($d.decision -eq "tessdata_best") ("decision=" + $d.decision)
+  $d = Get-Decision @{ fast = $latFailV } (& $tierStub $true $false)
+  Check "decision fast latency-only best-not-run is pending_latency" ($d.decision -eq "pending_latency") ("decision=" + $d.decision + " text=" + $d.text)
 
   if ($script:SelfTestFails -gt 0) {
     Say ("SELFTEST RESULT: FAIL (" + $script:SelfTestFails + " check(s))")
@@ -1150,7 +1251,7 @@ foreach ($k in @("fast", "best")) {
     Say ("tier " + $k + ": " + $tierDirs[$k] + " models=" + $chk.model_total_bytes + " B")
   } else {
     Say ("tier " + $k + ": 未出 — " + $chk.reason)
-    $tiers[$k] = [ordered]@{ ran = $false; reason = $chk.reason }
+    $tiers[$k] = [ordered]@{ ran = $false; valid = $false; reason = $chk.reason }
   }
 }
 
@@ -1166,7 +1267,7 @@ foreach ($k in @("fast", "best")) {
 # --- verdict ---
 $verdicts = [ordered]@{}
 foreach ($k in @("fast", "best")) {
-  if ($tiers[$k].ran) { $verdicts[$k] = Get-TierVerdict $tiers[$k] }
+  if ($tiers[$k].ran -and $tiers[$k].valid) { $verdicts[$k] = Get-TierVerdict $tiers[$k] }
 }
 $decisionResult = Get-Decision $verdicts $tiers
 $decision = $decisionResult.decision
@@ -1188,7 +1289,7 @@ $results = [ordered]@{
   samples       = @($samples)
   tiers         = $tiers
   verdict       = [ordered]@{
-    rule        = "fast 四项质量 + 1080p P50 <= 2000ms -> fast；fast 未达标且 best 达标 -> best（记体积代价）；两档均已跑且都不达标 -> 回 #318 改评引擎；有档位未跑 -> 未出"
+    rule        = "fast 可判且四项质量 + 1080p P50 <= 2000ms 全达标 -> fast；best 可判且全达标 -> best（记体积代价，fast 未达标/未出如实标注）；两档可判且质量均未达标 -> escalate 回 #318；质量达标仅延迟未过 -> pending_latency 未定档（不自动换引擎）；未跑或 exit_code!=0/空 TSV 的档位按未出/运行错误，不参与判档"
     fast_pass   = if ($verdicts.Contains("fast")) { $verdicts["fast"].pass } else { $null }
     best_pass   = if ($verdicts.Contains("best")) { $verdicts["best"].pass } else { $null }
     fast_quality_pass = if ($verdicts.Contains("fast")) { $verdicts["fast"].quality_pass } else { $null }
@@ -1219,7 +1320,14 @@ Add-Line "| 档 | 检查 | 实测 | 阈值 | 通过 |"
 Add-Line "| --- | --- | ---: | ---: | --- |"
 foreach ($k in @("fast", "best")) {
   if (-not $verdicts.Contains($k)) {
-    Add-Line ("| " + $k + " | 未出 | — | — | 未出 |")
+    $why = "未出"
+    if ($tiers[$k].ran -and -not $tiers[$k].valid) {
+      $firstErr = @($tiers[$k].errors) | Select-Object -First 1
+      $why = "未出（运行错误: " + $firstErr + "）"
+    } elseif (-not $tiers[$k].ran -and $tiers[$k].reason) {
+      $why = "未出（" + $tiers[$k].reason + "）"
+    }
+    Add-Line ("| " + $k + " | " + $why + " | — | — | 未出 |")
     continue
   }
   foreach ($c in $verdicts[$k].checks) {
@@ -1236,6 +1344,10 @@ Add-Line "| 档 | 样本 | 字符准确率 | 竖排顺序 | 单元格召回 | �
 Add-Line "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
 foreach ($k in @("fast", "best")) {
   if (-not $tiers[$k].ran) { continue }
+  if (-not $tiers[$k].valid) {
+    Add-Line ("| " + $k + " | 运行错误/未出（详见 spike.log 与 spike-results.json 的 errors） | — | — | — | — | — | — | — | — |")
+    continue
+  }
   foreach ($row in $tiers[$k].per_image) {
     Add-Line ("| " + $k + " | " + $row.id + " | " + $(if ($null -ne $row.char_acc) { [Math]::Round($row.char_acc, 4) } else { "—" }) +
       " | " + $(if ($null -ne $row.vertical_order) { [Math]::Round($row.vertical_order, 4) } else { "—" }) +
