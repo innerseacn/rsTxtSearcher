@@ -238,6 +238,11 @@ impl Service {
 
     /// Explicit data directory (tests / custom installs): uses the given
     /// config + roots as-is.
+    ///
+    /// #319/#324 assembly point: every call injects the replaceable format
+    /// table (built-ins + enabled plugin path claims) before building any
+    /// scanner. `ipc::start_service` calls this on each `ServiceRestart`, so
+    /// settings saves and direct `start_in` callers/tests all reinstall it.
     pub fn start_in(
         cfg: Config,
         roots: Vec<PathBuf>,
@@ -272,22 +277,17 @@ impl Service {
         // service in-process when the enabled set changes.
         let plugins_log = data_dir.join("logs").join("plugins.log");
         let discovered = rstxt_plugins::discover(&data_dir.join("plugins"), &plugins_log);
-        let claims: Vec<rstxt_plugins::PluginClaim> = discovered
-            .iter()
-            .filter(|d| {
-                cfg.plugins
-                    .get(&d.manifest.id)
-                    .map(|s| s.enabled)
-                    .unwrap_or(false)
-            })
-            .map(|d| rstxt_plugins::PluginClaim::new(&d.manifest))
-            .collect();
-        let plugin_host = Arc::new(rstxt_plugins::PluginHost::new(discovered, &cfg.plugins, plugins_log));
+        let plugin_host = Arc::new(rstxt_plugins::PluginHost::new(
+            discovered,
+            &cfg.plugins,
+            plugins_log,
+        ));
         let mut format_table = rstxt_parsers::default_registry();
         // #324 A1.1: claims are path predicates, NOT Extractors. They only
         // make is_extractable answer true; no plugin enters the built-in
-        // find()/extract() path, so one-file-one-Extracted stays intact.
-        for claim in claims {
+        // find()/extract() path, so one-file-one-Extracted stays intact. One
+        // source (the host) decides which plugins are enabled.
+        for claim in plugin_host.path_claims() {
             format_table.register_claim(Arc::new(claim));
         }
         rstxt_parsers::install_registry(format_table);
@@ -347,7 +347,7 @@ impl Service {
                 );
                 continue;
             }
-            match build_local_index(root, &cfg, &global_failures_log) {
+            match build_local_index(root, &cfg, &global_failures_log, plugin_host.clone()) {
                 Ok(set) => local_indexes.push(set),
                 Err(e) => eprintln!(
                     "rstxt: cannot create local index at {}: {e} (skipped)",
@@ -975,7 +975,12 @@ fn run_scan(
             break;
         }
         let mut guard = local.lock().unwrap_or_else(PoisonError::into_inner);
+        // Same per-batch plugin lifecycle for in-place libraries: the shared
+        // host starts lazily on the first claimed file and stops when this
+        // scan returns.
+        guard.begin_plugin_batch();
         let result = guard.scan_cancellable(std::slice::from_ref(root), stop, &emit);
+        guard.end_plugin_batch();
         if let Ok(final_progress) = result {
             emit(&final_progress);
         }
@@ -992,7 +997,12 @@ fn open_or_create_index(index_dir: &Path) -> Result<Index, ServiceError> {
 /// 三个入口（schema pre-flight / index / registry / Indexer），不引入新依赖，
 /// 也不另存指针文件。阶段 4 起该库由自己的 `Scanner` 独占写入；`local_roots`
 /// 留空——它要扫描自己的 root，不能把自身当成"别人的就地库"而跳过。
-fn build_local_index(root: &Path, cfg: &Config, failures_log: &Path) -> Result<LocalIndex, ServiceError> {
+fn build_local_index(
+    root: &Path,
+    cfg: &Config,
+    failures_log: &Path,
+    plugin_host: Arc<rstxt_plugins::PluginHost>,
+) -> Result<LocalIndex, ServiceError> {
     let data_dir = config::local_index_dir(root);
     std::fs::create_dir_all(&data_dir)?;
     // Second pre-flight for this library: `start_in` repairs existing roots
@@ -1009,12 +1019,10 @@ fn build_local_index(root: &Path, cfg: &Config, failures_log: &Path) -> Result<L
     // Second connection for report methods: SQLite allows concurrent readers
     // with the scanner's writer, and reports never wait on the scan mutex.
     let report_registry = Registry::open(&data_dir.join("meta.db"))?;
-    let scanner = Arc::new(Mutex::new(Scanner::new(
-        registry,
-        indexer,
-        cfg.clone(),
-        failures_log.to_path_buf(),
-    )));
+    let scanner = Arc::new(Mutex::new(
+        Scanner::new(registry, indexer, cfg.clone(), failures_log.to_path_buf())
+            .with_plugins(plugin_host),
+    ));
     Ok(LocalIndex {
         root: root.to_path_buf(),
         data_dir,

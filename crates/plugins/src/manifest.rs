@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use rstxt_core::category::Category;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,13 +31,18 @@ pub struct PluginManifest {
     pub requires_system_pdf_renderer: bool,
 }
 
-/// Path-level claim. Extensions are the only admission input; the
-/// no_text_layer flag is a runtime filter applied by the scanner after the
-/// built-in extraction (#324), never by the pure-path handles() predicate.
+/// Path-level claim. `extensions` and `categories` are pure-path admission
+/// inputs; categories use the nine `Category::as_str()` names (`other`, `pdf`,
+/// …) and never widen the category table. `no_text_layer` is the declared
+/// condition for PDF claims: the scanner evaluates it against the runtime
+/// `Extracted.no_text_layer` after built-in extraction (#324 A2), never inside
+/// the pure-path `handles()` predicate. Image claims ignore it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
     #[serde(default)]
     pub extensions: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
     #[serde(default)]
     pub no_text_layer: bool,
 }
@@ -134,5 +140,39 @@ pub fn log_line(log_path: &Path, message: &str) {
 pub fn load(dir: &Path) -> Result<PluginManifest, String> {
     let text = std::fs::read_to_string(dir.join("manifest.toml"))
         .map_err(|e| format!("manifest.toml: {e}"))?;
-    toml::from_str(&text).map_err(|e| format!("manifest.toml: {e}"))
+    let manifest: PluginManifest = toml::from_str(&text).map_err(|e| format!("manifest.toml: {e}"))?;
+    validate(&manifest).map_err(|e| format!("manifest.toml: {e}"))?;
+    Ok(manifest)
+}
+
+/// Contract checks that must fail at discovery (logged and skipped) instead of
+/// producing a half-working plugin later:
+/// - `enabled` is the host switch in `[plugins.<id>]`; an option with that
+///   key would either overwrite the switch (settings payload spread) or break
+///   the flattened `PluginConfig` deserialization.
+/// - `claims.categories` must name one of the nine `Category::as_str()`
+///   values; an unknown name would otherwise silently claim nothing.
+pub fn validate(manifest: &PluginManifest) -> Result<(), String> {
+    if manifest.options.iter().any(|o| o.key == "enabled") {
+        return Err("option key `enabled` is reserved for the host switch".to_string());
+    }
+    let valid_categories = [
+        Category::Text,
+        Category::Code,
+        Category::Word,
+        Category::Sheet,
+        Category::Slides,
+        Category::Pdf,
+        Category::Email,
+        Category::Archive,
+        Category::Other,
+    ]
+    .map(|c| c.as_str());
+    for category in &manifest.claims.categories {
+        let normalized = category.trim().to_ascii_lowercase();
+        if !valid_categories.contains(&normalized.as_str()) {
+            return Err(format!("unknown claimed category `{category}`"));
+        }
+    }
+    Ok(())
 }

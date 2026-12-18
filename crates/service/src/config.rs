@@ -664,6 +664,66 @@ preview_wrap = false
     }
 
     #[test]
+    fn plugins_round_trip_toml_and_json_flat_shape() {
+        // #319: config.toml `[plugins.<id>]` and IPC JSON share one flat
+        // shape: enabled + opaque option keys.
+        let path = tmp_path("plugins");
+        std::fs::write(
+            &path,
+            r#"
+[plugins.ocr]
+enabled = true
+lang = "chi_sim"
+dpi = "200"
+"#,
+        )
+        .unwrap();
+        let cfg = load(&path).unwrap();
+        let ocr = cfg.plugins.get("ocr").expect("ocr entry");
+        assert!(ocr.enabled);
+        assert_eq!(ocr.options.get("lang").map(String::as_str), Some("chi_sim"));
+        assert_eq!(ocr.options.get("dpi").map(String::as_str), Some("200"));
+
+        save(&cfg, &path).unwrap();
+        let back = load(&path).unwrap();
+        assert_eq!(back, cfg);
+        let toml_text = std::fs::read_to_string(&path).unwrap();
+        assert!(toml_text.contains("[plugins.ocr]"), "{toml_text}");
+
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            json["plugins"]["ocr"],
+            serde_json::json!({"enabled": true, "lang": "chi_sim", "dpi": "200"}),
+            "wire JSON mirrors the flattened config.toml shape"
+        );
+        let parsed: BTreeMap<String, PluginConfig> =
+            serde_json::from_value(json["plugins"].clone()).unwrap();
+        assert_eq!(parsed["ocr"], cfg.plugins["ocr"]);
+        let empty: BTreeMap<String, PluginConfig> =
+            serde_json::from_value(serde_json::json!({"ocr": {"enabled": false}})).unwrap();
+        assert!(!empty["ocr"].enabled);
+        assert!(empty["ocr"].options.is_empty());
+    }
+
+    #[test]
+    fn plugin_settings_are_scan_relevant() {
+        let mut a = Config::default();
+        let mut b = Config::default();
+        b.plugins.insert(
+            "ocr".to_string(),
+            PluginConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        assert!(!a.scan_relevant_eq(&b));
+        a.plugins = b.plugins.clone();
+        assert!(a.scan_relevant_eq(&b));
+        b.plugins.get_mut("ocr").unwrap().options.insert("lang".into(), "eng".into());
+        assert!(!a.scan_relevant_eq(&b), "option edits rebuild the service too");
+    }
+
+    #[test]
     fn save_then_load_round_trips() {
         let path = tmp_path("roundtrip");
         let cfg = Config {

@@ -44,8 +44,9 @@ pub const OCR_FEATURE_ENABLED: bool = cfg!(feature = "ocr");
 
 /// The format table and the Extractor trait are the injection seam: the
 /// service assembles a registry at startup (built-ins + plugin path claims)
-/// and installs it via install_registry. Unconditional since #319 —
-/// rstxt-plugins implements Extractor for its claim-only entry.
+/// and installs it via [`install_registry`]. Unconditional since #319/#324.
+/// Plugins are path claims, NOT extractors: they only answer
+/// [`is_extractable`]; derived text arrives through `rstxt_plugins::PluginHost`.
 pub use dispatch::{default_registry, Extractor, ExtractorRegistry, PathClaim};
 
 /// #130: real encrypted-sample builders for other crates' tests (the #129
@@ -89,6 +90,11 @@ pub enum ExtractError {
     /// The file's bytes are not a well-formed instance of its container
     /// (broken PDF, wrong magic).
     Parse(String),
+    /// A declared plugin error mapped onto one of the four ledger buckets
+    /// (#316/#319). `detail` is already formatted `[plugin-id] code: detail`;
+    /// like every other reportable error it is capped by [`DETAIL_CAP`] in
+    /// [`ExtractError::fail_detail`]. Unknown plugin codes use `Parse`.
+    Plugin { reason: FailReason, detail: String },
     /// The container is intact but password-protected (#129): the format is
     /// supported and the bytes are sound, so the only missing piece is a key
     /// the user holds. Recorded as a failure (加密 group), never as
@@ -108,17 +114,21 @@ pub enum ExtractError {
 /// Kind-level comparison (io payloads compared by variant, not content).
 impl PartialEq for ExtractError {
     fn eq(&self, other: &Self) -> bool {
-        matches!(
-            (self, other),
+        match (self, other) {
             (ExtractError::Unsupported, ExtractError::Unsupported)
-                | (ExtractError::Binary, ExtractError::Binary)
-                | (ExtractError::Parse(_), ExtractError::Parse(_))
-                | (ExtractError::Encrypted, ExtractError::Encrypted)
-                | (ExtractError::WrongPassword, ExtractError::WrongPassword)
-                | (ExtractError::TooLarge, ExtractError::TooLarge)
-                | (ExtractError::Timeout, ExtractError::Timeout)
-                | (ExtractError::Io(_), ExtractError::Io(_))
-        )
+            | (ExtractError::Binary, ExtractError::Binary)
+            | (ExtractError::Parse(_), ExtractError::Parse(_))
+            | (ExtractError::Encrypted, ExtractError::Encrypted)
+            | (ExtractError::WrongPassword, ExtractError::WrongPassword)
+            | (ExtractError::TooLarge, ExtractError::TooLarge)
+            | (ExtractError::Timeout, ExtractError::Timeout)
+            | (ExtractError::Io(_), ExtractError::Io(_)) => true,
+            (
+                ExtractError::Plugin { reason: a, .. },
+                ExtractError::Plugin { reason: b, .. },
+            ) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -128,6 +138,7 @@ impl fmt::Display for ExtractError {
             ExtractError::Unsupported => write!(f, "unsupported file type"),
             ExtractError::Binary => write!(f, "binary file"),
             ExtractError::Parse(m) => write!(f, "parse: {m}"),
+            ExtractError::Plugin { detail, .. } => write!(f, "{detail}"),
             ExtractError::Encrypted => write!(f, "encrypted: password required"),
             ExtractError::WrongPassword => write!(f, "wrong password"),
             ExtractError::TooLarge => write!(f, "too large"),
@@ -156,6 +167,9 @@ impl ExtractError {
             ExtractError::Timeout => Some(FailReason::Timeout),
             // bytes that do not decode as text are a content mismatch, i.e. parse
             ExtractError::Parse(_) | ExtractError::Binary => Some(FailReason::Parse),
+            // #316/#319: declared plugin codes map to the bucket the manifest
+            // names; unknown codes fall back to Parse in the plugin host.
+            ExtractError::Plugin { reason, .. } => Some(*reason),
             // #129: a supported format we cannot open without a key. It is a
             // `files` row (visible, countable) but its own reason, so the panel
             // can put it beside 解析失败 instead of inside it. #130: a wrong
@@ -654,6 +668,114 @@ mod tests {
             !ran.load(std::sync::atomic::Ordering::SeqCst),
             "an expired budget must not start the parse"
         );
+    }
+
+    #[test]
+    fn plugin_error_maps_to_declared_bucket_and_keeps_detail() {
+        let err = ExtractError::Plugin {
+            reason: FailReason::Timeout,
+            detail: "[ocr] engine_timeout: took too long".to_string(),
+        };
+        assert_eq!(err.fail_reason(), Some(FailReason::Timeout));
+        assert_eq!(
+            err.fail_detail().as_deref(),
+            Some("[ocr] engine_timeout: took too long")
+        );
+        assert!(!err.is_unsupported());
+        assert_eq!(
+            err,
+            ExtractError::Plugin {
+                reason: FailReason::Timeout,
+                detail: "different detail".to_string()
+            },
+            "kind-level equality compares the ledger bucket"
+        );
+        let long = ExtractError::Plugin {
+            reason: FailReason::Parse,
+            detail: format!("[ocr] code: {}", "x".repeat(DETAIL_CAP + 50)),
+        };
+        let detail = long.fail_detail().unwrap();
+        assert_eq!(detail.chars().count(), DETAIL_CAP + 1);
+        assert!(detail.ends_with('…'));
+    }
+
+    /// Tests that replace the process-wide table serialize on this lock and
+    /// always restore `default_registry()` through the guard.
+    static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ProbeClaim;
+    impl dispatch::PathClaim for ProbeClaim {
+        fn handles(&self, path: &Path) -> bool {
+            path.extension().and_then(|e| e.to_str()) == Some("rstxtprobe")
+        }
+    }
+
+    struct ProbeExtractor;
+    impl dispatch::Extractor for ProbeExtractor {
+        fn handles(&self, path: &Path) -> bool {
+            path.extension().and_then(|e| e.to_str()) == Some("rstxtprobe")
+        }
+        fn extract_file(&self, _path: &Path) -> Result<Extracted, ExtractError> {
+            Ok(Extracted {
+                text: "from injected registry".into(),
+                truncated: false,
+                no_text_layer: false,
+            })
+        }
+        fn extract_bytes(&self, _bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
+            Ok(Extracted {
+                text: "from injected bytes".into(),
+                truncated: false,
+                no_text_layer: false,
+            })
+        }
+    }
+
+    struct RestoreDefaultRegistry;
+    impl Drop for RestoreDefaultRegistry {
+        fn drop(&mut self) {
+            install_registry(default_registry());
+        }
+    }
+
+    /// #319/#324: the injected table is replaceable (service restart rebuilds
+    /// it) and is_extractable / extract / extract_bytes / has_builtin_extractor
+    /// all read the same installed instance.
+    #[test]
+    fn injected_registry_is_replaceable_and_shared_by_every_entry() {
+        let _serial = REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _restore = RestoreDefaultRegistry;
+        let probe = Path::new("/virtual/scan.rstxtprobe");
+        assert!(!is_extractable(probe));
+
+        let mut with_claim = default_registry();
+        with_claim.register_claim(std::sync::Arc::new(ProbeClaim));
+        install_registry(with_claim);
+        assert!(is_extractable(probe), "claim admits the path");
+        assert!(!has_builtin_extractor(probe), "a claim is not an extractor");
+        assert_eq!(
+            extract(probe).unwrap_err(),
+            ExtractError::Unsupported,
+            "claims never supply a built-in body"
+        );
+
+        // Second install replaces the first: no OnceLock::set one-shot limit.
+        let mut with_extractor = default_registry();
+        with_extractor.register(Category::Other, Box::new(ProbeExtractor));
+        install_registry(with_extractor);
+        assert!(is_extractable(probe));
+        assert!(has_builtin_extractor(probe));
+        assert_eq!(extract(probe).unwrap().text, "from injected registry");
+        assert_eq!(
+            extract_bytes(b"ignored", probe).unwrap().text,
+            "from injected bytes"
+        );
+
+        install_registry(default_registry());
+        assert!(!is_extractable(probe));
+        assert!(!has_builtin_extractor(probe));
     }
 
     #[test]

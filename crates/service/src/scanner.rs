@@ -814,7 +814,7 @@ impl Scanner {
             && self
                 .plugins
                 .as_ref()
-                .map(|host| host.claims(path))
+                .map(|host| host.declares(path))
                 .unwrap_or(false)
         {
             extracted = Ok(rstxt_parsers::Extracted {
@@ -860,7 +860,14 @@ impl Scanner {
                         && ext.no_text_layer;
                     let no_builtin_body =
                         !rstxt_parsers::has_builtin_extractor(path) || is_scan_pdf;
-                    if host.claims(path) && no_builtin_body {
+                    if host.declares(path) && no_builtin_body {
+                        // #319: a faulted plugin is disabled, not a format
+                        // failure. Its claimed path is skipped without writing
+                        // files or the coverage ledger (a handshake mismatch
+                        // must leave both #98 ledgers untouched).
+                        if !host.claims(path) {
+                            return Ok(UpdateOutcome::Ignored);
+                        }
                         let derived = match host.derive(path) {
                             Ok(segments) => segments,
                             Err(err) => {
@@ -881,6 +888,12 @@ impl Scanner {
                                 return Ok(UpdateOutcome::Failed);
                             }
                         };
+                        // A handshake/spawn fault inside derive() disables the
+                        // only claimant mid-call: skip this file the same way
+                        // instead of writing an empty files row.
+                        if derived.is_empty() && !host.claims(path) {
+                            return Ok(UpdateOutcome::Ignored);
+                        }
                         for seg in derived {
                             shards.push(FileShard {
                                 ordinal: shards.len() as u32,
@@ -1557,8 +1570,17 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Shared cross-crate test fixture: the mock sidecar helper lives beside the
+/// rstxt-plugins integration tests, and this crate includes the same file so
+/// scanner lifecycle tests spawn the identical mock binary. Test-only.
+#[cfg(test)]
+#[path = "../../plugins/tests/support/mock_plugin.rs"]
+#[allow(dead_code)]
+mod mock_plugin_support;
+
 #[cfg(test)]
 mod tests {
+    use super::mock_plugin_support;
     use super::*;
 
     /// A scan error whose origin is the registry, not the parser (票 #101).
@@ -2114,4 +2136,137 @@ mod tests {
         assert_eq!(fresh.count_files().unwrap(), 0, "all changes are committed");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    fn plugin_host_for(
+        base: &std::path::Path,
+        plugins: &[(&str, &str, &str)],
+    ) -> (Arc<PluginHost>, std::path::PathBuf) {
+        let plugins_root = base.join("plugins");
+        for (id, mode, reply) in plugins {
+            let dir = mock_plugin_support::install_mock_plugin(&plugins_root, id, mode);
+            mock_plugin_support::set_reply(&dir, reply);
+        }
+        let log = base.join("logs").join("plugins.log");
+        let discovered = rstxt_plugins::discover(&plugins_root, &log);
+        let mut settings = std::collections::BTreeMap::new();
+        for (id, _, _) in plugins {
+            settings.insert(
+                (*id).to_string(),
+                rstxt_plugins::PluginConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let host = Arc::new(PluginHost::new(discovered, &settings, log.clone()));
+        (host, log)
+    }
+
+    /// #319: a plugin whose handshake fails is faulted + logged to
+    /// plugins.log. Its claimed paths are skipped: neither `files` nor the
+    /// coverage ledger (`unsupported_file` / `unsupported_ext`) gets a row,
+    /// and the scan is not blocked.
+    #[test]
+    fn plugin_handshake_fault_writes_no_files_or_coverage_rows() {
+        let base = std::env::temp_dir()
+            .join(format!("rstxt-plugin-fault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let corpus = base.join("corpus");
+        let data = base.join("data");
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let (host, plugins_log) = plugin_host_for(&base, &[("ocr", "bad_version", "")]);
+
+        let first = corpus.join("shot.rstxtimg");
+        let second = corpus.join("other.rstxtimg");
+        std::fs::write(&first, b"fake image").unwrap();
+        std::fs::write(&second, b"other image").unwrap();
+
+        let registry = Registry::open(&data.join("meta.db")).unwrap();
+        let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
+        let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+        let cfg = Config {
+            include_roots: vec![corpus.clone()],
+            ..Default::default()
+        };
+        let mut scanner = Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"))
+            .with_plugins(host.clone());
+
+        scanner.begin_plugin_batch();
+        let outcome = scanner.extract_and_store(&first, 1, 10, None, None).unwrap_or_else(|_| panic!("extract_and_store failed"));
+        assert_eq!(outcome, UpdateOutcome::Ignored, "faulted plugin path skipped");
+        let outcome = scanner.extract_and_store(&second, 1, 11, None, None).unwrap_or_else(|_| panic!("extract_and_store failed"));
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Ignored,
+            "already-faulted plugin keeps skipping without coverage"
+        );
+        scanner.end_plugin_batch();
+
+        assert_eq!(scanner.registry().count_files().unwrap(), 0, "no files row");
+        assert_eq!(
+            scanner.registry().count_unsupported_files().unwrap(),
+            0,
+            "no coverage row"
+        );
+        assert!(scanner.registry().list_unsupported_exts().unwrap().is_empty());
+        assert!(scanner.registry().list_failed().unwrap().is_empty());
+
+        let log = std::fs::read_to_string(&plugins_log).unwrap();
+        assert!(log.contains("plugin ocr faulted"), "{log}");
+        assert!(log.contains("protocol mismatch"), "{log}");
+        let plugin_dir = base.join("plugins").join("ocr");
+        assert!(
+            mock_plugin_support::read_lines(&plugin_dir, "requests.log").is_empty(),
+            "handshake failure never reaches a request"
+        );
+        assert_eq!(
+            mock_plugin_support::read_lines(&plugin_dir, "starts.log").len(),
+            1,
+            "faulted plugin is disabled for the service lifetime"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #319 seam/lifecycle only: the scanner batch boundary brackets the lazy
+    /// plugin process (one spawn reused across a batch, one-shot outside).
+    #[test]
+    fn plugin_batch_lifecycle_is_driven_by_scanner_and_stops_at_batch_end() {
+        let base = std::env::temp_dir().join(format!("rstxt-plugin-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (corpus, data) = (base.join("corpus"), base.join("data"));
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let (host, _log) = plugin_host_for(&base, &[("ocr", "ok", "derived text")]);
+        let one = corpus.join("one.rstxtimg");
+        let two = corpus.join("two.rstxtimg");
+        std::fs::write(&one, b"one").unwrap();
+        std::fs::write(&two, b"two").unwrap();
+        let plugin_dir = base.join("plugins").join("ocr");
+        let registry = Registry::open(&data.join("meta.db")).unwrap();
+        let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
+        let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
+        let cfg = Config { include_roots: vec![corpus.clone()], ..Default::default() };
+        let mut scanner = Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"))
+            .with_plugins(host);
+        assert!(mock_plugin_support::read_lines(&plugin_dir, "starts.log").is_empty());
+        scanner.begin_plugin_batch();
+        for file in [&one, &two] {
+            let outcome = scanner
+                .extract_and_store(file, 1, 3, None, None)
+                .unwrap_or_else(|_| panic!("extract_and_store failed"));
+            assert_eq!(outcome, UpdateOutcome::Indexed);
+        }
+        assert_eq!(mock_plugin_support::read_lines(&plugin_dir, "starts.log").len(), 1);
+        assert_eq!(mock_plugin_support::read_lines(&plugin_dir, "requests.log").len(), 2);
+        scanner.end_plugin_batch();
+        let outcome = scanner
+            .extract_and_store(&one, 2, 3, None, None)
+            .unwrap_or_else(|_| panic!("extract_and_store failed"));
+        assert_eq!(outcome, UpdateOutcome::Indexed);
+        assert_eq!(mock_plugin_support::read_lines(&plugin_dir, "starts.log").len(), 2);
+        drop(scanner);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

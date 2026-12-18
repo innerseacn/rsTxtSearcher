@@ -164,9 +164,16 @@ export interface Config {
   preview_wrap: boolean;
   /** Explorer right-click "Search here" entry (票 #123, Windows-only). */
   context_menu: boolean;
-  /** #319: discovered plugins are off until enabled here; option values are
-   *  opaque to the host and passed through to the sidecar. */
-  plugins?: Record<string, { enabled: boolean; options: Record<string, string> }>;
+  /** #319: discovered plugins are off until enabled here. One flat object per
+   *  plugin id mirrors config.toml `[plugins.<id>]`: `enabled` is the host
+   *  switch, every other key is an opaque option value passed to the sidecar. */
+  plugins?: Record<string, PluginConfigWire>;
+}
+
+/** #319: one `[plugins.<id>]` entry on the wire (flat, no nested options). */
+export interface PluginConfigWire {
+  enabled: boolean;
+  [option: string]: string | boolean;
 }
 
 /** #319: one first-party plugin as seen by the settings page. */

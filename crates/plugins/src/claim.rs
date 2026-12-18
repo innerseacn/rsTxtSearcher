@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use rstxt_core::category::category_for_path;
 use rstxt_parsers::PathClaim;
 
 use crate::manifest::PluginManifest;
@@ -13,6 +14,7 @@ use crate::manifest::PluginManifest;
 pub struct PluginClaim {
     id: String,
     extensions: Vec<String>,
+    categories: Vec<String>,
     no_text_layer: bool,
 }
 
@@ -25,6 +27,12 @@ impl PluginClaim {
                 .extensions
                 .iter()
                 .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                .collect(),
+            categories: manifest
+                .claims
+                .categories
+                .iter()
+                .map(|c| c.trim().to_ascii_lowercase())
                 .collect(),
             no_text_layer: manifest.claims.no_text_layer,
         }
@@ -39,13 +47,18 @@ impl PluginClaim {
     }
 
     pub fn claims(&self, path: &Path) -> bool {
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            return false;
-        };
-        let ext = ext.to_ascii_lowercase();
-        self.extensions.iter().any(|e| e == &ext)
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let ext = ext.to_ascii_lowercase();
+            if self.extensions.iter().any(|e| e == &ext) {
+                return true;
+            }
+        }
+        !self.categories.is_empty()
+            && self
+                .categories
+                .iter()
+                .any(|c| c == category_for_path(path).as_str())
     }
-
 }
 
 impl PathClaim for PluginClaim {
