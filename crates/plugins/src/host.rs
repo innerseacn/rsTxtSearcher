@@ -70,12 +70,6 @@ enum PluginCallError {
     Engine { code: String, detail: String },
 }
 
-#[derive(Debug, Clone)]
-struct Handshake {
-    protocol_version: u32,
-    limits: Limits,
-}
-
 #[derive(Debug)]
 struct PluginProcess {
     child: Child,
@@ -84,7 +78,7 @@ struct PluginProcess {
 }
 
 impl PluginProcess {
-    fn start(dir: &Path, manifest: &PluginManifest) -> Result<(Self, Handshake), String> {
+    fn start(dir: &Path, manifest: &PluginManifest) -> Result<(Self, Limits), String> {
         let exe = std::path::absolute(dir.join(&manifest.executable))
             .map_err(|e| format!("executable path: {e}"))?;
         let mut child = Command::new(&exe)
@@ -141,23 +135,18 @@ impl PluginProcess {
                 manifest.id, got, manifest.protocol_version
             ));
         }
-        let limits = match wire.get("limits") {
-            Some(value) => match serde_json::from_value::<Limits>(value.clone()) {
-                Ok(limits) => limits,
-                Err(e) => {
-                    proc.terminate();
-                    return Err(format!("handshake limits: {e}"));
-                }
-            },
-            // The manifest already declares the self-reported ceilings; a
-            // handshake that only negotiates the version keeps them.
-            None => manifest.limits.clone(),
+        let Some(limits_wire) = wire.get("limits") else {
+            proc.terminate();
+            return Err("handshake missing limits".to_string());
         };
-        let handshake = Handshake {
-            protocol_version: manifest.protocol_version,
-            limits,
+        let limits = match serde_json::from_value::<Limits>(limits_wire.clone()) {
+            Ok(limits) => limits,
+            Err(e) => {
+                proc.terminate();
+                return Err(format!("handshake limits: {e}"));
+            }
         };
-        Ok((proc, handshake))
+        Ok((proc, limits))
     }
 
     fn call(&mut self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -196,6 +185,27 @@ struct Loaded {
     settings: PluginConfig,
     process: Option<PluginProcess>,
     faulted: bool,
+}
+
+impl Loaded {
+    /// Healthy claim predicate shared by `claims()` and `derive()`.
+    fn claims(&self, path: &Path) -> bool {
+        !self.faulted && self.claim.claims(path)
+    }
+
+    /// Batch/one-shot stop (close stdin, then kill+reap).
+    fn stop_process(&mut self) {
+        if let Some(mut proc) = self.process.take() {
+            proc.stop();
+        }
+    }
+
+    /// Fault-path cleanup: kill+reap without relying on plugin EOF handling.
+    fn fault_process(&mut self) {
+        if let Some(mut proc) = self.process.take() {
+            proc.terminate();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -261,7 +271,7 @@ impl PluginHost {
     /// True when at least one enabled, healthy plugin claims this path.
     pub fn claims(&self, path: &Path) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.plugins.iter().any(|p| !p.faulted && p.claim.claims(path))
+        state.plugins.iter().any(|p| p.claims(path))
     }
 
     /// True when at least one enabled plugin is configured (faulted or not).
@@ -281,9 +291,7 @@ impl PluginHost {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.in_batch = false;
         for p in &mut state.plugins {
-            if let Some(mut proc) = p.process.take() {
-                proc.stop();
-            }
+            p.stop_process();
         }
     }
 
@@ -299,8 +307,7 @@ impl PluginHost {
         let mut segments = Vec::new();
         let mut index = 0;
         while index < state.plugins.len() {
-            let claims = !state.plugins[index].faulted && state.plugins[index].claim.claims(path);
-            if !claims {
+            if !state.plugins[index].claims(path) {
                 index += 1;
                 continue;
             }
@@ -310,18 +317,14 @@ impl PluginHost {
                 Ok(mut segs) => {
                     segments.append(&mut segs);
                     if one_shot {
-                        if let Some(mut proc) = state.plugins[index].process.take() {
-                            proc.stop();
-                        }
+                        state.plugins[index].stop_process();
                     }
                 }
                 Err(PluginCallError::Transport(message)) => {
                     let id = {
                         let plugin = &mut state.plugins[index];
                         plugin.faulted = true;
-                        if let Some(mut proc) = plugin.process.take() {
-                            proc.terminate();
-                        }
+                        plugin.fault_process();
                         plugin.manifest.id.clone()
                     };
                     self.diagnostics(&format!("plugin {id} faulted: {message}"));
@@ -330,9 +333,7 @@ impl PluginHost {
                 }
                 Err(PluginCallError::Engine { code, detail }) => {
                     if one_shot {
-                        if let Some(mut proc) = state.plugins[index].process.take() {
-                            proc.stop();
-                        }
+                        state.plugins[index].stop_process();
                     }
                     return Err(Self::map_error(&state.plugins[index].manifest, &code, &detail));
                 }
@@ -348,7 +349,7 @@ impl PluginHost {
         log_path: &Path,
     ) -> Result<Vec<DerivedSegment>, PluginCallError> {
         if plugin.process.is_none() {
-            let (proc, handshake) = PluginProcess::start(&plugin.dir, &plugin.manifest)
+            let (proc, limits) = PluginProcess::start(&plugin.dir, &plugin.manifest)
                 .map_err(PluginCallError::Transport)?;
             plugin.process = Some(proc);
             manifest::log_line(
@@ -356,10 +357,10 @@ impl PluginHost {
                 &format!(
                     "plugin {} started (protocol_version={}, max_input_bytes={}, max_output_chars={}, timeout_ms={})",
                     plugin.manifest.id,
-                    handshake.protocol_version,
-                    handshake.limits.max_input_bytes,
-                    handshake.limits.max_output_chars,
-                    handshake.limits.timeout_ms
+                    plugin.manifest.protocol_version,
+                    limits.max_input_bytes,
+                    limits.max_output_chars,
+                    limits.timeout_ms
                 ),
             );
         }
@@ -381,13 +382,13 @@ impl PluginHost {
                 if let Some(mut proc) = plugin.process.take() {
                     proc.terminate();
                 }
-                let (mut fresh, handshake) = PluginProcess::start(&plugin.dir, &plugin.manifest)
+                let (mut fresh, _limits) = PluginProcess::start(&plugin.dir, &plugin.manifest)
                     .map_err(|e| PluginCallError::Transport(format!("{message}; restart failed: {e}")))?;
                 manifest::log_line(
                     log_path,
                     &format!(
                         "plugin {} restarted after '{}' (protocol_version={})",
-                        plugin.manifest.id, message, handshake.protocol_version
+                        plugin.manifest.id, message, plugin.manifest.protocol_version
                     ),
                 );
                 let second = fresh.call(&request);
@@ -445,11 +446,10 @@ impl PluginHost {
             .error_codes
             .iter()
             .find(|d| d.code == code)
-            .map(|d| match d.fail_reason.trim().to_ascii_lowercase().as_str() {
-                "too_large" => FailReason::TooLarge,
-                "timeout" => FailReason::Timeout,
-                "encrypted" => FailReason::Encrypted,
-                _ => FailReason::Parse,
+            .map(|d| {
+                let key = d.fail_reason.trim().to_ascii_lowercase();
+                // Shared inverse map: unknown / malformed keys read as Parse.
+                FailReason::from_db(&key)
             })
             .unwrap_or(FailReason::Parse);
         ExtractError::Plugin {

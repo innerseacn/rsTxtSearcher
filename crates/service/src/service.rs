@@ -238,6 +238,11 @@ impl Service {
 
     /// Explicit data directory (tests / custom installs): uses the given
     /// config + roots as-is.
+    ///
+    /// #319/#324 assembly point: every call injects the replaceable format
+    /// table (built-ins + enabled plugin path claims) before building any
+    /// scanner. `ipc::start_service` calls this on each `ServiceRestart`, so
+    /// settings saves and direct `start_in` callers/tests all reinstall it.
     pub fn start_in(
         cfg: Config,
         roots: Vec<PathBuf>,

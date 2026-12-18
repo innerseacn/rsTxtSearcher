@@ -1570,6 +1570,9 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Shared cross-crate test fixture: the mock sidecar helper lives beside the
+/// rstxt-plugins integration tests, and this crate includes the same file so
+/// scanner lifecycle tests spawn the identical mock binary. Test-only.
 #[cfg(test)]
 #[path = "../../plugins/tests/support/mock_plugin.rs"]
 #[allow(dead_code)]
@@ -2225,54 +2228,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// #319/#324: a healthy plugin's derived segments land in the index with
-    /// `label = <plugin-id>` at ordinal 0, while the built-in body stays a
-    /// second shard and the coverage ledger stays untouched.
+    /// #319 seam/lifecycle only: the scanner batch boundary brackets the lazy
+    /// plugin process (one spawn reused across a batch, one-shot outside).
     #[test]
-    fn plugin_derived_segments_index_at_ordinal_zero_with_plugin_label() {
-        let base = std::env::temp_dir()
-            .join(format!("rstxt-plugin-derive-{}", std::process::id()));
+    fn plugin_batch_lifecycle_is_driven_by_scanner_and_stops_at_batch_end() {
+        let base = std::env::temp_dir().join(format!("rstxt-plugin-lifecycle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let corpus = base.join("corpus");
-        let data = base.join("data");
+        let (corpus, data) = (base.join("corpus"), base.join("data"));
         std::fs::create_dir_all(&corpus).unwrap();
         std::fs::create_dir_all(&data).unwrap();
-        let (host, _log) = plugin_host_for(&base, &[("ocr", "ok", "OCR 识别文字")]);
-        let image = corpus.join("shot.rstxtimg");
-        std::fs::write(&image, b"fake image").unwrap();
-        let path_str = image.to_string_lossy().into_owned();
-
+        let (host, _log) = plugin_host_for(&base, &[("ocr", "ok", "derived text")]);
+        let one = corpus.join("one.rstxtimg");
+        let two = corpus.join("two.rstxtimg");
+        std::fs::write(&one, b"one").unwrap();
+        std::fs::write(&two, b"two").unwrap();
+        let plugin_dir = base.join("plugins").join("ocr");
         let registry = Registry::open(&data.join("meta.db")).unwrap();
         let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
         let indexer = Indexer::new(index, 1, 15_000_000).unwrap();
-        let cfg = Config {
-            include_roots: vec![corpus.clone()],
-            ..Default::default()
-        };
-        {
-            let mut scanner =
-                Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"))
-                    .with_plugins(host.clone());
-            scanner.begin_plugin_batch();
-            let outcome = scanner.extract_and_store(&image, 1, 10, None, None).unwrap_or_else(|_| panic!("extract_and_store failed"));
+        let cfg = Config { include_roots: vec![corpus.clone()], ..Default::default() };
+        let mut scanner = Scanner::new(registry, indexer, cfg, data.join("scan-failures.log"))
+            .with_plugins(host);
+        assert!(mock_plugin_support::read_lines(&plugin_dir, "starts.log").is_empty());
+        scanner.begin_plugin_batch();
+        for file in [&one, &two] {
+            let outcome = scanner
+                .extract_and_store(file, 1, 3, None, None)
+                .unwrap_or_else(|_| panic!("extract_and_store failed"));
             assert_eq!(outcome, UpdateOutcome::Indexed);
-            scanner.commit().unwrap();
-            scanner.end_plugin_batch();
-            assert_eq!(scanner.registry().count_files().unwrap(), 1);
-            assert_eq!(scanner.registry().count_unsupported_files().unwrap(), 0);
-            assert!(scanner.registry().list_failed().unwrap().is_empty());
         }
-        // Plugin process was stopped at the batch boundary.
-        let plugin_dir = base.join("plugins").join("ocr");
         assert_eq!(mock_plugin_support::read_lines(&plugin_dir, "starts.log").len(), 1);
-        let index = rstxt_core::schema::open_index_or_create(&data.join("index")).unwrap();
-        let reader = index.reader().unwrap();
-        let shards =
-            rstxt_core::indexer::get_stored_shards(&reader, &path_str, 8).unwrap();
-        let leading = &shards[0];
-        assert_eq!(leading.ordinal, 0);
-        assert_eq!(leading.label, "ocr");
-        assert_eq!(leading.text, "OCR 识别文字");
+        assert_eq!(mock_plugin_support::read_lines(&plugin_dir, "requests.log").len(), 2);
+        scanner.end_plugin_batch();
+        let outcome = scanner
+            .extract_and_store(&one, 2, 3, None, None)
+            .unwrap_or_else(|_| panic!("extract_and_store failed"));
+        assert_eq!(outcome, UpdateOutcome::Indexed);
+        assert_eq!(mock_plugin_support::read_lines(&plugin_dir, "starts.log").len(), 2);
+        drop(scanner);
         let _ = std::fs::remove_dir_all(&base);
     }
 

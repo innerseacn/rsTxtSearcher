@@ -526,6 +526,9 @@ fn build_opts(req: &SearchReq) -> SearchOptions {
     }
 }
 
+/// #319/#324: registry assembly lives in `Service::start_in` (called here on
+/// every service start/restart) so service-restart tests and direct callers
+/// exercise the exact same injection; this wrapper only adapts progress+error.
 pub fn start_service(
     app: &AppHandle,
     cfg: &Config,
@@ -540,6 +543,11 @@ pub fn start_service(
 }
 
 /// Build index reader + start the service + manage app state (setup path).
+///
+/// #319/#324: the format-table injection (built-ins + enabled plugin path
+/// claims) is assembled inside `Service::start_in`, reached from here on the
+/// initial start and every `Effect::ServiceRestart`; keeping it there also
+/// covers direct `start_in` callers and tests with the same code path.
 pub fn setup_state(app: &AppHandle) -> Result<(), String> {
     let data_dir = rstxt_core::paths::data_dir();
     let config_path = data_dir.join("config.toml");

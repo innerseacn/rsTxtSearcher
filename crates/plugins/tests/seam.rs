@@ -229,11 +229,18 @@ fn missing_protocol_version_and_spawn_failure_fault_with_diagnostics() {
     let plugins_root = root.join("plugins");
     let nover = mock::install_mock_plugin(&plugins_root, "aaa", "no_version");
     mock::install_missing_executable_plugin(&plugins_root, "bbb");
+    let nolimits = mock::install_mock_plugin(&plugins_root, "ccc", "no_limits");
+    let badlimits = mock::install_mock_plugin(&plugins_root, "ddd", "bad_limits");
     let log = log_of(&root);
     let discovered = discover(&plugins_root, &log);
     let host = PluginHost::new(
         discovered,
-        &settings(&[("aaa", true, &[]), ("bbb", true, &[])]),
+        &settings(&[
+            ("aaa", true, &[]),
+            ("bbb", true, &[]),
+            ("ccc", true, &[]),
+            ("ddd", true, &[]),
+        ]),
         log.clone(),
     );
     let out = host.derive(Path::new("/a/shot.rstxtimg")).unwrap();
@@ -245,7 +252,14 @@ fn missing_protocol_version_and_spawn_failure_fault_with_diagnostics() {
     assert!(text.contains("protocol mismatch"), "{text}");
     assert!(text.contains("plugin bbb faulted"), "{text}");
     assert!(text.contains("spawn"), "{text}");
-    assert_eq!(mock::read_lines(&nover, "starts.log").len(), 1);
+    assert!(text.contains("plugin ccc faulted"), "{text}");
+    assert!(text.contains("handshake missing limits"), "{text}");
+    assert!(text.contains("plugin ddd faulted"), "{text}");
+    assert!(text.contains("handshake limits"), "{text}");
+    for dir in [&nover, &nolimits, &badlimits] {
+        assert_eq!(mock::read_lines(dir, "starts.log").len(), 1);
+        assert!(mock::read_lines(dir, "requests.log").is_empty());
+    }
 }
 
 #[test]
@@ -297,72 +311,63 @@ fn process_exit_that_keeps_failing_restarts_at_most_once_and_faults() {
 #[test]
 fn declared_error_codes_map_to_ledger_buckets_with_capped_detail() {
     let root = temp_dir("errors");
-    let plugins_root = root.join("plugins");
-    mock::install_mock_plugin(&plugins_root, "parseplug", "error");
-    let large_dir = mock::install_mock_plugin(&plugins_root, "largeplug", "error_too_large");
-    mock::install_mock_plugin(&plugins_root, "unknownplug", "error_unknown");
+    let plugins = root.join("plugins");
+    let cases = [
+        ("p_parse", "error", FailReason::Parse, "[p_parse] MODEL_MISSING: missing tessdata"),
+        ("p_large", "error_too_large", FailReason::TooLarge, "[p_large] OVERSIZE: image too big"),
+        ("p_timeout", "error_timeout", FailReason::Timeout, "[p_timeout] TIMED_OUT: engine timed out"),
+        ("p_enc", "error_encrypted", FailReason::Encrypted, "[p_enc] LOCKED: encrypted model"),
+        ("p_unknown", "error_unknown", FailReason::Parse, "[p_unknown] WHAT: unknown code"),
+    ];
+    let mut dirs = Vec::new();
+    for (id, mode, _, _) in cases {
+        dirs.push(mock::install_mock_plugin(&plugins, id, mode));
+    }
     let log = log_of(&root);
-    let discovered = discover(&plugins_root, &log);
-    let host = PluginHost::new(
-        discovered,
-        &settings(&[
-            ("parseplug", true, &[]),
-            ("largeplug", true, &[]),
-            ("unknownplug", true, &[]),
-        ]),
-        log.clone(),
-    );
     let path = Path::new("/a/shot.rstxtimg");
-
-    // All three plugins claim the path; the error from the first (sorted by
-    // id: largeplug) is returned. Test each in isolation below instead.
-    let err = host.derive(path).unwrap_err();
-    assert_eq!(err.fail_reason(), Some(FailReason::TooLarge));
-    assert_eq!(
-        err.fail_detail().as_deref(),
-        Some("[largeplug] OVERSIZE: image too big")
-    );
-    // Outside a batch an engine error also stops the one-shot process: a
-    // follow-up call must spawn anew.
-    assert_eq!(mock::read_lines(&large_dir, "starts.log").len(), 1);
-    let _ = host.derive(path).unwrap_err();
-    assert_eq!(mock::read_lines(&large_dir, "starts.log").len(), 2);
-
-    // Isolate parse and unknown-code fallback.
-    let root2 = temp_dir("errors2");
-    let p2 = root2.join("plugins");
-    let d_parse = mock::install_mock_plugin(&p2, "p", "error");
-    let d_unknown = mock::install_mock_plugin(&p2, "u", "error_unknown");
-    let log2 = log_of(&root2);
-    let host_parse = PluginHost::new(
-        discover(&p2, &log2),
-        &settings(&[("p", true, &[])]),
-        log2.clone(),
-    );
-    let err = host_parse.derive(path).unwrap_err();
-    assert_eq!(err.fail_reason(), Some(FailReason::Parse));
-    assert_eq!(
-        err.fail_detail().as_deref(),
-        Some("[p] MODEL_MISSING: missing tessdata")
-    );
-    assert_eq!(mock::read_lines(&d_parse, "starts.log").len(), 1);
-
-    let host_unknown = PluginHost::new(
-        discover(&p2, &log2),
-        &settings(&[("u", true, &[])]),
-        log2.clone(),
-    );
-    let err = host_unknown.derive(path).unwrap_err();
-    assert_eq!(err.fail_reason(), Some(FailReason::Parse), "unknown code falls back");
-    assert_eq!(err.fail_detail().as_deref(), Some("[u] WHAT: unknown code"));
-    assert_eq!(mock::read_lines(&d_unknown, "starts.log").len(), 1);
-
-    // Detail cap is applied at fail_detail (DETAIL_CAP = 200 + ellipsis).
+    for ((id, _, reason, detail), dir) in cases.iter().zip(&dirs) {
+        let host = PluginHost::new(
+            discover(&plugins, &log),
+            &settings(&[(id, true, &[])]),
+            log.clone(),
+        );
+        let err = host.derive(path).unwrap_err();
+        assert_eq!(err.fail_reason(), Some(*reason), "{id}");
+        assert_eq!(err.fail_detail().as_deref(), Some(*detail), "{id}");
+        assert!(host.claims(path), "{id}: engine error does not fault the plugin");
+        assert_eq!(mock::read_lines(dir, "starts.log").len(), 1, "{id}: one-shot stopped");
+        let _ = host.derive(path).unwrap_err();
+        assert_eq!(mock::read_lines(dir, "starts.log").len(), 2, "{id}");
+    }
     let long = ExtractError::Plugin {
         reason: FailReason::Parse,
         detail: format!("[p] CODE: {}", "x".repeat(400)),
     };
     assert_eq!(long.fail_detail().unwrap().chars().count(), 201);
+}
+
+#[test]
+fn manifest_validation_rejects_reserved_option_and_unknown_category() {
+    let dir = temp_dir("validate");
+    std::fs::create_dir_all(dir.join("bad_opt")).unwrap();
+    std::fs::write(
+        dir.join("bad_opt/manifest.toml"),
+        MANIFEST.replace("key = \"lang\"", "key = \"enabled\""),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("bad_cat")).unwrap();
+    std::fs::write(
+        dir.join("bad_cat/manifest.toml"),
+        MANIFEST.replace("categories = [\"archive\"]", "categories = [\"bogus\"]"),
+    )
+    .unwrap();
+    let log = log_of(&dir);
+    assert!(discover(&dir, &log).is_empty(), "invalid manifests are skipped");
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("reserved"), "{text}");
+    assert!(text.contains("unknown claimed category"), "{text}");
+    assert!(rstxt_plugins::manifest::load(&dir.join("bad_opt")).is_err());
+    assert!(rstxt_plugins::manifest::load(&dir.join("bad_cat")).is_err());
 }
 
 #[test]

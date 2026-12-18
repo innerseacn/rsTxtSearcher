@@ -51,6 +51,10 @@ fn main() {
         .unwrap_or(if mode == "bad_version" { 2 } else { 1 });
     if mode == "no_version" {
         println!("{{\"limits\":{{\"max_input_bytes\":1,\"max_output_chars\":2,\"timeout_ms\":3}}}}");
+    } else if mode == "no_limits" {
+        println!("{{\"protocol_version\":{proto}}}");
+    } else if mode == "bad_limits" {
+        println!("{{\"protocol_version\":{proto},\"limits\":\"not-an-object\"}}");
     } else {
         println!(
             "{{\"protocol_version\":{proto},\"limits\":{{\"max_input_bytes\":10,\"max_output_chars\":100,\"timeout_ms\":50}}}}"
@@ -73,6 +77,10 @@ fn main() {
             println!("{{\"error\":{{\"code\":\"MODEL_MISSING\",\"detail\":\"missing tessdata\"}}}}");
         } else if mode == "error_too_large" {
             println!("{{\"error\":{{\"code\":\"OVERSIZE\",\"detail\":\"image too big\"}}}}");
+        } else if mode == "error_timeout" {
+            println!("{{\"error\":{{\"code\":\"TIMED_OUT\",\"detail\":\"engine timed out\"}}}}");
+        } else if mode == "error_encrypted" {
+            println!("{{\"error\":{{\"code\":\"LOCKED\",\"detail\":\"encrypted model\"}}}}");
         } else if mode == "error_unknown" {
             println!("{{\"error\":{{\"code\":\"WHAT\",\"detail\":\"unknown code\"}}}}");
         } else if mode == "empty" {

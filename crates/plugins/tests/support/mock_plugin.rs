@@ -86,6 +86,16 @@ message = "model missing"
 code = "OVERSIZE"
 fail_reason = "too_large"
 message = "oversize"
+
+[[error_codes]]
+code = "TIMED_OUT"
+fail_reason = "timeout"
+message = "timed out"
+
+[[error_codes]]
+code = "LOCKED"
+fail_reason = "encrypted"
+message = "locked"
 "#
     );
     fs::write(dir.join("manifest.toml"), manifest).unwrap();
