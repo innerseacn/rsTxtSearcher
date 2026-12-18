@@ -2043,6 +2043,40 @@ mod tests {
     }
 
     #[test]
+    fn plugin_settings_keep_when_absent_and_clear_when_explicit_empty() {
+        let path = scratch("cfg319-plugins").join("config.toml");
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "plugins": {"ocr": {"enabled": true, "lang": "chi_sim"}}
+        }))
+        .unwrap();
+        config::save(&cfg, &path).unwrap();
+        let old = config::load(&path).unwrap();
+        assert!(old.plugins["ocr"].enabled);
+        assert_eq!(old.plugins["ocr"].options["lang"], "chi_sim");
+
+        // Older front-end omits plugins → keep what is on disk.
+        let mut payload = serde_json::to_value(&old).unwrap();
+        payload.as_object_mut().unwrap().remove("plugins");
+        let kept = config_from_payload(&payload, &old).unwrap();
+        assert_eq!(kept.plugins, old.plugins);
+
+        // Explicit empty object → a real clear.
+        let mut payload = serde_json::to_value(&old).unwrap();
+        payload["plugins"] = serde_json::json!({});
+        let cleared = config_from_payload(&payload, &old).unwrap();
+        assert!(cleared.plugins.is_empty());
+
+        // Flat option keys round-trip through the wire payload.
+        let mut payload = serde_json::to_value(&old).unwrap();
+        payload["plugins"] = serde_json::json!({
+            "ocr": {"enabled": false, "lang": "eng"}
+        });
+        let edited = config_from_payload(&payload, &old).unwrap();
+        assert!(!edited.plugins["ocr"].enabled);
+        assert_eq!(edited.plugins["ocr"].options["lang"], "eng");
+    }
+
+    #[test]
     fn local_index_roots_stays_out_of_scan_relevant() {
         let a = Config::default();
         let b = Config {

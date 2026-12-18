@@ -30,13 +30,18 @@ pub struct PluginManifest {
     pub requires_system_pdf_renderer: bool,
 }
 
-/// Path-level claim. Extensions are the only admission input; the
-/// no_text_layer flag is a runtime filter applied by the scanner after the
-/// built-in extraction (#324), never by the pure-path handles() predicate.
+/// Path-level claim. `extensions` and `categories` are pure-path admission
+/// inputs; categories use the nine `Category::as_str()` names (`other`, `pdf`,
+/// …) and never widen the category table. `no_text_layer` is the declared
+/// condition for PDF claims: the scanner evaluates it against the runtime
+/// `Extracted.no_text_layer` after built-in extraction (#324 A2), never inside
+/// the pure-path `handles()` predicate. Image claims ignore it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
     #[serde(default)]
     pub extensions: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
     #[serde(default)]
     pub no_text_layer: bool,
 }

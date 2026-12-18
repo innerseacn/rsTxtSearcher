@@ -257,6 +257,14 @@
       "new": {"plugins": {"ocr": {"enabled": true}}},
       "expect": ["save", "service_restart"],
       "note": "#319: enabling a plugin rebuilds the injected format table"
+    },
+    {
+      "id": "config-set-plugin-option",
+      "command": "config_set",
+      "old": {"plugins": {"ocr": {"enabled": true, "lang": "eng"}}},
+      "new": {"plugins": {"ocr": {"enabled": true, "lang": "chi_sim"}}},
+      "expect": ["save", "service_restart"],
+      "note": "#319: option values are passed through per request; changing them rebuilds the service"
     }
   ]
 }

@@ -251,7 +251,10 @@ export async function openSettings(
   // 票 #122: 平台一次取回，既供开机自启显隐，也供 #250 就地根的拼写比较。
   // 取不到时回落为空串 = 按不区分大小写之外的严格比较处理，绝不因拿不到
   // 平台把开关藏掉。
-  const os = await platform().catch(() => "");
+  const [os, plugins] = await Promise.all([
+    platform().catch(() => ""),
+    pluginList().catch(() => []),
+  ]);
 
   const head = document.createElement("div");
   head.className = "set-head";
@@ -744,61 +747,54 @@ export async function openSettings(
     enabled: HTMLInputElement;
     values: Map<string, HTMLInputElement>;
   }[] = [];
-  void pluginList()
-    .then((plugins) => {
-      const hint = document.createElement("div");
-      hint.className = "set-hint";
-      hint.textContent = t("pluginsHint");
-      innerSvc.appendChild(hint);
-      if (plugins.length === 0) {
-        const none = document.createElement("div");
-        none.className = "set-hint";
-        none.textContent = t("pluginsNone");
-        innerSvc.appendChild(none);
-        return;
+  const pluginsHintEl = document.createElement("div");
+  pluginsHintEl.className = "set-hint";
+  pluginsHintEl.textContent = t("pluginsHint");
+  innerSvc.appendChild(pluginsHintEl);
+  if (plugins.length === 0) {
+    const none = document.createElement("div");
+    none.className = "set-hint";
+    none.textContent = t("pluginsNone");
+    innerSvc.appendChild(none);
+  }
+  for (const p of plugins) {
+    const card = document.createElement("div");
+    card.className = "set-row";
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.id = "plugin-" + p.id + "-enabled";
+    chk.checked = p.enabled;
+    const lbl = document.createElement("label");
+    lbl.htmlFor = chk.id;
+    lbl.textContent = p.id + " v" + p.version;
+    card.append(chk, lbl);
+    innerSvc.appendChild(card);
+    const vals = new Map<string, HTMLInputElement>();
+    for (const decl of p.options) {
+      const row = document.createElement("div");
+      row.className = "set-row";
+      const input = document.createElement("input");
+      input.type =
+        decl.kind === "bool" || decl.kind === "boolean"
+          ? "checkbox"
+          : decl.kind === "number" || decl.kind === "int" || decl.kind === "float"
+            ? "number"
+            : "text";
+      input.id = "plugin-" + p.id + "-" + decl.key;
+      if (input.type === "checkbox") {
+        input.checked = (p.values[decl.key] ?? decl.default ?? "false") === "true";
+      } else {
+        input.value = p.values[decl.key] ?? decl.default ?? "";
       }
-      for (const p of plugins) {
-        const card = document.createElement("div");
-        card.className = "set-row";
-        const chk = document.createElement("input");
-        chk.type = "checkbox";
-        chk.id = "plugin-" + p.id + "-enabled";
-        chk.checked = p.enabled;
-        const lbl = document.createElement("label");
-        lbl.htmlFor = chk.id;
-        lbl.textContent = p.id + " v" + p.version;
-        card.append(chk, lbl);
-        innerSvc.appendChild(card);
-        const vals = new Map<string, HTMLInputElement>();
-        for (const decl of p.options) {
-          const row = document.createElement("div");
-          row.className = "set-row";
-          const input = document.createElement("input");
-          input.type =
-            decl.kind === "bool" || decl.kind === "boolean"
-              ? "checkbox"
-              : decl.kind === "number" || decl.kind === "int" || decl.kind === "float"
-                ? "number"
-                : "text";
-          input.id = "plugin-" + p.id + "-" + decl.key;
-          if (input.type === "checkbox") {
-            input.checked = (p.values[decl.key] ?? decl.default ?? "false") === "true";
-          } else {
-            input.value = p.values[decl.key] ?? decl.default ?? "";
-          }
-          const lab = document.createElement("label");
-          lab.htmlFor = input.id;
-          lab.textContent = decl.key;
-          row.append(lab, input);
-          innerSvc.appendChild(row);
-          vals.set(decl.key, input);
-        }
-        pluginRows.push({ id: p.id, enabled: chk, values: vals });
-      }
-    })
-    .catch(() => {
-      // Discovery failure must not disable the rest of the settings form.
-    });
+      const lab = document.createElement("label");
+      lab.htmlFor = input.id;
+      lab.textContent = decl.key;
+      row.append(lab, input);
+      innerSvc.appendChild(row);
+      vals.set(decl.key, input);
+    }
+    pluginRows.push({ id: p.id, enabled: chk, values: vals });
+  }
   const svcRow = document.createElement("div");
   svcRow.className = "set-row";
   const statusSpan = document.createElement("span");
@@ -942,6 +938,8 @@ export async function openSettings(
     preview_wrap: cfg.preview_wrap,
     // #319: absent means "keep stored plugin settings"; an explicit map is a
     // real replacement, built only when discovery actually produced rows.
+    // Flat per-plugin shape matches config.toml `[plugins.<id>]` and the
+    // backend `PluginConfig` (serde flatten): enabled + option keys.
     ...(pluginRows.length > 0
       ? {
           plugins: Object.fromEntries(
@@ -949,7 +947,7 @@ export async function openSettings(
               row.id,
               {
                 enabled: row.enabled.checked,
-                options: Object.fromEntries(
+                ...Object.fromEntries(
                   [...row.values].map(([k, input]) => [
                     k,
                     input.type === "checkbox" ? String(input.checked) : input.value,
