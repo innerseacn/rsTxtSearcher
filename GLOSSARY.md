@@ -123,6 +123,14 @@ PDF 预览里的"行"= 抽取器按文本块切出的行（通常由字形 y 坐
 Q4 约定的自建语料，git 跟踪：`utf8.txt` / `gbk.txt`（iconv 生成的真 GBK 字节）/ `utf16_bom.txt`（UTF-16BE + BOM）/ `sample.rs`。每个文件带可断言的唯一关键词；单元测试用内嵌字节字面量，真文件只给端到端冒烟用。**PDF 语料是例外**：`scripts/generate-pdf-fixtures.py` 确定性生成（无时间戳、固定对象号，产物可 byte 级复现并入库），判定基准是 **poppler `pdftotext`**——与应用实现完全独立的对照物。PDF 体积大、CJK PDF 还需内嵌字体，单元测试改用"读入库产物"而非内嵌字节字面量；断言用 `contains` 而非全等（unpdf 拥有自己的块/空白排布，但**字符**才是契约）。其中 `cjk_predefined.pdf`（Type0 + `/UniGB-UCS2-H`、**无** `/ToUnicode`）是整个 PDF 增量的试金石。
 **Office 语料**（`fixtures/corpus/office/`，#26 E5 / 票 #45）同理由 `scripts/generate-office-fixtures.py` 确定性生成（zip 成员时间戳钉在 DOS 纪元、BIFF8 定长记录、纯标准库），`--verify` 自证"重生成同字节 + 基准一致"。文档基准由 macOS **`textutil -convert txt`** 产出并入库（与 PDF 基准同思路：**与应用实现独立的对照物**；仅空白排布归一，字符全等），改 fixture 文本后必须跑 `--refresh-textutil` 同步基准——docx 与 doc 各一份（`docx/cjk_doc.txt`、`doc/cjk_doc.txt`）。xlsx/xls/pptx 用手工 `contains` 断言 + 锚点文件，docx/pptx 另备失败样本（截断 zip、错误魔数）；doc/ppt（#97）另备三类边界样本——加密（fEncrypted 标记 / EncryptedSummary 流）、Word 6/95（nFib < 0xC1）、错误魔数——前两类期望静默跳过、末类期望 `Parse`，且 doc 语料覆盖 `\r` 段落与两个 fCompressed 分支。超闸值（64/128 MiB）与"合法但慢"的 Timeout 样本**只在测试运行时生成**，不入库（`fixtures/corpus/office/generated/` 已 gitignore）。xls 覆盖 BIFF8 的 65,536 行物理上限——自造 65536 行而非第三方真实样本，正是为了避开许可与出处问题。
 
+## 派生文本与扩展索引插件（#316 定案，2026-12-13）
+
+**派生文本（Derived text）**
+内置抽取拿不到正文时（图片、无文本层扫描 PDF），由扩展索引插件按路径生成并回注索引的正文。与 `Extracted` 并列而非取代：内置抽取仍产出 `Extracted`，派生文本走独立接缝；两者各自成为 `FileShard`，派生分片恒占 ordinal 0 并以插件 id 为 `label`（来源标识），内置正文随后。与 `OcrOutput` 不同：后者是宿主内 `OcrEngine` 抽象的返回结构，派生文本不经该抽象，由插件二进制自行渲染/取图，宿主只传 path。
+
+**扩展索引插件（Extension plugin）**
+按 manifest 声明的扩展名与 `no_text_layer` 条件提供派生文本的外部 sidecar；`handles()` 只读这份清单，不改 `category_for_path` 与 `Category::Other`，因此不是新类目，也不动「扩展名分组（Extension group）」那张结果筛选器词表。manifest 错误码归入既有四档 `FailReason`，未知码保守落 `Parse`，明细记 `[plugin-id] code: detail`。
+
 ## 扫描服务（Step 4）
 
 **增量判据（Incremental criterion）**
