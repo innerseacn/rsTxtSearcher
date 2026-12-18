@@ -43,9 +43,9 @@
 
 本会话实际执行结果（Windows 原生 PowerShell，经 `/mnt/c` 互操作）：
 
-- `-SelfTest`：**43 / 43 项 `SELFTEST ok`，`SELFTEST RESULT: PASS`，退出码 0**
-  （覆盖：13 张样本与 5 类数量；理想引擎下每样本 `char_acc = 1.0`、竖排顺序 1.0、表格召回 1.0 且粘连词 0、低对比度行召回 1.0；退化引擎下 `char_acc` 精确等于 `1 − 1/len`、竖排顺序降到 0.75、表格召回降到 0.8889、出现 1 个粘连词；判档函数 4 组真值表；`-ExtraDir` 发现/合并 ground truth/打分）。
-- `-GenerateOnly`：13 张 PNG + `manifest.json`，退出码 0（样本大小见 §3）。
+- `-SelfTest`：**54 / 54 项 `SELFTEST ok`，`SELFTEST RESULT: PASS`，退出码 0**
+  （覆盖：13 张样本与 5 类数量；理想引擎下每样本 `char_acc = 1.0`、竖排顺序 1.0、表格召回 1.0 且粘连词 0、低对比度行召回 1.0；退化引擎下 `char_acc` 精确等于 `1 − 1/len`、竖排顺序降到 0.75、表格召回降到 0.8889、出现 1 个粘连词；判档函数真值表——含**延迟 2500 ms 时质量全达标仍 `pass=false`**；预声明判决分支 8 组（fast 达标→fast、fast 与 best 都达标→fast、fast 未跑→未出、fast 未达标而 best 未跑→未出、仅 best 达标→best、两档均跑且均未达标→escalate、都未跑→未出、fast 质量达标但延迟未过→不得定档）；`-ExtraDir` 的数组合并不丢记录，且合并后的 `manifest.json` 为纯文本 JSON（无 `PSPath` 等 provider 元数据））。
+- `-GenerateOnly`：13 张 PNG + `manifest.json`，退出码 0（样本大小见 §3）；带 `-ExtraDir` 时 14 条、`manifest.json` 18,469 B（[实测]）。
 - 缺 `-TesseractExe` 的正式调用：退出码 1，报错「TesseractExe is required ... Nothing was measured.」，不写任何结果数字。
 - 人工目检渲染样本（`zh_screenshot_01`、`zh_screenshot_03`、`vertical_01`、`vertical_03`、`table_01`、`lowcontrast_01`、`a4_scan_01`）：无豆腐块、无裁切；竖排四列按右→左排布、列内自上而下；表格网格线与文字不重叠；低对比度 `#777777` on `#8A8A8A` 肉眼可辨但偏暗（符合设计）。
 
@@ -129,7 +129,7 @@
 | 表格单元格文本召回 | 单元格矩形 = 生成器的网格线坐标。取 bbox 中心落在该矩形内的全部 TSV 词，以空格拼接后 `norm`，与 `norm(期望单元格)` **完全相等**才计命中 | `命中数 / 53`（类内 3 图合计） |
 | 表格相邻列粘连 | 任意 TSV 词的 x-range 同时越过某条**内部竖网格线** ≥3px（`left < gx−3` 且 `right > gx+3`）计 1 个粘连词 | 类内 3 图粘连词总数；判据要求 **= 0** |
 | 低对比度召回 | 对每条期望行，取输出各行的最大字符相似度（`1 − Levenshtein/len`），≥ 0.8 记为召回 | 召回行数 / 期望行数，类内 3 图均值 |
-| 1080p 单图 P50 延迟 | 仅 **1920×1080** 的 9 张图（中文截图 3 + 表格 3 + 低对比度 3）× `-Runs`（默认 3）= 27 次进程调用的墙钟（含进程启动）；线性插值 P50 | 每档一个 P50 |
+| 1080p 单图 P50 延迟 | 仅 **1920×1080** 的 9 张图（中文截图 3 + 表格 3 + 低对比度 3）× `-Runs`（默认 3）= 27 次进程调用的墙钟（含进程启动）；线性插值 P50 | 每档一个 P50；与质量项一起构成 `pass` |
 | 竖排（900×1200）/ A4（1654×2339）延迟 | 同上口径，单独桶报告，不混入 1080p P50 | 每档各一个 P50 |
 | 峰值内存 | 进程存活期间每 10ms `Refresh()` 轮询 `PeakWorkingSet64` 取最大 | 每档全部运行的 MiB 最大值（逐图值也落在 JSON） |
 | `confidence` 分布 | TSV `level=5` 且 `conf ≥ 0` 的词级置信度：逐图 mean / P10 / P50 / P90 / `<60` 占比 | 逐图写入 `spike-results.json`；`summary.md` 列 P50 |
@@ -137,7 +137,8 @@
 
 ## 5. 阈值与判据（起点＝纸面目标，本票未取得实测校准）
 
-起点逐字取自 `docs/ocr-engine-selection.md` §5，**均为纸面目标，本票未实测因此未校准**：
+起点逐字取自 `docs/ocr-engine-selection.md` §5，**均为纸面目标，本票未实测因此未校准**。
+§5 原文的延迟句是「1080p 图片单张 P50 ≤2s（Apple Silicon）」——限定 Apple Silicon；本 spike 在 Windows 主机上沿用同一 2000 ms 数值仅作**纸面起点**，Windows 实测值不能反推 macOS。四项质量阈值 + 延迟阈值共同构成某档的 `pass`（`Get-TierVerdict`）；质量全达标但 P50 > 2000 ms 的档**不得**被选为达标档。
 
 | 检查 | 起点阈值（纸面） | `fast` 实测 | `best` 实测 |
 | --- | --- | --- | --- |
@@ -145,18 +146,19 @@
 | 竖排阅读顺序正确率 | ≥ 80% | 未出 | 未出 |
 | 表格单元格文本召回 | ≥ 90% **且** 粘连词数 = 0 | 未出 | 未出 |
 | 低对比度召回 | ≥ 80% | 未出 | 未出 |
-| 1080p 单图 P50 延迟 | ≤ 2000 ms（独立闸，不属「四项」） | 未出 | 未出 |
+| 1080p 单图 P50 延迟 | ≤ 2000 ms（§5 原文限定 Apple Silicon；此处为 Windows 纸面起点；与四项质量阈值共同构成 `pass`） | 未出 | 未出 |
 | 峰值内存 / confidence / bbox 顺序 | 记录项，无阈值 | 未出 | 未出 |
 | A4 扫描件字符准确率 | 记录项（长文本回归观测） | 未出 | 未出 |
 
 ## 6. 预声明判决（供执行票自验）
 
-规则在跑之前写死（脚本 `Get-TierVerdict` 实现），判完不改：
+规则在跑之前写死（`Get-TierVerdict` 判「档是否达标」，`Get-Decision` 判「验收口径」，均有自检真值表），判完不改：
 
-1. 四项质量阈值（中文截图 / 竖排 / 表格含不粘连 / 低对比度）**全达标** → 验收口径定 **`tessdata_fast`** 档；
-2. 仅 **`tessdata_best`** 达标 → 验收口径定 **`tessdata_best`** 档，并记模型体积代价（纸面：`chi_sim` best 13,077,423 B vs fast 2,469,156 B；三件套合计实测字节由脚本记录到 `spike-results.json`）；
-3. **两档都不达标** → 回 #318 定案改评第二引擎（Paddle，须先闭合许可）；
-4. 任一侧都未实际跑 → 判 **未出**，不定档。
+1. 四项质量阈值（中文截图 / 竖排 / 表格含不粘连 / 低对比度）**且** 1080p P50 ≤ 2000 ms 全达标 → 验收口径定 **`tessdata_fast`** 档（fast 达标即定档，不要求 best 也跑过）；
+2. `fast` 已实跑且未达标、**`tessdata_best`** 质量阈值 + 延迟全达标 → 验收口径定 **`tessdata_best`** 档，并记模型体积代价（纸面：`chi_sim` best 13,077,423 B vs fast 2,469,156 B；三件套合计实测字节由脚本记录到 `spike-results.json`）；
+3. **两档均已实跑且均未达标** → 回 #318 定案改评第二引擎（Paddle，须先闭合许可）；
+4. 任一档未实际运行且没有「已跑且达标」的档（例如 fast 未达标而 best 未跑、或两档都没跑）→ 判 **未出**，不定档、**不输出 escalate**（未跑档位不得被当作「不达标」）；
+5. 质量项全达标但延迟未过的档不算达标，判决文本里会记「质量项达标但 1080p P50 未过 2000 ms」，不得据此定档。
 
 **当前判决：未出（未定档，阻塞 #323）。** `summary.md` / `spike-results.json` 生成后，把 §5 两张「实测」列与这里的判决填上，再把判决写进 #323 的验收节。
 
@@ -193,7 +195,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spike.ps1 `
 - [ ] 4. 跑完 A/B/C 三步，记下 C 的退出码（0 才算跑完）。
 - [ ] 5. 回传产物（缺一不可）：`D:\tmp\rstxt-ocr-samples\summary.md`、`spike-results.json`、`spike.log`（可选 `manifest.json`）。把 `summary.md` 贴回 #322 即可落盘 §5/§6。
 - [ ] 6. 可选补测真实材料：把真实截图/扫描件放进 `D:\tmp\rstxt-ocr-extra\`，每张 `<name>.png` 配一份同名 `<name>.txt`（UTF-8，一行对应一条视觉行的人工 ground truth），重跑 C 时加 `-ExtraDir "D:\tmp\rstxt-ocr-extra"`。它们作为 `extra` 类单独报告（字符准确率 + 行召回），**不进四项闸**（竖排/表格结构指标需要生成器几何）。
-- [ ] 7. 若 C 的 `summary.md` 判决行是 `escalate`（两档均未达标）：保留 `summary.md` 并在 #318 开评论触发「改评第二引擎」分支，不要在本票内换引擎。
+- [ ] 7. 若 C 的 `summary.md` 判决行是 `escalate`（两档均已实跑且均未达标）：保留 `summary.md` 并在 #318 开评论触发「改评第二引擎」分支，不要在本票内换引擎。若判决是 `未出`：按文本提示的缺档补齐后重跑，不要当已定档。
 
 ## 8. 局限与边界备注
 
@@ -211,10 +213,11 @@ powershell -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spike.ps1 `
 ```powershell
 # 在 Windows PowerShell 5.1 下（经 /mnt/c 互操作执行）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spike.ps1 -SelfTest
-# -> 43 checks ok, SELFTEST RESULT: PASS, exit 0
+# -> 54 checks ok, SELFTEST RESULT: PASS, exit 0
 
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spike.ps1 -GenerateOnly
 # -> 13 PNG + manifest.json, exit 0
+# -ExtraDir <dir> 时 -> 14 samples, manifest.json 18,469 B, exit 0
 
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spike.ps1
 # -> exit 1, "TesseractExe is required ... Nothing was measured."

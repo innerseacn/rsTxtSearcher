@@ -66,6 +66,7 @@ $ProgressPreference    = "SilentlyContinue"
 Add-Type -AssemblyName System.Drawing | Out-Null
 
 $script:Langs   = "chi_sim+chi_sim_vert+eng"
+$script:LatencyGateMs = 2000   # §5 paper target (original is qualified "Apple Silicon"; see doc §5)
 $script:LogPath = $null
 
 function Say([string]$msg) {
@@ -274,13 +275,21 @@ function New-Canvas([int]$w, [int]$h, $bgRgb) {
   return @{ Bitmap = $bmp; Gfx = $gfx }
 }
 
+# Single source of truth for table geometry: renderer, manifest and scorer must
+# agree pixel-for-pixel, so none of them may recompute the grid on its own.
+function Get-GridLines($spec) {
+  $xLines = @($spec.x0)
+  foreach ($cw in $spec.colW) { $xLines += ($xLines[-1] + $cw) }
+  $yLines = @($spec.y0)
+  for ($r = 0; $r -lt $spec.cells.Count; $r++) { $yLines += ($yLines[-1] + $spec.rowH) }
+  return @{ xLines = $xLines; yLines = $yLines }
+}
+
 function Render-Sample($spec, [string]$pngPath) {
   $bg = if ($spec.bg) { $spec.bg } else { @(255, 255, 255) }
   $fg = if ($spec.fg) { $spec.fg } else { @(0, 0, 0) }
   $w  = if ($spec.w) { $spec.w } else { 1920 }
   $h  = if ($spec.h) { $spec.h } else { 1080 }
-
-  $rows = if ($spec.cells) { $spec.cells.Count } else { 0 }
 
   $canvas = New-Canvas $w $h $bg
   $gfx    = $canvas.Gfx
@@ -312,17 +321,15 @@ function Render-Sample($spec, [string]$pngPath) {
         }
       }
       "table" {
-        $xLines = @($spec.x0)
-        foreach ($cw in $spec.colW) { $xLines += ($xLines[-1] + $cw) }
-        $yLines = @($spec.y0)
-        for ($r = 0; $r -lt $rows; $r++) { $yLines += ($yLines[-1] + $spec.rowH) }
+        $grid = Get-GridLines $spec
+        $xLines = $grid.xLines; $yLines = $grid.yLines
 
         $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb($fg[0], $fg[1], $fg[2]), 2)
         foreach ($gx in $xLines) { $gfx.DrawLine($pen, [single]$gx, [single]$yLines[0], [single]$gx, [single]$yLines[-1]) }
         foreach ($gy in $yLines) { $gfx.DrawLine($pen, [single]$xLines[0], [single]$gy, [single]$xLines[-1], [single]$gy) }
         $pen.Dispose()
 
-        for ($r = 0; $r -lt $rows; $r++) {
+        for ($r = 0; $r -lt $spec.cells.Count; $r++) {
           for ($c = 0; $c -lt $spec.cells[$r].Count; $c++) {
             $gfx.DrawString($spec.cells[$r][$c], $font, $brush,
               [single]($xLines[$c] + 14), [single]($yLines[$r] + 12))
@@ -353,7 +360,11 @@ function Get-ExtraSamples([string]$dir) {
       Say ("extra: skip " + $png.Name + " (no sibling .txt ground truth)")
       continue
     }
-    $lines = @(Get-Content -LiteralPath $txt -Encoding UTF8 | Where-Object { $_.Trim() -ne "" })
+    # ReadAllLines (not Get-Content): Get-Content decorates each line with ETS
+    # provider note properties (PSPath/PSDrive/...), which ConvertTo-Json then
+    # expands recursively and turns a ~13 KB manifest into hundreds of MB.
+    $rawLines = [System.IO.File]::ReadAllLines($txt, [System.Text.Encoding]::UTF8)
+    $lines = @($rawLines | Where-Object { $_.Trim() -ne "" })
     if ($lines.Count -eq 0) {
       Say ("extra: skip " + $png.Name + " (empty ground truth)")
       continue
@@ -401,12 +412,9 @@ function New-Samples([string]$root) {
         $rec.width   = $spec.w; $rec.height = $spec.h
       }
       "table" {
-        $xLines = @($spec.x0)
-        foreach ($cw in $spec.colW) { $xLines += ($xLines[-1] + $cw) }
-        $yLines = @($spec.y0)
-        for ($r = 0; $r -lt $spec.cells.Count; $r++) { $yLines += ($yLines[-1] + $spec.rowH) }
+        $grid = Get-GridLines $spec
         $rec.cells = @($spec.cells)
-        $rec.grid  = @{ xLines = $xLines; yLines = $yLines }
+        $rec.grid  = $grid
         $rec.width = $spec.w
         $rec.height = $spec.h
         $rec.lines = @($spec.cells | ForEach-Object { $_ -join " " })
@@ -453,11 +461,13 @@ function Get-Levenshtein([string]$a, [string]$b) {
   return $prev[$m]
 }
 
+function Get-Similarity([string]$refNorm, [string]$hypNorm) {
+  if ($refNorm.Length -eq 0) { return $null }
+  return (1.0 - ((Get-Levenshtein $refNorm $hypNorm) / [double]$refNorm.Length))
+}
+
 function Get-CharAccuracy([string]$ref, [string]$hyp) {
-  $r = ConvertTo-NormText $ref
-  $h = ConvertTo-NormText $hyp
-  if ($r.Length -eq 0) { return $null }
-  return (1.0 - ((Get-Levenshtein $r $h) / [double]$r.Length))
+  return (Get-Similarity (ConvertTo-NormText $ref) (ConvertTo-NormText $hyp))
 }
 
 function Get-Percentile($values, [double]$p) {
@@ -521,8 +531,7 @@ function Measure-LineRecall($sample, $lineTexts) {
     if ($wn.Length -eq 0) { continue }
     $best = 0.0
     foreach ($hyp in $lineTexts) {
-      $hn = ConvertTo-NormText $hyp
-      $r = 1.0 - ((Get-Levenshtein $wn $hn) / [double]$wn.Length)
+      $r = Get-Similarity $wn (ConvertTo-NormText $hyp)
       if ($r -gt $best) { $best = $r }
     }
     [void]$ratios.Add($best)
@@ -544,7 +553,7 @@ function Measure-LineRecall($sample, $lineTexts) {
 function Measure-VerticalOrder($sample, [string]$hypNorm) {
   $columns = $sample.columns
   $firstPos = New-Object System.Collections.ArrayList
-  $internalOk = 0
+  $columnCharsInOrder = New-Object System.Collections.ArrayList
   foreach ($col in $columns) {
     $last = -1; $ok = $true; $first = -1
     foreach ($ch in $col.ToCharArray()) {
@@ -553,30 +562,24 @@ function Measure-VerticalOrder($sample, [string]$hypNorm) {
       if ($first -lt 0) { $first = $idx }
       $last = $idx
     }
-    if ($ok) { $internalOk++ }
     [void]$firstPos.Add($first)
+    [void]$columnCharsInOrder.Add($ok)
   }
+
   $orderOk = 0
   for ($i = 0; $i -lt $columns.Count; $i++) {
-    $inOrder = $true
-    if ($i -gt 0) {
-      if ($firstPos[$i] -lt 0 -or $firstPos[$i - 1] -lt 0 -or $firstPos[$i] -le $firstPos[$i - 1]) { $inOrder = $false }
-    } elseif ($firstPos[$i] -lt 0) { $inOrder = $false }
-
-    # column i also needs its own characters in order
-    $last = -1; $ok = $true
-    foreach ($ch in $columns[$i].ToCharArray()) {
-      $idx = $hypNorm.IndexOf($ch, [Math]::Max(0, $last + 1))
-      if ($idx -lt 0) { $ok = $false; break }
-      $last = $idx
+    $ok = $columnCharsInOrder[$i]
+    if ($i -eq 0) {
+      if ($firstPos[$i] -lt 0) { $ok = $false }
+    } elseif ($ok -and ($firstPos[$i] -lt 0 -or $firstPos[$i - 1] -lt 0 -or $firstPos[$i] -le $firstPos[$i - 1])) {
+      $ok = $false
     }
-    if ($ok -and $inOrder) { $orderOk++ }
+    if ($ok) { $orderOk++ }
   }
   return @{
     order_correct = if ($columns.Count -gt 0) { $orderOk / [double]$columns.Count } else { $null }
     columns_total = $columns.Count
     columns_ok    = $orderOk
-    columns_internal_ok = $internalOk
   }
 }
 
@@ -603,7 +606,8 @@ function Measure-Table($sample, $words) {
       if ($got -eq $want) { $hit++; $ratioSum += 1.0 }
       else {
         $rowMiss = $true
-        $ratioSum += (1.0 - ((Get-Levenshtein $want $got) / [double][Math]::Max(1, $want.Length)))
+        $sim = Get-Similarity $want $got
+        if ($null -ne $sim) { $ratioSum += $sim }
       }
     }
     if ($rowMiss) { $rowStuck++ }
@@ -677,13 +681,13 @@ function Measure-Sample($sample, $words) {
       $out.line_recall = $lr.line_recall
     }
     "table" {
-      $t = Measure-Table $sample $words
-      $out.cell_recall = $t.cell_recall
-      $out.cell_char_ratio = $t.cell_char_ratio
-      $out.cells_hit = $t.cells_hit
-      $out.cells_total = $t.cells_total
-      $out.straddle_words = $t.straddle_words
-      $out.rows_with_miss = $t.rows_with_miss
+      $tbl = Measure-Table $sample $words
+      $out.cell_recall = $tbl.cell_recall
+      $out.cell_char_ratio = $tbl.cell_char_ratio
+      $out.cells_hit = $tbl.cells_hit
+      $out.cells_total = $tbl.cells_total
+      $out.straddle_words = $tbl.straddle_words
+      $out.rows_with_miss = $tbl.rows_with_miss
     }
     "lowcontrast" {
       $lr = Measure-LineRecall $sample $lineTexts
@@ -750,11 +754,11 @@ function Get-TierMetrics($samples, [string]$tier, [string]$exe, [string]$tessdat
   $latencies = New-Object System.Collections.ArrayList       # 1920x1080 images only
   $latenciesPortrait = New-Object System.Collections.ArrayList
   $latenciesA4 = New-Object System.Collections.ArrayList
-  $peaks = New-Object System.Collections.ArrayList
 
   foreach ($s in $samples) {
     $img = if ([System.IO.Path]::IsPathRooted($s.image)) { $s.image } else { Join-Path $OutDir $s.image }
     $ms = New-Object System.Collections.ArrayList
+    $imgPeaks = New-Object System.Collections.ArrayList
     $tsvForMetrics = $null
     $exitCodes = @()
     for ($r = 1; $r -le $runs; $r++) {
@@ -762,7 +766,7 @@ function Get-TierMetrics($samples, [string]$tier, [string]$exe, [string]$tessdat
       $res = Invoke-TesseractRun $exe $img $base $tessdata
       $exitCodes += $res.exit_code
       [void]$ms.Add($res.ms)
-      [void]$peaks.Add($res.peak_mb)
+      [void]$imgPeaks.Add($res.peak_mb)
       if ($r -eq 1) { $tsvForMetrics = $res.tsv }
       if ($res.exit_code -ne 0) { Say ("  ! " + $tier + "/" + $s.id + " run " + $r + " exit=" + $res.exit_code) }
     }
@@ -771,7 +775,7 @@ function Get-TierMetrics($samples, [string]$tier, [string]$exe, [string]$tessdat
     $m.latency_ms_median = Get-Percentile $ms 0.5
     $m.latency_ms_min    = ($ms | Measure-Object -Minimum).Minimum
     $m.latency_ms_max    = ($ms | Measure-Object -Maximum).Maximum
-    $m.peak_mb_max       = ($peaks | Measure-Object -Maximum).Maximum
+    $m.peak_mb_max       = ($imgPeaks | Measure-Object -Maximum).Maximum
     $m.exit_codes        = $exitCodes
     [void]$perImage.Add([pscustomobject]$m)
     foreach ($v in $ms) {
@@ -816,7 +820,7 @@ function Get-TierMetrics($samples, [string]$tier, [string]$exe, [string]$tessdat
     latency_1080p_max_ms = ($latencies | Measure-Object -Maximum).Maximum
     latency_portrait_p50_ms = Get-Percentile $latenciesPortrait 0.5
     latency_a4_p50_ms    = Get-Percentile $latenciesA4 0.5
-    peak_mb_max          = ($peaks | Measure-Object -Maximum).Maximum
+    peak_mb_max          = ((@($perImage) | ForEach-Object { $_.peak_mb_max } | Where-Object { $null -ne $_ }) | Measure-Object -Maximum).Maximum
   }
 }
 
@@ -834,7 +838,7 @@ $script:GateDefs = @(
 
 function Get-TierVerdict($tierResult) {
   $rows = New-Object System.Collections.ArrayList
-  $pass = $true
+  $qualityPass = $true
   foreach ($g in $script:GateDefs) {
     $clsAgg = $tierResult.classes[$g.cls]
     $val = if ($clsAgg) { $clsAgg[$g.field] } else { $null }
@@ -842,14 +846,64 @@ function Get-TierVerdict($tierResult) {
     if ($null -ne $val) {
       if ($g.op -eq "ge") { $ok = ($val -ge $g.value) } else { $ok = ($val -eq $g.value) }
     }
-    if (-not $ok) { $pass = $false }
+    if (-not $ok) { $qualityPass = $false }
     [void]$rows.Add([pscustomobject]@{
       check = $g.label; key = $g.key; value = $val; threshold = $g.value; op = $g.op; pass = $ok
     })
   }
+  # The 1080p P50 target is a threshold in its own right (§5), so a tier only
+  # passes when it clears both the quality items and the latency gate.
   $latOk = $false
-  if ($null -ne $tierResult.latency_1080p_p50_ms) { $latOk = ($tierResult.latency_1080p_p50_ms -le 2000) }
-  return @{ pass = $pass; checks = @($rows); latency_pass = $latOk; latency_p50 = $tierResult.latency_1080p_p50_ms }
+  if ($null -ne $tierResult.latency_1080p_p50_ms) { $latOk = ($tierResult.latency_1080p_p50_ms -le $script:LatencyGateMs) }
+  return @{
+    quality_pass = $qualityPass
+    pass         = ($qualityPass -and $latOk)
+    checks       = @($rows)
+    latency_pass = $latOk
+    latency_p50  = $tierResult.latency_1080p_p50_ms
+    latency_gate_ms = $script:LatencyGateMs
+  }
+}
+
+# Pre-declared decision rule (#322 step 4 / doc §6). A tier that never ran is
+# "未出" — it must not be reported as passing, and a missing tier must not turn
+# "fast failed" into "both tiers failed" (escalate).
+function Get-Decision($verdicts, $tiers) {
+  $fastRan = [bool]($tiers.Contains("fast") -and $tiers["fast"].ran)
+  $bestRan = [bool]($tiers.Contains("best") -and $tiers["best"].ran)
+  $fastV = if ($fastRan) { $verdicts["fast"] } else { $null }
+  $bestV = if ($bestRan) { $verdicts["best"] } else { $null }
+
+  $decision = "未出"
+  $text = ""
+  if ($fastRan -and $fastV.pass) {
+    $decision = "tessdata_fast"
+    $text = "验收口径定为 tessdata_fast 档（四项质量阈值全达标，1080p P50 ≤ $($script:LatencyGateMs) ms）"
+  } elseif ($fastRan -and $bestRan -and $bestV.pass) {
+    $decision = "tessdata_best"
+    $delta = $tiers["best"].model_total_bytes - $tiers["fast"].model_total_bytes
+    $text = "验收口径定为 tessdata_best 档（fast 未达标、best 四项质量阈值 + 延迟达标）；模型体积代价 " + $delta + " B"
+  } elseif ($fastRan -and $bestRan) {
+    $decision = "escalate"
+    $text = "两档均未达标 → 回 #318 改评第二引擎（Paddle，须先闭合许可）"
+  } else {
+    $missing = @()
+    if (-not $fastRan) { $missing += "fast" }
+    if (-not $bestRan) { $missing += "best" }
+    $text = "未出：档位 " + ($missing -join " / ") + " 未实际运行，无法判档"
+    if ($fastRan) { $text += "（fast 已实测未达标）" }
+    if ($bestRan) { $text += "（best 已实测未达标）" }
+  }
+
+  # Quality without latency is not a pass, but it must not disappear silently.
+  $notes = @()
+  foreach ($k in @("fast", "best")) {
+    if ($verdicts.Contains($k) -and $verdicts[$k].quality_pass -and -not $verdicts[$k].latency_pass) {
+      $notes += ($k + " 质量项达标但 1080p P50 未过 " + $script:LatencyGateMs + " ms")
+    }
+  }
+  if ($notes.Count -gt 0) { $text += "；" + ($notes -join "；") }
+  return @{ decision = $decision; text = $text }
 }
 
 # ---------------------------------------------------------------------------
@@ -886,10 +940,8 @@ function New-FakeTsv($spec, [string]$path, [switch]$Degraded) {
       }
     }
     "table" {
-      $xLines = @($spec.x0)
-      foreach ($cw in $spec.colW) { $xLines += ($xLines[-1] + $cw) }
-      $yLines = @($spec.y0)
-      for ($r = 0; $r -lt $spec.cells.Count; $r++) { $yLines += ($yLines[-1] + $spec.rowH) }
+      $grid = Get-GridLines $spec
+      $xLines = $grid.xLines; $yLines = $grid.yLines
       for ($r = 0; $r -lt $spec.cells.Count; $r++) {
         for ($c = 0; $c -lt $spec.cells[$r].Count; $c++) {
           $left  = $xLines[$c] + 6
@@ -912,7 +964,6 @@ function Invoke-SelfTest {
   $script:LogPath = Join-Path $root "selftest.log"
   Set-Content -LiteralPath $script:LogPath -Value "" -Encoding UTF8
 
-  $fail = 0
   function Check($name, $cond, $detail) {
     if ($cond) { Say ("SELFTEST ok   " + $name + "  " + $detail) }
     else { Say ("SELFTEST FAIL " + $name + "  " + $detail); $script:SelfTestFails++ }
@@ -920,7 +971,7 @@ function Invoke-SelfTest {
   $script:SelfTestFails = 0
 
   Say "self-test root: $root"
-  $samples = New-Samples $root
+  $samples = @(New-Samples $root)
   Check "sample count" ($samples.Count -eq 13) ("got " + $samples.Count + " (expected 13)")
   foreach ($cls in @("zh_screenshot", "vertical", "table", "lowcontrast", "a4_scan")) {
     $n = @($samples | Where-Object { $_.cls -eq $cls }).Count
@@ -940,6 +991,12 @@ function Invoke-SelfTest {
   Check "extra ground truth joined" ($extras[0].text -eq "第一行人工转录。第二行人工转录。") ("text=" + $extras[0].text)
   $em = Measure-Sample $extras[0] (Read-TsvWords (Join-Path $root "zh_screenshot_01-perfect.tsv"))
   Check "extra sample scores" ($null -ne $em.char_acc) ("char_acc=" + $em.char_acc)
+  # the -ExtraDir merge path in main is an array concatenation (PS 5.1 arrays
+  # have no .Add); assert it keeps every record instead of throwing.
+  $merged = @($samples) + @($extras)
+  Check "extra merge keeps all samples" ($merged.Count -eq 14) ("merged=" + $merged.Count)
+  $mergedJson = ($merged | ConvertTo-Json -Depth 8)
+  Check "manifest json stays plain and small" (($mergedJson.Length -lt 200000) -and ($mergedJson -notmatch 'PSPath')) ("chars=" + $mergedJson.Length)
 
   $specs = @{}
   foreach ($sp in (Get-SampleSpecs)) { $specs[$sp.id] = $sp }
@@ -987,23 +1044,59 @@ function Invoke-SelfTest {
   Check "degraded table straddle" ($m.straddle_words -gt 0) ("straddle=" + $m.straddle_words)
 
   # --- verdict rule on synthetic tiers ---
-  $mk = {
-    param($zh, $vert, $tab, $strad, $low)
-    @{ classes = @{
+  $makeTier = {
+    param($zh, $vert, $tab, $strad, $low, $latency = 1200)
+    @{
+      classes = @{
         zh_screenshot = @{ char_acc = $zh }
         vertical      = @{ vertical_order = $vert }
         table         = @{ cell_recall = $tab; straddle_words_total = $strad }
         lowcontrast   = @{ line_recall = $low }
-      }; latency_1080p_p50_ms = 1200 }
+      }
+      latency_1080p_p50_ms = $latency
+    }
   }
-  $v = Get-TierVerdict (& $mk 0.96 0.85 0.92 0 0.85)
-  Check "verdict all-pass" ($v.pass -and $v.latency_pass) ("pass=" + $v.pass)
-  $v = Get-TierVerdict (& $mk 0.94 0.85 0.92 0 0.85)
-  Check "verdict zh-fail" (-not $v.pass) ("pass=" + $v.pass)
-  $v = Get-TierVerdict (& $mk 0.96 0.85 0.92 2 0.85)
-  Check "verdict straddle-fail" (-not $v.pass) ("pass=" + $v.pass)
-  $v = Get-TierVerdict (& $mk 0.96 0.85 0.92 0 0.79)
-  Check "verdict lowcontrast-fail" (-not $v.pass) ("pass=" + $v.pass)
+  $verdict = Get-TierVerdict (& $makeTier 0.96 0.85 0.92 0 0.85)
+  Check "verdict all-pass" ($verdict.pass -and $verdict.quality_pass -and $verdict.latency_pass) ("pass=" + $verdict.pass)
+  $verdict = Get-TierVerdict (& $makeTier 0.96 0.85 0.92 0 0.85 2500)
+  Check "verdict latency-fail blocks pass" ((-not $verdict.pass) -and $verdict.quality_pass -and (-not $verdict.latency_pass)) ("pass=" + $verdict.pass + " quality=" + $verdict.quality_pass)
+  $verdict = Get-TierVerdict (& $makeTier 0.94 0.85 0.92 0 0.85)
+  Check "verdict zh-fail" (-not $verdict.pass) ("pass=" + $verdict.pass)
+  $verdict = Get-TierVerdict (& $makeTier 0.96 0.85 0.92 2 0.85)
+  Check "verdict straddle-fail" (-not $verdict.pass) ("pass=" + $verdict.pass)
+  $verdict = Get-TierVerdict (& $makeTier 0.96 0.85 0.92 0 0.79)
+  Check "verdict lowcontrast-fail" (-not $verdict.pass) ("pass=" + $verdict.pass)
+
+  # --- pre-declared decision rule: a tier that never ran is 未出, never a pass
+  #     and never an escalate ---
+  $tierStub = {
+    param([bool]$fastRan, [bool]$bestRan, [int]$fastBytes = 4000, [int]$bestBytes = 6000)
+    $st = [ordered]@{
+      fast = @{ ran = $fastRan; model_total_bytes = $fastBytes }
+      best = @{ ran = $bestRan; model_total_bytes = $bestBytes }
+    }
+    return $st
+  }
+  $passV = @{ pass = $true;  quality_pass = $true;  latency_pass = $true }
+  $failV = @{ pass = $false; quality_pass = $false; latency_pass = $true }
+  $latFailV = @{ pass = $false; quality_pass = $true; latency_pass = $false }
+
+  $d = Get-Decision @{ fast = $passV } (& $tierStub $true $false)
+  Check "decision fast-pass" ($d.decision -eq "tessdata_fast") ("decision=" + $d.decision)
+  $d = Get-Decision @{ fast = $passV; best = $passV } (& $tierStub $true $true)
+  Check "decision fast-beats-best" ($d.decision -eq "tessdata_fast") ("decision=" + $d.decision)
+  $d = Get-Decision @{ best = $passV } (& $tierStub $false $true)
+  Check "decision fast-not-run is 未出" ($d.decision -eq "未出") ("decision=" + $d.decision)
+  $d = Get-Decision @{ fast = $failV } (& $tierStub $true $false)
+  Check "decision fast-fail best-not-run is 未出" ($d.decision -eq "未出") ("decision=" + $d.decision)
+  $d = Get-Decision @{ fast = $failV; best = $passV } (& $tierStub $true $true)
+  Check "decision only-best-pass" ($d.decision -eq "tessdata_best") ("decision=" + $d.decision + " text=" + $d.text)
+  $d = Get-Decision @{ fast = $failV; best = $failV } (& $tierStub $true $true)
+  Check "decision both-fail escalates" ($d.decision -eq "escalate") ("decision=" + $d.decision)
+  $d = Get-Decision @{} (& $tierStub $false $false)
+  Check "decision none-ran is 未出" ($d.decision -eq "未出") ("decision=" + $d.decision)
+  $d = Get-Decision @{ fast = $latFailV; best = $failV } (& $tierStub $true $true)
+  Check "decision latency-fail is not a pass" ($d.decision -ne "tessdata_fast" -and $d.decision -ne "tessdata_best") ("decision=" + $d.decision)
 
   if ($script:SelfTestFails -gt 0) {
     Say ("SELFTEST RESULT: FAIL (" + $script:SelfTestFails + " check(s))")
@@ -1026,10 +1119,10 @@ if ($SelfTest) { Invoke-SelfTest }
 if ($Runs -lt 1) { throw "-Runs must be >= 1" }
 
 Say "OutDir=$OutDir"
-$samples = New-Samples $OutDir
+$samples = @(New-Samples $OutDir)
 if ($ExtraDir) {
   Say "ExtraDir=$ExtraDir"
-  foreach ($x in (Get-ExtraSamples $ExtraDir)) { [void]$samples.Add($x) }
+  $samples += @(Get-ExtraSamples $ExtraDir)
 }
 $manifestPath = Join-Path $OutDir "manifest.json"
 Write-Utf8 $manifestPath (($samples | ConvertTo-Json -Depth 8))
@@ -1064,10 +1157,10 @@ foreach ($k in @("fast", "best")) {
 foreach ($k in @("fast", "best")) {
   if (-not $tierCheck[$k].ok) { continue }
   Say ("running tier " + $k + " ...")
-  $t = Get-TierMetrics $samples $k $TesseractExe $tierDirs[$k] (Join-Path $OutDir "runs") $Runs
-  $t.model_bytes = $tierCheck[$k].model_bytes
-  $t.model_total_bytes = $tierCheck[$k].model_total_bytes
-  $tiers[$k] = $t
+  $tierMetrics = Get-TierMetrics $samples $k $TesseractExe $tierDirs[$k] (Join-Path $OutDir "runs") $Runs
+  $tierMetrics.model_bytes = $tierCheck[$k].model_bytes
+  $tierMetrics.model_total_bytes = $tierCheck[$k].model_total_bytes
+  $tiers[$k] = $tierMetrics
 }
 
 # --- verdict ---
@@ -1075,25 +1168,9 @@ $verdicts = [ordered]@{}
 foreach ($k in @("fast", "best")) {
   if ($tiers[$k].ran) { $verdicts[$k] = Get-TierVerdict $tiers[$k] }
 }
-$decision = "未出"
-$decisionText = ""
-$fastRan = $tiers["fast"].ran; $bestRan = $tiers["best"].ran
-if ($fastRan -and $verdicts["fast"].pass) {
-  $decision = "tessdata_fast"
-  $decisionText = "验收口径定为 tessdata_fast 档（四项质量阈值全达标）"
-} elseif ($bestRan -and $verdicts["best"].pass) {
-  $decision = "tessdata_best"
-  $delta = $tiers["best"].model_total_bytes - $(if ($fastRan) { $tiers["fast"].model_total_bytes } else { 0 })
-  $decisionText = "验收口径定为 tessdata_best 档（fast 未达标/未测）；模型体积代价 " + $delta + " B"
-} elseif ($fastRan -or $bestRan) {
-  $decision = "escalate"
-  $decisionText = "两档均未达标 → 回 #318 改评第二引擎（Paddle，须先闭合许可）"
-}
-if ($decision -eq "未出") {
-  $decisionText = "未出：至少一档未实际运行，无法定档"
-} elseif ($fastRan -and -not $verdicts["fast"].latency_pass) {
-  $decisionText += "；注意 1080p P50 延迟未过 2000ms 纸面阈值"
-}
+$decisionResult = Get-Decision $verdicts $tiers
+$decision = $decisionResult.decision
+$decisionText = $decisionResult.text
 
 $hostInfo = @{
   os   = (Get-CimInstance Win32_OperatingSystem).Caption
@@ -1111,13 +1188,15 @@ $results = [ordered]@{
   samples       = @($samples)
   tiers         = $tiers
   verdict       = [ordered]@{
-    rule        = "fast 四项全达标 -> fast；仅 best 达标 -> best（记体积代价）；两档都不达标 -> 回 #318 改评引擎"
+    rule        = "fast 四项质量 + 1080p P50 <= 2000ms -> fast；fast 未达标且 best 达标 -> best（记体积代价）；两档均已跑且都不达标 -> 回 #318 改评引擎；有档位未跑 -> 未出"
     fast_pass   = if ($verdicts.Contains("fast")) { $verdicts["fast"].pass } else { $null }
     best_pass   = if ($verdicts.Contains("best")) { $verdicts["best"].pass } else { $null }
+    fast_quality_pass = if ($verdicts.Contains("fast")) { $verdicts["fast"].quality_pass } else { $null }
+    best_quality_pass = if ($verdicts.Contains("best")) { $verdicts["best"].quality_pass } else { $null }
     checks      = $verdicts
     decision    = $decision
     decision_text = $decisionText
-    latency_gate_ms = 2000
+    latency_gate_ms = $script:LatencyGateMs
   }
 }
 $jsonPath = Join-Path $OutDir "spike-results.json"
@@ -1148,7 +1227,7 @@ foreach ($k in @("fast", "best")) {
     Add-Line ("| " + $k + " | " + $c.check + " | " + $val + " | " + $c.threshold + " | " + $(if ($c.pass) { "✅" } else { "❌" }) + " |")
   }
   $lat = if ($null -eq $verdicts[$k].latency_p50) { "未出" } else { [Math]::Round($verdicts[$k].latency_p50, 1) }
-  Add-Line ("| " + $k + " | 1080p P50 延迟 (ms) | " + $lat + " | 2000 | " + $(if ($verdicts[$k].latency_pass) { "✅" } else { "❌" }) + " |")
+  Add-Line ("| " + $k + " | 1080p P50 延迟 (ms) | " + $lat + " | " + $verdicts[$k].latency_gate_ms + " | " + $(if ($verdicts[$k].latency_pass) { "✅" } else { "❌" }) + " |")
 }
 Add-Line ""
 Add-Line "## 逐图"
