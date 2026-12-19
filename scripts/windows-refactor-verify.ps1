@@ -39,6 +39,9 @@ Run-Step "backend tests (offline)" "cargo" @("test", "--offline", "--workspace")
 Run-Step "backend clippy (deny warnings)" "cargo" @("clippy", "--offline", "--workspace", "--all-targets", "--", "-D", "warnings")
 
 if (-not $SkipBuild) {
+  if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "node_modules\vue\package.json"))) {
+    Run-Step "frontend dependencies (npm install)" "npm" @("install", "--no-audit", "--no-fund")
+  }
   Run-Step "frontend build + tests" "npm" @("run", "build")
   Run-Step "frontend pure tests" "npm" @("run", "test:csv")
 }
