@@ -1,16 +1,18 @@
-# Refactor Windows verification helper (run from Windows PowerShell in the repo root or pass -RepoRoot).
+# Refactor Windows verification helper.
+# Runs in the canonical Windows-native checkout by default; -RepoRoot can override it.
 # ASCII-only on purpose: Windows PowerShell 5.1 reads UTF-8 without BOM as ANSI.
 param(
-  [string]$RepoRoot = "",
+  [string]$RepoRoot = "D:\dev\rsTxtSearcher",
   [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
 
-if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
-  $RepoRoot = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path -LiteralPath $RepoRoot)) {
+  throw "RepoRoot not found: $RepoRoot"
 }
-Set-Location $RepoRoot
+Set-Location -LiteralPath $RepoRoot
+Write-Host "repo root: $RepoRoot"
 
 function Run-Step {
   param([string]$Name, [string]$Exe, [string[]]$Args)
@@ -22,7 +24,16 @@ function Run-Step {
   }
 }
 
-Run-Step "branch" "git" @("rev-parse", "--abbrev-ref", "HEAD")
+Write-Host ""
+Write-Host "=== branch ==="
+$branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+if ($LASTEXITCODE -ne 0) {
+  throw "git rev-parse failed with exit code $LASTEXITCODE"
+}
+Write-Host $branch
+if ($branch -ne "refactor/simplify-2026-12-19") {
+  Write-Warning "Expected branch refactor/simplify-2026-12-19, got $branch. Check out the refactor branch before validating."
+}
 Run-Step "status" "git" @("status", "--short")
 Run-Step "backend tests (offline)" "cargo" @("test", "--offline", "--workspace")
 Run-Step "backend clippy (deny warnings)" "cargo" @("clippy", "--offline", "--workspace", "--all-targets", "--", "-D", "warnings")
