@@ -720,6 +720,7 @@ let lang: Lang = "zh";
 export function setLang(l: Lang): void {
   lang = l;
   document.documentElement.lang = l === "zh" ? "zh-CN" : "en";
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("rstxt-lang"));
 }
 
 export function getLang(): Lang {

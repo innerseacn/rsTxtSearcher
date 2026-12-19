@@ -1,3 +1,4 @@
+import { reactive } from "vue";
 import { ping, search, type Hit } from "./ipc";
 import { emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
@@ -44,7 +45,7 @@ export interface AppState {
   feedback: Feedback | null;
 }
 
-export const state: AppState = {
+export const state: AppState = reactive({
   query: "",
   mode: "precise",
   filters: emptyFilters(),
@@ -61,7 +62,7 @@ export const state: AppState = {
   selectedIndex: -1,
   view: "search",
   feedback: null,
-};
+});
 
 /** Which `AppState` keys a `patch` actually changed (reference/value inequality). */
 export type StateChange = Partial<Record<keyof AppState, true>>;
