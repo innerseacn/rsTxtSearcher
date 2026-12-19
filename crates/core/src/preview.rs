@@ -469,8 +469,8 @@ fn split_delimited(text: &str, delim: char, start: usize, max_rows: usize) -> Ta
 // UTF-8 boundary cut and an honest `eof`, container formats served from the
 // extracted body (`extract`), and the index-time snapshot as the fallback for
 // unreadable / non-UTF-8 files (`snapshot` + reason). The chunk continuation,
-// source note and hit navigation stay frontend items — see
-// docs/manual-test-checklist.md.
+// source note and hit navigation are frontend concerns (UI changes are not
+// manually tested per the 2026-12-09 standing order).
 #[cfg(test)]
 mod tests {
     use super::*;

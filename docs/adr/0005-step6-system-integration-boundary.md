@@ -1,6 +1,6 @@
 # Step 6 系统集成边界：托盘常驻 + 热键唤起 + 自启插件 + `rstxt://` URL scheme + 单实例转发
 
-2026-10 定案（票 #108，grilling 轮，用户逐项拍板）。背景：`PLAN.md` Step 6 列了五项系统集成——托盘图标（含索引状态✓）/ 全局热键唤出 / 开机自启 / 目录右键「在此搜索」/ 应用命令行参数。票 #107 是本轮的 map。
+2026-10 定案（票 #108，grilling 轮，用户逐项拍板）。背景：原始方案 Step 6 列了五项系统集成——托盘图标（含索引状态✓）/ 全局热键唤出 / 开机自启 / 目录右键「在此搜索」/ 应用命令行参数。票 #107 是本轮的 map。
 
 ## 决策
 
@@ -15,7 +15,7 @@
 
 ## Considered Options
 
-- **Finder appex（FinderSync 扩展）**：被否——需要独立 Xcode target、独立 bundle、签名与安装引导，成本与 CI 风险都高；PLAN 里本来就标为「可选」。替代路径 = `rstxt://` URL scheme（用户已在决策轮拍板）。
+- **Finder appex（FinderSync 扩展）**：被否——需要独立 Xcode target、独立 bundle、签名与安装引导，成本与 CI 风险都高；原始方案里本来就标为「可选」。替代路径 = `rstxt://` URL scheme（用户已在决策轮拍板）。
 - **只做「访达右键复制路径 → 应用内粘贴」**：被否——不够一键，放弃 URL scheme 的通用调用价值。
 - **URL scheme 只支持 `rstxt://search?q=…`**（不带 path/ext）：被否——目录与扩展名限定是搜索器的高频动作，CLI 侧也已有 `--ext` 的对应物，统一成一个 search 动作 + 三个可选参数。
 - **不引入任何新 crate（严格 vendor 零变化）**：被否——手写 macOS Carbon 热键只覆盖 macOS，自启/单实例无内建等价物；官方插件纯 Rust、可 vendor、CI 可验。
@@ -43,4 +43,4 @@
 
 ## 后续状态（2026-11-19）
 
-决策 5「状态用菜单标题文字表达」已调整：菜单栏图标旁不再显示状态标题文字（`crates/app/src/tray.rs` 不再调用 `set_title`），索引状态改由**悬停 tooltip** 表达（空闲 / 索引中 / 已完成 / 待处理 N，zh/en 跟随 `config.language`），1s 刷新线程与状态映射机制保留。理由：用户希望菜单栏只留图标、去掉旁边的文字，同时保留悬停可读的状态。硬去掉，不加 config 开关。Windows 托盘本无标题，行为不变。改动由 #198 跟踪，手测项见 `docs/manual-test-checklist.md`。
+决策 5「状态用菜单标题文字表达」已调整：菜单栏图标旁不再显示状态标题文字（`crates/app/src/tray.rs` 不再调用 `set_title`），索引状态改由**悬停 tooltip** 表达（空闲 / 索引中 / 已完成 / 待处理 N，zh/en 跟随 `config.language`），1s 刷新线程与状态映射机制保留。理由：用户希望菜单栏只留图标、去掉旁边的文字，同时保留悬停可读的状态。硬去掉，不加 config 开关。Windows 托盘本无标题，行为不变。改动由 #198 跟踪，历史手测项见 `docs/manual-test-checklist-archive.md`。

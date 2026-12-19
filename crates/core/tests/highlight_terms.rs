@@ -1,7 +1,8 @@
 //! #38 preview-highlight semantics — the backend half as an integration test.
 //!
-//! The UI `<mark>` rendering stays manual (docs/manual-test-checklist.md); what
-//! is pinned here is the payload the preview highlight is driven by:
+//! The UI `<mark>` rendering is out of scope here (UI changes are not manually
+//! tested per the 2026-12-09 standing order); what is pinned here is the payload
+//! the preview highlight is driven by:
 //!
 //! - `search::export_terms` → the semantic terms the preview marks (随模式变化),
 //! - `snippet_for_path` ranges → the ranges the hover popup marks (#74).

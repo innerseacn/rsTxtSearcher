@@ -38,5 +38,5 @@
 
 - 决策 3 与 Considered Options「Windows 首版补齐 `rstxt://` 与开机自启：否」所列的三项延迟能力，已由独立执行票在 Windows 侧落地：#121 注册 `rstxt://` 协议键（仅 release 构建）并用 `parse_argv` 统一 URL/argv 漏斗；#122 用 HKCU `Run` 值实现开机自启，设置页自启开关不再隐藏（显隐改由后端 `platform()` 决定）；#123 实现 Explorer 右键「在此搜索」两棵 HKCU 键（`Config.context_menu` 默认开）；#126 落地 per-user NSIS 打包（`tauri.windows.conf.json`）、离线工具链预置与卸载钩子。
 - 因此「设置页隐藏自启开关」「Windows 首版不做」不再是当前事实；决策 3 / 决策 9 / 决策 21 / 决策 32 / 决策 33 描述的是当时的范围取舍，不是现状。GLOSSARY 的「延迟平台能力」词条同理保留作为历史术语。
-- 这些实现绝大多数位于 `#[cfg(windows)]` 模块（`shell_integration.rs` / `context_menu.rs` 的 Windows 分支 / NSIS 钩子），WSL 的三闸（cargo test/clippy/npm build）不编译也不链接它们；Windows 原生构建、注册表读写、安装/升级/卸载、菜单显示仍属 Windows 手测，见 `docs/manual-test-checklist.md` E/L 区，不能由 WSL 绿灯推定验收通过。
+- 这些实现绝大多数位于 `#[cfg(windows)]` 模块（`shell_integration.rs` / `context_menu.rs` 的 Windows 分支 / NSIS 钩子），WSL 的三闸（cargo test/clippy/npm build）不编译也不链接它们；Windows 原生构建、注册表读写、安装/升级/卸载、菜单显示仍属 Windows 手测，历史验收记录见 `docs/manual-test-checklist-archive.md` E/L 区，不能由 WSL 绿灯推定验收通过。
 - 决策 32「各自留独立 ticket」的排布已兑现；ADR-0005 决策 3 的「macOS 优先、Windows/Linux 入口隐藏或禁用」也随上述票在 Windows 侧解除。

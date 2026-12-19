@@ -1,4 +1,4 @@
-//! Step 4 verify (PLAN:131): add/modify/delete a file, wait for the notify
+//! Step 4 verify: add/modify/delete a file, wait for the notify
 //! event, confirm the search results update. Plus scheduler timing.
 
 use std::fs;
@@ -81,21 +81,21 @@ fn notify_add_modify_delete_updates_search_results() {
     fs::write(&file, "苹果香蕉汁配方").unwrap();
     assert!(
         w.wait_for("苹果香蕉", true),
-        "created file must become searchable (PLAN:131 add)"
+        "created file must become searchable"
     );
 
     // modify (size change guarantees change detection)
     fs::write(&file, "苹果香蕉汁配方 冰镇更好喝哦").unwrap();
     assert!(
         w.wait_for("冰镇", true),
-        "modified content must become searchable (PLAN:131 modify)"
+        "modified content must become searchable"
     );
 
     // delete
     fs::remove_file(&file).unwrap();
     assert!(
         w.wait_for("苹果香蕉", false),
-        "deleted file must leave the index (PLAN:131 delete)"
+        "deleted file must leave the index"
     );
 
     watcher.stop();

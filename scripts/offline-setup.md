@@ -1,4 +1,4 @@
-# 离线环境准备清单（PLAN Step 0）
+# 离线环境准备清单
 
 > 状态：2026-10-01 本机（macOS 26.7.1 / Apple Silicon）验证全部通过，Step 0 收尾完成。
 
@@ -50,7 +50,7 @@ rustup component add rustfmt clippy
 
 - **结论（已验证）**：npm cache 快照路径可行——有网 `npm install` 后，`rm -rf node_modules && npm ci --offline` 通过（20 packages；node 26.9.0 / npm 11.19.1）。
 - `package-lock.json` 提交入 git；`node_modules/` 不入库。**只用 npm**：本仓库没有 pnpm-lock.yaml，`pnpm install` 会把 pnpm 形态的 node_modules 剪掉 `.bin/tsc`；恢复用 `npm ci --offline`。
-- 完全断网备选（PLAN 原案）：整目录拷贝 `node_modules/`，或零构建静态 HTML。
+- 完全断网备选（原方案）：整目录拷贝 `node_modules/`，或零构建静态 HTML。
 - **网络经验**：npm registry 直连可能长时间无输出/超时（本机实测 5 min 超时）；带 `HTTPS_PROXY=socks5h://127.0.0.1:$PORT`（ally 隧道）后 20 s 完成。crates.io / rust-lang.org 直连可用。
 
 ## 2026-10-01 · Step5 T18 增量（vendor 刷新）

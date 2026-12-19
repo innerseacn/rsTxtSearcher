@@ -1,7 +1,7 @@
 # GLOSSARY.md — rsTxtSearcher 领域词汇表
 
 > 单一上下文仓库（无多 app 切分）。术语在每次领域决策敲定时随手追加；ADR 只在"难逆转 + 反直觉 + 真权衡"三条同时满足时另立（见 `docs/agents/domain.md`）。
-> 现行锁定决策的原始措辞在 `PLAN.md`（历史方案文档，阶段状态以 `AGENTS.md` 为准），本文件不复述架构，只定义**术语语义**。
+> 本文件只定义**术语语义**，不复述架构；现状以代码和测试为准。
 
 ## 索引（Step 2）
 
@@ -18,7 +18,7 @@
 字段句柄按**序号**解析（序号取自编译期 `build_schema()`），磁盘 `meta.json` 携带的是**写入时**的 schema；两者漂移（#42 插入 `shard`/`label`，`content` 从序号 6 变 8）会让搜索在 `Schema::get_field_entry` 越界 panic——同步 Tauri 命令在主线程，整个应用直接 abort（2026-10-05 崩溃报告：`SnippetGenerator::create` → `tokenizer_for_field`）。故任何 `index/` 或 `meta.db` 打开之前必须过 `schema::DerivedPair::repair_all` 预检（三处入口：`setup_state`、`Service::start_in`、`build_local_index`；#259 起返回 `Repair { code, dir, message }` 清单，码为 `no-index-stale-baseline` / `schema-drift` / `empty-index-stale-baseline`）：不一致 → **同时**擦掉 `index/` + `meta.db`（注册表是增量扫描基准，留着旧基准则新索引永不重建），由启动全量扫描重建（ADR-0002：派生数据可丢，config.toml 不动），重建原因写 `<数据目录>/logs/startup.log`；一致 → 严格 no-op（`meta.json` 经 tantivy 序列化往返必须相等，否则每次启动都重建）。
 
 **正文存储（Q1a 决策；2026-10 预览回源修订见 ADR-0004）**
-PLAN 中 "external content 模式" 一词歧义，经 grill 定为：**正文副本存进 Tantivy store**。票 #89 起副本角色收敛为 **预览回退快照 + snippet 数据源**：文本类预览默认回源磁盘原文（分块读，ADR-0004），副本只在磁盘不可读/非 UTF-8 时顶上；容器格式（pdf/docx/…）与 snippet 仍只读索引副本。
+早期方案中 "external content 模式" 一词歧义，经 grill 定为：**正文副本存进 Tantivy store**。票 #89 起副本角色收敛为 **预览回退快照 + snippet 数据源**：文本类预览默认回源磁盘原文（分块读，ADR-0004），副本只在磁盘不可读/非 UTF-8 时顶上；容器格式（pdf/docx/…）与 snippet 仍只读索引副本。
 
 **精准模式（Precise）**
 每个原子按**字面量子串包含**匹配：原始文本包含查询子串即命中，两侧大小写折叠后比较——`aaa` 命中 `bbbaaaccc`，`京天` 命中 `北京天安门`（2026-10 定案，取代原「jieba 全词 AND」：token 相等既不子串、也不保序连续，与「精准」名实不符）。语法层不变（语法与模式解耦）：空格并列 = 多个字面量各自包含的 AND，**per-file 作用域**（各原子只需在同一文件各自出现，不要求同行）；`"引号短语"` = **一个连续字面量子串**（空格/标点原样保留、原文须连续出现——PhraseQuery 退役）；`& | ! ()` 照旧。name 字段两模式统一按字面量匹配（`aaa` 命中 `xaaaay.txt`），content/name 仍为 Should。**实现接缝**：Tantivy 无正文/name 子串检索，精确路径 = ngram 候选召回（`content_fuzzy` + 新加 `name_fuzzy`，子串存在 ⇒ 全部 1/2-gram 存在，召回完备）→ 逐候选回读存储正文/name 做 `contains`（大小写折叠比较）。候选集普遍大于真命中（查「搜索」召回所有含「搜」「索」二字的文件），全量验证对罕见字面量 ≈ 近乎全库扫描，故设**验证预算 20,000 候选分片**（与 SEARCH_GUARD 同数量级常量）：耗尽即返回——已验证命中照常展示，`total` 降级为**下界**（「≥ N」，计数行明示「结果过多，请细化查询」，延续 #70 绝不静默原则）；预算未耗尽则计数照旧精确。jieba 字段保留但退出精准查询（仅供 snippet 片段择优评分与 #33 预留的「正则」策略）。`name_fuzzy` 是 schema 变更 → 首启 `DerivedPair::repair_all` 擦除重建（ADR-0002 机制，无需迁移代码）。
@@ -28,7 +28,7 @@ PLAN 中 "external content 模式" 一词歧义，经 grill 定为：**正文副
 
 **分词器（Tokenizer）**
 - `jieba`：jieba-rs `cut(hmm=true)`，精确成词；LowerCaser 在 filter 阶段生效（**偏移不移动**，token 文本可与原文大小写不同——tokenizer 契约）。`content`/`name` jieba 字段保留但已退出查询路径（2026-10 精准字面量定案，ADR-0003）：仅存 snippet 片段择优评分与 #33 预留策略之用。
-- `cjk_ngram`：Tantivy NgramTokenizer(1,2) + LowerCaser（PLAN 原文"内置 cjk tokenizer" 实为此实现）。
+- `cjk_ngram`：Tantivy NgramTokenizer(1,2) + LowerCaser（早期方案称"内置 cjk tokenizer"，实为此实现）。
 
 **查询语法（Query syntax）**
 手写 parser：`&` 与（默认，空格并列同义）、`|` 或、`!` 非、`()` 分组、`"…"` 短语。优先级 `|` < `&`/并列 < `!`。**扩展名不走查询语法**（#72 定案）：`ext:值` 原子已删除，扩展名只走结果筛选器（T6 #73）——单一机制，避免查询串条件与筛选器条件互相矛盾。`export_terms` 随之不再有 ext 词特例：`ext:md` 现在就是普通词（精准 → 字面量原文，模糊 ngram(1–2) → 11 个 gram 后照常导出）。**mtime 范围不走文本语法**（#73 起它也不走后端：见「结果筛选」）。NOT-only 查询带自锚定（tantivy 纯 MustNot 匹配不到任何文档）。**语法与模式无关**（#30 定案）：布尔/短语解析在任何模式下生效，模式只选匹配策略（模糊 ngram / 精准字面量，见「精准模式」与 ADR-0003）；「正则」是预留的第三匹配策略（独立功能票）。算符位的全角 `＆｜！（）` 与 ASCII `& | ! ( )` 等价，`“”` 与 `""` 同为短语定界符（引号内的全角字符保持字面量）。
@@ -76,7 +76,7 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 ## 抽取（Step 3，2026-10-01 范围缩编后 + 2026-10-02 增补 pdf / 2026-10-16 增补 doc/ppt）
 
 **抽取（Extraction）**
-把文件变成 UTF-8 文本交给索引层。覆盖 **text/code**（字节→文本，走解码管线）、**delimited sheet**（csv/tsv，与 text 同一解码管线）、**xlsx/xls**（calamine）、**docx/pptx**（zip + quick-xml）、**doc/ppt**（OLE/CFB + cfb，见上节）、**pdf**（unpdf 文本层）；eml/zip/7z/tar 仍后置到后续增量票（清单见 PLAN Step 3 行）。派发依据是 **category 而非内容嗅探**：同一段字节挂在 `.txt` 下走解码管线、挂在 `.pdf` 下走 PDF 路径。
+把文件变成 UTF-8 文本交给索引层。覆盖 **text/code**（字节→文本，走解码管线）、**delimited sheet**（csv/tsv，与 text 同一解码管线）、**xlsx/xls**（calamine）、**docx/pptx**（zip + quick-xml）、**doc/ppt**（OLE/CFB + cfb，见上节）、**pdf**（unpdf 文本层）；eml/zip/7z/tar 仍后置到后续增量票。派发依据是 **category 而非内容嗅探**：同一段字节挂在 `.txt` 下走解码管线、挂在 `.pdf` 下走 PDF 路径。
 
 **抽取可行性（Extractability）**
 "这个文件有没有抽取路径"的**单一事实源**是 `rstxt_parsers::is_extractable(path)`；它与 `extract` / `extract_bytes` 问同一张格式表（`parsers::dispatch::ExtractorRegistry`），三者不可能各说各话。调用方（扫描器）只问它，不自己复写一遍类目表——复制品会随每加一种格式而漂移。
@@ -103,7 +103,7 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 `update_if_changed` 自身返回 `Err`（registry / SQL / Tantivy），不是文件抽取失败：文件可能完全正常，只是扫描器写不进注册表或索引。它独立计入 `ScanProgress.files_errors` 并单独打一条 stderr warn，绝不进 `files_failed`（#101 决策）。**互斥**：`files_failed` 只由 `UpdateOutcome::Failed`（抽取器拒收）抬升，`files_errors` 只由 `Err(ScanError)` 抬升，两者永不相加；内部错误只落在 service 内，本期不上报 UI。
 
 **PDF 文本层（PDF text layer）**
-PDF 页面上的字符本身（由字体与字符映射表描述），与"页面看起来的样子"无关。本期**只索引文本层，不做 OCR**，因此纯扫描件抽出为空。字符映射的可靠性排序：`/ToUnicode` > 预定义 CJK CMap（Type0 + `/UniGB-UCS2-H`，在无 `/ToUnicode` 时是唯一出路）> 字体内置编码。选哪个库等于选这套映射能力，事实与理由记在 PLAN。
+PDF 页面上的字符本身（由字体与字符映射表描述），与"页面看起来的样子"无关。本期**只索引文本层，不做 OCR**，因此纯扫描件抽出为空。字符映射的可靠性排序：`/ToUnicode` > 预定义 CJK CMap（Type0 + `/UniGB-UCS2-H`，在无 `/ToUnicode` 时是唯一出路）> 字体内置编码。选哪个库等于选这套映射能力，事实与理由见历史讨论记录。
 
 **文本层行（Text-layer line）**
 PDF 预览里的"行"= 抽取器按文本块切出的行（通常由字形 y 坐标聚类），**不是文件的行**——PDF 字节流里本就没有行。UI 必须在 PDF 预览里标注这一点，否则用户会把"第 12 行"误当成能对应回编辑器同一位置。
@@ -251,7 +251,7 @@ stop（#55）的取消口径：停止一个扫描批次 = 不再接收新的文�
 同一仓库在两个文件系统各有一份工作副本：Windows 侧（`D:\dev\rsTxtSearcher`）跑原生 MSVC 构建与 `npm run tauri dev`，WSL 侧（`~/work/rsTxtSearcher`）跑 Linux 测试。两边通过 git 同步；不把 `/mnt/c` 或 `\\wsl$\` 当作常规构建目录。
 
 **延迟平台能力（Deferred platform capability）**
-ADR-0006（2026-11-01）对 Windows 首版延后、但保留代码路径的系统集成的称呼：`rstxt://` URL scheme、开机自启、Explorer 右键「在此搜索」、NSIS 打包。这是**历史决策口径**：这些能力已由 #121 / #122 / #123 / #126（2026-11-07）在 Windows 侧落地（协议只在 release 构建注册、自启写 HKCU `Run` 且设置页开关不再隐藏、右键菜单写 HKCU `Directory\shell\rsTxtSearcher`、per-user NSIS 安装包）。ADR 原文按历史快照保留，现状见各 ADR 的「后续状态」注记与 `AGENTS.md`。相关代码多为 `#[cfg(windows)]`，WSL 三闸不编译，真机验收见 `docs/manual-test-checklist.md` E/L 区。macOS 侧沿用 `tauri-plugin-autostart` 与 `RunEvent::Opened`，行为一字未改。
+ADR-0006（2026-11-01）对 Windows 首版延后、但保留代码路径的系统集成的称呼：`rstxt://` URL scheme、开机自启、Explorer 右键「在此搜索」、NSIS 打包。这是**历史决策口径**：这些能力已由 #121 / #122 / #123 / #126（2026-11-07）在 Windows 侧落地（协议只在 release 构建注册、自启写 HKCU `Run` 且设置页开关不再隐藏、右键菜单写 HKCU `Directory\shell\rsTxtSearcher`、per-user NSIS 安装包）。ADR 原文按历史快照保留，现状见各 ADR 的「后续状态」注记与 `AGENTS.md`。相关代码多为 `#[cfg(windows)]`，WSL 三闸不编译，真机验收记录见 `docs/manual-test-checklist-archive.md` E/L 区。macOS 侧沿用 `tauri-plugin-autostart` 与 `RunEvent::Opened`，行为一字未改。
 
 **Windows 路径键归一（Windows path-key normalization）**
 Windows 上把配置拼写保留为显示/主键，但前缀比较按大小写不敏感处理，以吸收盘符大小写与 junction 解析差异。v1 不引入文件 ID；`skip_hidden` 仍按点前缀，不读 Windows hidden 属性。
@@ -277,8 +277,3 @@ Windows 上把配置拼写保留为显示/主键，但前缀比较按大小写�
 
 - **搜索阶段埋点**（search-stage profiling）：可选查询链路计时，后端由 `RSTXT_SEARCH_PROFILE`、前端由 `?profile=1` / localStorage `rstxt-search-profile` 门控。后端写 `<数据目录>/logs/search-profile.log`，逐库记录 parse / recall_rank / collect 与 merge；前端以 `[search-profile]` console 行记录提交→IPC 响应、project+patch 落地、renderAll。与「阶段耗时」（扫描埋点：`RSTXT_PROFILE` / `scan-profile.log`）不同——后者测索引扫描，前者测查询响应。属诊断产物，不是 UI 进度通道；gate 关闭时无额外计时与日志开销。
 - **多库 fan-out**：`search_with_total_multi` 串行遍历 main + 就地库（`crates/core/src/search.rs` 的 `for reader` 循环），总耗时近似各库之和，而非「最慢的库决定」；#290 的 per-library 阶段行用于观测这一成本。
-## 复刻方案（AnyTXT → rsTxtSearcher）
-
-- 方案文档：docs/research/anytxt-replication-plan.md（2026-10-16 锁定，v1 收口版）
-- 执行票：Phase A = #97（doc/ppt 抽取）/ #98（失败上报增强）/ #99（监控开关）；grilling 存证 = #96；Phase B 存档 = #100
-- 基线研究：docs/research/anytxt-baseline.md（RE 证据）

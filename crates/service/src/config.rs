@@ -220,7 +220,7 @@ impl Default for Config {
                 ".cache",
                 "Library",
                 ".Trash",
-                // PLAN:27 AnyTXT-style junk dirs
+                // AnyTXT-style junk dirs
                 "tmp",
                 "temp",
                 "cache",

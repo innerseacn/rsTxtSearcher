@@ -10,7 +10,7 @@
 ### Considered Options
 
 - **全量下推**（name/path/category 加 fast string 字段，tantivy 0.26 `order_by_string_fast_field`）：被否——schema 变更触发全量重建索引，为低价值列买单。
-- **纯前端缓解**（保留 SORT_CAP=2000，只强化提示）：被否——mtime/size 在超 2000 条时是真错序（取相关度前 2000 再排时间），与 `PLAN.md:32`「修改时间排序」承诺冲突。
+- **纯前端缓解**（保留 SORT_CAP=2000，只强化提示）：被否——mtime/size 在超 2000 条时是真错序（取相关度前 2000 再排时间），与原始方案「修改时间排序」的承诺冲突。
 
 ### Consequences
 
