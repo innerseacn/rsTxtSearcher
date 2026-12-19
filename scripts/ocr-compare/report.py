@@ -116,22 +116,24 @@ def main() -> int:
             continue
         rows = [r for r in per.get(eng, []) if r.get("group") == "synthetic"]
         checks = [
-            (verdict(rows, "zh_screenshot", "char_acc"), 0.95, True),
-            (verdict(rows, "vertical", "vertical_order"), 0.80, True),
-            (verdict(rows, "table", "cell_recall"), 0.90, True),
-            (verdict(rows, "table", "straddle_words"), 0, False),
-            (verdict(rows, "lowcontrast", "line_recall"), 0.80, True),
+            (verdict(rows, "zh_screenshot", "char_acc"), 0.95, ">="),
+            (verdict(rows, "vertical", "vertical_order"), 0.80, ">="),
+            (verdict(rows, "table", "cell_recall"), 0.90, ">="),
+            (verdict(rows, "table", "straddle_words"), 0, "=="),
+            (verdict(rows, "lowcontrast", "line_recall"), 0.80, ">="),
         ]
         lat = [r.get("latency_ms") for r in rows
                if r.get("cls") in ("zh_screenshot", "table", "lowcontrast")
                and r.get("status") == "ok"]
         latv = statistics.median([v for v in lat if v is not None]) if lat else None
-        checks.append((latv, 2000.0, True))
+        checks.append((latv, 2000.0, "<="))
         marks = []
-        for val, thr, higher in checks:
+        for val, thr, op in checks:
             if val is None:
                 marks.append("—")
-            elif (val >= thr) if higher else (val == thr):
+            elif ((val >= thr) if op == ">=" else
+                  (val == thr) if op == "==" else
+                  (val <= thr)):
                 marks.append("✓")
             else:
                 marks.append("✗")
