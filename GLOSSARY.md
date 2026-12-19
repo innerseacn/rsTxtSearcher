@@ -50,7 +50,6 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 
 **摘要（Snippet）**
 历史词条，**已退役（2026-12-19 精简重构）**。曾由 core `search.rs::snippet_for_path` 与 IPC 命令 `snippet` 提供按需片段（悬停弹层的后端）；UI 消费端早已随 #86 移除，2026-12-19 重构把后端命令、`SnippetOut`、`snippet_for_path`/`highlight_ranges` 及相关测试一并删除。预览高亮词表 `core::export_terms` 与结果 Hit 的存储字段不变；预览回源磁盘/索引副本规则不变（ADR-0004）。
-命中后从 content 字段截取最佳片段：`fragment()`（片段文本）+ `highlighted()`（片段内字节范围）。**后端能力保留、UI 消费端已移除（票 #86）**：结果行悬停片段弹层（#40/#74：2s 计时器 + 独立命令 `snippet(path, query, mode)` 按需取 + `ipc.ts::snippetCached` 缓存链路）整链从前端删除，前端不再发起任何 `snippet` 请求；后端 `snippet` IPC 命令与 core 生成链路原样保留备用（预留未来详情视图摘要复用）。后端契约不变：`query` 复用 `core::export_terms` 对齐预览词条，mode 沿用当前搜索模式（未知值回退精准）；miss（文件已删/无命中分片）返回空 `text` 而非报错。精准模式的 `export_terms` 导出**字面量原子原文**（前端 `highlight_ranges` 与预览 `gi` 本就是子串扫描，天然对齐）；片段择优仍用 jieba term 评分，**取行**优先选包含查询中某字面量原子的行，找不到退化为整段最佳窗口。core 侧入口 `search.rs::snippet_for_path`（复用 `SnippetGenerator`，多分片文件取 `FileGroup.best_addr` 代表分片）。结果 Hit 仍携带 path/name/ext/category/mtime/size 等存储字段。预览已改回源磁盘（ADR-0004）后，snippet 是唯一仍**纯读索引副本**的正文消费口，不回源、不受预览路径影响。
 
 **数据目录（DataDir）**
 `$RSTXT_HOME`（非空时整路径覆盖），否则 `~/.rstxt`；index/、meta.db、logs/、config.toml 都在其下。
@@ -277,4 +276,4 @@ Windows 上把配置拼写保留为显示/主键，但前缀比较按大小写�
 ## 搜索阶段埋点（#290，2026-12-09）
 
 - **搜索阶段埋点**（search-stage profiling）：可选查询链路计时，后端由 `RSTXT_SEARCH_PROFILE`、前端由 `?profile=1` / localStorage `rstxt-search-profile` 门控。后端写 `<数据目录>/logs/search-profile.log`，逐库记录 parse / recall_rank / collect 与 merge；前端以 `[search-profile]` console 行记录提交→IPC 响应、project+patch 落地、renderAll。与「阶段耗时」（扫描埋点：`RSTXT_PROFILE` / `scan-profile.log`）不同——后者测索引扫描，前者测查询响应。属诊断产物，不是 UI 进度通道；gate 关闭时无额外计时与日志开销。
-- **多库 fan-out**：`search_with_total_multi` 串行遍历 main + 就地库（`crates/core/src/search.rs` 的 `for reader` 循环），总耗时近似各库之和，而非「最慢的库决定」；#290 的 per-library 阶段行用于观测这一成本。
+- **多库 fan-out**：`search_with_total_multi` 串行遍历 main + 就地库（`crates/core/src/search/ranking.rs` 的 `for reader` 循环），总耗时近似各库之和，而非「最慢的库决定」；#290 的 per-library 阶段行用于观测这一成本。
