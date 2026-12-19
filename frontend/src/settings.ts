@@ -662,7 +662,7 @@ export async function openSettings(
   };
   const onRecordKeydown = (e: KeyboardEvent): void => {
     if (!recording) return;
-    // window capture + stopPropagation 压住 main.ts 的 4 个 document 级 Esc
+    // window capture + stopPropagation 压住 App.vue 的 document 级 Esc
     // handler 与 F3 预览导航；preventDefault 阻止字符落进输入框。
     e.preventDefault();
     e.stopPropagation();

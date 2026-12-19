@@ -1,7 +1,7 @@
 // 结果视图投影（票 #260 / 决策 #254）：一次算出 `rows` 与计数行 `meta`，让
 // 「视图行」和「计数口径」永远出自同一次计算。
 //
-// 背景：旧 `state.ts::viewRows` 只产出 rows，`main.ts::renderMeta` 再各自数
+// 背景：旧 `state.ts::viewRows` 只产出 rows，`App.vue` 的 meta 计算属性 再各自数
 // `rows.length` / `hits.length` / `total`，两处口径漂移——护栏截断 + 结果筛选
 // 同开时计数行把「筛选后行数」当成「取回数」（`已取 3 / 命中 20000`）。
 //

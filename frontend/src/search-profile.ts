@@ -6,7 +6,7 @@
  *
  * #302: this module is the single deep module for search tracing. It owns the
  * wire-format stage names, the gate, the alternating floor probe and the ping
- * adapter. Call sites (state.ts / main.ts) consume a facade and make zero
+ * adapter. Call sites (state.ts / App.vue) consume a facade and make zero
  * telemetry decisions — they only supply ping/business work as adapters.
  */
 const GATE_KEY = "rstxt-search-profile";

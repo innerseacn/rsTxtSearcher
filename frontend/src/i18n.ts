@@ -836,7 +836,7 @@ export function applyStaticText(): void {
     if (el) el.placeholder = t(key);
   };
   // 单一筛选入口（票 #137 → #199/#208）：按钮文案 = 「筛选」，摘要/聚合徽章由
-  // main.ts::renderFilterBar 按 countActive 实时刷新；面板内三个标签复用 fcap* 文案。
+  // App.vue 的筛选栏 按 countActive 实时刷新；面板内三个标签复用 fcap* 文案。
   fText("f-toggle-label", "filterToggle");
   fText("f-tab-name", "fcapName");
   fText("f-tab-kind", "fcapKind");
