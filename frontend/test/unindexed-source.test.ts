@@ -1,7 +1,7 @@
 /**
  * #299 — UI 判定口径：扫描件说明只由 IPC 的 source 标记驱动。
  *
- * failures.ts 不得再用 group/ext 启发式：无 extractor 的 jpg/png 同样落在
+ * FailuresPanel.vue 不得再用 group/ext 启发式：无 extractor 的 jpg/png 同样落在
  * image 组，却不是扫描件。这里用纯函数钉死三种来源的判定，不需要 WebView。
  */
 import { test } from "node:test";

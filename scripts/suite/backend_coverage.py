@@ -256,8 +256,6 @@ HIGHLIGHT = (
     T("rstxt-core", "highlight_terms", "highlight_terms_syntax_expression_excludes_operators_and_not"),
     T("rstxt-core", "highlight_terms", "highlight_terms_quoted_phrase_equals_the_bare_literal_in_precise"),
     T("rstxt-core", "highlight_terms", "highlight_terms_operator_only_query_returns_hits_without_terms"),
-    T("rstxt-core", "highlight_terms", "highlight_terms_agree_with_snippet_highlight_ranges"),
-    T("rstxt-core", "highlight_terms", "highlight_terms_syntax_query_snippet_skips_negated_words"),
 )
 
 PREVIEW_DISK = (
@@ -289,7 +287,7 @@ PDF_STRESS = (
 
 CSV_INDEX = (
     T("rstxt-service", "csv_tsv_indexing", "csv_tsv_xlsx_corpus_is_indexed_and_searchable"),
-    T("rstxt-service", "csv_tsv_indexing", "gbk_csv_hit_snippet_is_readable_chinese_not_mojibake"),
+    T("rstxt-service", "csv_tsv_indexing", "gbk_csv_hit_text_is_readable_chinese_not_mojibake"),
     T("rstxt-service", "csv_tsv_indexing", "extensionless_file_is_not_indexed"),
     T("rstxt-service", "csv_tsv_indexing", "csv_body_text_survives_rescan_incrementally"),
     T("rstxt-parsers", "csv_tsv_extraction", "gbk_csv_decodes_to_chinese_without_mojibake"),

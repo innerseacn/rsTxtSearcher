@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{FailReason, FileStatus, Registry};
 use rstxt_core::schema::{build_schema, register_tokenizers};
-use rstxt_core::search::{search, snippet_for_path, SearchOptions};
+use rstxt_core::search::{search, SearchOptions};
 use rstxt_service::config::Config;
 use rstxt_service::scanner::{ScanProgress, Scanner};
 use tantivy::Index;
@@ -140,17 +140,12 @@ impl World {
         v
     }
 
-    fn snippet_for(&self, query: &str, path: &Path) -> String {
+    /// Stored indexed text for `path` (after a reader reload).
+    fn stored_text(&self, path: &Path) -> String {
         self.reader.reload().unwrap();
         let path_str = path.to_string_lossy();
-        let snip = snippet_for_path(&self.reader, &path_str, query, &SearchOptions::default())
-            .expect("reader is fine")
-            .unwrap_or_else(|| panic!("no snippet for {query:?} in {}", path.display()));
-        assert!(
-            !snip.highlights.is_empty(),
-            "snippet for {query:?} should mark the match"
-        );
-        snip.text
+        rstxt_core::indexer::get_stored_content(&self.reader, &path_str)
+            .unwrap_or_else(|| panic!("no stored text for {}", path.display()))
     }
 }
 
@@ -211,10 +206,10 @@ fn doc_ppt_corpus_is_indexed_searchable_and_refusals_are_visible() {
     w.assert_only("budget", &ppt, "ppt TextBytesAtom");
     w.assert_only("备注", &ppt, "ppt CString");
 
-    // ② the excerpt a human reads first is clean text, not mojibake.
-    let snip = w.snippet_for("办公室文档", &doc);
-    assert!(snip.contains("办公室文档"), "snippet text: {snip:?}");
-    assert!(!snip.contains('\u{FFFD}'), "no replacement char: {snip:?}");
+    // ② the stored text a human reads is clean text, not mojibake.
+    let text = w.stored_text(&doc);
+    assert!(text.contains("办公室文档"), "stored text: {text:?}");
+    assert!(!text.contains('\u{FFFD}'), "no replacement char: {text:?}");
 
     // ③ password-protected documents carry a `files` row under their own
     // reason since #129 (#97 had them vanish into the coverage ledger);

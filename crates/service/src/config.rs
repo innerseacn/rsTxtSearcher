@@ -342,7 +342,7 @@ pub fn save(config: &Config, path: &Path) -> Result<(), ConfigError> {
 // ---- the config-save consequence table (decision #255, exec #261) ----
 //
 // One source of truth for "what does saving this config do, and in what
-// order". The executor in `ipc::config_set` walks the returned steps; it must
+// order". The executor in `ipc::settings::config_set` walks the returned steps; it must
 // not grow a second opinion about which field implies which side effect.
 
 /// One consequence of a successful config write, named as it appears in the

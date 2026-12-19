@@ -4,7 +4,7 @@
 //! shell_integration;` 的声明。WSL / Linux 下三闸不会链接 `windows-sys`、也不会
 //! 碰注册表。三组功能共用下面的 `wide` / `Key` / `create_key` / `set_value` /
 //! `exe_path` / `delete_tree` / `delete_value` 等 helper：
-//! 1. `rstxt://` 协议键（#121，`register_protocol` / `remove_all`）；
+//! 1. `rstxt://` 协议键（#121，`register_protocol`）；
 //! 2. 开机自启的 HKCU `Run` 与 `StartupApproved\Run` 值（#122，`autostart_set` /
 //!    `autostart_is_enabled`）；
 //! 3. Explorer 右键「在此搜索」两棵 `Directory\shell\rsTxtSearcher` 键（#123，
@@ -180,17 +180,6 @@ pub fn register_protocol() -> Result<(), String> {
     Ok(())
 }
 
-/// 删除整棵 `rstxt` 键树（供卸载 / 后续票使用，本票先落地 API）。
-#[allow(dead_code)]
-pub fn remove_all() -> Result<(), String> {
-    let path = wide(ROOT);
-    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) };
-    if status != ERROR_SUCCESS {
-        return Err(format!("RegDeleteTreeW({ROOT}) failed with {status}"));
-    }
-    Ok(())
-}
-
 // ---- 开机自启（票 #122，ADR-0006 Windows 原生）----
 //
 // 只写 HKCU，永不写 HKLM：per-user 安装（%LOCALAPPDATA%）不需要 UAC，也不会在
@@ -338,8 +327,7 @@ fn quoted(text: &str) -> String {
     format!("{c}{text}{c}")
 }
 
-/// 删整棵键；键不存在（ERROR_FILE_NOT_FOUND）视为成功（幂等）。与
-/// `remove_all` 的区别：后者把「键不存在」当错误（留给卸载器判定），这里
+/// 删整棵键；键不存在（ERROR_FILE_NOT_FOUND）视为成功（幂等），因为
 /// 关开关可能重复调用，按成功处理才不会阻断 config_set 落盘。
 fn delete_tree(subkey: &str) -> Result<(), String> {
     let path = wide(subkey);

@@ -400,6 +400,26 @@ fn multiple_plugins_stack_segments_in_discovered_order() {
 #[test]
 fn read_only_agent_surface_is_zero_write_and_never_starts_plugins() {
     fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        // Windows: a freshly copied mock executable (or a just-created SQLite
+        // database/journal) can be briefly locked by the OS indexer or AV.
+        // Retry transient sharing/locking errors so the zero-write assertion
+        // checks content, not a racing external scanner.
+        fn read_with_retry(path: &Path) -> Vec<u8> {
+            for attempt in 0..20 {
+                match fs::read(path) {
+                    Ok(bytes) => return bytes,
+                    Err(e) => {
+                        let transient = cfg!(windows)
+                            && matches!(e.raw_os_error(), Some(32) | Some(33));
+                        if !transient || attempt == 19 {
+                            panic!("read {}: {e}", path.display());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+            unreachable!()
+        }
         fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
             let mut entries: Vec<_> = fs::read_dir(dir)
                 .unwrap()
@@ -410,7 +430,7 @@ fn read_only_agent_surface_is_zero_write_and_never_starts_plugins() {
                 if path.is_dir() {
                     walk(&path, out);
                 } else {
-                    out.push((path.clone(), fs::read(&path).unwrap()));
+                    out.push((path.clone(), read_with_retry(&path)));
                 }
             }
         }

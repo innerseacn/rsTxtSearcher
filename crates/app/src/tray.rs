@@ -4,10 +4,10 @@
 //! 间隔读取并刷新 tooltip；菜单栏不再显示标题文字。菜单项提供打开窗口 /
 //! 暂停扫描 / 立即扫描 / 退出应用。
 //! 「暂停扫描」复用 service 的 watcher 开关（票 #99 的 `set_watching`）——不
-//! 改动 `ipc.rs` 或 `crates/service` 的 API。
+//! 改动 `ipc` 模块或 `crates/service` 的 API。
 //! 票 #159：tooltip 状态词与菜单文案跟随 `config.language`（zh/en）。`setup` 启动
 //! 时读一次 config，之后语言只走 `TrayState.lang` 内存槽；设置页保存后由
-//! `ipc::config_set` 调 `apply_language` 就地重标，不重建托盘、不动刷新线程。
+//! `ipc::settings::config_set` 调 `apply_language` 就地重标，不重建托盘、不动刷新线程。
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;

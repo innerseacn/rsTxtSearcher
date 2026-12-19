@@ -1,5 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
-import { search, type Hit } from "./ipc";
+import { reactive } from "vue";
+import { ping, search, type Hit } from "./ipc";
 import { emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
 import { emptyMessageKey, project, type ResultInput, type ResultMeta } from "./result-view";
@@ -26,7 +26,7 @@ export interface AppState {
   /** 视图数组 = hits 经结果筛选 + 本地排序后的结果（票 #71）。表格与行号一切
    *  下标都指向它；`hits` 只在相关度态与它同引用。 */
   rows: Hit[];
-  /** 计数行形态（票 #260）：与 `rows` 同一次投影产出，`main.ts::renderMeta` 只
+  /** 计数行形态（票 #260）：与 `rows` 同一次投影产出，`App.vue` 的 meta 计算属性 只
    *  按 kind 映射文案，不再自行数 rows/hits/total。null = 还没有结果。 */
   meta: ResultMeta | null;
   /** 后端护栏截断了结果集（#70）：`hits.length` 是上限而非命中数。 */
@@ -45,7 +45,7 @@ export interface AppState {
   feedback: Feedback | null;
 }
 
-export const state: AppState = {
+export const state: AppState = reactive({
   query: "",
   mode: "precise",
   filters: emptyFilters(),
@@ -62,7 +62,7 @@ export const state: AppState = {
   selectedIndex: -1,
   view: "search",
   feedback: null,
-};
+});
 
 /** Which `AppState` keys a `patch` actually changed (reference/value inequality). */
 export type StateChange = Partial<Record<keyof AppState, true>>;
@@ -118,7 +118,7 @@ export async function runSearch(): Promise<void> {
   }
   // #302: the facade owns gate, stage naming, timing and the alternating
   // floor probe; call sites only supply the ping adapter and business work.
-  const trace = beginSearchTrace(() => invoke("ping"));
+  const trace = beginSearchTrace(() => ping());
   await trace.floorBefore();
 
   trace.dispatch(() => { patch({ loading: true }); });

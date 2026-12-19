@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::Registry;
 use rstxt_core::schema::{build_schema, register_tokenizers};
-use rstxt_core::search::{search, snippet_for_path, SearchOptions};
+use rstxt_core::search::{search, SearchOptions};
 use rstxt_service::config::Config;
 use rstxt_service::scanner::{ScanProgress, Scanner};
 use tantivy::Index;
@@ -177,17 +177,12 @@ impl World {
         v.sort();
         v
     }
-    fn snippet_for(&self, query: &str, path: &Path) -> String {
+    /// Stored indexed text for `path` (after a reader reload).
+    fn stored_text(&self, path: &Path) -> String {
         self.reader.reload().unwrap();
         let path_str = path.to_string_lossy();
-        let snip = snippet_for_path(&self.reader, &path_str, query, &SearchOptions::default())
-            .expect("reader is fine")
-            .unwrap_or_else(|| panic!("no snippet for {query:?} in {}", path.display()));
-        assert!(
-            !snip.highlights.is_empty(),
-            "snippet for {query:?} should mark the match"
-        );
-        snip.text
+        rstxt_core::indexer::get_stored_content(&self.reader, &path_str)
+            .unwrap_or_else(|| panic!("no stored text for {}", path.display()))
     }
 }
 
@@ -239,10 +234,10 @@ fn csv_tsv_xlsx_corpus_is_indexed_and_searchable() {
 }
 
 /// Checklist item ②: the GBK file must be *readable*, not merely present. The
-/// snippet is what the UI shows, so mojibake would be visible there even if a
-/// loose search still matched.
+/// indexed text feeds search, preview and export, so mojibake would be visible
+/// even if a loose search still matched.
 #[test]
-fn gbk_csv_hit_snippet_is_readable_chinese_not_mojibake() {
+fn gbk_csv_hit_text_is_readable_chinese_not_mojibake() {
     let mut w = World::new("gbk");
     let b = w.write("b.csv", GBK_CSV_BYTES);
     // A control file with identical content in UTF-8: same rows, already fine.
@@ -253,22 +248,25 @@ fn gbk_csv_hit_snippet_is_readable_chinese_not_mojibake() {
     assert!(w.failed().is_empty(), "{:?}", w.failed());
 
     for (query, label) in [("青花瓷瓶", "product name"), ("紫砂茶壶", "second row")] {
-        let snippet = w.snippet_for(query, &b);
+        w.assert_hits(query, &b, label);
+        let text = w.stored_text(&b);
         assert!(
-            snippet.contains(query),
-            "{label}: GBK snippet must contain {query:?}, got {snippet:?}"
+            text.contains(query),
+            "{label}: GBK stored text must contain {query:?}, got {text:?}"
         );
         assert!(
-            !snippet.contains('\u{FFFD}'),
-            "{label}: GBK snippet has replacement chars: {snippet:?}"
+            !text.contains('\u{FFFD}'),
+            "{label}: GBK stored text has replacement chars: {text:?}"
         );
     }
 
-    // Same query, same text as the UTF-8 twin: the two snippets must agree.
+    // Same query, same text as the UTF-8 twin: the two stored texts must agree.
     // If a wrong legacy codec had been guessed for the GBK file, the decoded
     // text would differ from the twin and the search would not land at all.
-    let gbk_text = w.snippet_for("青花瓷瓶", &b);
-    let utf8_text = w.snippet_for("青花瓷瓶", &utf8_twin);
+    w.assert_hits("青花瓷瓶", &b, "gbk twin");
+    w.assert_hits("青花瓷瓶", &utf8_twin, "utf8 twin");
+    let gbk_text = w.stored_text(&b);
+    let utf8_text = w.stored_text(&utf8_twin);
     assert_eq!(
         gbk_text, utf8_text,
         "GBK and UTF-8 twins must decode to the same text"

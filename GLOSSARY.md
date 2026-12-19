@@ -18,16 +18,16 @@
 字段句柄按**序号**解析（序号取自编译期 `build_schema()`），磁盘 `meta.json` 携带的是**写入时**的 schema；两者漂移（#42 插入 `shard`/`label`，`content` 从序号 6 变 8）会让搜索在 `Schema::get_field_entry` 越界 panic——同步 Tauri 命令在主线程，整个应用直接 abort（2026-10-05 崩溃报告：`SnippetGenerator::create` → `tokenizer_for_field`）。故任何 `index/` 或 `meta.db` 打开之前必须过 `schema::DerivedPair::repair_all` 预检（三处入口：`setup_state`、`Service::start_in`、`build_local_index`；#259 起返回 `Repair { code, dir, message }` 清单，码为 `no-index-stale-baseline` / `schema-drift` / `empty-index-stale-baseline`）：不一致 → **同时**擦掉 `index/` + `meta.db`（注册表是增量扫描基准，留着旧基准则新索引永不重建），由启动全量扫描重建（ADR-0002：派生数据可丢，config.toml 不动），重建原因写 `<数据目录>/logs/startup.log`；一致 → 严格 no-op（`meta.json` 经 tantivy 序列化往返必须相等，否则每次启动都重建）。
 
 **正文存储（Q1a 决策；2026-10 预览回源修订见 ADR-0004）**
-早期方案中 "external content 模式" 一词歧义，经 grill 定为：**正文副本存进 Tantivy store**。票 #89 起副本角色收敛为 **预览回退快照 + snippet 数据源**：文本类预览默认回源磁盘原文（分块读，ADR-0004），副本只在磁盘不可读/非 UTF-8 时顶上；容器格式（pdf/docx/…）与 snippet 仍只读索引副本。
+早期方案中 "external content 模式" 一词歧义，经 grill 定为：**正文副本存进 Tantivy store**。票 #89 起副本角色收敛为 **预览回退快照**：文本类预览默认回源磁盘原文（分块读，ADR-0004），副本只在磁盘不可读/非 UTF-8 时顶上；容器格式（pdf/docx/…）仍只读索引副本（按需摘要链已于 2026-12-19 重构移除）。
 
 **精准模式（Precise）**
-每个原子按**字面量子串包含**匹配：原始文本包含查询子串即命中，两侧大小写折叠后比较——`aaa` 命中 `bbbaaaccc`，`京天` 命中 `北京天安门`（2026-10 定案，取代原「jieba 全词 AND」：token 相等既不子串、也不保序连续，与「精准」名实不符）。语法层不变（语法与模式解耦）：空格并列 = 多个字面量各自包含的 AND，**per-file 作用域**（各原子只需在同一文件各自出现，不要求同行）；`"引号短语"` = **一个连续字面量子串**（空格/标点原样保留、原文须连续出现——PhraseQuery 退役）；`& | ! ()` 照旧。name 字段两模式统一按字面量匹配（`aaa` 命中 `xaaaay.txt`），content/name 仍为 Should。**实现接缝**：Tantivy 无正文/name 子串检索，精确路径 = ngram 候选召回（`content_fuzzy` + 新加 `name_fuzzy`，子串存在 ⇒ 全部 1/2-gram 存在，召回完备）→ 逐候选回读存储正文/name 做 `contains`（大小写折叠比较）。候选集普遍大于真命中（查「搜索」召回所有含「搜」「索」二字的文件），全量验证对罕见字面量 ≈ 近乎全库扫描，故设**验证预算 20,000 候选分片**（与 SEARCH_GUARD 同数量级常量）：耗尽即返回——已验证命中照常展示，`total` 降级为**下界**（「≥ N」，计数行明示「结果过多，请细化查询」，延续 #70 绝不静默原则）；预算未耗尽则计数照旧精确。jieba 字段保留但退出精准查询（仅供 snippet 片段择优评分与 #33 预留的「正则」策略）。`name_fuzzy` 是 schema 变更 → 首启 `DerivedPair::repair_all` 擦除重建（ADR-0002 机制，无需迁移代码）。
+每个原子按**字面量子串包含**匹配：原始文本包含查询子串即命中，两侧大小写折叠后比较——`aaa` 命中 `bbbaaaccc`，`京天` 命中 `北京天安门`（2026-10 定案，取代原「jieba 全词 AND」：token 相等既不子串、也不保序连续，与「精准」名实不符）。语法层不变（语法与模式解耦）：空格并列 = 多个字面量各自包含的 AND，**per-file 作用域**（各原子只需在同一文件各自出现，不要求同行）；`"引号短语"` = **一个连续字面量子串**（空格/标点原样保留、原文须连续出现——PhraseQuery 退役）；`& | ! ()` 照旧。name 字段两模式统一按字面量匹配（`aaa` 命中 `xaaaay.txt`），content/name 仍为 Should。**实现接缝**：Tantivy 无正文/name 子串检索，精确路径 = ngram 候选召回（`content_fuzzy` + 新加 `name_fuzzy`，子串存在 ⇒ 全部 1/2-gram 存在，召回完备）→ 逐候选回读存储正文/name 做 `contains`（大小写折叠比较）。候选集普遍大于真命中（查「搜索」召回所有含「搜」「索」二字的文件），全量验证对罕见字面量 ≈ 近乎全库扫描，故设**验证预算 20,000 候选分片**（与 SEARCH_GUARD 同数量级常量）：耗尽即返回——已验证命中照常展示，`total` 降级为**下界**（「≥ N」，计数行明示「结果过多，请细化查询」，延续 #70 绝不静默原则）；预算未耗尽则计数照旧精确。jieba 字段保留但退出精准查询（原摘要评分用途已于 2026-12-19 移除；留作 #33 预留的「正则」策略）。`name_fuzzy` 是 schema 变更 → 首启 `DerivedPair::repair_all` 擦除重建（ADR-0002 机制，无需迁移代码）。
 
 **模糊模式（Fuzzy）**
-`content_fuzzy` 字段 ngram(1–2) 索引，查询同样 ngram 化 → **子串/任意位置**匹配（"京的" 命中 "北京的"）。name 字段两模式统一按**字面量**规则匹配（原「name 走精准 jieba」语义随之升级，见「精准模式」；模糊对文件名不再效果打折）。引号短语在模糊模式退化为无序 AND。已知限制：模糊查询的**摘要数据为空**——snippet 空串、highlighted 空区间（高亮词表取自 content 字段术语，模糊查询只产 content_fuzzy 术语，片段无候选），该限制作用于保留备用的后端 snippet 能力（模糊模式取片段恒为空；#29，悬停弹层已随 #86 移除）。
+`content_fuzzy` 字段 ngram(1–2) 索引，查询同样 ngram 化 → **子串/任意位置**匹配（"京的" 命中 "北京的"）。name 字段两模式统一按**字面量**规则匹配（原「name 走精准 jieba」语义随之升级，见「精准模式」；模糊对文件名不再效果打折）。引号短语在模糊模式退化为无序 AND。（原摘要片段与悬停弹层能力已随 #86 与 2026-12-19 重构移除。）
 
 **分词器（Tokenizer）**
-- `jieba`：jieba-rs `cut(hmm=true)`，精确成词；LowerCaser 在 filter 阶段生效（**偏移不移动**，token 文本可与原文大小写不同——tokenizer 契约）。`content`/`name` jieba 字段保留但已退出查询路径（2026-10 精准字面量定案，ADR-0003）：仅存 snippet 片段择优评分与 #33 预留策略之用。
+- `jieba`：jieba-rs `cut(hmm=true)`，精确成词；LowerCaser 在 filter 阶段生效（**偏移不移动**，token 文本可与原文大小写不同——tokenizer 契约）。`content`/`name` jieba 字段保留但已退出查询路径（2026-10 精准字面量定案，ADR-0003）：目前不参与查询，留作 #33 预留策略之用。
 - `cjk_ngram`：Tantivy NgramTokenizer(1,2) + LowerCaser（早期方案称"内置 cjk tokenizer"，实为此实现）。
 
 **查询语法（Query syntax）**
@@ -49,7 +49,7 @@ v1 四档：全部时间 / 今天 / 昨天 / 近60天（2026-10-02 #32 定案，
 ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code · word · sheet · slides · pdf · email · archive · other`。存英文 key，中文标签由 Step 5 UI 映射；图片/电子书等属二期。
 
 **摘要（Snippet）**
-命中后从 content 字段截取最佳片段：`fragment()`（片段文本）+ `highlighted()`（片段内字节范围）。**后端能力保留、UI 消费端已移除（票 #86）**：结果行悬停片段弹层（#40/#74：2s 计时器 + 独立命令 `snippet(path, query, mode)` 按需取 + `ipc.ts::snippetCached` 缓存链路）整链从前端删除，前端不再发起任何 `snippet` 请求；后端 `snippet` IPC 命令与 core 生成链路原样保留备用（预留未来详情视图摘要复用）。后端契约不变：`query` 复用 `core::export_terms` 对齐预览词条，mode 沿用当前搜索模式（未知值回退精准）；miss（文件已删/无命中分片）返回空 `text` 而非报错。精准模式的 `export_terms` 导出**字面量原子原文**（前端 `highlight_ranges` 与预览 `gi` 本就是子串扫描，天然对齐）；片段择优仍用 jieba term 评分，**取行**优先选包含查询中某字面量原子的行，找不到退化为整段最佳窗口。core 侧入口 `search.rs::snippet_for_path`（复用 `SnippetGenerator`，多分片文件取 `FileGroup.best_addr` 代表分片）。结果 Hit 仍携带 path/name/ext/category/mtime/size 等存储字段。预览已改回源磁盘（ADR-0004）后，snippet 是唯一仍**纯读索引副本**的正文消费口，不回源、不受预览路径影响。
+历史词条，**已退役（2026-12-19 精简重构）**。曾由 core `search.rs::snippet_for_path` 与 IPC 命令 `snippet` 提供按需片段（悬停弹层的后端）；UI 消费端早已随 #86 移除，2026-12-19 重构把后端命令、`SnippetOut`、`snippet_for_path`/`highlight_ranges` 及相关测试一并删除。预览高亮词表 `core::export_terms` 与结果 Hit 的存储字段不变；预览回源磁盘/索引副本规则不变（ADR-0004）。
 
 **数据目录（DataDir）**
 `$RSTXT_HOME`（非空时整路径覆盖），否则 `~/.rstxt`；index/、meta.db、logs/、config.toml 都在其下。
@@ -71,7 +71,7 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 - 两条文本路径合同不同：`.doc` 读 FIB → CLX/Pcdt **piece table** → 逐 piece 解码（`fCompressed` 位二选一：CP1252 单字节 / UTF-16LE 双字节），**字符级契约**；`.ppt` 只做**线性 atom 扫描**（从 Document 容器递归下降，取 `TextCharsAtom`/`TextBytesAtom`/`CString` 三类文本记录），其余记录一律不解析。
 - 文本清理只在 doc 侧：piece 拼接后 `\r`→`\n`、`\x07`/`\x0B` 丢弃、Word 域（`\x13…\x14` 指令段丢弃、结果段保留）；ppt 侧每个 atom 原样（尾部 NUL 截掉）。
 - 四类结局，判定顺序即语义：**加密**（`.doc` fEncrypted/fCrypto、`.ppt` EncryptedSummary 流、CFB 内出现 `EncryptionInfo`/`EncryptedPackage` 流对——OOXML 加密包被改名成 `.doc`/`.ppt` 的情形）→ `Encrypted`（#129 起落 `files` 行、单列「加密」组，不再静默）；**Word 6/95**（`nFib < 0xC1`）→ `Unsupported`（静默跳过，同"没有抽取路径"——旧版 FIB 形状压根没有读者，口令也救不了）；**魔数不符/结构损坏**（非 CFB、CLX 越界、atom 溢出容器）→ `Parse`；加密/版本标记**先于结构解析**判——加密文件的结构必然面目全非，先判才能给出「缺口令」而不是误报「坏了」。
-- 预览无需特判：`ipc.rs::serves_disk_text` 按 category（Word/Slides）自动落入 `source: extract`（ADR-0004 的容器语义）。
+- 预览无需特判：`core/src/preview.rs::serves_disk_text` 按 category（Word/Slides）自动落入 `source: extract`（ADR-0004 的容器语义）。
 
 ## 抽取（Step 3，2026-10-01 范围缩编后 + 2026-10-02 增补 pdf / 2026-10-16 增补 doc/ppt）
 
@@ -229,7 +229,7 @@ stop（#55）的取消口径：停止一个扫描批次 = 不再接收新的文�
 每个结果筛选维度各带一个「排除」开关（`FilterState.<dim>Exclude`，筛选面板 6 个 checkbox）：维度**生效**时其谓词整体取反——勾「文档」= 只要文档，开排除 = 只要非文档；维度**无条件时开关不参与**（排除是维度的极性、不是独立条件，永远不会把一切过滤掉）。维度间恒为**合取**：类别排除 × 扩展名包含 = `¬(类别命中) ∧ (扩展名命中)`，跨维度没有优先级也不互相抵消；每维度只有一个极性，维度**内部**做不出混合极性（「文档都包含、但其中 pdf 再排除」这类维度内反选表达不了，属边界外）。语义仍是纯客户端：不发 IPC、不重跑查询、不影响 `total`；计数行口径不变——「筛选后 N / 共 M」的 N = 含排除在内的整套谓词存活数、M = 已取回条数，排除若无净收窄（N = M）沿用普通「共 M 条」形态，绝不把排除量单独成一种计数。chips 用 `≠ ` 前缀标极性（时间/大小维度的多枚 chip 共用同一极性，同带前缀）；删掉维度**最后一枚** chip（条件清空）时该维极性复位，「清空全部条件」整体复位。与查询语法的 `!` 是两层：`!` 是查询条件（进索引、改命中总数），结果内排除只是视图谓词，「查询条件 vs 结果筛选」的判据仍是唯一一条「会不会改变命中总数」。
 
 **结果集护栏（Search result guard，#70）**
-一次全量返回的绝对条数上限 = 20,000（`ipc.rs` `SEARCH_GUARD`）：后端忽略客户端 `limit`、不分页（`SearchReq.sort/asc/offset` 已删，排序全归客户端，见 T4/#71），超限只返回上限条数并如实带 `total` + `truncated: true`，前端明示「已取 N / 命中 M」，绝不静默截断。残余风险：tantivy 查询没有 per-query 取消点（与 #47 记录的 unpdf 抽取取消点缺失同族）——命中数十万级时检索阶段无法中途放弃，护栏只限制返回条数，挡不住检索本身的耗时。
+一次全量返回的绝对条数上限 = 20,000（`core/src/preview.rs` `SEARCH_GUARD`，`ipc/search.rs` 重导出）：后端忽略客户端 `limit`、不分页（`SearchReq.sort/asc/offset` 已删，排序全归客户端，见 T4/#71），超限只返回上限条数并如实带 `total` + `truncated: true`，前端明示「已取 N / 命中 M」，绝不静默截断。残余风险：tantivy 查询没有 per-query 取消点（与 #47 记录的 unpdf 抽取取消点缺失同族）——命中数十万级时检索阶段无法中途放弃，护栏只限制返回条数，挡不住检索本身的耗时。
 
 ## 高亮与预览（#29 决策，2026-10-03）
 
@@ -276,4 +276,4 @@ Windows 上把配置拼写保留为显示/主键，但前缀比较按大小写�
 ## 搜索阶段埋点（#290，2026-12-09）
 
 - **搜索阶段埋点**（search-stage profiling）：可选查询链路计时，后端由 `RSTXT_SEARCH_PROFILE`、前端由 `?profile=1` / localStorage `rstxt-search-profile` 门控。后端写 `<数据目录>/logs/search-profile.log`，逐库记录 parse / recall_rank / collect 与 merge；前端以 `[search-profile]` console 行记录提交→IPC 响应、project+patch 落地、renderAll。与「阶段耗时」（扫描埋点：`RSTXT_PROFILE` / `scan-profile.log`）不同——后者测索引扫描，前者测查询响应。属诊断产物，不是 UI 进度通道；gate 关闭时无额外计时与日志开销。
-- **多库 fan-out**：`search_with_total_multi` 串行遍历 main + 就地库（`crates/core/src/search.rs` 的 `for reader` 循环），总耗时近似各库之和，而非「最慢的库决定」；#290 的 per-library 阶段行用于观测这一成本。
+- **多库 fan-out**：`search_with_total_multi` 串行遍历 main + 就地库（`crates/core/src/search/ranking.rs` 的 `for reader` 循环），总耗时近似各库之和，而非「最慢的库决定」；#290 的 per-library 阶段行用于观测这一成本。

@@ -10,7 +10,7 @@ export { previewLines };
 export type PreviewMode = "text" | "table";
 
 /** One open preview pane (票 #148 A): every field the pane used to keep in
- *  `main.ts`, plus the supersede flag that replaced its object-identity check.
+ *  `PreviewPane.vue`, plus the supersede flag that replaced its object-identity check.
  *  In `text` mode rows mirror `text` 1:1 and grow chunk by chunk (#89); in
  *  `table` mode rows are the sheet grid and grow window by window (#90). */
 export interface PreviewSession {

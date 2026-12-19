@@ -60,7 +60,7 @@ impl fmt::Display for AgentError {
             }
             AgentError::SchemaTooOld { found, expected } => write!(
                 f,
-                "registry schema version {found} is older than {expected}; open the app once to migrate it"
+                "registry schema version {found} is older than {expected}; open the app once to rebuild it"
             ),
             AgentError::SchemaMismatch { on_disk, expected } => write!(
                 f,

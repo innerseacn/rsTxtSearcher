@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import type { ConsequencePlan } from "./config-transition";
+import type { Clause } from "./explain";
 import type { ResultInput } from "./result-view.ts";
 
 export interface Hit {
@@ -64,49 +66,6 @@ export interface Status {
    *  separate ledger: this is never folded into `failed_total`. */
   unsupported_total: number;
   unsupported_exts: number;
-}
-
-export interface FailedFile {
-  name: string;
-  path: string;
-  ext: string;
-  category: string;
-  /** stable machine token: "too_large" | "timeout" | "parse" */
-  reason: string;
-  detail: string | null;
-  mtime: number;
-  size: number;
-  /** When the failure was recorded (票 #98); `null` for rows written before the
-   *  column existed — rendered as unknown, not as a date we cannot know. */
-  failed_at: number | null;
-}
-
-/** One row of the coverage rollup (票 #98): how many files carry an extension
- *  we have no extractor for, and when we last met one. */
-export interface UnsupportedExt {
-  /** Lowercase extension without the dot; "" for extensionless files. */
-  ext: string;
-  count: number;
-  last_seen: number;
-}
-
-/** One file the scanner has no extractor for (票 #98). */
-export interface UnsupportedFile {
-  name: string;
-  path: string;
-  ext: string;
-  size: number;
-  /** The file's own modification time, unix seconds. */
-  mtime: number;
-  /** When the scanner last saw it, unix seconds. */
-  seen_at: number;
-}
-
-export interface UnsupportedPage {
-  rows: UnsupportedFile[];
-  /** Files behind the extension in total — not the window size. */
-  total: number;
-  offset: number;
 }
 
 /** One group of the 未索引文件 panel (#129). `key` doubles as the i18n key
@@ -242,9 +201,17 @@ export const previewTable = (path: string, offset?: number): Promise<TablePrevie
 
 export const configGet = (): Promise<Config> => invoke("config_get");
 
-export const configSet = (cfg: Config): Promise<void> => invoke("config_set", { cfg });
+export const configSet = (cfg: Config): Promise<ConsequencePlan> =>
+  invoke("config_set", { cfg });
 
-/** #170 全局热键前置冲突检测的返回状态，settings.ts 按此走 i18n 出提示。 */
+/** Round-trip probe used by the search profiler (#302). */
+export const ping = (): Promise<string> => invoke("ping");
+
+/** Parse the query once in Rust and return the pre-order clause rows (#146). */
+export const explain = (query: string): Promise<Clause[]> =>
+  invoke("explain", { query });
+
+/** #170 全局热键前置冲突检测的返回状态，SettingsPanel.vue 按此走 i18n 出提示。 */
 export type HotkeyCheckStatus =
   | "ok"
   | "invalid"
@@ -308,25 +275,6 @@ export interface ReparseGroupOut {
  *  `reparse_group_not_parse`, or the raw service error text. */
 export const reparseGroup = (group: string): Promise<ReparseGroupOut> =>
   invoke("reparse_group", { group });
-
-/** Files whose extraction failed, path-ordered (backend caps at 500 per call). */
-export const failedFiles = (limit?: number): Promise<FailedFile[]> =>
-  invoke("failed_files", { limit: limit ?? null });
-
-/** The coverage rollup, biggest first (票 #98). Each `count` equals the size
- *  of the drilldown behind it. */
-export const unsupportedExts = (): Promise<UnsupportedExt[]> =>
-  invoke("unsupported_exts");
-
-/** One window of the files behind a clicked extension (backend default page =
- *  50). The CSV export asks for the whole extension in one call, so the exported
- *  rows equal the count of the row that was clicked. */
-export const unsupportedFiles = (
-  ext: string,
-  offset = 0,
-  limit?: number,
-): Promise<UnsupportedPage> =>
-  invoke("unsupported_files", { ext, offset, limit: limit ?? null });
 
 /** The 未索引文件 panel's five headline counts (#129), always all five groups
  *  in display order — a zero count is a real fact, not an omission. */

@@ -720,6 +720,7 @@ let lang: Lang = "zh";
 export function setLang(l: Lang): void {
   lang = l;
   document.documentElement.lang = l === "zh" ? "zh-CN" : "en";
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("rstxt-lang"));
 }
 
 export function getLang(): Lang {
@@ -835,7 +836,7 @@ export function applyStaticText(): void {
     if (el) el.placeholder = t(key);
   };
   // 单一筛选入口（票 #137 → #199/#208）：按钮文案 = 「筛选」，摘要/聚合徽章由
-  // main.ts::renderFilterBar 按 countActive 实时刷新；面板内三个标签复用 fcap* 文案。
+  // App.vue 的筛选栏 按 countActive 实时刷新；面板内三个标签复用 fcap* 文案。
   fText("f-toggle-label", "filterToggle");
   fText("f-tab-name", "fcapName");
   fText("f-tab-kind", "fcapKind");
@@ -872,7 +873,7 @@ export function applyStaticText(): void {
   if (so) so.textContent = t("searching");
   const pe = document.getElementById("preview-empty");
   if (pe) pe.textContent = t("previewHint");
-  // #162：分隔条 aria-label 随语言切换（settings.ts 保存语言后会重调本函数）
+  // #162：分隔条 aria-label 随语言切换（设置面板保存语言后会重调本函数）
   const splitter = document.getElementById("splitter");
   if (splitter) splitter.setAttribute("aria-label", t("splitterLabel"));
 }
