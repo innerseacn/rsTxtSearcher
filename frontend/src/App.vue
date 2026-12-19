@@ -149,14 +149,14 @@
     <div id="splitter" ref="splitterEl" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="main-view" :aria-label="tr('splitterLabel')" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="splitAria"></div>
 
     <aside id="preview-view">
-      <div id="preview-empty">{{ tr("previewHint") }}</div>
+      <PreviewPane ref="previewRef" />
     </aside>
 
     <section id="settings-view" ref="settingsViewEl" :hidden="!settingsOpen" :class="{ closing: settingsClosing }">
-      <div id="settings-body"></div>
+      <div id="settings-body"><SettingsPanel ref="settingsRef" @saved="onSettingsSaved" @close="toggleSettings" /></div>
     </section>
     <section id="failures-view" ref="failuresViewEl" :hidden="!failuresOpen" :class="{ closing: failuresClosing }">
-      <div id="failures-body"></div>
+      <div id="failures-body"><FailuresPanel ref="failuresRef" @close="closeFailuresDrawer" /></div>
     </section>
   </div>
 
@@ -205,15 +205,10 @@ import {
   type TimePreset,
 } from "./filters";
 import { VirtualTable } from "./table";
-import { openSettings, refreshSettingsStatus } from "./settings";
-import { renderFailures, resetFailureNotices } from "./failures";
-import {
-  applyPreviewI18n,
-  refreshPreviewHighlight,
-  setPreviewWrapPreference,
-  showPreview,
-  wirePreviewNav,
-} from "./preview-legacy";
+import SettingsPanel from "./components/SettingsPanel.vue";
+import FailuresPanel from "./components/FailuresPanel.vue";
+import PreviewPane from "./components/PreviewPane.vue";
+import { previewWrapPref } from "./ui-prefs";
 import { traced } from "./search-profile";
 
 type FilterTab = "name" | "kind" | "time";
@@ -304,6 +299,9 @@ const overlayShown = ref(false);
 let overlayTimer: number | undefined;
 
 let table: VirtualTable | null = null;
+const previewRef = ref<{ open: (path: string, ext: string, mode?: "text" | "table") => Promise<void> } | null>(null);
+const settingsRef = ref<{ load: () => Promise<void>; refreshStatus: () => void } | null>(null);
+const failuresRef = ref<{ open: () => Promise<void>; resetNotices: () => void } | null>(null);
 
 const drawerMq = window.matchMedia("(max-width: 768px)");
 const hoverMq = window.matchMedia("(hover: hover) and (pointer: fine)");
@@ -419,9 +417,6 @@ watch(() => [state.rows, state.selectedIndex, state.loading], () => {
     updateEmpty();
   });
 }, { flush: "post" });
-watch(() => [state.terms, state.hits], () => {
-  schedulePreviewRefresh();
-});
 watch(() => state.loading, (loading) => {
   if (loading) {
     if (!overlayShown.value && overlayTimer === undefined) {
@@ -548,30 +543,6 @@ function onModeClick(m: { id: "fuzzy" | "precise" | "regex"; disabled?: boolean 
 function onSort(key: "name" | "dir" | "type" | "mtime" | "size"): void {
   cycleSort(key);
   table?.scrollTopToTop();
-}
-
-let previewRefreshTimer: number | undefined;
-let previewIdleHandle: number | undefined;
-function schedulePreviewRefresh(): void {
-  const w = window as unknown as {
-    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-    cancelIdleCallback?: (h: number) => void;
-  };
-  if (previewIdleHandle !== undefined) {
-    w.cancelIdleCallback?.(previewIdleHandle);
-    previewIdleHandle = undefined;
-  }
-  window.clearTimeout(previewRefreshTimer);
-  const run = (): void => {
-    previewRefreshTimer = undefined;
-    previewIdleHandle = undefined;
-    traced("preview_deferred", () => {
-      refreshPreviewHighlight();
-      applyPreviewI18n();
-    });
-  };
-  if (typeof w.requestIdleCallback === "function") previewIdleHandle = w.requestIdleCallback(run, { timeout: 200 });
-  else previewRefreshTimer = window.setTimeout(run, 0);
 }
 
 function positionHelp(): void {
@@ -742,19 +713,18 @@ function applyLaunchMessage(message: LaunchMessage): void {
   patch({ feedback: { kind: "error", code } });
 }
 
+function onSettingsSaved(): void {
+  applyStaticText();
+  table?.render();
+  updateEmpty();
+  void renderStatus();
+}
 function openSettingsDrawer(): void {
   settingsCloseSeq++;
   settingsClosing.value = false;
   settingsOpen.value = true;
   patch({ view: "settings" });
-  void openSettings(() => {
-    applyStaticText();
-    applyPreviewI18n();
-    refreshPreviewHighlight();
-    table?.render();
-    updateEmpty();
-    void renderStatus();
-  });
+  void settingsRef.value?.load();
 }
 function closeSettingsDrawer(): void {
   if (!settingsOpen.value || settingsClosing.value) return;
@@ -776,11 +746,11 @@ function openFailuresDrawer(): void {
   failuresCloseSeq++;
   failuresClosing.value = false;
   failuresOpen.value = true;
-  void renderFailures(closeFailuresDrawer);
+  void failuresRef.value?.open();
 }
 function closeFailuresDrawer(): void {
   if (!failuresOpen.value || failuresClosing.value) return;
-  resetFailureNotices();
+  failuresRef.value?.resetNotices();
   failuresClosing.value = true;
   const seq = ++failuresCloseSeq;
   runExitAnimation(failuresViewEl.value, () => {
@@ -909,7 +879,6 @@ function wireSplitter(): void {
 
 function onLangEvent(): void {
   langTick.value++;
-  applyPreviewI18n();
   table?.render();
   updateEmpty();
 }
@@ -930,19 +899,18 @@ onMounted(async () => {
   try {
     const cfg = await configGet();
     setLang(cfg.language);
-    setPreviewWrapPreference(cfg.preview_wrap);
+    previewWrapPref.value = cfg.preview_wrap;
     if (cfg.theme !== "system") document.documentElement.dataset.theme = cfg.theme;
   } catch (e) {
     console.error("config load failed", e);
   }
   applyStaticText();
-  wirePreviewNav();
   table = new VirtualTable((idx) => {
     patch({ selectedIndex: idx });
     table?.render();
     updateEmpty();
     const hit = state.rows[idx];
-    void showPreview(hit?.path ?? "", hit?.ext ?? "");
+    void previewRef.value?.open(hit?.path ?? "", hit?.ext ?? "");
   });
   table.render();
   updateEmpty();
@@ -958,7 +926,7 @@ onMounted(async () => {
   await renderStatus();
   setInterval(() => {
     void renderStatus();
-    if (settingsOpen.value) refreshSettingsStatus();
+    if (settingsOpen.value) settingsRef.value?.refreshStatus();
   }, 3000);
 });
 </script>

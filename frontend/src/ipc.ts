@@ -211,7 +211,7 @@ export const ping = (): Promise<string> => invoke("ping");
 export const explain = (query: string): Promise<Clause[]> =>
   invoke("explain", { query });
 
-/** #170 全局热键前置冲突检测的返回状态，settings.ts 按此走 i18n 出提示。 */
+/** #170 全局热键前置冲突检测的返回状态，SettingsPanel.vue 按此走 i18n 出提示。 */
 export type HotkeyCheckStatus =
   | "ok"
   | "invalid"

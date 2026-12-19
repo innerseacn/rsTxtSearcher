@@ -1,0 +1,686 @@
+<template>
+  <div v-if="loading" class="set-hint" style="padding: 16px;">{{ tr("loading") }}</div>
+  <div v-else-if="errorText" class="set-hint" style="padding: 16px;">{{ errorText }}</div>
+  <template v-else-if="cfg">
+    <div class="set-head">
+      <h1>{{ tr("settingsTitle") }}</h1>
+      <button type="button" class="set-close" :title="tr('closeBtn')" @click="emit('close')">✕</button>
+    </div>
+    <div class="set-layout">
+      <div class="set-side">
+        <div id="set-savebar">
+          <button type="button" class="set-btn primary" :class="{ dirty: dirty }" :disabled="relocLocked" @click="onSaveClick">{{ tr("saveSettings") }}</button>
+          <span id="set-saved">{{ savedMsg }}</span>
+          <span id="set-err">{{ saveErr }}</span>
+        </div>
+        <nav class="set-toc" :aria-label="tr('settingsTitle')">
+          <button v-for="s in sections" :key="s.id" type="button" class="set-toc-item" :class="{ active: activeToc === s.id }" @click="jumpToSection(s.id)">{{ tr(s.key) }}</button>
+        </nav>
+      </div>
+      <div class="set-main" ref="mainEl" @scroll.passive="updateSpy">
+        <div class="set-section" id="sec-roots" :ref="(el) => setSectionEl('sec-roots', el)">
+          <h2 class="set-collapsible" role="button" :aria-expanded="openSections['sec-roots'] ? 'true' : 'false'" tabindex="0" @click="toggleSection('sec-roots')" @keydown="onSectionKey($event, 'sec-roots')"><span class="set-chevron" aria-hidden="true"></span>{{ tr("secRoots") }}</h2>
+          <div class="set-inner" :hidden="!openSections['sec-roots']">
+            <ul id="roots-list">
+              <li v-if="roots.length === 0" class="set-hint">{{ tr("noRoots") }}</li>
+              <li v-for="(r, i) in roots" :key="r">
+                <span class="root-path" :title="r">{{ r }}</span>
+                <span class="local-toggle-label">{{ tr("localIndexToggle") }}</span>
+                <button type="button" class="set-toggle" role="switch" :aria-label="tr('localIndexToggle')" :title="tr('localIndexToggle')" :aria-checked="localRoots.includes(r) ? 'true' : 'false'" @click="toggleLocalRoot(r)"></button>
+                <button type="button" class="set-btn small" @click="removeRoot(i)">{{ tr("removeRoot") }}</button>
+              </li>
+            </ul>
+            <button type="button" class="set-btn" @click="addRoot">{{ tr("addRoot") }}</button>
+            <div class="set-hint">{{ tr("rootsHint") }}</div>
+            <div class="set-hint">{{ tr("localIndexHint") }}</div>
+          </div>
+        </div>
+
+        <div class="set-section" id="sec-exclude" :ref="(el) => setSectionEl('sec-exclude', el)">
+          <h2 class="set-collapsible" role="button" :aria-expanded="openSections['sec-exclude'] ? 'true' : 'false'" tabindex="0" @click="toggleSection('sec-exclude')" @keydown="onSectionKey($event, 'sec-exclude')"><span class="set-chevron" aria-hidden="true"></span>{{ tr("secExclude") }}</h2>
+          <div class="set-inner" :hidden="!openSections['sec-exclude']">
+            <label class="lbl" for="ex-dirs">{{ tr("excludeDirsLabel") }}</label>
+            <textarea class="set-textarea" id="ex-dirs" v-model="exDirs"></textarea>
+            <label class="lbl" for="ex-pat">{{ tr("excludePatternsLabel") }}</label>
+            <textarea class="set-textarea" id="ex-pat" v-model="exPat"></textarea>
+          </div>
+          <div class="set-row">
+            <input type="checkbox" id="skip-hidden" v-model="skipHidden" />
+            <label class="lbl" for="skip-hidden">{{ tr("labelSkipHidden") }}</label>
+          </div>
+        </div>
+
+        <div class="set-section" id="sec-storage" :ref="(el) => setSectionEl('sec-storage', el)">
+          <h2 class="set-collapsible" role="button" :aria-expanded="openSections['sec-storage'] ? 'true' : 'false'" tabindex="0" @click="toggleSection('sec-storage')" @keydown="onSectionKey($event, 'sec-storage')"><span class="set-chevron" aria-hidden="true"></span>{{ tr("secStorage") }}</h2>
+          <div class="set-inner" :hidden="!openSections['sec-storage']">
+            <div class="set-row">
+              <span class="root-path" :title="dataDirValue">{{ dataDirValue }}</span>
+              <button type="button" class="set-btn" @click="openStorageDir">{{ tr("openStorage") }}</button>
+              <button type="button" class="set-btn" :disabled="relocLocked" @click="changeStoragePath">{{ tr("changeStorage") }}</button>
+            </div>
+            <div v-if="pointer && pointer.previous" class="set-row">
+              <label class="lbl">{{ tr(pointer.previous_reachable ? "labelOldDataDir" : "labelPointerResidue") }}</label>
+              <span class="root-path" :title="pointer.previous">{{ pointer.previous }}</span>
+              <button v-if="pointer.previous_reachable" type="button" class="set-btn" @click="revealOldDir(pointer.previous)">{{ tr("revealOldDir") }}</button>
+              <button v-else type="button" class="set-btn" @click="clearPointer(pointer.previous)">{{ tr("clearPointer") }}</button>
+            </div>
+            <div class="set-hint">{{ residueMsg }}</div>
+            <div class="set-hint">{{ relocMsg }}</div>
+          </div>
+        </div>
+
+        <div class="set-section" id="sec-appearance" :ref="(el) => setSectionEl('sec-appearance', el)">
+          <h2 class="set-collapsible" role="button" :aria-expanded="openSections['sec-appearance'] ? 'true' : 'false'" tabindex="0" @click="toggleSection('sec-appearance')" @keydown="onSectionKey($event, 'sec-appearance')"><span class="set-chevron" aria-hidden="true"></span>{{ tr("secAppearance") }}</h2>
+          <div class="set-inner" :hidden="!openSections['sec-appearance']">
+            <div class="set-row">
+              <label class="lbl" for="theme-sel">{{ tr("labelTheme") }}</label>
+              <select class="set-select" id="theme-sel" v-model="theme">
+                <option value="system">{{ tr("themeSystem") }}</option>
+                <option value="light">{{ tr("themeLight") }}</option>
+                <option value="dark">{{ tr("themeDark") }}</option>
+              </select>
+            </div>
+            <div class="set-row">
+              <label class="lbl" for="lang-sel">{{ tr("labelLanguage") }}</label>
+              <select class="set-select" id="lang-sel" v-model="language">
+                <option value="zh">中文</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+            <div class="set-row">
+              <label class="lbl" for="hk-in">{{ tr("labelHotkey") }}</label>
+              <input class="set-input" id="hk-in" type="text" autocomplete="off" spellcheck="false" :class="{ recording }" :placeholder="recording ? tr('hotkeyRecording') : 'CommandOrControl+Shift+Space'" v-model="hotkey" @blur="runHotkeyCheck(hotkey)" @keydown="onHotkeyKeydown" />
+              <button type="button" class="set-btn small" :class="{ recording }" @click="onRecordClick">{{ recording ? tr("cancelBtn") : tr("hotkeyRecord") }}</button>
+              <button type="button" class="set-btn small" @click="clearHotkey">{{ tr("hotkeyClear") }}</button>
+            </div>
+            <div class="set-hint hk-status" :class="{ recording: hkMsgKind === 'recording', invalid: hkMsgKind === 'invalid' }" :hidden="!hkMsg">{{ hkMsg }}</div>
+            <div class="set-hint hk-check" :class="hkCheckStatus" :title="hkCheckTitle" :hidden="!hkCheckVisible">{{ hkCheckText }}</div>
+            <div class="set-hint">{{ tr("hotkeyHint") }}</div>
+          </div>
+        </div>
+
+        <div class="set-section" id="sec-service" :ref="(el) => setSectionEl('sec-service', el)">
+          <h2 class="set-collapsible" role="button" :aria-expanded="openSections['sec-service'] ? 'true' : 'false'" tabindex="0" @click="toggleSection('sec-service')" @keydown="onSectionKey($event, 'sec-service')"><span class="set-chevron" aria-hidden="true"></span>{{ tr("secService") }}</h2>
+          <div class="set-inner" :hidden="!openSections['sec-service']">
+            <div class="set-row">
+              <input type="checkbox" id="watch-enabled" v-model="watchEnabled" />
+              <label class="lbl" for="watch-enabled">{{ tr("labelWatchEnabled") }}</label>
+            </div>
+            <div class="set-row">
+              <label class="lbl" for="iv-sel">{{ tr("secInterval") }}</label>
+              <select class="set-select" id="iv-sel" v-model="scanInterval">
+                <option v-for="(labelKey, intervalValue) in IV_KEYS" :key="intervalValue" :value="intervalValue">{{ tr(labelKey) }}</option>
+              </select>
+            </div>
+            <div class="set-hint">{{ tr("watchHint") }}</div>
+            <div class="set-row">
+              <input type="checkbox" id="context-menu-enabled" v-model="contextMenu" />
+              <label class="lbl" for="context-menu-enabled">{{ tr("labelContextMenu") }}</label>
+            </div>
+            <div class="set-hint">{{ tr("contextMenuHint") }}</div>
+            <div class="set-hint">{{ tr("pluginsHint") }}</div>
+            <div v-if="pluginForms.length === 0" class="set-hint">{{ tr("pluginsNone") }}</div>
+            <template v-for="p in pluginForms" :key="p.id">
+              <div class="set-row">
+                <input type="checkbox" :id="'plugin-' + p.id + '-enabled'" v-model="p.enabled" />
+                <label :for="'plugin-' + p.id + '-enabled'">{{ p.id }} v{{ p.version }}</label>
+              </div>
+              <div class="set-row" v-for="opt in p.options" :key="p.id + '-' + opt.key">
+                <label :for="'plugin-' + p.id + '-' + opt.key">{{ opt.key }}</label>
+                <input v-if="isBoolOption(opt)" type="checkbox" :id="'plugin-' + p.id + '-' + opt.key" :checked="opt.value === 'true'" @change="opt.value = ($event.target as HTMLInputElement).checked ? 'true' : 'false'" />
+                <input v-else :type="isNumberOption(opt) ? 'number' : 'text'" :id="'plugin-' + p.id + '-' + opt.key" :value="opt.value" @input="opt.value = ($event.target as HTMLInputElement).value" />
+              </div>
+            </template>
+            <div class="set-row">
+              <span id="set-status">{{ statusText }}</span>
+              <button type="button" class="set-btn" @click="scanNowClick">{{ tr("scanNowBtn") }}</button>
+            </div>
+            <template v-if="!hideAutostart">
+              <div class="set-row">
+                <input type="checkbox" id="autostart-enabled" :disabled="autostartBusy" :checked="autostartChecked" @change="onAutostartChange" />
+                <label class="lbl" for="autostart-enabled">{{ tr("labelAutostart") }}</label>
+              </div>
+              <div class="set-hint">{{ tr("autostartHint") }}</div>
+              <div class="set-hint" :hidden="!autostartErr">{{ autostartErr }}</div>
+            </template>
+          </div>
+        </div>
+      </div>
+    </div>
+  </template>
+</template>
+
+<style>
+#roots-list .local-toggle-label {
+  color: var(--muted); font-size: var(--fs-sm); white-space: nowrap;
+}
+#roots-list button.set-toggle {
+  position: relative; display: inline-flex; flex: none;
+  width: 36px; height: 20px; padding: 0;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--input); cursor: pointer;
+}
+#roots-list button.set-toggle::after {
+  content: ""; position: absolute; left: 2px; top: 2px;
+  width: 14px; height: 14px; border-radius: 50%;
+  background: var(--muted);
+  transition: left 120ms ease, background 120ms ease;
+}
+#roots-list button.set-toggle[aria-checked="true"] {
+  background: var(--accent); border-color: var(--accent);
+}
+#roots-list button.set-toggle[aria-checked="true"]::after {
+  left: 18px; background: #fff;
+}
+</style>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { ask, open as pickDirectory } from "@tauri-apps/plugin-dialog";
+import {
+  autostartGet,
+  autostartSet,
+  clearPointerPrevious,
+  configGet,
+  configSet,
+  dataDir,
+  hotkeyCheck,
+  platform,
+  pluginList,
+  pointerStatus as fetchPointerStatus,
+  relocateStorage,
+  restartApp,
+  revealDir,
+  scanNow,
+  serviceStatus,
+  type Config,
+  type HotkeyCheckStatus,
+  type PluginInfo,
+  type PointerStatus,
+  type Status,
+} from "../ipc";
+import { applyStaticText, setLang, type TKey } from "../i18n";
+import { tr } from "../i18n-reactive";
+import { savedTipKey, type ConsequencePlan } from "../config-transition";
+
+const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void }>();
+
+const IV_KEYS: Record<string, TKey> = {
+  "30min": "iv30m",
+  "1h": "iv1h",
+  "2h": "iv2h",
+  "4h": "iv4h",
+  daily: "ivDaily",
+};
+const HOTKEY_CHECK_KEY: Record<HotkeyCheckStatus, TKey> = {
+  ok: "hotkeyCheckOk",
+  invalid: "hotkeyCheckInvalid",
+  occupied: "hotkeyCheckOccupied",
+  reserved: "hotkeyCheckReserved",
+  unverified: "hotkeyCheckUnverified",
+};
+const sections: { id: string; key: TKey }[] = [
+  { id: "sec-roots", key: "secRoots" },
+  { id: "sec-exclude", key: "secExclude" },
+  { id: "sec-storage", key: "secStorage" },
+  { id: "sec-appearance", key: "secAppearance" },
+  { id: "sec-service", key: "secService" },
+];
+const sectionIds = sections.map((s) => s.id);
+
+type PluginOptionForm = { key: string; kind: string; default: string | null; value: string };
+type PluginForm = { id: string; version: string; enabled: boolean; options: PluginOptionForm[] };
+
+const loading = ref(true);
+const errorText = ref("");
+const cfg = ref<Config | null>(null);
+const os = ref("");
+const savedMsg = ref("");
+const saveErr = ref("");
+const relocMsg = ref("");
+const residueMsg = ref("");
+const relocLocked = ref(false);
+const dataDirValue = ref("");
+const pointer = ref<PointerStatus | null>(null);
+const roots = ref<string[]>([]);
+const localRoots = ref<string[]>([]);
+const exDirs = ref("");
+const exPat = ref("");
+const skipHidden = ref(true);
+const theme = ref<Config["theme"]>("system");
+const language = ref<Config["language"]>("zh");
+const hotkey = ref("");
+const watchEnabled = ref(true);
+const scanInterval = ref<string>("1h");
+const contextMenu = ref(false);
+const pluginForms = ref<PluginForm[]>([]);
+const statusText = ref("");
+const autostartChecked = ref(false);
+const autostartBusy = ref(false);
+const autostartErr = ref("");
+
+const openSections = reactive<Record<string, boolean>>({});
+const activeToc = ref("sec-roots");
+const mainEl = ref<HTMLElement | null>(null);
+const sectionEls: Record<string, HTMLElement> = {};
+
+const recording = ref(false);
+const hkMsg = ref("");
+const hkMsgKind = ref<"" | "recording" | "invalid">("");
+const hkCheckVisible = ref(false);
+const hkCheckText = ref("");
+const hkCheckStatus = ref("");
+const hkCheckTitle = ref("");
+let hotkeyCheckSeq = 0;
+
+const hideAutostart = computed(() => os.value !== "" && os.value !== "windows" && os.value !== "macos");
+const initialJson = ref("");
+const dirty = computed(() => {
+  if (!cfg.value) return false;
+  return JSON.stringify(buildNext()) !== initialJson.value;
+});
+
+function setSectionEl(id: string, el: unknown): void {
+  if (el instanceof HTMLElement) sectionEls[id] = el;
+}
+function toggleSection(id: string): void {
+  openSections[id] = !openSections[id];
+  nextTick(updateSpy);
+}
+function onSectionKey(e: KeyboardEvent, id: string): void {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    toggleSection(id);
+  }
+}
+function jumpToSection(id: string): void {
+  openSections[id] = true;
+  nextTick(() => {
+    const sec = sectionEls[id];
+    const main = mainEl.value;
+    if (!sec || !main) return;
+    const top = sec.offsetTop;
+    if (Math.abs(main.scrollTop - top) < 1) activeToc.value = id;
+    else main.scrollTo({ top, behavior: "smooth" });
+  });
+}
+function updateSpy(): void {
+  const main = mainEl.value;
+  if (!main) return;
+  let idx = 0;
+  const els = sectionIds.map((id) => sectionEls[id]).filter(Boolean);
+  for (let i = 0; i < els.length; i++) {
+    if (els[i].offsetTop <= main.scrollTop + 8) idx = i;
+  }
+  if (main.scrollHeight - main.clientHeight > 2 && main.scrollTop + main.clientHeight >= main.scrollHeight - 2) {
+    idx = els.length - 1;
+  }
+  if (sectionIds[idx]) activeToc.value = sectionIds[idx];
+}
+
+function localRootKey(path: string, osName: string): string {
+  const win = osName === "windows";
+  const absolute = win ? /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\") : path.startsWith("/");
+  const pieces = path.split(win ? /[\\/]+/ : /\/+/).filter((s) => s !== "");
+  const parts: string[] = [];
+  pieces.forEach((piece, i) => {
+    if (piece === ".") {
+      if (!absolute && i === 0) parts.push(".");
+      return;
+    }
+    parts.push(win ? piece.toLowerCase() : piece);
+  });
+  return (absolute ? "/" : "") + parts.join("/");
+}
+function splitLines(v: string): string[] {
+  return v.split("\n").map((x) => x.trim()).filter((x) => x.length > 0);
+}
+function isBoolOption(opt: PluginOptionForm): boolean {
+  return opt.kind === "bool" || opt.kind === "boolean";
+}
+function isNumberOption(opt: PluginOptionForm): boolean {
+  return opt.kind === "number" || opt.kind === "int" || opt.kind === "float";
+}
+
+function buildNext(): Config {
+  const base = cfg.value;
+  const out = {
+    include_roots: [...roots.value],
+    local_index_roots: [...localRoots.value],
+    exclude_dirs: splitLines(exDirs.value),
+    exclude_patterns: splitLines(exPat.value),
+    skip_hidden: skipHidden.value,
+    scan_interval: scanInterval.value,
+    watch_enabled: watchEnabled.value,
+    context_menu: contextMenu.value,
+    theme: theme.value,
+    language: language.value,
+    hotkey: hotkey.value.trim(),
+    preview_wrap: base ? base.preview_wrap : true,
+    ...(pluginForms.value.length > 0
+      ? {
+          plugins: Object.fromEntries(
+            pluginForms.value.map((row) => [
+              row.id,
+              {
+                enabled: row.enabled,
+                ...Object.fromEntries(row.options.map((o) => [o.key, o.value])),
+              },
+            ]),
+          ),
+        }
+      : {}),
+  };
+  return out as Config;
+}
+
+async function loadStatus(): Promise<void> {
+  try {
+    const st: Status = await serviceStatus();
+    const key = ("state" + st.state.charAt(0).toUpperCase() + st.state.slice(1)) as TKey;
+    statusText.value = tr(key);
+  } catch {
+    statusText.value = tr("statusUnknown");
+  }
+}
+function refreshStatus(): void {
+  void loadStatus();
+}
+
+async function runHotkeyCheck(value: string): Promise<void> {
+  if (!cfg.value) return;
+  const view = document.getElementById("settings-view");
+  if (view && view.hidden) return;
+  const seq = ++hotkeyCheckSeq;
+  const render = (status: HotkeyCheckStatus, detail?: string): void => {
+    if (seq !== hotkeyCheckSeq || !cfg.value) return;
+    hkCheckText.value = tr(HOTKEY_CHECK_KEY[status]);
+    hkCheckStatus.value = status;
+    hkCheckTitle.value = detail ?? "";
+    hkCheckVisible.value = true;
+  };
+  try {
+    const outcome = await hotkeyCheck(value);
+    render(outcome.status, outcome.detail);
+  } catch {
+    render("unverified");
+  }
+}
+function setHotkeyValue(next: string): void {
+  hotkey.value = next;
+  void runHotkeyCheck(next);
+}
+function startRecording(): void {
+  if (recording.value) return;
+  recording.value = true;
+  hkMsg.value = tr("hotkeyRecording");
+  hkMsgKind.value = "recording";
+}
+function finishRecording(invalidHint?: string): void {
+  recording.value = false;
+  if (invalidHint) {
+    hkMsg.value = invalidHint;
+    hkMsgKind.value = "invalid";
+  } else {
+    hkMsg.value = "";
+    hkMsgKind.value = "";
+  }
+}
+function onRecordClick(): void {
+  if (recording.value) finishRecording();
+  else startRecording();
+}
+function onHotkeyKeydown(e: KeyboardEvent): void {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    void runHotkeyCheck(hotkey.value);
+  }
+}
+function clearHotkey(): void {
+  if (recording.value) finishRecording();
+  setHotkeyValue("");
+}
+const MODIFIER_CODES = new Set([
+  "ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight",
+  "AltLeft", "AltRight", "MetaLeft", "MetaRight",
+]);
+function isStandaloneMainKey(code: string): boolean {
+  return /^F([1-9]|1[0-9]|2[0-4])$/.test(code) || code.startsWith("Numpad") || /^(Media|AudioVolume)/.test(code);
+}
+function onRecordKeydown(e: KeyboardEvent): void {
+  if (!recording.value) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.code === "Escape" || e.key === "Escape") {
+    finishRecording();
+    return;
+  }
+  if (MODIFIER_CODES.has(e.code) || !e.code || e.code === "Unidentified") return;
+  const mods: string[] = [];
+  if (e.metaKey) mods.push("Command");
+  if (e.ctrlKey) mods.push("Control");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  const hasNonShiftMod = e.metaKey || e.ctrlKey || e.altKey;
+  if (!hasNonShiftMod && !isStandaloneMainKey(e.code)) {
+    finishRecording(tr("hotkeyInvalid"));
+    return;
+  }
+  setHotkeyValue([...mods, e.code].join("+"));
+  finishRecording();
+}
+
+async function toggleLocalRoot(r: string): Promise<void> {
+  const next = !localRoots.value.includes(r);
+  const ok = await ask(tr(next ? "localIndexConfirmOn" : "localIndexConfirmOff"), {
+    title: tr("localIndexConfirmTitle"),
+    kind: "warning",
+    okLabel: tr("confirmBtn"),
+    cancelLabel: tr("cancelBtn"),
+  });
+  if (!ok) return;
+  if (next) localRoots.value = [...localRoots.value, r];
+  else localRoots.value = localRoots.value.filter((x) => x !== r);
+}
+function removeRoot(i: number): void {
+  const r = roots.value[i];
+  roots.value = roots.value.filter((_, idx) => idx !== i);
+  localRoots.value = localRoots.value.filter((x) => x !== r);
+}
+async function addRoot(): Promise<void> {
+  const picked = await pickDirectory({ directory: true, multiple: false });
+  if (typeof picked === "string" && !roots.value.includes(picked)) {
+    roots.value = [...roots.value, picked];
+  }
+}
+async function openStorageDir(): Promise<void> {
+  try {
+    const d = await dataDir();
+    await revealDir(d);
+  } catch {
+    // ignore
+  }
+}
+async function revealOldDir(path: string): Promise<void> {
+  try {
+    await revealDir(path);
+  } catch {
+    residueMsg.value = tr("revealFailed") + path;
+  }
+}
+async function clearPointer(path: string): Promise<void> {
+  const ok = await ask(tr("clearPointerConfirm"), {
+    title: tr("clearPointerConfirmTitle"),
+    kind: "info",
+    okLabel: tr("clearPointer"),
+    cancelLabel: tr("cancelBtn"),
+  });
+  if (!ok) return;
+  try {
+    await clearPointerPrevious();
+    pointer.value = null;
+    residueMsg.value = tr("clearPointerDone");
+  } catch (e) {
+    residueMsg.value = tr("clearPointerFailed") + String(e);
+  }
+}
+async function scanNowClick(): Promise<void> {
+  try {
+    await scanNow();
+  } finally {
+    await loadStatus();
+  }
+}
+async function onAutostartChange(e: Event): Promise<void> {
+  const input = e.target as HTMLInputElement;
+  autostartErr.value = "";
+  autostartBusy.value = true;
+  try {
+    await autostartSet(input.checked);
+    autostartChecked.value = await autostartGet();
+  } catch (err) {
+    autostartErr.value = tr("autostartFailed") + String(err);
+    input.checked = !input.checked;
+    autostartChecked.value = input.checked;
+  } finally {
+    autostartBusy.value = false;
+  }
+}
+
+function applyUi(next: Config): void {
+  setLang(next.language);
+  if (next.theme !== "system") document.documentElement.dataset.theme = next.theme;
+  else delete document.documentElement.dataset.theme;
+  applyStaticText();
+}
+async function saveForm(): Promise<ConsequencePlan> {
+  saveErr.value = "";
+  savedMsg.value = "";
+  const next = buildNext();
+  const plan = await configSet(next);
+  savedMsg.value = tr(savedTipKey(plan));
+  applyUi(next);
+  emit("saved");
+  return plan;
+}
+async function onSaveClick(): Promise<void> {
+  try {
+    const plan = await saveForm();
+    await load({ saved: true, plan });
+  } catch (e) {
+    saveErr.value = tr("saveFailed") + String(e);
+  }
+}
+async function changeStoragePath(): Promise<void> {
+  relocMsg.value = tr("storageRelocHint");
+  try {
+    const cur = await dataDir();
+    const picked = await pickDirectory({ directory: true, multiple: false, defaultPath: cur });
+    if (typeof picked !== "string" || picked.length === 0) return;
+    const norm = (p: string): string => p.replace(/\/+$/, "");
+    if (norm(picked) === norm(cur)) {
+      relocMsg.value = tr("relocNoop");
+      return;
+    }
+    try {
+      await saveForm();
+    } catch (e) {
+      relocMsg.value = tr("saveFailed") + String(e);
+      return;
+    }
+    const outcome = await relocateStorage(picked);
+    if (outcome === "already") {
+      relocMsg.value = tr("relocNoop");
+      return;
+    }
+    const restart = await ask(tr("relocConfirm"), {
+      title: tr("relocConfirmTitle"),
+      kind: "warning",
+      okLabel: tr("relocRestartNow"),
+      cancelLabel: tr("relocRestartLater"),
+    });
+    if (restart) {
+      await restartApp();
+    } else {
+      relocMsg.value = tr("relocDeferred");
+      relocLocked.value = true;
+    }
+  } catch (e) {
+    relocMsg.value = tr("relocFailed") + String(e);
+  }
+}
+
+async function load(opts?: { saved?: boolean; plan?: ConsequencePlan }): Promise<void> {
+  loading.value = true;
+  errorText.value = "";
+  savedMsg.value = "";
+  saveErr.value = "";
+  relocMsg.value = "";
+  residueMsg.value = "";
+  relocLocked.value = false;
+  pointer.value = null;
+  recording.value = false;
+  hkMsg.value = "";
+  hkMsgKind.value = "";
+  hkCheckVisible.value = false;
+  try {
+    const c = await configGet();
+    const [plat, pl] = await Promise.all([
+      platform().catch(() => ""),
+      pluginList().catch(() => [] as PluginInfo[]),
+    ]);
+    os.value = plat;
+    cfg.value = c;
+    roots.value = [...c.include_roots];
+    localRoots.value = c.local_index_roots.filter((r) =>
+      c.include_roots.some((root) => localRootKey(root, plat) === localRootKey(r, plat)),
+    );
+    exDirs.value = c.exclude_dirs.join("\n");
+    exPat.value = c.exclude_patterns.join("\n");
+    skipHidden.value = c.skip_hidden;
+    theme.value = c.theme;
+    language.value = c.language;
+    hotkey.value = c.hotkey;
+    watchEnabled.value = c.watch_enabled;
+    scanInterval.value = c.scan_interval;
+    contextMenu.value = c.context_menu;
+    pluginForms.value = pl.map((p) => ({
+      id: p.id,
+      version: p.version,
+      enabled: p.enabled,
+      options: p.options.map((o) => ({
+        key: o.key,
+        kind: o.kind,
+        default: o.default,
+        value: p.values[o.key] ?? o.default ?? (o.kind === "bool" || o.kind === "boolean" ? "false" : ""),
+      })),
+    }));
+    sectionIds.forEach((id) => { openSections[id] = false; });
+    activeToc.value = "sec-roots";
+    initialJson.value = JSON.stringify(buildNext());
+    if (opts?.saved) savedMsg.value = tr(savedTipKey(opts.plan));
+    loading.value = false;
+    void nextTick(updateSpy);
+    void dataDir().then((d) => { dataDirValue.value = d; }).catch(() => { dataDirValue.value = "?"; });
+    void fetchPointerStatus().then((st) => { pointer.value = st; }).catch(() => undefined);
+    void loadStatus();
+    if (hideAutostart.value) {
+      // autostart row hidden on Linux
+    } else {
+      void autostartGet().then((v) => { autostartChecked.value = v; }).catch((e) => { autostartErr.value = tr("autostartFailed") + String(e); });
+    }
+  } catch (e) {
+    errorText.value = String(e);
+    loading.value = false;
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", onRecordKeydown, true);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onRecordKeydown, true);
+});
+
+defineExpose({ load, refreshStatus });
+</script>
