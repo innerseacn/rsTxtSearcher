@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{FailReason, FileStatus, Registry};
+#[cfg(windows)]
+use rstxt_core::rootset;
 use rstxt_plugins::PluginHost;
 use walkdir::{DirEntry, WalkDir};
 
