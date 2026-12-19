@@ -15,10 +15,10 @@ Set-Location -LiteralPath $RepoRoot
 Write-Host "repo root: $RepoRoot"
 
 function Run-Step {
-  param([string]$Name, [string]$Exe, [string[]]$Args)
+  param([string]$Name, [string]$Exe, [string[]]$CmdArgs)
   Write-Host ""
   Write-Host "=== $Name ==="
-  & $Exe @Args
+  & $Exe @CmdArgs
   if ($LASTEXITCODE -ne 0) {
     throw "$Name failed with exit code $LASTEXITCODE"
   }
