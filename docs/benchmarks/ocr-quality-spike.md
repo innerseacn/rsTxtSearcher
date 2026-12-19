@@ -1,13 +1,14 @@
 # OCR 质量对拍 spike（票 #322，前置 #318 定案 5 / 执行票 #323）
 
-> **状态：harness 已自检，测量未出，验收口径未定档，阻塞 #323。**
+> **状态：测量已完成（2026-12-18 补跑）；两档均可判、质量阈值均未达标 → 判决 `escalate`（回 #318 改评第二引擎）。验收口径未定档，#323 阻塞。**
 >
-> 本文件是 #322 的证据归档位。测量必须由 Windows 原生实机用
-> `scripts/run-ocr-quality-spike.ps1` 跑出；截至 2026-12-17 的执行会话里既没有
-> Tesseract 可执行文件，也没有任何 tessdata 模型（见 §1），且本票禁止下载模型、
-> 禁止在 WSL 冒充实机证据。因此 §5/§6 的所有实测栏写「未出」，**没有任何数字是
-> 估算或补写的**。判决按预声明规则只能在 Windows 跑完后落：「验收口径定为
-> `tessdata_fast` / `tessdata_best` 档」或「回 #318 改评第二引擎」。
+> 本文件是 #322 的证据归档位。2026-12-17 会话时本机无引擎/模型、§5/§6 全「未出」；
+> 2026-12-18 经用户明确授权「下载并跑完真实对拍」，在 Windows 11 原生 PowerShell
+> （经 `powershell.exe` 互操作）用 Tesseract v5.5.3 + 两档 tessdata 实跑正式对拍，
+> §5/§6 的实测栏全部由 `summary.md` / `spike-results.json` 的真实数字填入，
+> **无估算**。首轮下载的两档 best 模型曾被代理截断（chi_sim 10.7 MB vs 应为
+> 13,077,423 B），导致 best 加载失败、误判 `escalate`；按 GitHub API 的 size 校验
+> 重下至逐字节一致后重跑，best 档可判、数字可信（见 §10）。
 
 ## 0. 结论速览
 
@@ -49,7 +50,7 @@
 - 缺 `-TesseractExe` 的正式调用：退出码 1，报错「TesseractExe is required ... Nothing was measured.」，不写任何结果数字。
 - 人工目检渲染样本（`zh_screenshot_01`、`zh_screenshot_03`、`vertical_01`、`vertical_03`、`table_01`、`lowcontrast_01`、`a4_scan_01`）：无豆腐块、无裁切；竖排四列按右→左排布、列内自上而下；表格网格线与文字不重叠；低对比度 `#777777` on `#8A8A8A` 肉眼可辨但偏暗（符合设计）。
 
-**自检不替代实测**：它只证明打分公式、TSV 解析与判档逻辑正确；Tesseract 两档的真实质量仍为「未出」。
+**自检不替代实测**：它只证明打分公式、TSV 解析与判档逻辑正确；Tesseract 两档的真实质量见 §10（2026-12-18 补跑，判决 `escalate`）。
 
 ## 3. 样本清单（§4 边界样本，临时目录，不入库）
 
@@ -142,13 +143,15 @@
 
 | 检查 | 起点阈值（纸面） | `fast` 实测 | `best` 实测 |
 | --- | --- | --- | --- |
-| 中文截图字符准确率 | ≥ 95% | 未出 | 未出 |
-| 竖排阅读顺序正确率 | ≥ 80% | 未出 | 未出 |
-| 表格单元格文本召回 | ≥ 90% **且** 粘连词数 = 0 | 未出 | 未出 |
-| 低对比度召回 | ≥ 80% | 未出 | 未出 |
-| 1080p 单图 P50 延迟 | ≤ 2000 ms（§5 原文限定 Apple Silicon；此处为 Windows 纸面起点；与四项质量阈值共同构成 `pass`） | 未出 | 未出 |
-| 峰值内存 / confidence / bbox 顺序 | 记录项，无阈值 | 未出 | 未出 |
-| A4 扫描件字符准确率 | 记录项（长文本回归观测） | 未出 | 未出 |
+| 中文截图字符准确率 | ≥ 95% | 0.8375 ❌ | 0.9029 ❌ |
+| 竖排阅读顺序正确率 | ≥ 80% | 0.3333 ❌ | 0.0833 ❌ |
+| 表格单元格文本召回 | ≥ 90% **且** 粘连词数 = 0 | 0.9093 ✅ / 粘连词 19 ❌ | 0.9593 ✅ / 粘连词 19 ❌ |
+| 低对比度召回 | ≥ 80% | 1.0000 ✅ | 0.9167 ✅ |
+| 1080p 单图 P50 延迟 | ≤ 2000 ms（§5 原文限定 Apple Silicon；此处为 Windows 纸面起点；与四项质量阈值共同构成 `pass`） | 562.4 ms ✅ | 967.7 ms ✅ |
+| 峰值内存 / confidence / bbox 顺序 | 记录项，无阈值 | 峰值 ~6 MiB / conf P50 见 §10 | 峰值 ~6 MiB / conf P50 见 §10 |
+| A4 扫描件字符准确率 | 记录项（长文本回归观测） | 0.946 | 0.983 |
+
+两档均为「可判」（13 样本 × 3 轮、exit=0、有词级 TSV、零运行错误）。四档质量阈值中，**中文截图准确率、竖排阅读顺序、表格粘连词数三项两档均未达标**；表格召回与低对比度达标，延迟达标。**按预声明规则两档质量均未全达标 → `escalate`。**
 
 ## 6. 预声明判决（供执行票自验）
 
@@ -160,7 +163,9 @@
 4. 未跑或运行错误（exit ≠ 0 / 空 TSV）的档位按 **未出 / 运行错误**，不参与判档；没有「已跑且达标」的档 → 判 **未出**，不定档、**不输出 escalate**（未出档位不得被当作「不达标」）；
 5. 质量项全达标但延迟未过的档不算达标 → 判 **`pending_latency`（未定档）**，文本记「质量项达标但 1080p P50 未过 2000 ms」；spec 无「仅延迟未过」的换引擎分支，**不自动回 #318 改评**；另一档未出时同样 `pending_latency`，待补齐后重跑。
 
-**当前判决：未出（未定档，阻塞 #323）。** `summary.md` / `spike-results.json` 生成后，把 §5 两张「实测」列与这里的判决填上，再把判决写进 #323 的验收节。
+**当前判决：`escalate`（两档均可判、质量阈值均未达标）→ 回 #318 定案改评第二引擎（Paddle，须先闭合许可）。验收口径未定档，#323 阻塞。**
+
+两档 exit=0 / 13 样本 / 零运行错误，均「可判」；`fast` 四项质量 0.8375 / 0.3333 / 召回 0.9093+粘连词 19 / 1.0，`best` 0.9029 / 0.0833 / 召回 0.9593+粘连词 19 / 0.9167 —— 中文截图准确率、竖排顺序、表格粘连词三项均未达标，故规则 3 触发 `escalate`。**这不是运行错误/未出**：首轮 best 模型截断导致的「best 未加载」已按字节校验重下修正，最终两档均真实运行（§10）。执行票 #323 不得按「Tesseract 达标」开工：须先在 #318 触发「改评第二引擎」分支，且 #321 确认 Paddle 权重再分发许可未闭合。**机器判决原文见 `D:\tmp\rstxt-ocr-samples\summary.md` 的 `decision` 行（`escalate`）。**
 
 ## 7. 运行与 Windows 交接 checklist
 
@@ -222,3 +227,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spik
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spike.ps1
 # -> exit 1, "TesseractExe is required ... Nothing was measured."
 ```
+
+
+## 10. 实测记录（2026-12-18 补跑，Windows 11 原生）
+
+> 由用户明确授权「下载并跑完真实对拍」后，agent 在 Windows 11 家庭中文版上经
+> powershell.exe（PowerShell 5.1.22000.2538）互操作执行；引擎
+> tesseract v5.5.3.20260724（scoop 安装，含 Leptonica 1.87.0），两档模型为
+> tessdata_fast / tessdata_best 的 chi_sim + chi_sim_vert + eng（二进制字节数与
+> GitHub API size 逐项校验一致）。这不是用户在自己机器上亲手跑的，但命令与阈值
+> 判定与 §7 checklist 同一份 harness、同一套预声明规则；数字全部来自
+> summary.md / spike-results.json，无估算。
+
+- 命令：powershell -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spike.ps1 -OutDir D:\tmp\rstxt-ocr-samples -TesseractExe C:\Users\inner\scoop\shims\tesseract.exe -TessdataFast D:\tmp\rstxt-tess\models\fast -TessdataBest D:\tmp\rstxt-tess\models\best
+- 结果：summary.md / spike-results.json / spike.log 落于 D:\tmp\rstxt-ocr-samples\（临时目录，不入库）。
+- fast models=7,054,786 B；best models=41,555,531 B（三文件合计；chi_sim best 13,077,423 B 与 #318 纸面值一致）。
+- 档级聚合：fast 中文 0.8375 / 竖排 0.3333 / 表格召回 0.9093 + 粘连词 19 / 低对比 1.0 / P50 562.4 ms；best 中文 0.9029 / 竖排 0.0833 / 表格召回 0.9593 + 粘连词 19 / 低对比 0.9167 / P50 967.7 ms。逐图 13×2 行见 summary.md。
+- 可判性：两档 ran=true / valid=true / errors=[] / samples_scored=13；每样本 3 轮、exit 全 0、有词级 TSV。
+- 判决：escalate（两档质量均未达标）→ 回 #318 改评第二引擎。竖排阅读顺序两档都极低（0.3333 / 0.0833）与合成竖排逐字直立渲染 + Tesseract 的适配有关；表格粘连词 19 在两档相同，疑为合成表格几何/打分口径产物而非引擎差异——但预声明规则不区分成因，故如实记 escalate，不自行放宽阈值或改评引擎。
+- 已知测量局限：样本为合成渲染（§8）；中文截图 / 表格 / 低对比的绝对准确率是乐观上界，竖排与表格粘连词受生成器几何影响大。阈值取 §5 纸面起点，未在真实截图/扫描件上校准。真实材料的最终校准应在 #323（或改评引擎后的执行票）手测阶段复核。
+- 模型下载踩坑（过程留痕）：首轮 best 三件经代理下载时 curl 报 HTTP 200 但字节截断（chi_sim 仅 10,742,444 B），--list-langs 只列文件名不校验内容，导致 best 实际加载失败、误得 escalate；按 GitHub API size 校验重下至逐字节一致后重跑，best stderr 为空、56 行词级 TSV，数字可信。此坑再次印证 §2「自检不替代实测」与 runner 的「运行有效性」判据须覆盖模型加载失败。
