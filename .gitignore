@@ -43,3 +43,5 @@ fixtures/corpus/office/generated/
 
 # Python bytecode from tooling scripts
 __pycache__/
+# Local OCR comparison venv (issue #327; anchored so vendor/ is unaffected)
+/.venv-ocr/
