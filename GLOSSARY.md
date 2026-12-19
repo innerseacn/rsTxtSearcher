@@ -72,7 +72,7 @@ ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code
 - 两条文本路径合同不同：`.doc` 读 FIB → CLX/Pcdt **piece table** → 逐 piece 解码（`fCompressed` 位二选一：CP1252 单字节 / UTF-16LE 双字节），**字符级契约**；`.ppt` 只做**线性 atom 扫描**（从 Document 容器递归下降，取 `TextCharsAtom`/`TextBytesAtom`/`CString` 三类文本记录），其余记录一律不解析。
 - 文本清理只在 doc 侧：piece 拼接后 `\r`→`\n`、`\x07`/`\x0B` 丢弃、Word 域（`\x13…\x14` 指令段丢弃、结果段保留）；ppt 侧每个 atom 原样（尾部 NUL 截掉）。
 - 四类结局，判定顺序即语义：**加密**（`.doc` fEncrypted/fCrypto、`.ppt` EncryptedSummary 流、CFB 内出现 `EncryptionInfo`/`EncryptedPackage` 流对——OOXML 加密包被改名成 `.doc`/`.ppt` 的情形）→ `Encrypted`（#129 起落 `files` 行、单列「加密」组，不再静默）；**Word 6/95**（`nFib < 0xC1`）→ `Unsupported`（静默跳过，同"没有抽取路径"——旧版 FIB 形状压根没有读者，口令也救不了）；**魔数不符/结构损坏**（非 CFB、CLX 越界、atom 溢出容器）→ `Parse`；加密/版本标记**先于结构解析**判——加密文件的结构必然面目全非，先判才能给出「缺口令」而不是误报「坏了」。
-- 预览无需特判：`ipc.rs::serves_disk_text` 按 category（Word/Slides）自动落入 `source: extract`（ADR-0004 的容器语义）。
+- 预览无需特判：`core/src/preview.rs::serves_disk_text` 按 category（Word/Slides）自动落入 `source: extract`（ADR-0004 的容器语义）。
 
 ## 抽取（Step 3，2026-10-01 范围缩编后 + 2026-10-02 增补 pdf / 2026-10-16 增补 doc/ppt）
 
@@ -230,7 +230,7 @@ stop（#55）的取消口径：停止一个扫描批次 = 不再接收新的文�
 每个结果筛选维度各带一个「排除」开关（`FilterState.<dim>Exclude`，筛选面板 6 个 checkbox）：维度**生效**时其谓词整体取反——勾「文档」= 只要文档，开排除 = 只要非文档；维度**无条件时开关不参与**（排除是维度的极性、不是独立条件，永远不会把一切过滤掉）。维度间恒为**合取**：类别排除 × 扩展名包含 = `¬(类别命中) ∧ (扩展名命中)`，跨维度没有优先级也不互相抵消；每维度只有一个极性，维度**内部**做不出混合极性（「文档都包含、但其中 pdf 再排除」这类维度内反选表达不了，属边界外）。语义仍是纯客户端：不发 IPC、不重跑查询、不影响 `total`；计数行口径不变——「筛选后 N / 共 M」的 N = 含排除在内的整套谓词存活数、M = 已取回条数，排除若无净收窄（N = M）沿用普通「共 M 条」形态，绝不把排除量单独成一种计数。chips 用 `≠ ` 前缀标极性（时间/大小维度的多枚 chip 共用同一极性，同带前缀）；删掉维度**最后一枚** chip（条件清空）时该维极性复位，「清空全部条件」整体复位。与查询语法的 `!` 是两层：`!` 是查询条件（进索引、改命中总数），结果内排除只是视图谓词，「查询条件 vs 结果筛选」的判据仍是唯一一条「会不会改变命中总数」。
 
 **结果集护栏（Search result guard，#70）**
-一次全量返回的绝对条数上限 = 20,000（`ipc.rs` `SEARCH_GUARD`）：后端忽略客户端 `limit`、不分页（`SearchReq.sort/asc/offset` 已删，排序全归客户端，见 T4/#71），超限只返回上限条数并如实带 `total` + `truncated: true`，前端明示「已取 N / 命中 M」，绝不静默截断。残余风险：tantivy 查询没有 per-query 取消点（与 #47 记录的 unpdf 抽取取消点缺失同族）——命中数十万级时检索阶段无法中途放弃，护栏只限制返回条数，挡不住检索本身的耗时。
+一次全量返回的绝对条数上限 = 20,000（`core/src/preview.rs` `SEARCH_GUARD`，`ipc/search.rs` 重导出）：后端忽略客户端 `limit`、不分页（`SearchReq.sort/asc/offset` 已删，排序全归客户端，见 T4/#71），超限只返回上限条数并如实带 `total` + `truncated: true`，前端明示「已取 N / 命中 M」，绝不静默截断。残余风险：tantivy 查询没有 per-query 取消点（与 #47 记录的 unpdf 抽取取消点缺失同族）——命中数十万级时检索阶段无法中途放弃，护栏只限制返回条数，挡不住检索本身的耗时。
 
 ## 高亮与预览（#29 决策，2026-10-03）
 

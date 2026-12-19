@@ -1,6 +1,6 @@
-import { invoke } from "@tauri-apps/api/core";
 import {
   configGet,
+  explain,
   configSet,
   onLaunchRequest,
   onProgress,
@@ -153,7 +153,7 @@ function refreshExplain(): void {
   const q = state.query;
   if (!q.trim()) return; // 空查询不发 IPC（后端也只会回 parse:empty）
   const my = ++explainSeq;
-  void invoke<Clause[]>("explain", { query: q })
+  void explain(q)
     .then((clauses) => {
       if (my !== explainSeq) return;
       explainClauses = clauses;

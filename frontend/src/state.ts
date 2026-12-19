@@ -1,5 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
-import { search, type Hit } from "./ipc";
+import { ping, search, type Hit } from "./ipc";
 import { emptyFilters, type FilterState } from "./filters";
 import { t, type Feedback } from "./i18n";
 import { emptyMessageKey, project, type ResultInput, type ResultMeta } from "./result-view";
@@ -118,7 +117,7 @@ export async function runSearch(): Promise<void> {
   }
   // #302: the facade owns gate, stage naming, timing and the alternating
   // floor probe; call sites only supply the ping adapter and business work.
-  const trace = beginSearchTrace(() => invoke("ping"));
+  const trace = beginSearchTrace(() => ping());
   await trace.floorBefore();
 
   trace.dispatch(() => { patch({ loading: true }); });

@@ -4,7 +4,7 @@
 //! Both adapters used to carry a line-for-line copy of this pipeline; the
 //! single copy lives here. Core stays serde-free — `Preview` and friends are
 //! plain enums/structs, and each adapter maps them onto its own wire DTO
-//! (`ipc.rs::PreviewOut`, `agent::model::PreviewOut`).
+//! (`ipc/preview.rs::PreviewOut`, `agent::model::PreviewOut`).
 //!
 //! This module is the one interface for "preview a path" (`#305` / `#311`):
 //! the text seam ([`preview_of`]) and the table-window seam

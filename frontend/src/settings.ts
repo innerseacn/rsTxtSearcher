@@ -1,10 +1,10 @@
-import { invoke } from "@tauri-apps/api/core";
 import { ask, open as pickDirectory } from "@tauri-apps/plugin-dialog";
 import {
   autostartGet,
   autostartSet,
   platform,
   configGet,
+  configSet,
   hotkeyCheck,
   type HotkeyCheckStatus,
   dataDir,
@@ -988,7 +988,7 @@ export async function openSettings(
     // ordered effects, wire names and ADR sources included. The notice comes
     // from that plan; this page no longer re-derives consequences from the
     // form (which could not see the on-disk baseline anyway).
-    const plan = await invoke<ConsequencePlan>("config_set", { cfg: next });
+    const plan = await configSet(next);
     savedSpan.textContent = t(savedTipKey(plan));
     applyUi(next);
     onSaved();

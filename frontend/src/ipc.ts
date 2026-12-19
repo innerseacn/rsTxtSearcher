@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import type { ConsequencePlan } from "./config-transition";
+import type { Clause } from "./explain";
 import type { ResultInput } from "./result-view.ts";
 
 export interface Hit {
@@ -199,7 +201,15 @@ export const previewTable = (path: string, offset?: number): Promise<TablePrevie
 
 export const configGet = (): Promise<Config> => invoke("config_get");
 
-export const configSet = (cfg: Config): Promise<void> => invoke("config_set", { cfg });
+export const configSet = (cfg: Config): Promise<ConsequencePlan> =>
+  invoke("config_set", { cfg });
+
+/** Round-trip probe used by the search profiler (#302). */
+export const ping = (): Promise<string> => invoke("ping");
+
+/** Parse the query once in Rust and return the pre-order clause rows (#146). */
+export const explain = (query: string): Promise<Clause[]> =>
+  invoke("explain", { query });
 
 /** #170 全局热键前置冲突检测的返回状态，settings.ts 按此走 i18n 出提示。 */
 export type HotkeyCheckStatus =

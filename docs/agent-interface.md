@@ -206,7 +206,7 @@ the read-only connection.
 | --- | --- |
 | `search.hits[].path/name/ext/category/ext_group/mtime/size` | `SearchOut.hits[]` (`HitOut`) |
 | `search.hits[].score/matched_shards/verified` | present in core `Hit`, not sent to the UI — diagnostics for agents |
-| `search.total/truncated/total_is_lower_bound/elapsed_ms/terms` | same names and meaning in `ipc.rs::SearchOut` |
+| `search.total/truncated/total_is_lower_bound/elapsed_ms/terms` | same names and meaning in `ipc/search.rs::SearchOut` |
 | `search.filtered_total/offset/limit` | agent-only (the UI filters/pages in the frontend) |
 | `preview.path/text/next_offset/eof/source/reason` | `PreviewOut` (same enum values `disk`/`extract`/`snapshot`, `unreadable`/`non_utf8`) |
 | `failures.failed[]` | agent-only (old UI failure-list IPC removed 2026-12-19) |

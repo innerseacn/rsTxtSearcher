@@ -1,7 +1,7 @@
 //! 资源管理器右键「在此搜索」—— 跨平台薄封装（票 #123，#120 定案第 5 条）。
 //!
 //! 注册表实现只在 Windows 编译（`crate::shell_integration` 是 `#[cfg(windows)]`
-//! 模块）：这里给出两侧一致的 `apply(enabled, lang)` 签名，让 `ipc::config_set`
+//! 模块）：这里给出两侧一致的 `apply(enabled, lang)` 签名，让 `ipc::settings::config_set`
 //! 与 `lib.rs` 的 setup 不需要各自 `#[cfg]` 分支。非 Windows 目标一律 no-op
 //! 返回 `Ok(())` —— 右键是 Windows Explorer 的能力，macOS / Linux 不写任何东西。
 //!
@@ -28,7 +28,7 @@ pub fn apply(enabled: bool, lang: Language) -> Result<(), String> {
     crate::shell_integration::context_menu_apply(enabled, lang_code(lang))
 }
 
-/// 非 Windows 目标：右键菜单不存在，`apply` 恒成功（`ipc::config_set` 的
+/// 非 Windows 目标：右键菜单不存在，`apply` 恒成功（`ipc::settings::config_set` 的
 /// apply-then-save 次序在任何平台都成立，只是这里没有系统副作用）。
 #[cfg(not(windows))]
 pub fn apply(_enabled: bool, _lang: Language) -> Result<(), String> {
