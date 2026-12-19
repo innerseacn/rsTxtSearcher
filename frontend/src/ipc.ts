@@ -66,49 +66,6 @@ export interface Status {
   unsupported_exts: number;
 }
 
-export interface FailedFile {
-  name: string;
-  path: string;
-  ext: string;
-  category: string;
-  /** stable machine token: "too_large" | "timeout" | "parse" */
-  reason: string;
-  detail: string | null;
-  mtime: number;
-  size: number;
-  /** When the failure was recorded (票 #98); `null` for rows written before the
-   *  column existed — rendered as unknown, not as a date we cannot know. */
-  failed_at: number | null;
-}
-
-/** One row of the coverage rollup (票 #98): how many files carry an extension
- *  we have no extractor for, and when we last met one. */
-export interface UnsupportedExt {
-  /** Lowercase extension without the dot; "" for extensionless files. */
-  ext: string;
-  count: number;
-  last_seen: number;
-}
-
-/** One file the scanner has no extractor for (票 #98). */
-export interface UnsupportedFile {
-  name: string;
-  path: string;
-  ext: string;
-  size: number;
-  /** The file's own modification time, unix seconds. */
-  mtime: number;
-  /** When the scanner last saw it, unix seconds. */
-  seen_at: number;
-}
-
-export interface UnsupportedPage {
-  rows: UnsupportedFile[];
-  /** Files behind the extension in total — not the window size. */
-  total: number;
-  offset: number;
-}
-
 /** One group of the 未索引文件 panel (#129). `key` doubles as the i18n key
  *  suffix (groupParse/groupEncrypted/…) and the `unindexedFiles` argument. */
 export interface UnindexedGroupSummary {
@@ -308,25 +265,6 @@ export interface ReparseGroupOut {
  *  `reparse_group_not_parse`, or the raw service error text. */
 export const reparseGroup = (group: string): Promise<ReparseGroupOut> =>
   invoke("reparse_group", { group });
-
-/** Files whose extraction failed, path-ordered (backend caps at 500 per call). */
-export const failedFiles = (limit?: number): Promise<FailedFile[]> =>
-  invoke("failed_files", { limit: limit ?? null });
-
-/** The coverage rollup, biggest first (票 #98). Each `count` equals the size
- *  of the drilldown behind it. */
-export const unsupportedExts = (): Promise<UnsupportedExt[]> =>
-  invoke("unsupported_exts");
-
-/** One window of the files behind a clicked extension (backend default page =
- *  50). The CSV export asks for the whole extension in one call, so the exported
- *  rows equal the count of the row that was clicked. */
-export const unsupportedFiles = (
-  ext: string,
-  offset = 0,
-  limit?: number,
-): Promise<UnsupportedPage> =>
-  invoke("unsupported_files", { ext, offset, limit: limit ?? null });
 
 /** The 未索引文件 panel's five headline counts (#129), always all five groups
  *  in display order — a zero count is a real fact, not an omission. */

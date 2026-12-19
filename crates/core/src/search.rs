@@ -3,10 +3,9 @@ use tantivy::collector::{
     Count, DocSetCollector, FruitHandle, MultiCollector, MultiFruit, TopDocs,
 };
 use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, Occur, Query, QueryClone, TermQuery,
+    AllQuery, BooleanQuery, EmptyQuery, Occur, Query, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, TantivyDocument, Value};
-use tantivy::snippet::SnippetGenerator;
 use tantivy::{DocAddress, DocId, IndexReader, Score, SegmentReader, Term};
 
 use crate::indexer::fields;
@@ -56,10 +55,6 @@ pub struct SearchTimings {
 /// silent cut (ADR-0003, GLOSSARY.md「精准模式」). Same order of magnitude as the
 /// IPC result guard.
 pub const VERIFY_BUDGET: usize = 20_000;
-
-/// Upper bound on the fragment the precise snippet path hands back, in chars.
-/// The hover popup renders one short line, not a whole minified source line.
-const SNIPPET_LINE_CHARS: usize = 200;
 
 /// Search mode: precise (literal substring, #92) or fuzzy (n-gram, any position).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -214,36 +209,6 @@ fn text_atom(text: &str, mode: Mode) -> Box<dyn Query> {
         (Occur::Should, content),
         (Occur::Should, name),
     ]))
-}
-
-/// jieba-scoped query over the stored `content` / `name` fields.
-///
-/// Since #92 this is **not** a search path any more: precise matching is a
-/// literal `contains` check (#92 item 2/8), so the jieba fields only survive as
-/// the snippet ranking signal — GLOSSARY.md「高亮与预览」: 「片段择优仍用 jieba
-/// term 评分」. It picks which window of a shard the hover popup shows; it never
-/// decides whether a file matches. A quoted phrase is just its literal text
-/// here too: PhraseQuery is retired (#92 item 3).
-fn snippet_scoring_query(node: &Node) -> Box<dyn Query> {
-    match node {
-        Node::Term(text) | Node::Phrase(text) => text_atom(text, Mode::Precise),
-        Node::And(children) => Box::new(BooleanQuery::new(
-            children
-                .iter()
-                .map(|c| (Occur::Must, snippet_scoring_query(c)))
-                .collect(),
-        )),
-        Node::Or(children) => Box::new(BooleanQuery::new(
-            children
-                .iter()
-                .map(|c| (Occur::Should, snippet_scoring_query(c)))
-                .collect(),
-        )),
-        Node::Not(inner) => Box::new(BooleanQuery::new(vec![
-            (Occur::Should, Box::new(AllQuery)),
-            (Occur::MustNot, snippet_scoring_query(inner)),
-        ])),
-    }
 }
 
 fn build_top(node: Option<&Node>, mode: Mode) -> Box<dyn Query> {
@@ -946,214 +911,6 @@ fn hits_from_ranked(
     Ok(hits)
 }
 
-/// A file's snippet, cut on demand for the hover popup (#74): `text` is a
-/// `SnippetGenerator` fragment of the stored content; `highlights` are UTF-8
-/// byte ranges inside it marked with the query's [`export_terms`] vocabulary —
-/// the same terms the preview highlight uses (GLOSSARY.md「高亮与预览」).
-pub struct PathSnippet {
-    pub text: String,
-    pub highlights: Vec<std::ops::Range<usize>>,
-}
-
-/// Compute the snippet of exactly one file (#74): rank only this path's
-/// matching shards (exact `path` term filter), take the highest-ranked one —
-/// the same representative [`FileGroup::best_addr`] picks after aggregation —
-/// and cut it. Precise mode prefers the line carrying a literal atom (#92);
-/// fuzzy mode keeps the `SnippetGenerator` window, whose empty-fragment
-/// limitation is the documented #29 behaviour. `Ok(None)` when the path is not
-/// in the index or no shard matches `query_str` — the popup then stays closed.
-pub fn snippet_for_path(
-    reader: &IndexReader,
-    path: &str,
-    query_str: &str,
-    opts: &SearchOptions,
-) -> Result<Option<PathSnippet>, SearchError> {
-    let searcher = reader.searcher();
-    let trimmed = query_str.trim();
-    if trimmed.is_empty() {
-        return Err(SearchError::EmptyQuery);
-    }
-    let node = query::parse(trimmed)?;
-    if opts.mode == Mode::Precise {
-        return snippet_precise(&searcher, &node, path, trimmed, opts);
-    }
-    let query = compose_query(query_str, opts)?;
-    // Candidates = this file's matching shards only. Every candidate carries
-    // the same path term, so the filter cannot reorder them: ranked[0] is
-    // exactly the shard `search` would have picked as `best_addr`.
-    let path_term: Box<dyn Query> = Box::new(TermQuery::new(
-        crate::indexer::path_term(path),
-        IndexRecordOption::Basic,
-    ));
-    let scoped = BooleanQuery::new(vec![
-        (Occur::Must, query.box_clone()),
-        (Occur::Must, path_term),
-    ]);
-    let ranked = rank(&searcher, &scoped, searcher.num_docs() as usize)?;
-    let Some((_, best_addr)) = ranked.into_iter().next() else {
-        return Ok(None);
-    };
-
-    let snippet_gen = SnippetGenerator::create(&searcher, query.as_ref(), fields().content)?;
-    let doc: TantivyDocument = searcher.doc(best_addr)?;
-    let text = snippet_gen.snippet_from_doc(&doc).fragment().to_string();
-    let highlights = highlight_ranges(&text, &export_terms(query_str, opts.mode));
-    Ok(Some(PathSnippet { text, highlights }))
-}
-
-/// Precise-mode snippet (#92 item 7): the **first line that contains one of the
-/// query's literal atoms**, capped to a readable window; when no line carries a
-/// literal (the file matched on its *name*, or every atom sits across a line
-/// break the cap cut away) it degrades to the best whole-shard window ranked by
-/// [`snippet_scoring_query`].
-///
-/// The line is returned verbatim rather than through `SnippetGenerator`: a
-/// literal that no jieba word covers (`aaa` inside `bbbaaaccc`) has no jieba
-/// term to highlight with, and the generator would hand back an empty fragment.
-fn snippet_precise(
-    searcher: &tantivy::Searcher,
-    node: &Node,
-    path: &str,
-    query_str: &str,
-    _opts: &SearchOptions,
-) -> Result<Option<PathSnippet>, SearchError> {
-    let scoped = BooleanQuery::new(vec![
-        (Occur::Must, recall_query(node)),
-        (
-            Occur::Must,
-            Box::new(TermQuery::new(
-                crate::indexer::path_term(path),
-                IndexRecordOption::Basic,
-            )) as Box<dyn Query>,
-        ),
-    ]);
-    let ranked = rank(searcher, &scoped, searcher.num_docs() as usize)?;
-    let Some((_, best_addr)) = ranked.into_iter().next() else {
-        return Ok(None);
-    };
-    let doc: TantivyDocument = searcher.doc(best_addr)?;
-    let atoms: Vec<String> = {
-        let mut v = Vec::new();
-        collect_literals(node, &mut v);
-        v
-    };
-    let body = doc_str(&doc, fields().content);
-    let text = match line_with_literal(&body, &atoms) {
-        Some(line) => window_around(line, &atoms),
-        None => best_window(searcher, &doc, node)?,
-    };
-    let highlights = highlight_ranges(&text, &export_terms(query_str, Mode::Precise));
-    Ok(Some(PathSnippet { text, highlights }))
-}
-
-/// The first line of `body` holding at least one literal atom (case-folded).
-fn line_with_literal<'a>(body: &'a str, atoms: &[String]) -> Option<&'a str> {
-    body.lines()
-        .find(|line| {
-            let folded = line.to_lowercase();
-            atoms.iter().any(|a| folded.contains(a.as_str()))
-        })
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-}
-
-/// Cap `line` to [`SNIPPET_LINE_CHARS`] around its first literal hit, so a
-/// minified 40k-char line cannot become the popup's body. Character-bounded and
-/// char-aligned: byte slicing could otherwise split a CJK character in half.
-fn window_around(line: &str, atoms: &[String]) -> String {
-    if line.chars().count() <= SNIPPET_LINE_CHARS {
-        return line.to_string();
-    }
-    let folded = line.to_lowercase();
-    let hit = atoms
-        .iter()
-        .filter_map(|a| folded.find(a.as_str()))
-        .min()
-        .unwrap_or(0);
-    let start = line
-        .char_indices()
-        .take_while(|(i, _)| *i < hit)
-        .count()
-        .saturating_sub(SNIPPET_LINE_CHARS / 2);
-    let chars: Vec<char> = line.chars().collect();
-    let end = (start + SNIPPET_LINE_CHARS).min(chars.len());
-    chars[start.min(chars.len())..end].iter().collect()
-}
-
-/// Best whole-shard window, ranked by jieba terms (#92 item 8: the jieba fields
-/// left the query path but stay the snippet scoring signal). Falls back to the
-/// head of the body when the generator finds no candidate — an empty popup
-/// would hide a file the user did match.
-fn best_window(
-    searcher: &tantivy::Searcher,
-    doc: &TantivyDocument,
-    node: &Node,
-) -> Result<String, SearchError> {
-    let gen = SnippetGenerator::create(searcher, &snippet_scoring_query(node), fields().content)?;
-    let text = gen.snippet_from_doc(doc).fragment().to_string();
-    if text.is_empty() {
-        return Ok(doc_str(doc, fields().content).chars().take(SNIPPET_LINE_CHARS).collect());
-    }
-    Ok(text)
-}
-
-/// UTF-8 byte ranges of every `terms` occurrence in `text` (#74): the popup
-/// highlight vocabulary, identical to the preview's (`export_terms` matched
-/// case-insensitively, mirroring the frontend's `gi` regex). Ranges sort by
-/// start and merge on overlap — ngram terms nest (京 ⊂ 北京) and callers hand
-/// the result straight to `<mark>` rendering, which cannot nest.
-pub fn highlight_ranges(text: &str, terms: &[String]) -> Vec<std::ops::Range<usize>> {
-    if text.is_empty() || terms.is_empty() {
-        return Vec::new();
-    }
-    // Lowercasing can change byte lengths ('İ' → "i̇"), so keep a byte map from
-    // the folded text back to char starts in the original.
-    let mut folded = String::with_capacity(text.len());
-    let mut to_orig: Vec<usize> = Vec::with_capacity(text.len());
-    for (i, ch) in text.char_indices() {
-        for l in ch.to_lowercase() {
-            let before = folded.len();
-            folded.push(l);
-            // One map entry per **byte** of the folded output — lookups below
-            // index by byte offset, and a folded char may span several bytes
-            // (CJK is 3) or expand ('İ' → "i̇").
-            to_orig.extend(std::iter::repeat_n(i, folded.len() - before));
-        }
-    }
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    for term in terms {
-        let needle = term.to_lowercase();
-        if needle.is_empty() {
-            continue;
-        }
-        let mut from = 0;
-        while let Some(pos) = folded[from..].find(&needle) {
-            let s = from + pos;
-            let e = s + needle.len();
-            let start = to_orig[s];
-            let last = to_orig[e - 1];
-            let end = last
-                + text[last..]
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(0);
-            ranges.push(start..end);
-            from = e;
-        }
-    }
-    ranges.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
-    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
-    for r in ranges {
-        match merged.last_mut() {
-            Some(last) if r.start < last.end => last.end = last.end.max(r.end),
-            _ => merged.push(r),
-        }
-    }
-    merged
-}
-
-
 fn doc_str(doc: &TantivyDocument, field: Field) -> String {
     doc.get_first(field)
         .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -1606,92 +1363,6 @@ mod tests {
         // so the AND with 北京 narrows to zero instead of selecting a.md.
         let hits = run("ext:md & 北京", SearchOptions::default());
         assert!(hits.is_empty(), "ext:md & 北京 must be empty: {hits:?}");
-    }
-
-    #[test]
-    fn snippet_for_path_marks_the_match() {
-        // #74: snippets moved off the search response onto the on-demand
-        // snippet(path, query) chain — hit case.
-        let (_index, reader) = fixtures();
-        let snip = snippet_for_path(&reader, "/lib/a.md", "北京", &SearchOptions::default())
-            .expect("reader is fine")
-            .expect("/lib/a.md matches 北京");
-        assert!(snip.text.contains("北京"), "snippet: {:?}", snip.text);
-        assert!(!snip.highlights.is_empty(), "expected highlight ranges");
-        let highlighted: Vec<&str> = snip
-            .highlights
-            .iter()
-            .filter_map(|r| snip.text.get(r.clone()).map(|s| s as &str))
-            .collect();
-        assert!(
-            highlighted.contains(&"北京"),
-            "highlighted slices: {highlighted:?}"
-        );
-    }
-
-    #[test]
-    fn snippet_for_path_miss_returns_none() {
-        // Two miss shapes: path unknown to the index, and a path whose
-        // content doesn't match the query. Both degrade to "no popup" (#74).
-        let (_index, reader) = fixtures();
-        let opts = SearchOptions::default();
-        assert!(
-            snippet_for_path(&reader, "/nope/gone.md", "北京", &opts)
-                .expect("reader is fine")
-                .is_none(),
-            "unknown path must return None"
-        );
-        assert!(
-            snippet_for_path(&reader, "/lib/b.txt", "北京", &opts)
-                .expect("reader is fine")
-                .is_none(),
-            "path exists but query misses it must return None"
-        );
-    }
-
-    #[test]
-    fn snippet_for_path_follows_mode() {
-        // Same path + query under both modes: precise hits, fuzzy hits the
-        // name/content through ngram tokens — and fuzzy keeps its known
-        // empty-fragment limitation (#29 Q7), so the popup stays closed.
-        let (_index, reader) = fixtures();
-        let precise = snippet_for_path(
-            &reader,
-            "/lib/a.md",
-            "北京",
-            &SearchOptions {
-                mode: Mode::Precise,
-                ..Default::default()
-            },
-        )
-        .expect("reader is fine")
-        .expect("precise match");
-        assert!(!precise.text.is_empty(), "precise fragment must be non-empty");
-        assert!(!precise.highlights.is_empty(), "precise marks the term");
-
-        let fuzzy = snippet_for_path(
-            &reader,
-            "/lib/a.md",
-            "北京",
-            &SearchOptions {
-                mode: Mode::Fuzzy,
-                ..Default::default()
-            },
-        )
-        .expect("reader is fine")
-        .expect("fuzzy match");
-        // fuzzy: text/highlights are whatever SnippetGenerator produces for
-        // ngram terms; the highlight vocabulary constraint still holds below.
-        for snip in [&precise, &fuzzy] {
-            let terms = export_terms("北京", SearchOptions::default().mode);
-            for r in &snip.highlights {
-                let slice = snip.text.get(r.clone()).expect("range inside text");
-                assert!(
-                    terms.iter().any(|t| slice.contains(t.as_str()) || t.contains(slice)),
-                    "highlight {slice:?} not in export_terms {terms:?}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -2160,53 +1831,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn precise_snippet_prefers_the_line_holding_a_literal() {
-        // Item 7: the popup line is chosen by the literal atom, not by jieba
-        // term scoring — the two lines below score differently, and only the
-        // second one carries 「北京」.
-        let (_index, reader) = fixture_docs(&[
-            ("/d/s.md", 1_000, 10, "开头提到了天安门和长城的雪景\n正文里终于写到北京这座城市"),
-        ]);
-        let snip = snippet_for_path(&reader, "/d/s.md", "北京", &SearchOptions::default())
-            .expect("reader is fine")
-            .expect("matched");
-        assert!(
-            snip.text.contains("正文里终于写到北京"),
-            "must show the line carrying the literal: {:?}",
-            snip.text
-        );
-        assert_eq!(
-            snip.text.lines().count(),
-            1,
-            "the fragment is one line, not the whole body"
-        );
-        let marked: Vec<&str> = snip
-            .highlights
-            .iter()
-            .filter_map(|r| snip.text.get(r.clone()))
-            .collect();
-        assert_eq!(marked, vec!["北京"]);
-    }
-
-    #[test]
-    fn precise_snippet_falls_back_to_a_window_when_no_line_holds_the_atom() {
-        // Matched on the file *name* only: no body line carries the atom, so
-        // the popup degrades to the best whole-shard window — never empty, or a
-        // real hit would look like a miss.
-        let (_index, reader) = fixture_docs(&[("/d/report-2024.md", 1_000, 40, "季度营收同比增长十二个百分点\n现金流保持稳健")]);
-        let opts = SearchOptions::default();
-        let hits = search(&reader, "report-2024", &opts).unwrap();
-        assert_eq!(hits.len(), 1);
-        let snip = snippet_for_path(&reader, "/d/report-2024.md", "report-2024", &opts)
-            .expect("reader is fine")
-            .expect("matched");
-        assert!(
-            !snip.text.is_empty(),
-            "a name-only hit must still open a popup"
-        );
-    }
-
     // ---- #42 shard-specific tests ----
 
     fn shard_fixtures() -> (Index, IndexReader) {
@@ -2249,21 +1873,6 @@ mod tests {
         let a = hits.iter().find(|h| h.path == "/data/a.xlsx").unwrap();
         assert_eq!(a.matched_shards, 2, "both shards of a.xlsx matched");
         assert_eq!(a.name, "a.xlsx");
-    }
-
-    #[test]
-    fn snippet_comes_from_best_shard() {
-        // #74: the on-demand snippet must pick the representative shard of the
-        // file (FileGroup.best_addr semantics) — not an arbitrary shard.
-        let (_index, reader) = shard_fixtures();
-        let snip = snippet_for_path(&reader, "/data/a.xlsx", "关键词", &SearchOptions::default())
-            .expect("reader is fine")
-            .expect("/data/a.xlsx matches 关键词");
-        assert!(
-            snip.text.contains("关键词"),
-            "snippet must come from the matching shard: {:?}",
-            snip.text
-        );
     }
 
     #[test]

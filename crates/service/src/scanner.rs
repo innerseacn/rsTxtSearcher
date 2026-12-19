@@ -2300,7 +2300,7 @@ mod tests {
     }
 
     /// #320: an image with no built-in extractor, claimed by a plugin, gets
-    /// derived text as the leading labeled shard. Snippet and preview read
+    /// derived text as the leading labeled shard. Preview and search read
     /// that shard through the unchanged core APIs.
     #[test]
     fn derived_text_is_leading_labeled_shard_and_is_searchable() {
@@ -2334,16 +2334,13 @@ mod tests {
             Some("派生正文关键词")
         );
 
-        let snip = rstxt_core::search::snippet_for_path(
+        let hits = rstxt_core::search::search(
             &reader,
-            &path,
             "派生正文",
             &rstxt_core::search::SearchOptions::default(),
         )
-        .unwrap()
-        .expect("derived shard matches");
-        assert!(snip.text.contains("派生正文"), "{:?}", snip.text);
-        assert!(!snip.highlights.is_empty());
+        .unwrap();
+        assert!(hits.iter().any(|h| h.path == path), "derived text must be searchable");
 
         let reg = fresh_registry(&base);
         let rec = reg.get(&path).unwrap().unwrap();
@@ -2356,9 +2353,9 @@ mod tests {
 
     /// #320/#324: a scanned PDF with no_text_layer=1 is filtered on the
     /// already-extracted signal, never re-parsed; its derived text drives
-    /// preview + snippet from the leading shard.
+    /// preview + search from the leading shard.
     #[test]
-    fn scanned_pdf_derived_text_drives_preview_and_snippet() {
+    fn scanned_pdf_derived_text_drives_preview_and_search() {
         let base = std::env::temp_dir()
             .join(format!("rstxt-derived-pdf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2397,15 +2394,13 @@ mod tests {
         let preview = rstxt_core::preview::preview_of(&reader, &path, None);
         assert_eq!(preview.source, rstxt_core::preview::PreviewSource::Extract);
         assert_eq!(preview.text.as_deref(), Some("扫描件派生正文"));
-        let snip = rstxt_core::search::snippet_for_path(
+        let hits = rstxt_core::search::search(
             &reader,
-            &path,
             "扫描件",
             &rstxt_core::search::SearchOptions::default(),
         )
-        .unwrap()
-        .expect("derived shard matches");
-        assert!(snip.text.contains("扫描件"), "{:?}", snip.text);
+        .unwrap();
+        assert!(hits.iter().any(|h| h.path == path), "derived text must be searchable");
 
         let reg = fresh_registry(&base);
         let rec = reg.get(&path).unwrap().unwrap();
@@ -2590,25 +2585,16 @@ mod tests {
         );
         assert!(mock_plugin_support::read_lines(&dir, "starts.log").is_empty());
 
-        for (path, body, query) in [
-            (txt_path.as_str(), "北京天安门 普通文本", "北京"),
-            (pdf_path.as_str(), "PDF 文本层正文", "正文"),
-            (docx_path.as_str(), "Office 正文", "正文"),
+        for (path, body) in [
+            (txt_path.as_str(), "北京天安门 普通文本"),
+            (pdf_path.as_str(), "PDF 文本层正文"),
+            (docx_path.as_str(), "Office 正文"),
         ] {
             let shards = rstxt_core::indexer::get_stored_shards(&reader, path, 16).unwrap();
             assert_eq!(shards.len(), 1, "{path}: {shards:?}");
             assert_eq!(shards[0].ordinal, 0);
             assert_eq!(shards[0].label, "");
             assert_eq!(shards[0].text, body);
-            let snip = rstxt_core::search::snippet_for_path(
-                &reader,
-                path,
-                query,
-                &rstxt_core::search::SearchOptions::default(),
-            )
-            .unwrap()
-            .unwrap();
-            assert!(snip.text.contains(body), "{path}: {:?}", snip.text);
         }
 
         let txt_preview = rstxt_core::preview::preview_of(&reader, &txt_path, None);
@@ -2620,7 +2606,7 @@ mod tests {
     }
 
     /// #320 invariant: with no plugin host attached at all, the built-in path
-    /// keeps the exact single-shard shape, preview and snippet.
+    /// keeps the exact single-shard shape and preview.
     #[test]
     fn no_plugin_text_file_keeps_legacy_single_shard_shape() {
         let base = std::env::temp_dir()
@@ -2659,15 +2645,6 @@ mod tests {
         let preview = rstxt_core::preview::preview_of(&reader, &path, None);
         assert_eq!(preview.source, rstxt_core::preview::PreviewSource::Disk);
         assert_eq!(preview.text.as_deref(), Some("北京天安门 普通文本"));
-        let snip = rstxt_core::search::snippet_for_path(
-            &reader,
-            &path,
-            "北京",
-            &rstxt_core::search::SearchOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(snip.text.contains("北京天安门 普通文本"), "{:?}", snip.text);
         let _ = std::fs::remove_dir_all(&base);
     }
 

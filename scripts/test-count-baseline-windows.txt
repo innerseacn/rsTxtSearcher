@@ -1,5 +1,5 @@
-727
-# Windows baseline: 727 = Linux 731 − 4 Unix-only tests (the export symlink
+713
+# Windows baseline: 713 = Linux 717 − 4 Unix-only tests (the export symlink
 # regression #291 plus three other #[cfg(unix)] tests). Last Windows observation
 # was 675 on 2026-12-09; #293/#295/#297/#298/#299/#300 + the 2026-12-12
 # six-ticket batch have no Windows-only cargo tests, so the delta follows Linux.
@@ -7,5 +7,7 @@
 # 706 → 725 carries Windows 702 → 721 with the same −4 delta.
 # 2026-12-18: #320 adds 6 cross-platform tests, so Linux 725 → 731 and
 # Windows 721 → 727 with the same −4 delta.
+# 2026-12-19: refactor Batch 1 removes 14 cross-platform tests, so Linux
+# 731 → 717 and Windows 727 → 713 with the same −4 delta.
 # Keep in sync with
 # test-count-baseline.txt after every batch.

@@ -243,6 +243,7 @@ fn extract_xlsx_file(path: &Path) -> Result<Extracted, ExtractError> {
     extract_xlsx_within(&bytes, limits.max_extracted_chars, limits.timeout)
 }
 
+#[cfg(test)]
 fn extract_xlsx_within(
     bytes: &[u8],
     max_chars: usize,
@@ -286,6 +287,7 @@ fn extract_xls_file(path: &Path) -> Result<Extracted, ExtractError> {
     extract_xls_within(&bytes, limits.max_extracted_chars, limits.timeout)
 }
 
+#[cfg(test)]
 fn extract_xls_within(
     bytes: &[u8],
     max_chars: usize,
@@ -459,7 +461,7 @@ fn cell_ref_to_str(cell: &calamine::DataRef) -> String {
 /// Read `path` under explicit ceilings. Parameters exist so the gates can be
 /// tested without regenerating fixtures; production callers use the constants
 /// above via `extract_sheet_file`.
-#[allow(dead_code)]
+#[cfg(test)]
 fn extract_xlsx_file_within(
     path: &Path,
     max_file_bytes: u64,
@@ -473,7 +475,7 @@ fn extract_xlsx_file_within(
     extract_xlsx_within(&bytes, max_chars, timeout)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn extract_xls_file_within(
     path: &Path,
     max_file_bytes: u64,

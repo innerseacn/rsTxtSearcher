@@ -209,9 +209,9 @@ the read-only connection.
 | `search.total/truncated/total_is_lower_bound/elapsed_ms/terms` | same names and meaning in `ipc.rs::SearchOut` |
 | `search.filtered_total/offset/limit` | agent-only (the UI filters/pages in the frontend) |
 | `preview.path/text/next_offset/eof/source/reason` | `PreviewOut` (same enum values `disk`/`extract`/`snapshot`, `unreadable`/`non_utf8`) |
-| `failures.failed[]` | failure panel `FailedFileOut` |
-| `failures.unsupported_exts[]` | coverage panel `UnsupportedExtOut` |
-| `failures.unsupported_files.rows[]` | coverage drilldown `UnsupportedFileOut` |
+| `failures.failed[]` | agent-only (old UI failure-list IPC removed 2026-12-19) |
+| `failures.unsupported_exts[]` | agent-only (old UI coverage IPC removed 2026-12-19) |
+| `failures.unsupported_files.rows[]` | agent-only (old UI coverage IPC removed 2026-12-19) |
 | `open` / `reveal` | UI row buttons (same OS openers) — CLI only, not an MCP tool |
 
 ## Known limits

@@ -127,8 +127,8 @@ pub enum Error {
     Sql(rusqlite::Error),
     Io(std::io::Error),
     /// A read-only open found a database older than
-    /// [`SUPPORTED_SCHEMA_VERSION`]. Only the desktop app migrates, so the
-    /// read half refuses instead of writing (票 #147).
+    /// [`SUPPORTED_SCHEMA_VERSION`]. Only the desktop app may rebuild it, so
+    /// the read half refuses instead of writing (票 #147).
     SchemaTooOld { found: i64, expected: i64 },
 }
 
@@ -139,7 +139,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "io: {e}"),
             Error::SchemaTooOld { found, expected } => write!(
                 f,
-                "registry schema version {found} is older than {expected}; open the app once to migrate it"
+                "registry schema version {found} is older than {expected}; open the app once to rebuild it"
             ),
         }
     }
@@ -161,10 +161,8 @@ impl From<std::io::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Schema version this crate writes **and** the read half understands
-/// (`unsupported_ext` / `unsupported_file` + `files.failed_at` from 票 #98,
-/// plus `files.no_text_layer` from #299).
-/// A read-only open refuses anything older; it never migrates.
+/// Schema version this crate writes **and** the read half understands.
+/// A read-only open refuses anything older; it never writes or rebuilds.
 pub const SUPPORTED_SCHEMA_VERSION: i64 = 4;
 
 /// Column order shared by `row_to_record` and every SELECT in this module —
@@ -183,7 +181,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Open (creating if needed) the registry database at `path`, running migrations.
+    /// Open (creating if needed) the registry database at `path`.
     pub fn open(path: &Path) -> Result<Registry> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -209,69 +207,51 @@ impl Registry {
         })
     }
 
+    /// Create the only schema this build reads and writes (v4). A pre-refactor
+    /// database is not migrated: it is recreated empty so the app re-indexes
+    /// from disk (old data compatibility was dropped on 2026-12-19).
     fn migrate(conn: &rusqlite::Connection) -> Result<()> {
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version < 1 {
+        if version >= SUPPORTED_SCHEMA_VERSION {
+            return Ok(());
+        }
+        if version > 0 {
             conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS files (
-                    path TEXT PRIMARY KEY NOT NULL,
-                    ext TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    mtime_i64 INTEGER NOT NULL,
-                    size INTEGER NOT NULL,
-                    indexed_at INTEGER
-                );
-                PRAGMA user_version = 1;",
+                "DROP TABLE IF EXISTS files;
+                DROP TABLE IF EXISTS unsupported_ext;
+                DROP TABLE IF EXISTS unsupported_file;",
             )?;
         }
-        if version < 2 {
-            // failure bookkeeping (票 #41): status + why + parser message.
-            // Rows written before this migration read as Indexed via the
-            // column default, so no backfill is needed.
-            conn.execute_batch(
-                "ALTER TABLE files ADD COLUMN status TEXT NOT NULL DEFAULT 'indexed';
-                ALTER TABLE files ADD COLUMN fail_reason TEXT;
-                ALTER TABLE files ADD COLUMN fail_detail TEXT;
-                PRAGMA user_version = 2;",
-            )?;
-        }
-        if version < 3 {
-            // 票 #98: the coverage report. `unsupported_file` is the source of
-            // truth (one row per path, rewritten on every sighting);
-            // `unsupported_ext` is its per-extension rollup, kept in step by
-            // record/remove and rebuildable. `files.failed_at` leaves existing
-            // failure rows NULL — they predate the column, and inventing a date
-            // for them would be a lie the UI cannot label as unknown.
-            conn.execute_batch(
-                "ALTER TABLE files ADD COLUMN failed_at INTEGER;
-                CREATE TABLE IF NOT EXISTS unsupported_ext (
-                    ext TEXT PRIMARY KEY NOT NULL,
-                    count INTEGER NOT NULL,
-                    last_seen INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS unsupported_file (
-                    ext TEXT NOT NULL,
-                    path TEXT PRIMARY KEY NOT NULL,
-                    size INTEGER NOT NULL,
-                    mtime INTEGER NOT NULL,
-                    seen_at INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS unsupported_file_by_ext
-                    ON unsupported_file(ext);
-                PRAGMA user_version = 3;",
-            )?;
-        }
-        if version < 4 {
-            // #299 (定案 A′): a read-only derived signal for scanned PDFs.
-            // The file stays in files (name searchable, empty body) and is NOT
-            // written to unsupported_file/unsupported_ext, so the two ledgers
-            // remain disjoint. Existing rows default to 0 — no backfill and no
-            // re-index needed.
-            conn.execute_batch(
-                "ALTER TABLE files ADD COLUMN no_text_layer INTEGER NOT NULL DEFAULT 0;
-                PRAGMA user_version = 4;",
-            )?;
-        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS files (
+                path TEXT PRIMARY KEY NOT NULL,
+                ext TEXT NOT NULL,
+                category TEXT NOT NULL,
+                mtime_i64 INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                indexed_at INTEGER,
+                status TEXT NOT NULL DEFAULT 'indexed',
+                fail_reason TEXT,
+                fail_detail TEXT,
+                failed_at INTEGER,
+                no_text_layer INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS unsupported_ext (
+                ext TEXT PRIMARY KEY NOT NULL,
+                count INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS unsupported_file (
+                ext TEXT NOT NULL,
+                path TEXT PRIMARY KEY NOT NULL,
+                size INTEGER NOT NULL,
+                mtime INTEGER NOT NULL,
+                seen_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS unsupported_file_by_ext
+                ON unsupported_file(ext);
+            PRAGMA user_version = 4;",
+        )?;
         Ok(())
     }
 
@@ -641,9 +621,9 @@ impl<'a> ReadHalf<'a> {
     }
 
     /// Open an existing `meta.db` **read-only**: no `create_dir_all`, no
-    /// migration ladder, `SQLITE_OPEN_READ_ONLY` — SQLite itself rejects a
-    /// write. A schema older than [`SUPPORTED_SCHEMA_VERSION`] is refused
-    /// instead of migrated, because only the desktop app migrates it.
+    /// schema write, `SQLITE_OPEN_READ_ONLY` — SQLite itself rejects a write.
+    /// A schema older than [`SUPPORTED_SCHEMA_VERSION`] is refused because
+    /// only the desktop app may rebuild it.
     pub fn open_read_only(path: &Path) -> Result<ReadHalf<'static>> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let half = ReadHalf {
@@ -1070,11 +1050,11 @@ mod tests {
         reg.upsert(&bad).unwrap();
     }
 
-    /// #299 migration 3 -> 4: an existing database keeps every row and the
-    /// new column defaults to 0 — no backfill, no re-index, no data loss.
+    /// Old pre-refactor schemas are not migrated: opening one resets it to the
+    /// current empty shape so the scanner can rebuild from disk.
     #[test]
-    fn migration_from_version_3_defaults_the_flag_without_touching_rows() {
-        let p = temp_db("v3-migration");
+    fn open_resets_an_old_schema_to_the_current_shape() {
+        let p = temp_db("old-schema-reset");
         {
             let conn = rusqlite::Connection::open(&p).unwrap();
             conn.execute_batch(
@@ -1084,24 +1064,19 @@ mod tests {
                     category TEXT NOT NULL,
                     mtime_i64 INTEGER NOT NULL,
                     size INTEGER NOT NULL,
-                    indexed_at INTEGER,
-                    status TEXT NOT NULL DEFAULT 'indexed',
-                    fail_reason TEXT,
-                    fail_detail TEXT,
-                    failed_at INTEGER
-                 );
-                 INSERT INTO files(path, ext, category, mtime_i64, size, indexed_at)
-                 VALUES('/old/notes.md', 'md', 'text', 100, 20, 50);
-                 PRAGMA user_version = 3;",
+                    indexed_at INTEGER
+                );
+                INSERT INTO files VALUES('/old/notes.md','md','text',100,20,50);
+                PRAGMA user_version = 1;",
             )
             .unwrap();
         }
         let reg = Registry::open(&p).unwrap();
         assert_eq!(reg.schema_version().unwrap(), 4);
-        let old = reg.get("/old/notes.md").unwrap().expect("row survived migration");
-        assert!(!old.no_text_layer, "legacy rows default to 0");
-        assert_eq!(old.size, 20);
-        assert_eq!(reg.count_no_text_layer().unwrap(), 0);
+        assert!(reg.get("/old/notes.md").unwrap().is_none(), "old rows are dropped");
+        assert!(reg.list_unsupported_exts().unwrap().is_empty());
+        reg.upsert(&sample("/new/notes.md")).unwrap();
+        assert!(reg.get("/new/notes.md").unwrap().is_some());
         let _ = std::fs::remove_file(&p);
     }
 
@@ -1382,46 +1357,6 @@ mod tests {
     }
 
 
-    #[test]
-    fn a_version_1_database_gains_the_failure_columns() {
-        let p = temp_db("v1-migration");
-        {
-            // hand-build the v1 schema (Step 4 shape) and leave one row behind
-            let conn = rusqlite::Connection::open(&p).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE files (
-                    path TEXT PRIMARY KEY NOT NULL,
-                    ext TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    mtime_i64 INTEGER NOT NULL,
-                    size INTEGER NOT NULL,
-                    indexed_at INTEGER
-                );
-                INSERT INTO files VALUES('/legacy/a.txt','txt','text',1700000000,12,1700000001);
-                PRAGMA user_version = 1;",
-            )
-            .unwrap();
-        }
-
-        let reg = Registry::open(&p).unwrap();
-        assert_eq!(reg.schema_version().unwrap(), 4);
-        let legacy = reg.get("/legacy/a.txt").unwrap().unwrap();
-        assert_eq!(legacy.status, FileStatus::Indexed, "pre-migration rows read as indexed");
-        assert_eq!(legacy.size, 12);
-        assert_eq!(legacy.indexed_at, Some(1_700_000_001));
-
-        // and the new columns are writable on a migrated database
-        let mut failed = legacy.clone();
-        failed.status = FileStatus::Failed(FailReason::TooLarge);
-        failed.fail_detail = Some("128MiB".into());
-        reg.upsert(&failed).unwrap();
-        assert_eq!(
-            reg.get("/legacy/a.txt").unwrap().unwrap().status,
-            FileStatus::Failed(FailReason::TooLarge)
-        );
-        let _ = std::fs::remove_file(&p);
-    }
-
     fn unsupported(path: &str, ext: &str, seen_at: i64) -> UnsupportedFile {
         UnsupportedFile {
             ext: ext.to_string(),
@@ -1598,47 +1533,6 @@ mod tests {
         older.failed_at = None;
         reg.upsert(&older).unwrap();
         assert_eq!(reg.get(&rec.path).unwrap().unwrap().failed_at, None);
-        let _ = std::fs::remove_file(&p);
-    }
-
-    #[test]
-    fn a_version_2_database_gains_the_coverage_tables_and_failed_at() {
-        let p = temp_db("v2-migration");
-        {
-            let conn = rusqlite::Connection::open(&p).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE files (
-                    path TEXT PRIMARY KEY NOT NULL,
-                    ext TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    mtime_i64 INTEGER NOT NULL,
-                    size INTEGER NOT NULL,
-                    indexed_at INTEGER,
-                    status TEXT NOT NULL DEFAULT 'indexed',
-                    fail_reason TEXT,
-                    fail_detail TEXT
-                );
-                INSERT INTO files VALUES('/legacy/broken.pdf','pdf','pdf',1700000000,12,NULL,
-                    'failed','parse','bad xref');
-                PRAGMA user_version = 2;",
-            )
-            .unwrap();
-        }
-
-        let reg = Registry::open(&p).unwrap();
-        assert_eq!(reg.schema_version().unwrap(), 4);
-        let legacy = reg.get("/legacy/broken.pdf").unwrap().unwrap();
-        assert_eq!(legacy.status, FileStatus::Failed(FailReason::Parse));
-        assert_eq!(
-            legacy.failed_at, None,
-            "a pre-migration failure has no date to report"
-        );
-        assert_eq!(reg.count_failed().unwrap(), 1);
-        assert_eq!(
-            reg.list_unsupported_exts().unwrap().len(),
-            0,
-            "the coverage tables start empty and are not backfilled from failures"
-        );
         let _ = std::fs::remove_file(&p);
     }
 

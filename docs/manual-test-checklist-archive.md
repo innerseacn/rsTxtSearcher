@@ -56,7 +56,7 @@
 - [x] **csv/tsv 进索引（#53 派发收敛顺带，#63 转自动化）** — 已由 cargo 测试覆盖，不再需要手测：
   - `crates/service/tests/csv_tsv_indexing.rs::csv_tsv_xlsx_corpus_is_indexed_and_searchable` — 临时扫描根里放 UTF-8 `a.csv` + GBK `b.csv` + `c.tsv` + `d.xlsx` + 无扩展名 `foo`，全量扫描后逐文件搜正文词。
     覆盖原期望 ①③④：`files_indexed=4` 且四条 meta 记录；每个词只命中自己那个文件（证明是**正文**进索引而非文件名）；`foo` 既不进 meta 也搜不到内容、不计入 `files_failed`（`other` → 无抽取路径属跳过而非失败）。
-  - `…::gbk_csv_hit_snippet_is_readable_chinese_not_mojibake` — 覆盖原期望 ②：GBK 与同内容 UTF-8 对照文件的抽取文本**逐字节相等**（解码管线与 `.txt` 同源）、命中摘要含原中文且无 `\u{FFFD}`、表头/首行/末行各单元格均可搜。
+  - `…::gbk_csv_hit_text_is_readable_chinese_not_mojibake` — 覆盖原期望 ②：GBK 与同内容 UTF-8 对照文件的抽取文本**逐字节相等**（解码管线与 `.txt` 同源）、命中摘要含原中文且无 `\u{FFFD}`、表头/首行/末行各单元格均可搜。
   - `…::csv_body_text_survives_rescan_incrementally` — 增量重扫不重复不丢正文。
   - `…::extensionless_file_is_not_indexed` — 无扩展名文件单独复测④，并用 `Makefile` 作对照（证明是类目判定而非目录没扫到）。
   - `crates/parsers/tests/csv_tsv_extraction.rs`（6 个测试）— 抽取层：csv/tsv 正文按原样读出、csv 与 `.txt` 共用一条解码管线、GBK 无乱码、xlsx 仍走表格抽取、无扩展名文件无抽取路径。

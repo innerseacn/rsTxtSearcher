@@ -2,14 +2,10 @@
 //!
 //! The UI `<mark>` rendering is out of scope here (UI changes are not manually
 //! tested per the 2026-12-09 standing order); what is pinned here is the payload
-//! the preview highlight is driven by:
-//!
-//! - `search::export_terms` → the semantic terms the preview marks (随模式变化),
-//! - `snippet_for_path` ranges → the ranges the hover popup marks (#74).
-//!
-//! Both are asserted against a real on-disk index over real files, so the terms
-//! are checked against documents that actually matched — not just against the
-//! parser in isolation.
+//! the preview highlight is driven by: `search::export_terms` → the semantic
+//! terms the preview marks (随模式变化). They are asserted against a real
+//! on-disk index over real files, so the terms are checked against documents
+//! that actually matched — not just against the parser in isolation.
 //!
 //! Note on "语法模式": since #48 the UI has only 精准/模糊 — the boolean /
 //! `!` parser is *always* active, so the syntax semantics this file
@@ -22,7 +18,7 @@ use std::path::{Path, PathBuf};
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::{FileRecord, FileStatus};
 use rstxt_core::schema::{build_schema, register_tokenizers};
-use rstxt_core::search::{export_terms, search, snippet_for_path, Hit, Mode, SearchOptions};
+use rstxt_core::search::{export_terms, search, Hit, Mode, SearchOptions};
 use tantivy::{Index, IndexReader};
 
 /// Three documents chosen so the three highlight modes diverge on one word:
@@ -94,20 +90,6 @@ fn at(root: &Path, name: &str) -> String {
 
 fn paths(hits: &[Hit]) -> HashSet<String> {
     hits.iter().map(|h| h.path.clone()).collect()
-}
-
-/// The slices the hover popup actually marks, in fragment order. Delegates to
-/// the on-demand `snippet(path, query)` chain (#74); a miss (no fragment) marks
-/// nothing.
-fn marked(reader: &IndexReader, query: &str, mode: Mode, hit: &Hit) -> Vec<String> {
-    let Some(snip) = snippet_for_path(reader, &hit.path, query, &opts(mode)).expect("reader is fine")
-    else {
-        return Vec::new();
-    };
-    snip.highlights
-        .iter()
-        .filter_map(|r| snip.text.get(r.clone()).map(|s| s.to_string()))
-        .collect()
 }
 
 /// #92 — the two modes no longer highlight the same spans, and precise is now
@@ -314,81 +296,6 @@ fn highlight_terms_operator_only_query_returns_hits_without_terms() {
         vec!["ext:md"],
         "ext:md is a word now: it exports as one literal atom"
     );
-
-    fs::remove_dir_all(&root).unwrap();
-}
-
-/// The contract tying the two highlight chains together: whatever the popup
-/// marks must be a term the preview is allowed to mark too. (Per GLOSSARY.md the
-/// two chains cannot feed each other — `snippet_for_path` ranges are byte
-/// ranges inside one ~150-char fragment, `export_terms` are the semantic units — but
-/// they must agree on *which* words count as a match.)
-#[test]
-fn highlight_terms_agree_with_snippet_highlight_ranges() {
-    let (reader, root) = fixture("agree");
-    let query = "北京天安门";
-
-    let terms: HashSet<String> = export_terms(query, Mode::Precise).into_iter().collect();
-    let hits = search(&reader, query, &opts(Mode::Precise)).unwrap();
-    assert_eq!(hits.len(), 1, "only a.md holds the literal contiguously");
-    for hit in &hits {
-        let marked = marked(&reader, query, Mode::Precise, hit);
-        let snip = snippet_for_path(&reader, &hit.path, query, &opts(Mode::Precise))
-            .expect("reader is fine")
-            .expect("precise hit must have a fragment");
-        assert!(
-            !marked.is_empty(),
-            "precise summary must mark its match: {:?}",
-            snip.text
-        );
-        assert!(
-            marked.contains(&"北京天安门".to_string()),
-            "summary must mark the literal atom: {marked:?}"
-        );
-        for slice in &marked {
-            assert!(
-                terms.contains(slice),
-                "summary marked {slice:?}, which is not an exported term: {terms:?}"
-            );
-        }
-    }
-
-    // Fuzzy: terms are always exported; the summary is allowed to be empty
-    // (known limitation, GLOSSARY.md #29 — the fuzzy snippet has no candidates),
-    // but any range it does produce must still be inside the fuzzy term set.
-    let fuzzy_terms: HashSet<String> = export_terms(query, Mode::Fuzzy).into_iter().collect();
-    let fuzzy_hits = search(&reader, query, &opts(Mode::Fuzzy)).unwrap();
-    assert_eq!(fuzzy_hits.len(), 1, "only a.md has every gram of 北京天安门");
-    for hit in &fuzzy_hits {
-        for slice in marked(&reader, query, Mode::Fuzzy, hit) {
-            assert!(
-                fuzzy_terms.contains(&slice),
-                "fuzzy summary marked {slice:?}, outside {fuzzy_terms:?}"
-            );
-        }
-    }
-
-    fs::remove_dir_all(&root).unwrap();
-}
-
-/// The summary of a syntax query must not mark the negated word — the manual
-/// item only ever asked about the preview, but the summary shares the query
-/// and is what a user reads first. #72: `ext:` is gone, so there is no field
-/// word to skip anymore.
-#[test]
-fn highlight_terms_syntax_query_snippet_skips_negated_words() {
-    let (reader, root) = fixture("syntax-snippet");
-
-    let hits = search(&reader, "北京 & !旧版", &opts(Mode::Precise)).unwrap();
-    assert_eq!(hits.len(), 1, "only c.md survives !旧版");
-    for hit in &hits {
-        for slice in marked(&reader, "北京 & !旧版", Mode::Precise, hit) {
-            assert!(
-                !slice.contains("旧版"),
-                "negated word must not be marked: {slice:?}"
-            );
-        }
-    }
 
     fs::remove_dir_all(&root).unwrap();
 }

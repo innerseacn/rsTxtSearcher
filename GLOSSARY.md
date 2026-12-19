@@ -18,16 +18,16 @@
 字段句柄按**序号**解析（序号取自编译期 `build_schema()`），磁盘 `meta.json` 携带的是**写入时**的 schema；两者漂移（#42 插入 `shard`/`label`，`content` 从序号 6 变 8）会让搜索在 `Schema::get_field_entry` 越界 panic——同步 Tauri 命令在主线程，整个应用直接 abort（2026-10-05 崩溃报告：`SnippetGenerator::create` → `tokenizer_for_field`）。故任何 `index/` 或 `meta.db` 打开之前必须过 `schema::DerivedPair::repair_all` 预检（三处入口：`setup_state`、`Service::start_in`、`build_local_index`；#259 起返回 `Repair { code, dir, message }` 清单，码为 `no-index-stale-baseline` / `schema-drift` / `empty-index-stale-baseline`）：不一致 → **同时**擦掉 `index/` + `meta.db`（注册表是增量扫描基准，留着旧基准则新索引永不重建），由启动全量扫描重建（ADR-0002：派生数据可丢，config.toml 不动），重建原因写 `<数据目录>/logs/startup.log`；一致 → 严格 no-op（`meta.json` 经 tantivy 序列化往返必须相等，否则每次启动都重建）。
 
 **正文存储（Q1a 决策；2026-10 预览回源修订见 ADR-0004）**
-早期方案中 "external content 模式" 一词歧义，经 grill 定为：**正文副本存进 Tantivy store**。票 #89 起副本角色收敛为 **预览回退快照 + snippet 数据源**：文本类预览默认回源磁盘原文（分块读，ADR-0004），副本只在磁盘不可读/非 UTF-8 时顶上；容器格式（pdf/docx/…）与 snippet 仍只读索引副本。
+早期方案中 "external content 模式" 一词歧义，经 grill 定为：**正文副本存进 Tantivy store**。票 #89 起副本角色收敛为 **预览回退快照**：文本类预览默认回源磁盘原文（分块读，ADR-0004），副本只在磁盘不可读/非 UTF-8 时顶上；容器格式（pdf/docx/…）仍只读索引副本（按需摘要链已于 2026-12-19 重构移除）。
 
 **精准模式（Precise）**
-每个原子按**字面量子串包含**匹配：原始文本包含查询子串即命中，两侧大小写折叠后比较——`aaa` 命中 `bbbaaaccc`，`京天` 命中 `北京天安门`（2026-10 定案，取代原「jieba 全词 AND」：token 相等既不子串、也不保序连续，与「精准」名实不符）。语法层不变（语法与模式解耦）：空格并列 = 多个字面量各自包含的 AND，**per-file 作用域**（各原子只需在同一文件各自出现，不要求同行）；`"引号短语"` = **一个连续字面量子串**（空格/标点原样保留、原文须连续出现——PhraseQuery 退役）；`& | ! ()` 照旧。name 字段两模式统一按字面量匹配（`aaa` 命中 `xaaaay.txt`），content/name 仍为 Should。**实现接缝**：Tantivy 无正文/name 子串检索，精确路径 = ngram 候选召回（`content_fuzzy` + 新加 `name_fuzzy`，子串存在 ⇒ 全部 1/2-gram 存在，召回完备）→ 逐候选回读存储正文/name 做 `contains`（大小写折叠比较）。候选集普遍大于真命中（查「搜索」召回所有含「搜」「索」二字的文件），全量验证对罕见字面量 ≈ 近乎全库扫描，故设**验证预算 20,000 候选分片**（与 SEARCH_GUARD 同数量级常量）：耗尽即返回——已验证命中照常展示，`total` 降级为**下界**（「≥ N」，计数行明示「结果过多，请细化查询」，延续 #70 绝不静默原则）；预算未耗尽则计数照旧精确。jieba 字段保留但退出精准查询（仅供 snippet 片段择优评分与 #33 预留的「正则」策略）。`name_fuzzy` 是 schema 变更 → 首启 `DerivedPair::repair_all` 擦除重建（ADR-0002 机制，无需迁移代码）。
+每个原子按**字面量子串包含**匹配：原始文本包含查询子串即命中，两侧大小写折叠后比较——`aaa` 命中 `bbbaaaccc`，`京天` 命中 `北京天安门`（2026-10 定案，取代原「jieba 全词 AND」：token 相等既不子串、也不保序连续，与「精准」名实不符）。语法层不变（语法与模式解耦）：空格并列 = 多个字面量各自包含的 AND，**per-file 作用域**（各原子只需在同一文件各自出现，不要求同行）；`"引号短语"` = **一个连续字面量子串**（空格/标点原样保留、原文须连续出现——PhraseQuery 退役）；`& | ! ()` 照旧。name 字段两模式统一按字面量匹配（`aaa` 命中 `xaaaay.txt`），content/name 仍为 Should。**实现接缝**：Tantivy 无正文/name 子串检索，精确路径 = ngram 候选召回（`content_fuzzy` + 新加 `name_fuzzy`，子串存在 ⇒ 全部 1/2-gram 存在，召回完备）→ 逐候选回读存储正文/name 做 `contains`（大小写折叠比较）。候选集普遍大于真命中（查「搜索」召回所有含「搜」「索」二字的文件），全量验证对罕见字面量 ≈ 近乎全库扫描，故设**验证预算 20,000 候选分片**（与 SEARCH_GUARD 同数量级常量）：耗尽即返回——已验证命中照常展示，`total` 降级为**下界**（「≥ N」，计数行明示「结果过多，请细化查询」，延续 #70 绝不静默原则）；预算未耗尽则计数照旧精确。jieba 字段保留但退出精准查询（原摘要评分用途已于 2026-12-19 移除；留作 #33 预留的「正则」策略）。`name_fuzzy` 是 schema 变更 → 首启 `DerivedPair::repair_all` 擦除重建（ADR-0002 机制，无需迁移代码）。
 
 **模糊模式（Fuzzy）**
-`content_fuzzy` 字段 ngram(1–2) 索引，查询同样 ngram 化 → **子串/任意位置**匹配（"京的" 命中 "北京的"）。name 字段两模式统一按**字面量**规则匹配（原「name 走精准 jieba」语义随之升级，见「精准模式」；模糊对文件名不再效果打折）。引号短语在模糊模式退化为无序 AND。已知限制：模糊查询的**摘要数据为空**——snippet 空串、highlighted 空区间（高亮词表取自 content 字段术语，模糊查询只产 content_fuzzy 术语，片段无候选），该限制作用于保留备用的后端 snippet 能力（模糊模式取片段恒为空；#29，悬停弹层已随 #86 移除）。
+`content_fuzzy` 字段 ngram(1–2) 索引，查询同样 ngram 化 → **子串/任意位置**匹配（"京的" 命中 "北京的"）。name 字段两模式统一按**字面量**规则匹配（原「name 走精准 jieba」语义随之升级，见「精准模式」；模糊对文件名不再效果打折）。引号短语在模糊模式退化为无序 AND。（原摘要片段与悬停弹层能力已随 #86 与 2026-12-19 重构移除。）
 
 **分词器（Tokenizer）**
-- `jieba`：jieba-rs `cut(hmm=true)`，精确成词；LowerCaser 在 filter 阶段生效（**偏移不移动**，token 文本可与原文大小写不同——tokenizer 契约）。`content`/`name` jieba 字段保留但已退出查询路径（2026-10 精准字面量定案，ADR-0003）：仅存 snippet 片段择优评分与 #33 预留策略之用。
+- `jieba`：jieba-rs `cut(hmm=true)`，精确成词；LowerCaser 在 filter 阶段生效（**偏移不移动**，token 文本可与原文大小写不同——tokenizer 契约）。`content`/`name` jieba 字段保留但已退出查询路径（2026-10 精准字面量定案，ADR-0003）：目前不参与查询，留作 #33 预留策略之用。
 - `cjk_ngram`：Tantivy NgramTokenizer(1,2) + LowerCaser（早期方案称"内置 cjk tokenizer"，实为此实现）。
 
 **查询语法（Query syntax）**
@@ -49,6 +49,7 @@ v1 四档：全部时间 / 今天 / 昨天 / 近60天（2026-10-02 #32 定案，
 ext → category 映射的 key 集合（Q3 定案，v1 九类）：`text · code · word · sheet · slides · pdf · email · archive · other`。存英文 key，中文标签由 Step 5 UI 映射；图片/电子书等属二期。
 
 **摘要（Snippet）**
+历史词条，**已退役（2026-12-19 精简重构）**。曾由 core `search.rs::snippet_for_path` 与 IPC 命令 `snippet` 提供按需片段（悬停弹层的后端）；UI 消费端早已随 #86 移除，2026-12-19 重构把后端命令、`SnippetOut`、`snippet_for_path`/`highlight_ranges` 及相关测试一并删除。预览高亮词表 `core::export_terms` 与结果 Hit 的存储字段不变；预览回源磁盘/索引副本规则不变（ADR-0004）。
 命中后从 content 字段截取最佳片段：`fragment()`（片段文本）+ `highlighted()`（片段内字节范围）。**后端能力保留、UI 消费端已移除（票 #86）**：结果行悬停片段弹层（#40/#74：2s 计时器 + 独立命令 `snippet(path, query, mode)` 按需取 + `ipc.ts::snippetCached` 缓存链路）整链从前端删除，前端不再发起任何 `snippet` 请求；后端 `snippet` IPC 命令与 core 生成链路原样保留备用（预留未来详情视图摘要复用）。后端契约不变：`query` 复用 `core::export_terms` 对齐预览词条，mode 沿用当前搜索模式（未知值回退精准）；miss（文件已删/无命中分片）返回空 `text` 而非报错。精准模式的 `export_terms` 导出**字面量原子原文**（前端 `highlight_ranges` 与预览 `gi` 本就是子串扫描，天然对齐）；片段择优仍用 jieba term 评分，**取行**优先选包含查询中某字面量原子的行，找不到退化为整段最佳窗口。core 侧入口 `search.rs::snippet_for_path`（复用 `SnippetGenerator`，多分片文件取 `FileGroup.best_addr` 代表分片）。结果 Hit 仍携带 path/name/ext/category/mtime/size 等存储字段。预览已改回源磁盘（ADR-0004）后，snippet 是唯一仍**纯读索引副本**的正文消费口，不回源、不受预览路径影响。
 
 **数据目录（DataDir）**

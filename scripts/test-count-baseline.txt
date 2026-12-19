@@ -1,4 +1,4 @@
-731
+717
 # Baseline = sum of "test result: ... N passed" across `cargo test --offline`.
 # First set when landing the 2026-10 retro item #5 (2026-10-04).
 # Drift is WARN-ONLY (scripts/check-test-count.sh): real increments are fine,
@@ -14,3 +14,6 @@
 # main 6db63917 with a clean workspace.
 # 2026-12-18: 725 → 731 after #320 (derived-text shard invariants: +6 tests,
 # all cross-platform). Measured on merged main 8c03011a with a clean workspace.
+# 2026-12-19: 731 → 717 after the refactor Batch 1 (removed snippet chain:
+# core 6 + highlight_terms 2 + app ipc 4; DB migration tests: 3 removed,
+# 1 reset test added; total −14, all cross-platform).
