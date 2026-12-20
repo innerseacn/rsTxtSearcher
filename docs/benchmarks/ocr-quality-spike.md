@@ -247,3 +247,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-ocr-quality-spik
 - 判决：escalate（两档质量均未达标）→ 回 #318 改评第二引擎。竖排阅读顺序两档都极低（0.3333 / 0.0833）与合成竖排逐字直立渲染 + Tesseract 的适配有关；表格粘连词 19 在两档相同，疑为合成表格几何/打分口径产物而非引擎差异——但预声明规则不区分成因，故如实记 escalate，不自行放宽阈值或改评引擎。
 - 已知测量局限：样本为合成渲染（§8）；中文截图 / 表格 / 低对比的绝对准确率是乐观上界，竖排与表格粘连词受生成器几何影响大。阈值取 §5 纸面起点，未在真实截图/扫描件上校准。真实材料的最终校准应在 #323（或改评引擎后的执行票）手测阶段复核。
 - 模型下载踩坑（过程留痕）：首轮 best 三件经代理下载时 curl 报 HTTP 200 但字节截断（chi_sim 仅 10,742,444 B），--list-langs 只列文件名不校验内容，导致 best 实际加载失败、误得 escalate；按 GitHub API size 校验重下至逐字节一致后重跑，best stderr 为空、56 行词级 TSV，数字可信。此坑再次印证 §2「自检不替代实测」与 runner 的「运行有效性」判据须覆盖模型加载失败。
+
+## 11. #328 口径勘误（2026-12-20）
+
+#328 复核发现 `table_straddle` 未过滤纯空白 TSV 词：本文件 §5/§6/§10 记录的 Tesseract
+表格粘连词 **19**（三张表 7+6+6）全部是表格网格线产生的空白 level=5 词，并非相邻列
+文字粘连；实际文字词粘连为 0。修正口径（忽略纯空白词）后重算 fast/best 两档均为 **0**。
+本文件 `escalate` 判决不变（中文截图准确率与竖排两项仍未达标）；仅表格粘连词这一项
+从未达标清单中撤销。修正脚本与 #327 重算结果见 `scripts/ocr-compare/recompute_straddle.py`
+与 `docs/benchmarks/ocr-engine-comparison.md` §4 第 6 条。

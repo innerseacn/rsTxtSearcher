@@ -220,6 +220,10 @@ def table_straddle(sample: dict, words: list[dict]) -> int | None:
     inner = xs[1:-1]
     count = 0
     for w in words:
+        # Grid lines come back from Tesseract as whitespace-only level=5 words
+        # spanning the whole table; they are not merged cell text (#328).
+        if not str(w.get("text", "")).strip():
+            continue
         left, right = w["left"], w["left"] + w["width"]
         for gx in inner:
             if left < gx - 3 and right > gx + 3:
