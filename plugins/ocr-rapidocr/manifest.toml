@@ -1,0 +1,60 @@
+id = "ocr-rapidocr"
+version = "0.1.0"
+protocol_version = 1
+# Python sidecar script (Unix shebang; on Windows the host launches it with
+# the plugin-local embedded runtime/python/python.exe).
+executable = "ocr-rapidocr.py"
+os = "windows"
+arch = "x86_64"
+requires_system_pdf_renderer = false
+resources_dir = "resources"
+
+[claims]
+extensions = ["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp"]
+categories = ["pdf"]
+no_text_layer = true
+
+[limits]
+max_input_bytes = 10485760
+max_output_chars = 20000000
+timeout_ms = 5000
+
+[[options]]
+key = "preprocess"
+kind = "string"
+default = "gray_norm"
+
+[[error_codes]]
+code = "OVERSIZE"
+fail_reason = "too_large"
+message = "input or output exceeds plugin limits"
+
+[[error_codes]]
+code = "TIMED_OUT"
+fail_reason = "timeout"
+message = "OCR exceeded plugin wall-clock limit"
+
+[[error_codes]]
+code = "ENCRYPTED"
+fail_reason = "encrypted"
+message = "encrypted or password-protected PDF"
+
+[[error_codes]]
+code = "MODEL_MISSING"
+fail_reason = "parse"
+message = "OCR runtime or model files are missing"
+
+[[error_codes]]
+code = "ENGINE_CRASH"
+fail_reason = "parse"
+message = "OCR engine failed"
+
+[[error_codes]]
+code = "BOOTSTRAP_FAILED"
+fail_reason = "parse"
+message = "online component bootstrap failed"
+
+[[error_codes]]
+code = "INVALID_INPUT"
+fail_reason = "parse"
+message = "input image or PDF could not be read"

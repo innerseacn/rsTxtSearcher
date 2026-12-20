@@ -16,6 +16,7 @@
 //! timeout of its own: limits are the plugin's self-report (#315).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -77,19 +78,54 @@ struct PluginProcess {
     stdout: BufReader<ChildStdout>,
 }
 
+/// Resolve `manifest.executable` to a host-spawnable program + arguments.
+///
+/// Unix scripts declare a shebang (`ocr-rapidocr.py`) and run directly. On
+/// Windows a `.py` sidecar is launched by the plugin-local embedded runtime
+/// (`runtime/python/python.exe`), which is the same pinned component the
+/// settings page bootstraps or the offline bundle ships (#323). A missing
+/// runtime is a transport fault for that plugin, never a file-level failure.
+fn plugin_command(
+    dir: &Path,
+    manifest: &PluginManifest,
+    windows: bool,
+) -> Result<(PathBuf, Vec<OsString>), String> {
+    let exe = std::path::absolute(dir.join(&manifest.executable))
+        .map_err(|e| format!("executable path: {e}"))?;
+    let is_python = exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("py"))
+        .unwrap_or(false);
+    if windows && is_python {
+        let python = std::path::absolute(dir.join("runtime").join("python").join("python.exe"))
+            .map_err(|e| format!("python runtime path: {e}"))?;
+        if !python.is_file() {
+            return Err(format!(
+                "embedded python runtime missing at {} (run online bootstrap or install the offline bundle)",
+                python.display()
+            ));
+        }
+        return Ok((python, vec![exe.into_os_string()]));
+    }
+    Ok((exe, Vec::new()))
+}
+
 impl PluginProcess {
     fn start(dir: &Path, manifest: &PluginManifest) -> Result<(Self, Limits), String> {
-        let exe = std::path::absolute(dir.join(&manifest.executable))
-            .map_err(|e| format!("executable path: {e}"))?;
-        let mut child = Command::new(&exe)
+        let (program, args) = plugin_command(dir, manifest, cfg!(windows))?;
+        let mut child = Command::new(&program)
+            .args(&args)
             // Resources declared relative to the manifest resolve against the
             // plugin's own directory, never the host's cwd.
             .current_dir(dir)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("spawn {}: {e}", exe.display()))?;
+            .map_err(|e| format!("spawn {}: {e}", program.display()))?;
         let Some(stdin) = child.stdin.take() else {
             let _ = child.kill();
             let _ = child.wait();
@@ -456,5 +492,70 @@ impl PluginHost {
             reason,
             detail: format!("[{}] {}: {}", manifest.id, code, detail),
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_manifest(executable: &str) -> PluginManifest {
+        toml::from_str(&format!(
+            r#"id = "ocr"
+version = "0.1.0"
+protocol_version = 1
+executable = "{executable}"
+
+[claims]
+extensions = ["png"]
+"#
+        ))
+        .unwrap()
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rstxt-plugin-command-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn python_sidecar_uses_plugin_local_embedded_runtime_on_windows() {
+        let dir = scratch("py-launcher");
+        let manifest = parse_manifest("ocr-rapidocr.py");
+        // Unix/dev: the script itself (shebang) is the program.
+        let (unix_prog, unix_args) = plugin_command(&dir, &manifest, false).unwrap();
+        assert_eq!(unix_prog, std::path::absolute(dir.join("ocr-rapidocr.py")).unwrap());
+        assert!(unix_args.is_empty());
+
+        // Windows: embeddable runtime python.exe runs the script; missing
+        // runtime fails clearly instead of spawning a non-executable .py.
+        let missing = plugin_command(&dir, &manifest, true).unwrap_err();
+        assert!(missing.contains("embedded python runtime missing"), "{missing}");
+        let runtime = dir.join("runtime").join("python");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(runtime.join("python.exe"), b"stub").unwrap();
+        let (win_prog, win_args) = plugin_command(&dir, &manifest, true).unwrap();
+        assert_eq!(win_prog, std::path::absolute(runtime.join("python.exe")).unwrap());
+        assert_eq!(
+            win_args,
+            vec![std::path::absolute(dir.join("ocr-rapidocr.py"))
+                .unwrap()
+                .into_os_string()]
+        );
+    }
+
+    #[test]
+    fn native_executable_is_spawned_directly_on_windows() {
+        let dir = scratch("exe-launcher");
+        let manifest = parse_manifest("sidecar.exe");
+        let (program, args) = plugin_command(&dir, &manifest, true).unwrap();
+        assert_eq!(program, std::path::absolute(dir.join("sidecar.exe")).unwrap());
+        assert!(args.is_empty());
     }
 }

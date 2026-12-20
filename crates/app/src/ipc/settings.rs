@@ -27,16 +27,19 @@ pub struct PluginOut {
     pub options: Vec<rstxt_plugins::manifest::OptionDecl>,
     pub enabled: bool,
     pub values: BTreeMap<String, String>,
+    /// #323: pinned runtime components + installed markers for the settings page.
+    pub runtime: super::plugins::PluginRuntimeOut,
 }
 
 #[tauri::command]
-pub fn plugin_list(state: State<'_, AppState>) -> Result<Vec<PluginOut>, String> {
+pub fn plugin_list(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<PluginOut>, String> {
     let cfg = config::load(&state.config_path).unwrap_or_default();
     let data_dir = state
         .config_path
         .parent()
         .ok_or("config has no parent")?
         .to_path_buf();
+    super::plugins::ensure_bundled_plugins(&app, &data_dir);
     let discovered = rstxt_plugins::discover(
         &data_dir.join("plugins"),
         &data_dir.join("logs").join("plugins.log"),
@@ -45,6 +48,7 @@ pub fn plugin_list(state: State<'_, AppState>) -> Result<Vec<PluginOut>, String>
         .into_iter()
         .map(|d| {
             let saved = cfg.plugins.get(&d.manifest.id);
+            let runtime = super::plugins::plugin_runtime(&d.dir);
             PluginOut {
                 id: d.manifest.id.clone(),
                 version: d.manifest.version.clone(),
@@ -54,6 +58,7 @@ pub fn plugin_list(state: State<'_, AppState>) -> Result<Vec<PluginOut>, String>
                 options: d.manifest.options.clone(),
                 enabled: saved.map(|s| s.enabled).unwrap_or(false),
                 values: saved.map(|s| s.options.clone()).unwrap_or_default(),
+                runtime,
             }
         })
         .collect())

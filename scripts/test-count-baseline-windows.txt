@@ -1,8 +1,9 @@
-716
-# Windows baseline: 716 (measured on Windows native, 2026-12-19, branch
-# refactor/simplify-2026-12-19; Linux baseline is 717). Earlier rows below
-# assumed Windows = Linux - 4 from the last observation on 2026-12-09; the
-# actual delta on this branch is 1 — trust this measured number.
+724
+# Windows baseline: 724 expected from measured 716 (2026-12-19 refactor tip)
+# + 8 cross-platform #323 tests; Linux measured 725 (pending Windows native
+# re-measure).
+# Earlier rows below assumed Windows = Linux - 4 from the last observation on
+# 2026-12-09; the measured delta on the 2026-12-19 refactor tip was 1.
 # 2026-12-18: #319 adds 19 cross-platform tests (no #[cfg(unix)]), so Linux
 # 706 → 725 carries Windows 702 → 721 with the same −4 delta.
 # 2026-12-18: #320 adds 6 cross-platform tests, so Linux 725 → 731 and

@@ -122,14 +122,29 @@
             <div v-if="pluginForms.length === 0" class="set-hint">{{ tr("pluginsNone") }}</div>
             <template v-for="p in pluginForms" :key="p.id">
               <div class="set-row">
-                <input type="checkbox" :id="'plugin-' + p.id + '-enabled'" v-model="p.enabled" />
+                <input type="checkbox" :id="'plugin-' + p.id + '-enabled'" :checked="p.enabled" :disabled="p.busy" @change="onPluginEnableChange(p, $event)" />
                 <label :for="'plugin-' + p.id + '-enabled'">{{ p.id }} v{{ p.version }}</label>
               </div>
+              <div class="set-hint plugin-status">
+                <span v-if="p.runtime.total === 0">{{ tr("pluginNoRuntime") }}</span>
+                <span v-else-if="p.runtime.ready">{{ tr("pluginRuntimeReady", { total: p.runtime.total }) }}</span>
+                <span v-else>{{ tr("pluginRuntimeMissing", { n: p.runtime.missing.length, total: p.runtime.total }) }}</span>
+                <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy || !p.runtime.bootstrap_available" @click="onBootstrapClick(p)">{{ p.busy ? tr("pluginBootstrapping") : tr("pluginBootstrapBtn") }}</button>
+                <button v-if="p.runtime.licenses_dir" type="button" class="set-btn small" @click="openPluginLicenses(p)">{{ tr("pluginLicensesBtn") }}</button>
+              </div>
+              <div class="set-hint plugin-error" :hidden="!p.error">{{ p.error }}</div>
               <div class="set-row" v-for="opt in p.options" :key="p.id + '-' + opt.key">
                 <label :for="'plugin-' + p.id + '-' + opt.key">{{ opt.key }}</label>
                 <input v-if="isBoolOption(opt)" type="checkbox" :id="'plugin-' + p.id + '-' + opt.key" :checked="opt.value === 'true'" @change="opt.value = ($event.target as HTMLInputElement).checked ? 'true' : 'false'" />
                 <input v-else :type="isNumberOption(opt) ? 'number' : 'text'" :id="'plugin-' + p.id + '-' + opt.key" :value="opt.value" @input="opt.value = ($event.target as HTMLInputElement).value" />
               </div>
+              <details v-if="p.runtime.components.length > 0" class="set-hint plugin-licenses">
+                <summary>{{ tr("pluginComponentsSummary", { n: p.runtime.components.length }) }}</summary>
+                <ul>
+                  <li v-for="c in p.runtime.components" :key="c.filename">{{ c.name }} {{ c.version }} — {{ c.license }} — {{ tr(c.installed ? "pluginCompInstalled" : "pluginCompMissing") }}</li>
+                </ul>
+                <div>{{ tr("pluginModelLicenseHint") }}</div>
+              </details>
             </template>
             <div class="set-row">
               <span id="set-status">{{ statusText }}</span>
@@ -186,6 +201,7 @@ import {
   dataDir,
   hotkeyCheck,
   platform,
+  pluginBootstrap,
   pluginList,
   pointerStatus as fetchPointerStatus,
   relocateStorage,
@@ -196,6 +212,7 @@ import {
   type Config,
   type HotkeyCheckStatus,
   type PluginInfo,
+  type PluginRuntimeInfo,
   type PointerStatus,
   type Status,
 } from "../ipc";
@@ -229,7 +246,7 @@ const sections: { id: string; key: TKey }[] = [
 const sectionIds = sections.map((s) => s.id);
 
 type PluginOptionForm = { key: string; kind: string; default: string | null; value: string };
-type PluginForm = { id: string; version: string; enabled: boolean; options: PluginOptionForm[] };
+type PluginForm = { id: string; version: string; enabled: boolean; options: PluginOptionForm[]; runtime: PluginRuntimeInfo; busy: boolean; error: string };
 
 const loading = ref(true);
 const errorText = ref("");
@@ -340,6 +357,60 @@ function isBoolOption(opt: PluginOptionForm): boolean {
 }
 function isNumberOption(opt: PluginOptionForm): boolean {
   return opt.kind === "number" || opt.kind === "int" || opt.kind === "float";
+}
+
+async function bootstrapPlugin(p: PluginForm): Promise<boolean> {
+  p.busy = true;
+  p.error = "";
+  try {
+    const res = await pluginBootstrap(p.id, true);
+    p.runtime = res.runtime;
+    return p.runtime.ready;
+  } catch (e) {
+    p.error = tr("pluginBootstrapFailed") + String(e);
+    return false;
+  } finally {
+    p.busy = false;
+  }
+}
+async function confirmAndBootstrap(p: PluginForm): Promise<boolean> {
+  if (p.busy) return false;
+  const ok = await ask(tr("pluginBootstrapConfirm", { n: p.runtime.missing.length, total: p.runtime.total }), {
+    title: tr("pluginBootstrapTitle"),
+    kind: "warning",
+    okLabel: tr("pluginBootstrapOk"),
+    cancelLabel: tr("cancelBtn"),
+  });
+  if (!ok) return false;
+  return bootstrapPlugin(p);
+}
+async function onPluginEnableChange(p: PluginForm, e: Event): Promise<void> {
+  const input = e.target as HTMLInputElement;
+  if (!input.checked) {
+    p.enabled = false;
+    return;
+  }
+  if (p.runtime.total === 0 || p.runtime.ready) {
+    p.enabled = true;
+    return;
+  }
+  input.checked = false;
+  if (await confirmAndBootstrap(p)) {
+    p.enabled = true;
+    input.checked = true;
+  }
+}
+async function onBootstrapClick(p: PluginForm): Promise<void> {
+  if (p.busy) return;
+  await confirmAndBootstrap(p);
+}
+async function openPluginLicenses(p: PluginForm): Promise<void> {
+  if (!p.runtime.licenses_dir) return;
+  try {
+    await revealDir(p.runtime.licenses_dir);
+  } catch {
+    // ignore
+  }
 }
 
 function buildNext(): Config {
@@ -654,6 +725,9 @@ async function load(opts?: { saved?: boolean; plan?: ConsequencePlan }): Promise
         default: o.default,
         value: p.values[o.key] ?? o.default ?? (o.kind === "bool" || o.kind === "boolean" ? "false" : ""),
       })),
+      runtime: p.runtime,
+      busy: false,
+      error: "",
     }));
     sectionIds.forEach((id) => { openSections[id] = false; });
     activeToc.value = "sec-roots";

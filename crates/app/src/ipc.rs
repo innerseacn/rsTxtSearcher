@@ -11,6 +11,7 @@ use rstxt_service::service::Service;
 use tauri::{AppHandle, Emitter, Manager};
 
 pub(crate) mod coverage;
+pub(crate) mod plugins;
 pub(crate) mod preview;
 pub(crate) mod search;
 mod search_profile;
@@ -63,6 +64,8 @@ pub fn setup_state(app: &AppHandle) -> Result<(), String> {
     let data_dir = rstxt_core::paths::data_dir();
     let config_path = data_dir.join("config.toml");
     let cfg = config::load(&config_path).unwrap_or_default();
+    // #323: deliver bundled first-party plugin skeletons before service start.
+    plugins::ensure_bundled_plugins(app, &data_dir);
     // Derived-pair pre-flight: an index written by an older build must be
     // wiped before anything opens it (see `schema::DerivedPair::repair_all`).
     // The service repeats the main-library pass in `start_in`; both are no-ops
