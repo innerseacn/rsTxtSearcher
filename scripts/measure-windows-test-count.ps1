@@ -1,18 +1,22 @@
 # Measure the Windows test count for scripts/test-count-baseline-windows.txt.
 # Run in native PowerShell from the Windows checkout:
 #   powershell -ExecutionPolicy Bypass -File scripts\measure-windows-test-count.ps1
-# Streams cargo output to the console, writes the full log to
-# scripts\windows-test-count-result.txt, and prints the measured count next to
-# the current baseline. It does not commit anything: update the baseline's first
-# line by hand when the number differs.
+# Writes the full cargo log to scripts\windows-test-count-result.txt and prints
+# the measured count next to the current baseline. It does not commit anything:
+# update the baseline's first line by hand when the number differs.
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $here
 $log = Join-Path $here "windows-test-count-result.txt"
 Push-Location $root
 try {
-  cargo test --offline 2>&1 | Tee-Object -FilePath $log
-  if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit $LASTEXITCODE" }
+  # PS 5.1 turns native stderr into terminating errors under -ErrorAction Stop.
+  # A cmd-level redirect captures cargo's progress verbatim without aborting.
+  $cmd = 'cargo test --offline > "' + $log + '" 2>&1'
+  & cmd.exe /c $cmd
+  $last = $LASTEXITCODE
+  if ($last -ne 0) { throw "cargo test failed with exit $last (see $log)" }
+  Get-Content $log | ForEach-Object { Write-Output $_ }
   $text = Get-Content $log -Raw
   $count = 0
   foreach ($m in [regex]::Matches($text, '(?m)^test result: ok\. (\d+) passed')) {
