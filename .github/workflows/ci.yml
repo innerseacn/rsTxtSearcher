@@ -11,6 +11,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# 发布流程单独放在 release.yml：打 v* 标记触发，负责 NSIS 打包 + GitHub Release。
+# 本文件只管 push/PR 的检查，不在 tag push 时触发。
+#
 # CI 红时按失败 job 的失败 step 日志（及上传的证据）归因，不靠重跑消除：
 # 确定性失败要修代码或开新票（retro #11 / AGENTS.md）。计数漂移是 WARN-ONLY，
 # 但 cargo test / clippy / 套件场景的非零退出按正常失败传播。
