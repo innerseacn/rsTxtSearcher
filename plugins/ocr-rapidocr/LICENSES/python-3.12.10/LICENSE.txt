@@ -1,0 +1,2 @@
+Python 3.12.10 is distributed under the Python Software Foundation License Version 2.
+Full text: https://docs.python.org/3.12/license.html

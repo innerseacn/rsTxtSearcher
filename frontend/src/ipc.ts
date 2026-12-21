@@ -135,6 +135,27 @@ export interface PluginConfigWire {
   [option: string]: string | boolean;
 }
 
+/** #323: one pinned runtime component of a plugin. */
+export interface PluginComponentInfo {
+  name: string;
+  version: string;
+  filename: string;
+  kind: string;
+  license: string;
+  installed: boolean;
+}
+
+/** #323: runtime readiness for a plugin with pinned `components.json`. */
+export interface PluginRuntimeInfo {
+  ready: boolean;
+  installed: number;
+  total: number;
+  missing: string[];
+  components: PluginComponentInfo[];
+  licenses_dir: string;
+  bootstrap_available: boolean;
+}
+
 /** #319: one first-party plugin as seen by the settings page. */
 export interface PluginInfo {
   id: string;
@@ -145,9 +166,30 @@ export interface PluginInfo {
   options: { key: string; kind: string; default: string | null }[];
   enabled: boolean;
   values: Record<string, string>;
+  runtime: PluginRuntimeInfo;
+}
+
+/** #323: result of one confirmed online bootstrap run. */
+export interface PluginBootstrapResult {
+  ok: boolean;
+  installed: number;
+  missing: string[];
+  runtime: PluginRuntimeInfo;
 }
 
 export const pluginList = (): Promise<PluginInfo[]> => invoke("plugin_list");
+
+/** #323: download only pinned component URLs after explicit confirmation. */
+export const pluginBootstrap = (
+  id: string,
+  confirm: boolean,
+): Promise<PluginBootstrapResult> => invoke("plugin_bootstrap", { id, confirm });
+
+/** #323: import a prebuilt offline bundle — no network access involved. */
+export const pluginImportOffline = (
+  id: string,
+  path: string,
+): Promise<PluginBootstrapResult> => invoke("plugin_import_offline", { id, path });
 
 /** wire 转 domain 的唯一发生点：投影与 state 都不再接触 snake_case DTO。 */
 export async function search(req: SearchReq): Promise<ResultInput> {
