@@ -117,9 +117,10 @@ jobs:
         id: artifact
         run: |
           set -e
-          EXE=$(find target crates/app/target -maxdepth 5 -name '*_x64-setup.exe' 2>/dev/null | head -1)
+          EXE=$(find target -maxdepth 5 -name '*_x64-setup.exe' 2>/dev/null | head -1 || true)
+          echo "EXE=$EXE"
           if [ -z "$EXE" ]; then
-            echo "Installer not found"; find target crates/app/target -maxdepth 5 -type f 2>/dev/null | head -30; exit 1
+            echo "Installer not found"; find target -maxdepth 5 -type f 2>/dev/null | head -30 || true; exit 1
           fi
           sha256sum "$EXE" | awk '{print $1}' > "${EXE}.sha256"
           echo "exe=$EXE" >> "$GITHUB_OUTPUT"
@@ -149,5 +150,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$EXE" "$SUM" --clobber
           else
-            gh release create "$TAG" --title "rsTxtSearcher ${VERSION}" --notes "$NOTES" "$EXE" "$SUM"
+            gh release create "$TAG" "$EXE" "$SUM" --title "rsTxtSearcher ${VERSION}" --notes "$NOTES"
           fi
