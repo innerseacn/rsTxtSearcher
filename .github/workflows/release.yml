@@ -152,3 +152,51 @@ jobs:
           else
             gh release create "$TAG" "$EXE" "$SUM" --title "rsTxtSearcher ${VERSION}" --notes "$NOTES"
           fi
+
+      # 把代码/标记/安装包同步到 cnb.cool 镜像（GitHub 是主站，cnb 是国内下载源）
+      # 用本地刚打好的包，不走"从 GitHub 下载再上传"，省去慢速外网下载
+      - name: Sync to cnb.cool
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -e
+          TAG="v${VERSION}"
+          SLUG="innerseacn/rsTxtSearcher"
+          API="https://api.cnb.cool/${SLUG}"
+          EXE="${{ steps.artifact.outputs.exe }}"
+          SUM="${{ steps.artifact.outputs.sum }}"
+
+          if [ -z "$CNB_TOKEN" ]; then echo "CNB_TOKEN missing"; exit 1; fi
+
+          # 1) 推代码和标记到 cnb（token 只走环境变量，不写进 remote/config）
+          git remote add cnb https://cnb.cool/${SLUG}.git 2>/dev/null || true
+          PUSH_URL="https://cnb:${CNB_TOKEN}@cnb.cool/${SLUG}.git"
+          git push "$PUSH_URL" HEAD:main
+          git push "$PUSH_URL" "$TAG"
+
+          # 2) 在 cnb 建 Release（已存在则复用），tag 用同一个
+          REL=$(curl -s -H 'Accept: application/json' -H "Authorization: Bearer ${CNB_TOKEN}" "$API/-/releases?tag_name=$TAG")
+          RID=$(printf '%s' "$REL" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d[0]["id"] if d else "")')
+          if [ -z "$RID" ]; then
+            CREATE=$(curl -s -X POST -H 'Accept: application/json' -H 'Content-Type: application/json' -H "Authorization: Bearer ${CNB_TOKEN}" "$API/-/releases" \
+              -d "{\"tag_name\":\"${TAG}\",\"name\":\"rsTxtSearcher ${VERSION}\",\"body\":\"Windows 安装包（NSIS）。与 GitHub Release v${VERSION} 一致，未经代码签名。\",\"is_draft\":false,\"is_prerelease\":false,\"make_latest\":\"true\"}")
+            RID=$(printf '%s' "$CREATE" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))')
+            if [ -z "$RID" ]; then echo "cnb release create failed: $CREATE"; exit 1; fi
+          fi
+          echo "cnb release id: $RID"
+
+          # 3) 上传安装包和校验文件到 cnb Release
+          for F in "$EXE" "$SUM"; do
+            NAME="${F##*/}"
+            SIZE=$(stat -c%s "$F")
+            UP=$(curl -s -X POST -H 'Accept: application/json' -H 'Content-Type: application/json' -H "Authorization: Bearer ${CNB_TOKEN}" "$API/-/releases/${RID}/asset-upload-url" \
+              -d "{\"asset_name\":\"${NAME}\",\"overwrite\":true,\"size\":${SIZE}}")
+            URL=$(printf '%s' "$UP" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("upload_url",""))')
+            VERIFY=$(printf '%s' "$UP" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("verify_url",""))')
+            if [ -z "$URL" ]; then echo "upload url failed for $NAME: $UP"; exit 1; fi
+            curl -s -X PUT -H 'Accept: application/json' -H "Authorization: Bearer ${CNB_TOKEN}" -T "$F" "$URL"
+            curl -s -X POST -H 'Accept: application/json' -H "Authorization: Bearer ${CNB_TOKEN}" "$VERIFY" >/dev/null
+            echo "uploaded $NAME"
+          done
+          echo "cnb sync done"
