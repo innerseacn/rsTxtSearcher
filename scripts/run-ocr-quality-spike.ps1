@@ -2,7 +2,7 @@
 #
 # The spike answers ONE question for #318 ruling item 5 / execution ticket #323:
 # which tessdata tier becomes the acceptance baseline, and do the paper thresholds
-# from docs/ocr-engine-selection.md §5 survive contact with real numbers?
+# (archived in docs/benchmarks/ocr-quality-spike.md §5) survive contact with real numbers?
 #
 # This script is self-contained. It does NOT download anything, does NOT touch
 # fixtures/corpus/, and does NOT fabricate numbers: a tier that cannot run is

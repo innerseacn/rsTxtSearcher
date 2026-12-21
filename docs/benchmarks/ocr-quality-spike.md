@@ -26,7 +26,7 @@
 | WSL 引擎 | `command -v tesseract; tesseract --version` | 未安装（`tesseract: command not found`，exit 127） |
 | Windows 引擎 | `powershell.exe -NoProfile -Command "Get-Command tesseract"` | 无结果（PS 5.1.22000.2538） |
 | Windows 安装目录 | `C:\Program Files\Tesseract-OCR`、`C:\Program Files (x86)\Tesseract-OCR`、`%LOCALAPPDATA%\Programs\Tesseract-OCR`；及 `C:\` 深度 3 搜索 `tesseract.exe` | 均不存在 |
-| 仓库模型 | `grep -rl tessdata`（排除 `vendor/`）、`find -iname '*tessdata*'` | 只命中 `docs/ocr-engine-selection.md`；无 `tessdata/`、无模型文件 |
+| 仓库模型 | `grep -rl tessdata`（排除 `vendor/`）、`find -iname '*tessdata*'` | 只命中早期 OCR 选型文档（已删除，见 §5）；无 `tessdata/`、无模型文件 |
 | Windows 互操作 | `/mnt/c` + `powershell.exe` | 可用（harness 的自检与样本生成经此实际执行，见 §2） |
 
 结论：没有引擎与模型可跑；按 #322 约束不联网下载模型。测量交接给用户在 Windows 实机执行（§7）。
@@ -138,8 +138,8 @@
 
 ## 5. 阈值与判据（起点＝纸面目标，本票未取得实测校准）
 
-起点逐字取自 `docs/ocr-engine-selection.md` §5，**均为纸面目标，本票未实测因此未校准**。
-§5 原文的延迟句是「1080p 图片单张 P50 ≤2s（Apple Silicon）」——限定 Apple Silicon；本 spike 在 Windows 主机上沿用同一 2000 ms 数值仅作**纸面起点**，Windows 实测值不能反推 macOS。四项质量阈值 + 延迟阈值共同构成某档的 `pass`（`Get-TierVerdict`）；质量全达标但 P50 > 2000 ms 的档**不得**被选为达标档。
+起点逐字取自早期 OCR 选型的纸面阈值（原选型文档已删除，口径见本节表格），**均为纸面目标，本票未实测因此未校准**。
+该纸面延迟句是「1080p 图片单张 P50 ≤2s（Apple Silicon）」——限定 Apple Silicon；本 spike 在 Windows 主机上沿用同一 2000 ms 数值仅作**纸面起点**，Windows 实测值不能反推 macOS。四项质量阈值 + 延迟阈值共同构成某档的 `pass`（`Get-TierVerdict`）；质量全达标但 P50 > 2000 ms 的档**不得**被选为达标档。
 
 | 检查 | 起点阈值（纸面） | `fast` 实测 | `best` 实测 |
 | --- | --- | --- | --- |

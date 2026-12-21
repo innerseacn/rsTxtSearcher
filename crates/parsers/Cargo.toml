@@ -10,9 +10,8 @@ default = []
 # other crates' tests can construct real password-protected fixtures. Nothing
 # in the extraction paths reads this feature.
 test-support = []
-# Registry adapter for image OCR. Off by default and dependency-free today;
-# the real engine lands behind this feature in a later ticket (see
-# docs/ocr-engine-selection.md).
+# Early interface-only seam for image OCR; off by default and dependency-free.
+# The shipped engine is the `ocr-rapidocr` sidecar plugin (plugins/ocr-rapidocr/).
 ocr = []
 
 [dependencies]

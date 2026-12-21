@@ -1,10 +1,11 @@
 //! OCR engine seam (Phase B §2, ticket #105).
 //!
-//! This module is the *interface only*: no OCR engine ships in this crate and
-//! no third-party OCR dependency is linked. [`OcrEngine`] plus the in-memory
-//! [`FakeOcrEngine`] let the extraction pipeline be exercised before an engine
-//! is chosen — the comparison and recommendation live in
-//! `docs/ocr-engine-selection.md`.
+//! This module is an early *interface-only* OCR seam: no OCR engine ships in
+//! this crate and no third-party OCR dependency is linked. [`OcrEngine`] plus
+//! the in-memory [`FakeOcrEngine`] let the extraction pipeline be exercised
+//! without a real engine. The shipped engine is the separate `ocr-rapidocr`
+//! sidecar plugin (`plugins/ocr-rapidocr/`); its measured quality and latency
+//! live in `docs/benchmarks/`.
 //!
 //! The extractor glue ([`OcrExtractor`] / `ExtractorRegistry::register_ocr`)
 //! is gated behind the `ocr` cargo feature, **off by default**. With the
