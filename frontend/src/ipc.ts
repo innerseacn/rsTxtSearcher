@@ -152,7 +152,6 @@ export interface PluginRuntimeInfo {
   total: number;
   missing: string[];
   components: PluginComponentInfo[];
-  licenses_file: string;
   licenses_dir: string;
   bootstrap_available: boolean;
 }
@@ -185,6 +184,12 @@ export const pluginBootstrap = (
   id: string,
   confirm: boolean,
 ): Promise<PluginBootstrapResult> => invoke("plugin_bootstrap", { id, confirm });
+
+/** #323: import a prebuilt offline bundle — no network access involved. */
+export const pluginImportOffline = (
+  id: string,
+  path: string,
+): Promise<PluginBootstrapResult> => invoke("plugin_import_offline", { id, path });
 
 /** wire 转 domain 的唯一发生点：投影与 state 都不再接触 snake_case DTO。 */
 export async function search(req: SearchReq): Promise<ResultInput> {

@@ -14,8 +14,16 @@ normalization (#328).
   `runtime/.installed/`.
 - **Offline bundle:** `python3 scripts/package-ocr-offline.py --out <dir>`
   builds a complete plugin directory (embedded CPython 3.12, wheels, models,
-  licenses, markers) that can be copied idempotently to
-  `<RSTXT_HOME>/plugins/ocr-rapidocr/` with zero network access.
+  licenses, markers). The settings page's "Import offline bundle" button copies
+  that directory idempotently to `<RSTXT_HOME>/plugins/ocr-rapidocr/` with zero
+  network access. The bundle's declared id and pinned component set must match
+  the installed plugin, and its runtime markers must already be complete.
+- **Shared helpers:** `ocr_bootstrap_common.py` is the single Python
+  implementation of SHA-256 verification, download, extraction and markers,
+  used by both `bootstrap.py` and `scripts/package-ocr-offline.py`. Installed
+  state is per-component markers, so already-installed components are never
+  re-downloaded; the embedded runtime is deliberate (the pinned hashes stay
+  authoritative rather than depending on whatever system Python provides).
 
 ## Files
 

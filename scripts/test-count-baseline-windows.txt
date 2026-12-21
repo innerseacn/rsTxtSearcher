@@ -1,7 +1,9 @@
-724
-# Windows baseline: 724 expected from measured 716 (2026-12-19 refactor tip)
-# + 8 cross-platform #323 tests; Linux measured 725 (pending Windows native
-# re-measure).
+725
+# Windows baseline: 725 expected from measured 716 (2026-12-19 refactor tip)
+# + 8 cross-platform #323 tests + 1 review-fix test; Linux measured 726.
+# STILL DERIVED, not Windows-measured: run
+# `powershell -ExecutionPolicy Bypass -File scripts\measure-windows-test-count.ps1`
+# on the native Windows checkout and set this first line to its measured value.
 # Earlier rows below assumed Windows = Linux - 4 from the last observation on
 # 2026-12-09; the measured delta on the 2026-12-19 refactor tip was 1.
 # 2026-12-18: #319 adds 19 cross-platform tests (no #[cfg(unix)]), so Linux

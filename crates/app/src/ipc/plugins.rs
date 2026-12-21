@@ -28,9 +28,19 @@ struct ComponentDecl {
     version: String,
     filename: String,
     sha256: String,
-    kind: String,
+    kind: ComponentKind,
     #[serde(default)]
     license: String,
+}
+
+/// The two shapes a pinned component can take in components.json. The wire
+/// spelling is unchanged (python_embed / wheel); modelling it avoids a
+/// handful of string comparisons silently drifting apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentKind {
+    PythonEmbed,
+    Wheel,
 }
 
 /// One pinned runtime component for the settings page (#323).
@@ -39,7 +49,7 @@ pub struct PluginComponentOut {
     pub name: String,
     pub version: String,
     pub filename: String,
-    pub kind: String,
+    pub kind: ComponentKind,
     pub license: String,
     pub installed: bool,
 }
@@ -53,7 +63,6 @@ pub struct PluginRuntimeOut {
     pub total: usize,
     pub missing: Vec<String>,
     pub components: Vec<PluginComponentOut>,
-    pub licenses_file: String,
     pub licenses_dir: String,
     pub bootstrap_available: bool,
 }
@@ -66,7 +75,6 @@ impl PluginRuntimeOut {
             total: 0,
             missing: Vec::new(),
             components: Vec::new(),
-            licenses_file: String::new(),
             licenses_dir: String::new(),
             bootstrap_available: false,
         }
@@ -89,7 +97,7 @@ fn component_installed(plugin_dir: &Path, comp: &ComponentDecl) -> bool {
         return false;
     }
     let runtime = plugin_dir.join("runtime").join("python");
-    if comp.kind == "python_embed" {
+    if comp.kind == ComponentKind::PythonEmbed {
         runtime.join("python.exe").is_file()
     } else {
         runtime.join("Lib").join("site-packages").is_dir()
@@ -118,7 +126,7 @@ pub fn plugin_runtime(plugin_dir: &Path) -> PluginRuntimeOut {
             name: comp.name.clone(),
             version: comp.version.clone(),
             filename: comp.filename.clone(),
-            kind: comp.kind.clone(),
+            kind: comp.kind,
             license: comp.license.clone(),
             installed,
         });
@@ -126,7 +134,6 @@ pub fn plugin_runtime(plugin_dir: &Path) -> PluginRuntimeOut {
     let total = components.len();
     let installed = total.saturating_sub(missing.len());
     let licenses_dir = plugin_dir.join("LICENSES");
-    let licenses_file = licenses_dir.join("COMPONENTS.md");
     let script = if cfg!(windows) {
         plugin_dir.join("bootstrap.ps1")
     } else {
@@ -138,11 +145,6 @@ pub fn plugin_runtime(plugin_dir: &Path) -> PluginRuntimeOut {
         total,
         missing,
         components,
-        licenses_file: if licenses_file.is_file() {
-            licenses_file.display().to_string()
-        } else {
-            String::new()
-        },
         licenses_dir: if licenses_dir.is_dir() {
             licenses_dir.display().to_string()
         } else {
@@ -156,12 +158,12 @@ pub fn plugin_runtime(plugin_dir: &Path) -> PluginRuntimeOut {
 /// `runtime/` are never touched (installed components are authoritative), and
 /// source files are only rewritten when their bytes differ so repeated starts
 /// are a no-op.
-pub fn sync_plugin_tree(src: &Path, dest: &Path) -> Result<(), String> {
+pub fn sync_plugin_tree(src: &Path, dest: &Path, overwrite_runtime: bool) -> Result<(), String> {
     if src == dest || !src.is_dir() {
         return Ok(());
     }
-    let dest_runtime_exists = dest.join("runtime").exists();
-    sync_dir(src, dest, dest_runtime_exists)
+    let skip_runtime = !overwrite_runtime && dest.join("runtime").exists();
+    sync_dir(src, dest, skip_runtime)
 }
 
 fn sync_dir(src: &Path, dest: &Path, skip_runtime: bool) -> Result<(), String> {
@@ -243,7 +245,7 @@ pub fn ensure_bundled_plugins(app: &AppHandle, data_dir: &Path) {
                 continue;
             };
             let dest = dest_root.join(name);
-            if let Err(err) = sync_plugin_tree(&src, &dest) {
+            if let Err(err) = sync_plugin_tree(&src, &dest, false) {
                 eprintln!("bundled plugin {} delivery failed: {err}", src.display());
             }
         }
@@ -389,6 +391,98 @@ pub async fn plugin_bootstrap(
         .map_err(|e| e.to_string())?
 }
 
+fn read_components(dir: &Path) -> Result<ComponentsFile, String> {
+    let raw = fs::read_to_string(dir.join("components.json"))
+        .map_err(|e| format!("read components.json: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("parse components.json: {e}"))
+}
+
+/// Copy a complete offline bundle (built by scripts/package-ocr-offline.py)
+/// into the data dir. Unlike the bundled skeleton, the bundle's runtime/ is
+/// authoritative and is copied even when a partial runtime already exists.
+/// The bundle must declare the same id and the same pinned component set as the
+/// installed plugin, and must already contain every installed marker.
+pub fn import_offline_bundle(
+    data_dir: &Path,
+    id: &str,
+    src_str: &str,
+) -> Result<BootstrapOut, String> {
+    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+        return Err(format!("invalid plugin id: {id}"));
+    }
+    let src = Path::new(src_str);
+    if !src.is_dir() {
+        return Err(format!("offline bundle is not a directory: {src_str}"));
+    }
+    if !src.join("manifest.toml").is_file() || !src.join("components.json").is_file() {
+        return Err(
+            "selected folder is not a complete plugin bundle (missing manifest.toml or components.json)"
+                .to_string(),
+        );
+    }
+    let manifest = rstxt_plugins::manifest::load(src)
+        .map_err(|e| format!("invalid offline bundle manifest: {e}"))?;
+    if manifest.id != id {
+        return Err(format!(
+            "offline bundle manifest id mismatch: expected {id}, got {}",
+            manifest.id
+        ));
+    }
+    let bundle_components = read_components(src)?;
+    let dest = data_dir.join("plugins").join(id);
+    let installed_components = if dest.join("components.json").is_file() {
+        read_components(&dest)?
+    } else {
+        bundle_components.clone()
+    };
+    let key = |c: &ComponentDecl| (c.filename.clone(), c.sha256.clone(), c.version.clone());
+    let mut bundle: Vec<_> = bundle_components.components.iter().map(key).collect();
+    let mut installed: Vec<_> = installed_components.components.iter().map(key).collect();
+    bundle.sort();
+    installed.sort();
+    if bundle != installed {
+        return Err("offline bundle components do not match the installed plugin".to_string());
+    }
+    let bundle_runtime = plugin_runtime(src);
+    if bundle_runtime.total == 0 || !bundle_runtime.ready {
+        return Err(format!(
+            "offline bundle is incomplete; missing: {}",
+            bundle_runtime.missing.join(", ")
+        ));
+    }
+    sync_plugin_tree(src, &dest, true)?;
+    let runtime = plugin_runtime(&dest);
+    if !runtime.ready {
+        return Err(format!(
+            "offline import incomplete; missing: {}",
+            runtime.missing.join(", ")
+        ));
+    }
+    Ok(BootstrapOut {
+        ok: true,
+        installed: runtime.installed,
+        missing: runtime.missing.clone(),
+        runtime,
+    })
+}
+
+/// #323: settings-page action for importing a prebuilt offline bundle.
+#[tauri::command]
+pub async fn plugin_import_offline(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<BootstrapOut, String> {
+    let data_dir = state
+        .config_path
+        .parent()
+        .ok_or("config has no parent")?
+        .to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || import_offline_bundle(&data_dir, &id, &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,7 +528,6 @@ mod tests {
         assert_eq!(missing.total, 2);
         assert_eq!(missing.installed, 0);
         assert_eq!(missing.missing, vec!["python-embed", "rapidocr"]);
-        assert!(missing.licenses_file.ends_with("LICENSES/COMPONENTS.md"));
         assert!(missing.bootstrap_available);
         assert_eq!(missing.components[1].license, "Apache-2.0");
 
@@ -468,7 +561,7 @@ mod tests {
         fs::create_dir_all(dest.join("runtime")).unwrap();
         fs::write(dest.join("runtime/keep"), "installed").unwrap();
 
-        sync_plugin_tree(&src, &dest).unwrap();
+        sync_plugin_tree(&src, &dest, false).unwrap();
         assert_eq!(fs::read_to_string(dest.join("manifest.toml")).unwrap(), "v1");
         assert_eq!(
             fs::read_to_string(dest.join("LICENSES/sub/a.txt")).unwrap(),
@@ -483,7 +576,7 @@ mod tests {
 
         // Updated source file replaces only changed bytes; no runtime copy.
         fs::write(src.join("manifest.toml"), "v2").unwrap();
-        sync_plugin_tree(&src, &dest).unwrap();
+        sync_plugin_tree(&src, &dest, false).unwrap();
         assert_eq!(fs::read_to_string(dest.join("manifest.toml")).unwrap(), "v2");
         assert_eq!(
             fs::read_to_string(dest.join("runtime/keep")).unwrap(),
@@ -500,6 +593,36 @@ mod tests {
         assert!(err.contains("explicit user confirmation"), "{err}");
         assert!(!plugin.join("runtime").exists());
         assert!(bootstrap_plugin(&root, "../escape", false, cfg!(windows)).is_err());
+    }
+
+    #[test]
+    fn offline_import_copies_bundle_runtime_and_rejects_mismatch() {
+        let root = scratch("plugin-import");
+        let bundle = root.join("bundle");
+        write_components(&bundle);
+        mark(&bundle, "python.zip", "aaa");
+        fs::create_dir_all(bundle.join("runtime/python/Lib/site-packages")).unwrap();
+        fs::write(bundle.join("runtime/python/python.exe"), b"stub").unwrap();
+        fs::write(bundle.join("runtime/python/Lib/site-packages/engine.txt"), b"engine").unwrap();
+        mark(&bundle, "rapidocr.whl", "bbb");
+
+        let data_dir = root.join("data");
+        let out = import_offline_bundle(&data_dir, "ocr-rapidocr", bundle.to_str().unwrap()).unwrap();
+        assert!(out.ok);
+        assert_eq!(out.runtime.installed, 2);
+        let dest = data_dir.join("plugins/ocr-rapidocr");
+        assert!(dest.join("runtime/python/python.exe").is_file());
+        assert!(dest.join("runtime/.installed/python.zip.sha256").is_file());
+        assert!(dest.join("runtime/python/Lib/site-packages/engine.txt").is_file());
+
+        // The bundle's declared id must match the requested plugin.
+        assert!(import_offline_bundle(&data_dir, "other", bundle.to_str().unwrap()).is_err());
+        // A source skeleton without a complete runtime is not an offline bundle.
+        let partial = root.join("partial");
+        write_components(&partial);
+        assert!(import_offline_bundle(&data_dir, "ocr-rapidocr", partial.to_str().unwrap()).is_err());
+        // Directory traversal in the plugin id is rejected.
+        assert!(import_offline_bundle(&data_dir, "../escape", bundle.to_str().unwrap()).is_err());
     }
 
     #[test]

@@ -130,6 +130,7 @@
                 <span v-else-if="p.runtime.ready">{{ tr("pluginRuntimeReady", { total: p.runtime.total }) }}</span>
                 <span v-else>{{ tr("pluginRuntimeMissing", { n: p.runtime.missing.length, total: p.runtime.total }) }}</span>
                 <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy || !p.runtime.bootstrap_available" @click="onBootstrapClick(p)">{{ p.busy ? tr("pluginBootstrapping") : tr("pluginBootstrapBtn") }}</button>
+                <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy" @click="onImportOfflineClick(p)">{{ tr("pluginImportOfflineBtn") }}</button>
                 <button v-if="p.runtime.licenses_dir" type="button" class="set-btn small" @click="openPluginLicenses(p)">{{ tr("pluginLicensesBtn") }}</button>
               </div>
               <div class="set-hint plugin-error" :hidden="!p.error">{{ p.error }}</div>
@@ -202,6 +203,7 @@ import {
   hotkeyCheck,
   platform,
   pluginBootstrap,
+  pluginImportOffline,
   pluginList,
   pointerStatus as fetchPointerStatus,
   relocateStorage,
@@ -403,6 +405,21 @@ async function onPluginEnableChange(p: PluginForm, e: Event): Promise<void> {
 async function onBootstrapClick(p: PluginForm): Promise<void> {
   if (p.busy) return;
   await confirmAndBootstrap(p);
+}
+async function onImportOfflineClick(p: PluginForm): Promise<void> {
+  if (p.busy) return;
+  const picked = await pickDirectory({ directory: true, multiple: false });
+  if (typeof picked !== "string") return;
+  p.busy = true;
+  p.error = "";
+  try {
+    const res = await pluginImportOffline(p.id, picked);
+    p.runtime = res.runtime;
+  } catch (e) {
+    p.error = tr("pluginImportOfflineFailed") + String(e);
+  } finally {
+    p.busy = false;
+  }
 }
 async function openPluginLicenses(p: PluginForm): Promise<void> {
   if (!p.runtime.licenses_dir) return;

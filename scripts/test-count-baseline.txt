@@ -1,4 +1,6 @@
-725
+726
+# 2026-12-21: #323 review fix adds 1 app test (offline bundle import);
+# measured WSL 726 with `scripts/check-test-count.sh`.
 # 2026-12-20: #323 adds 8 cross-platform tests (plugins host launcher unit
 # tests 2 + plugins seam manifest/components tests 2 + app plugin runtime/
 # sync/bootstrap tests 4); measured Linux clean workspace 725.

@@ -8,50 +8,31 @@ files and SHA-256 markers) that can be copied idempotently to
 
 Inputs are pinned by plugins/ocr-rapidocr/components.json. With --cache-dir,
 already-downloaded archives are reused after SHA-256 verification; only
-missing archives are fetched from the manifest URLs.
+missing archives are fetched from the manifest URLs. Hashing, download and
+extraction are shared with the plugin's bootstrap.py via ocr_bootstrap_common.
 """
 import argparse
-import hashlib
 import json
-import os
 import shutil
 import sys
-import urllib.request
-import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN = REPO / "plugins" / "ocr-rapidocr"
+sys.path.insert(0, str(PLUGIN))
+from ocr_bootstrap_common import extract, fetch, sha256_file, write_marker
+
 SOURCE_FILES = [
     "README.md",
     "manifest.toml",
     "ocr-rapidocr.py",
+    "ocr_bootstrap_common.py",
     "bootstrap.py",
     "bootstrap.ps1",
     "bootstrap.sh",
     "components.json",
 ]
 SOURCE_DIRS = ["LICENSES", "resources"]
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def fetch(url: str, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    with urllib.request.urlopen(url, timeout=120) as resp, open(tmp, "wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            out.write(chunk)
-    os.replace(tmp, dest)
 
 
 def get_component(comp: dict, cache_dir: Path) -> Path:
@@ -69,24 +50,8 @@ def get_component(comp: dict, cache_dir: Path) -> Path:
 
 def extract_component(out: Path, comp: dict, archive: Path) -> None:
     runtime = out / "runtime"
-    if comp["kind"] == "python_embed":
-        dest = runtime / "python"
-        dest.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(archive) as zf:
-            zf.extractall(dest)
-        pth = dest / "python312._pth"
-        if pth.is_file():
-            text = pth.read_text(encoding="utf-8")
-            if "Lib\\site-packages" not in text:
-                pth.write_text(text + "\nLib\\site-packages\nimport site\n", encoding="utf-8")
-    else:
-        dest = runtime / "python" / "Lib" / "site-packages"
-        dest.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(archive) as zf:
-            zf.extractall(dest)
-    markers = runtime / ".installed"
-    markers.mkdir(parents=True, exist_ok=True)
-    (markers / (comp["filename"] + ".sha256")).write_text(comp["sha256"] + "\n", encoding="utf-8")
+    extract(comp, archive, runtime)
+    write_marker(runtime, comp)
 
 
 def copy_sources(out: Path) -> None:

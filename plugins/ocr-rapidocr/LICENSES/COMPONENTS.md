@@ -99,7 +99,43 @@ Every download is verified against the SHA-256 below before extraction.
 - `LICENSES/pyclipper-1.4.0/pyclipper-1.4.0.dist-info/licenses/LICENSE`
 
 ### pypdfium2 5.15.2 — BSD-3-Clause, Apache-2.0, dependency licenses
-- no license file shipped in the wheel; see PyPI metadata
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/abseil.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/agg23.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/dragonbox-Apache2-LLVM.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/dragonbox-Boost.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/fast_float.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/freetype.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/harfbuzz.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/highway.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/icu.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/lcms.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/libjpeg_turbo.ijg`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/libjpeg_turbo.md`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/libopenjpeg.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/libpng.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/libtiff.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/pdfium-binaries.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/pdfium.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/simdutf.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/zlib.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/SHARED/Apache-2.0.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/all_except_musl/llvm-libc.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/android/catapult.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/android/cpu_features.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/android/libunwind.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/cibw_musl/libgcc_and_libstdc++.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/pbin_and_sbuild/brotli.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/pbin_and_sbuild/libyuv.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/pbin_musl/musl.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/bigint.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/fdlibm.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/fp16.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/inspector_protocol.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/strongtalk.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/v8.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/LICENSES/Apache-2.0.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/LICENSES/BSD-3-Clause.txt`
+- `LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/LICENSES/CC-BY-4.0.txt`
 
 ### PyYAML 6.0.5 — MIT
 - `LICENSES/pyyaml-6.0.5/pyyaml-6.0.5.dist-info/licenses/LICENSE`

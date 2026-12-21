@@ -9,9 +9,28 @@ import json
 import os
 import sys
 import time
+import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LIMITS = {"max_input_bytes": 10485760, "max_output_chars": 20000000, "timeout_ms": 5000}
+
+# manifest.toml [limits] is the single source of truth for both the host's
+# handshake and this sidecar's runtime enforcement (#323).
+_FALLBACK_LIMITS = {"max_input_bytes": 10485760, "max_output_chars": 20000000, "timeout_ms": 5000}
+
+
+def _load_limits():
+    try:
+        with open(os.path.join(HERE, "manifest.toml"), "rb") as fh:
+            limits = tomllib.load(fh)["limits"]
+        return {k: int(limits[k]) for k in _FALLBACK_LIMITS}
+    except (OSError, KeyError, ValueError, tomllib.TOMLDecodeError):
+        return dict(_FALLBACK_LIMITS)
+
+
+LIMITS = _load_limits()
+# Enforcement is a soft wall-clock check between pages and after each engine
+# call: the host treats limits as plugin self-report (manifest.rs) and a hard
+# process kill would need host-side supervision. #328 measured A4 at ~2.1s.
 MODELS = {
     "det": "PP-OCRv6_det_small.onnx",
     "rec": "PP-OCRv6_rec_small.onnx",
