@@ -3,6 +3,7 @@ name = "rstxt-agent"
 version.workspace = true
 description = "Read-only agent interface: CLI + MCP (stdio) over the rstxt index"
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "rstxt-agent"

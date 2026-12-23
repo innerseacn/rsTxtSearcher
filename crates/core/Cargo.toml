@@ -3,6 +3,7 @@ name = "rstxt-core"
 version.workspace = true
 description = "Tantivy index + jieba tokenization + meta.db file registry"
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 jieba-rs = "0.11.0"

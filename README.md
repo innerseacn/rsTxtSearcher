@@ -16,8 +16,8 @@ rsTxtSearcher 是一个**完全在本机运行**的全文搜索工具：先把�
 - **支持常见文档**：纯文本和代码、CSV/TSV、Excel（xlsx/xls）、Word/PPT（docx/pptx 及老版 doc/ppt）、PDF 文字层。
 - **扫描件和图片**：可启用可选的 OCR 插件识别图片和扫描 PDF 里的文字；即使不启用，扫描件 PDF 也能按文件名搜到，并被单独标注出来。
 - **索引跟着文件走**：文件增删改后自动更新；也可以为某个目录单独建「就地索引」，索引数据就放在那个目录里。
-- **Windows 桌面集成**：托盘常驻、全局热键、开机自启、资源管理器右键「在此搜索」，以及 \`rstxt://\` 链接。
-- **给脚本用的只读工具**：\`rstxt-agent\` 提供命令行和 MCP 两种只读入口，方便把搜索结果接进别的工具。
+- **Windows 桌面集成**：托盘常驻、全局热键、开机自启、资源管理器右键「在此搜索」，以及 `rstxt://` 链接。
+- **给脚本用的只读工具**：`rstxt-agent` 提供命令行和 MCP 两种只读入口，方便把搜索结果接进别的工具。
 - **中英文界面与主题切换**。
 
 ## 下载安装
@@ -27,7 +27,7 @@ rsTxtSearcher 是一个**完全在本机运行**的全文搜索工具：先把�
 - GitHub（主站）：[Releases](https://github.com/innerseacn/rsTxtSearcher/releases)
 - cnb.cool（国内镜像）：[仓库页面](https://cnb.cool/innerseacn/rsTxtSearcher) 的 Releases
 
-每个版本附带 \`*_x64-setup.exe\` 和同名的 \`.sha256\` 校验文件，下载后可核对摘要。安装包**尚未做代码签名**，Windows 首次运行时可能弹出 SmartScreen 提示，确认来源后选择「仍要运行」即可。
+每个版本附带 `*_x64-setup.exe` 和同名的 `.sha256` 校验文件，下载后可核对摘要。安装包**尚未做代码签名**，Windows 首次运行时可能弹出 SmartScreen 提示，确认来源后选择「仍要运行」即可。
 
 ## 平台说明
 
@@ -39,18 +39,18 @@ rsTxtSearcher 是一个**完全在本机运行**的全文搜索工具：先把�
 
 ## 从源码构建
 
-项目把 Cargo 依赖随仓库一起放在 \`vendor/\`，前端依赖用 \`package-lock.json\` 锁定，因此构建默认离线：
+项目把 Cargo 依赖随仓库一起放在 `vendor/`，前端依赖用 `package-lock.json` 锁定，因此构建默认离线：
 
-\`\`\`sh
+```sh
 npm ci
 npm run tauri build
-\`\`\`
+```
 
-各系统需要的 WebKit/GTK 等环境准备见 [\`scripts/offline-setup.md\`](scripts/offline-setup.md)。
+各系统需要的 WebKit/GTK 等环境准备见 [`scripts/offline-setup.md`](scripts/offline-setup.md)。
 
 ## 隐私
 
-索引、\`meta.db\`、配置和日志都放在本机数据目录（默认 \`~/.rstxt/\`，可用 \`RSTXT_HOME\` 覆盖）。搜索和预览不上传任何内容，也没有账号或云服务。
+索引、`meta.db`、配置和日志都放在本机数据目录（默认 `~/.rstxt/`，可用 `RSTXT_HOME` 覆盖）。搜索和预览不上传任何内容，也没有账号或云服务。
 
 ## 致谢
 
@@ -60,7 +60,7 @@ npm run tauri build
 
 ### 开源依赖
 
-本项目站在很多优秀开源项目的肩膀上。主要直接依赖如下（完整清单见 \`Cargo.lock\`、\`package-lock.json\` 和 \`plugins/ocr-rapidocr/components.json\`）：
+本项目站在很多优秀开源项目的肩膀上。主要直接依赖如下（完整清单见 `Cargo.lock`、`package-lock.json` 和 `plugins/ocr-rapidocr/components.json`）：
 
 - **搜索与数据**：Tantivy、jieba-rs、SQLite（rusqlite）、Rayon、serde、serde_json、toml、chrono、jiff、tempfile
 - **文档解析**：chardetng、encoding_rs、calamine、cfb、quick-xml、unpdf、zip、md-5、sha1、sha2、aes、rc4、base64
@@ -69,6 +69,8 @@ npm run tauri build
 - **OCR 插件**：RapidOCR、ONNX Runtime、OpenCV、pypdfium2、numpy、Pillow、shapely、pyclipper、omegaconf、protobuf、flatbuffers，以及 requests、PyYAML、colorlog、certifi、charset-normalizer、idna、packaging、six、tqdm、urllib3、crc32c
 - **安装包**：NSIS 与 Tauri 的 NSIS 工具链
 
-感谢所有这些项目的作者和维护者。各依赖的许可证随源码一起保留在 \`vendor/\` 和 \`plugins/ocr-rapidocr/LICENSES/\`。
+感谢所有这些项目的作者和维护者。各依赖的许可证随源码一起保留在 `vendor/` 和 `plugins/ocr-rapidocr/LICENSES/`。
 
-项目本身目前尚未指定开源许可证。
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)。第三方依赖保留各自的许可证，详见上文致谢与 `vendor/`、`plugins/ocr-rapidocr/LICENSES/`。

@@ -3,6 +3,7 @@ name = "rstxt-plugins"
 version.workspace = true
 description = "Extension plugin host: manifest discovery, sidecar process, derived-text seam"
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 rstxt-core = { path = "../core" }

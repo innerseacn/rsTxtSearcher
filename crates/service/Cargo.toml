@@ -3,6 +3,7 @@ name = "rstxt-service"
 version.workspace = true
 description = "Directory walking, file watching, incremental index updates"
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 notify = "8.2.0"
