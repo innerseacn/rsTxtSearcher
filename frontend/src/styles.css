@@ -826,12 +826,12 @@ input:focus-visible,
 .set-section .set-inner { padding: var(--sp-3); display: flex; flex-direction: column; gap: var(--sp-2); }
 /* exclude block collapse (ticket 57) */
 .set-section h2.set-collapsible {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; gap: var(--sp-2);
   cursor: pointer; user-select: none;
 }
 .set-section h2.set-collapsible:hover { color: var(--accent); }
 .set-chevron {
-  flex: none; width: 7px; height: 7px; margin-left: var(--sp-2);
+  flex: none; width: 7px; height: 7px;
   border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
   transform: rotate(-45deg); /* ▸ collapsed */
 }
