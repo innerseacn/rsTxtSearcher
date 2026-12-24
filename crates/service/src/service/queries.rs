@@ -408,7 +408,7 @@ impl Service {
 
 /// Paths in one registry that the manifest declares and that still need
 /// derived-text recognition (#329).
-pub(super) fn claimed_old_files(
+pub(crate) fn claimed_old_files(
     reg: &Registry,
     claim: &PluginClaim,
 ) -> Result<Vec<PathBuf>, ServiceError> {

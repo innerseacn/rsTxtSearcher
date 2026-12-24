@@ -1,4 +1,6 @@
-732
+733
+# 2026-12-25: #329 round-2 review fix adds 1 cross-platform scanner test
+# (OCR failure keeps no_text_layer on the failed PDF row); measured WSL 733.
 # 2026-12-25: #329 review fixes add 3 cross-platform tests (row-level
 # no_text_layer for claimed PDFs, renderer hint condition, renderer PATH probe);
 # measured WSL 732.

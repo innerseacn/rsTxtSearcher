@@ -18,7 +18,7 @@ use crate::watcher::Watcher;
 
 mod control;
 mod errors;
-mod queries;
+pub(crate) mod queries;
 mod start;
 #[cfg(test)]
 mod tests;

@@ -210,7 +210,7 @@ export const pluginBootstrap = (
   confirm: boolean,
 ): Promise<PluginBootstrapResult> => invoke("plugin_bootstrap", { id, confirm });
 
-/** #323: import a prebuilt offline bundle — no network access involved. */
+/** #329: counts returned by one precise old-file recognition run. */
 export interface PluginReextractOut {
   indexed: number;
   still_failed: number;
@@ -221,6 +221,7 @@ export interface PluginReextractOut {
 export const pluginReextractOld = (id: string): Promise<PluginReextractOut> =>
   invoke("plugin_reextract_old", { id });
 
+/** #323: import a prebuilt offline bundle — no network access involved. */
 export const pluginImportOffline = (
   id: string,
   path: string,

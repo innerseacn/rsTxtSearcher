@@ -1082,3 +1082,111 @@ fn no_plugin_text_file_keeps_legacy_single_shard_shape() {
     assert_eq!(preview.text.as_deref(), Some("北京天安门 普通文本"));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// #329 review fix: a scanned PDF whose OCR derive fails must keep
+/// no_text_layer=1 in its failure row so claimed_old_files can retry it;
+/// encrypted, corrupt and text-layer PDF failures stay unclaimed.
+#[test]
+fn ocr_failed_scanned_pdf_keeps_no_text_layer_and_is_claimed_for_retry() {
+    use crate::service::queries::claimed_old_files;
+    use rstxt_parsers::ExtractError;
+    use rstxt_plugins::manifest::PluginManifest;
+    use rstxt_plugins::PluginClaim;
+
+    let base = std::env::temp_dir()
+        .join(format!("rstxt-ocr-failed-pdf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (mut scanner, _reader, corpus) =
+        scanner_with_plugin(&base, &[("ocr", "error_unknown", "")]);
+
+    let scan = corpus.join("scan.pdf");
+    let encrypted = corpus.join("encrypted.pdf");
+    let broken = corpus.join("broken.pdf");
+    let text = corpus.join("text.pdf");
+    for file in [&scan, &encrypted, &broken, &text] {
+        std::fs::write(file, b"%PDF-1.4 fake").unwrap();
+    }
+    scanner.begin_plugin_batch();
+    assert_eq!(
+        scanner
+            .store_extracted(
+                &scan,
+                1,
+                13,
+                None,
+                Ok(rstxt_parsers::Extracted {
+                    text: String::new(),
+                    truncated: false,
+                    no_text_layer: true,
+                }),
+            )
+            .unwrap_or_else(|_| panic!("store_extracted failed")),
+        UpdateOutcome::Failed,
+        "OCR engine error on a scanned PDF fails the file"
+    );
+    assert_eq!(
+        scanner
+            .store_extracted(&encrypted, 1, 13, None, Err(ExtractError::Encrypted))
+            .unwrap_or_else(|_| panic!("store_extracted failed")),
+        UpdateOutcome::Failed
+    );
+    assert_eq!(
+        scanner
+            .store_extracted(
+                &broken,
+                1,
+                13,
+                None,
+                Err(ExtractError::Parse("broken pdf".into()))
+            )
+            .unwrap_or_else(|_| panic!("store_extracted failed")),
+        UpdateOutcome::Failed
+    );
+    assert_eq!(
+        scanner
+            .store_extracted(
+                &text,
+                1,
+                13,
+                None,
+                Ok(rstxt_parsers::Extracted {
+                    text: "有文本层正文".into(),
+                    truncated: false,
+                    no_text_layer: false,
+                }),
+            )
+            .unwrap_or_else(|_| panic!("store_extracted failed")),
+        UpdateOutcome::Indexed
+    );
+    scanner.end_plugin_batch();
+    scanner.commit().unwrap();
+
+    let reg = fresh_registry(&base);
+    let scan_path = scan.to_string_lossy().into_owned();
+    let row = reg.get(&scan_path).unwrap().unwrap();
+    assert_eq!(row.status, FileStatus::Failed(FailReason::Parse));
+    assert!(row.no_text_layer, "failed OCR row must keep the scanned-PDF signal");
+    for file in [&encrypted, &broken, &text] {
+        let row = reg.get(&file.to_string_lossy()).unwrap().unwrap();
+        assert!(!row.no_text_layer, "{} must not carry no_text_layer", file.display());
+    }
+    assert_eq!(reg.list_failed().unwrap().len(), 3);
+
+    let manifest: PluginManifest = toml::from_str(r#"id = "ocr"
+version = "0.1.0"
+protocol_version = 1
+executable = "mock"
+
+[claims]
+extensions = ["rstxtimg"]
+categories = ["pdf"]
+no_text_layer = true
+"#).unwrap();
+    let claim = PluginClaim::new(&manifest);
+    assert_eq!(
+        claimed_old_files(&reg, &claim).unwrap(),
+        vec![std::path::PathBuf::from(scan_path)],
+        "only the failed scanned PDF is claimed for old-file retry"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

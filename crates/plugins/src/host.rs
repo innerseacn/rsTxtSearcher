@@ -365,9 +365,10 @@ impl PluginHost {
     }
 
     /// Produce derived text for one indexed path. Only for claimed paths with
-    /// no built-in body (#324). Startup/transport problems are logged and the
-    /// plugin is faulted without charging the file; declared engine errors
-    /// become `ExtractError::Plugin` so the scanner records a failure row.
+    /// no built-in body (#324). Startup/transport problems are logged, counted
+    /// as a failed call and the plugin is faulted (the claimed path is skipped
+    /// without a failure row); declared engine errors become `ExtractError::Plugin`
+    /// so the scanner records a failure row.
     ///
     /// Outside a batch (`!in_batch`, e.g. a watcher event) each call starts
     /// lazily and stops the process before returning (one-shot).

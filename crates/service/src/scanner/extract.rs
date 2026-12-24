@@ -217,7 +217,11 @@ impl Scanner {
                             Ok(segments) => segments,
                             Err(err) => {
                                 let reason = err.fail_reason().unwrap_or(FailReason::Parse);
-                                let err_rec = Self::record_for(path, mtime, size);
+                                let mut err_rec = Self::record_for(path, mtime, size);
+                                // #329: keep the scanned-PDF signal on a failed
+                                // derive row so precise old-file recognition can
+                                // retry it; non-scan failures keep no_text_layer=false.
+                                err_rec.no_text_layer = ext.no_text_layer;
                                 let registry_start = self.stage_start(Stage::Registry);
                                 let registered = self
                                     .record_failure(
