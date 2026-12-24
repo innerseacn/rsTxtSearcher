@@ -415,22 +415,24 @@ pub(super) fn claimed_old_files(
     let mut paths = Vec::new();
     for f in reg.list_unsupported_files()? {
         let path = PathBuf::from(&f.path);
-        if claim.claims(&path) {
+        // PDFs live in `files`, never in the unsupported ledger; a category
+        // claim must not pull a PDF row from here.
+        if category_for_path(&path) != Category::Pdf && claim.claims(&path) {
             paths.push(path);
         }
     }
-    if claim.no_text_layer() {
-        for f in reg.list_no_text_layer_files()? {
-            let path = PathBuf::from(&f.path);
-            if claim.claims(&path) {
-                paths.push(path);
-            }
+    for f in reg.list_no_text_layer_files()? {
+        let path = PathBuf::from(&f.path);
+        if f.no_text_layer && claim.claims(&path) {
+            paths.push(path);
         }
     }
     for f in reg.list_failed()? {
         let path = PathBuf::from(&f.path);
         let pdf = category_for_path(&path) == Category::Pdf;
-        if claim.claims(&path) && (!pdf || claim.no_text_layer()) {
+        // Only row-level scanned PDFs are plugin-claimed; encrypted, corrupt
+        // and text-layer PDF failures stay untouched in the failure ledger.
+        if claim.claims(&path) && (!pdf || f.no_text_layer) {
             paths.push(path);
         }
     }

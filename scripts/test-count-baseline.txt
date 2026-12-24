@@ -1,4 +1,7 @@
-729
+732
+# 2026-12-25: #329 review fixes add 3 cross-platform tests (row-level
+# no_text_layer for claimed PDFs, renderer hint condition, renderer PATH probe);
+# measured WSL 732.
 # 2026-12-24: #329 adds 3 cross-platform tests (plugin stats/recent_errors,
 # claimed_old_files selection, plugin reextract Busy); measured WSL 729.
 # 2026-12-21: #323 review fix adds 1 app test (offline bundle import);

@@ -675,6 +675,66 @@ no_text_layer = true
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// #329 review fix: for a category-based PDF claim with manifest
+/// `no_text_layer = true`, only rows carrying the registry signal
+/// `no_text_layer = 1` are claimed. Failed encrypted / corrupt / text-layer
+/// PDFs must stay in the failure ledger, and unsupported-ledger PDF rows are
+/// never pulled in by the category claim.
+#[test]
+fn claimed_old_files_uses_row_no_text_layer_for_failed_pdfs() {
+    use rstxt_core::registry::{FailReason, FileRecord, FileStatus, UnsupportedFile};
+    use rstxt_plugins::manifest::PluginManifest;
+    use rstxt_plugins::PluginClaim;
+
+    let base = std::env::temp_dir().join(format!(
+        "rstxt-svc-claimed-pdf-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let reg = Registry::open(&base.join("meta.db")).unwrap();
+    reg.record_unsupported(&UnsupportedFile {
+        ext: "png".into(), path: "/corpus/a.png".into(), size: 1, mtime: 1, seen_at: 1,
+    }).unwrap();
+    reg.record_unsupported(&UnsupportedFile {
+        ext: "pdf".into(), path: "/corpus/stale-unsupported.pdf".into(), size: 1, mtime: 1, seen_at: 1,
+    }).unwrap();
+    let rec = |path: &str, ext: &str, category: &str, status: FileStatus, no_text_layer: bool| FileRecord {
+        path: path.into(), ext: ext.into(), category: category.into(),
+        mtime_i64: 1, size: 1, indexed_at: Some(1), status,
+        fail_detail: None, failed_at: None, no_text_layer,
+    };
+    reg.upsert(&rec("/corpus/scan.pdf", "pdf", "pdf", FileStatus::Indexed, true)).unwrap();
+    reg.upsert(&rec("/corpus/scan-failed.pdf", "pdf", "pdf", FileStatus::Failed(FailReason::Parse), true)).unwrap();
+    reg.upsert(&rec("/corpus/encrypted.pdf", "pdf", "pdf", FileStatus::Failed(FailReason::Encrypted), false)).unwrap();
+    reg.upsert(&rec("/corpus/broken.pdf", "pdf", "pdf", FileStatus::Failed(FailReason::Parse), false)).unwrap();
+    reg.upsert(&rec("/corpus/text-failed.pdf", "pdf", "pdf", FileStatus::Failed(FailReason::Parse), false)).unwrap();
+    reg.upsert(&rec("/corpus/fail.png", "png", "image", FileStatus::Failed(FailReason::Parse), false)).unwrap();
+
+    let manifest: PluginManifest = toml::from_str(r#"id = "ocr"
+version = "0.1.0"
+protocol_version = 1
+executable = "sidecar"
+
+[claims]
+extensions = ["png"]
+categories = ["pdf"]
+no_text_layer = true
+"#).unwrap();
+    let claim = PluginClaim::new(&manifest);
+    let paths = super::queries::claimed_old_files(&reg, &claim).unwrap();
+    assert_eq!(
+        paths,
+        vec![
+            PathBuf::from("/corpus/a.png"),
+            PathBuf::from("/corpus/fail.png"),
+            PathBuf::from("/corpus/scan-failed.pdf"),
+            PathBuf::from("/corpus/scan.pdf"),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// #329: precise recognition never waits behind a running scan; it answers
 /// Busy so the UI can disable the button and retry.
 #[test]

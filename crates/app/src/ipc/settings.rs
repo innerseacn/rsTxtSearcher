@@ -47,6 +47,54 @@ pub struct PluginOut {
     pub env_system_pdf_renderer_required: bool,
 }
 
+/// #329: surface the "missing system PDF renderer" hint only when the
+/// manifest declares the requirement AND this host cannot provide one — the
+/// same two-part test as `env_os_mismatch` / `env_arch_mismatch`.
+fn env_system_pdf_renderer_missing(requires: bool, renderer_available: bool) -> bool {
+    requires && !renderer_available
+}
+
+/// #329: host-detectable system PDF renderers. The app's own PDF text-layer
+/// extraction is pure-Rust `unpdf` (not a system renderer), so a plugin
+/// declaring `requires_system_pdf_renderer` depends on a renderer supplied
+/// by the OS / system packages: poppler (`pdftoppm`, `pdftocairo`) or
+/// MuPDF (`mutool`) on PATH. Plugins that bundle their own renderer (e.g.
+/// pypdfium2) declare `requires_system_pdf_renderer = false`.
+const SYSTEM_PDF_RENDERERS: &[&str] = &["pdftoppm", "pdftocairo", "mutool"];
+
+fn system_pdf_renderer_available() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+    SYSTEM_PDF_RENDERERS.iter().any(|name| {
+        executable_in_dirs(
+            &format!("{name}{}", std::env::consts::EXE_SUFFIX),
+            &dirs,
+        )
+    })
+}
+
+fn executable_in_dirs(name: &str, dirs: &[std::path::PathBuf]) -> bool {
+    dirs.iter().any(|dir| {
+        let Ok(meta) = std::fs::metadata(dir.join(name)) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
+}
+
 #[tauri::command]
 pub fn plugin_list(
     app: AppHandle,
@@ -68,6 +116,7 @@ pub fn plugin_list(
         .as_ref()
         .map(|s| s.plugin_stats())
         .unwrap_or_default();
+    let renderer_available = system_pdf_renderer_available();
     Ok(discovered
         .into_iter()
         .map(|d| {
@@ -88,7 +137,10 @@ pub fn plugin_list(
                     .arch
                     .as_deref()
                     .is_some_and(|arch| arch != std::env::consts::ARCH),
-                env_system_pdf_renderer_required: d.manifest.requires_system_pdf_renderer,
+                env_system_pdf_renderer_required: env_system_pdf_renderer_missing(
+                    d.manifest.requires_system_pdf_renderer,
+                    renderer_available,
+                ),
                 stats: stats.get(&id).copied().unwrap_or_default(),
                 recent_errors: rstxt_plugins::manifest::recent_errors(&plugins_log, &id, 2),
                 log_path: plugins_log.display().to_string(),
@@ -470,5 +522,45 @@ use crate::ipc::test_support::scratch;
             a.scan_relevant_eq(&b),
             "#250: switching libraries needs an explicit restart, not a silent service swap"
         );
+    }
+
+    /// #329 review fix: the renderer hint needs both the manifest declaration
+    /// and an unsatisfied host environment, just like os/arch mismatches.
+    #[test]
+    fn env_system_pdf_renderer_missing_requires_manifest_and_host() {
+        assert!(!env_system_pdf_renderer_missing(false, false));
+        assert!(!env_system_pdf_renderer_missing(false, true));
+        assert!(
+            !env_system_pdf_renderer_missing(true, true),
+            "a host with a system renderer must not show the missing-dependency hint"
+        );
+        assert!(env_system_pdf_renderer_missing(true, false));
+    }
+
+    #[test]
+    fn system_pdf_renderer_probe_only_counts_executable_cli_renderers() {
+        let dir = scratch("cfg329-renderer");
+        let name = format!("pdftoppm{}", std::env::consts::EXE_SUFFIX);
+        let exe = dir.join(&name);
+        let dirs = vec![dir.clone()];
+        assert!(!executable_in_dirs(&name, &dirs));
+
+        std::fs::write(&exe, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                !executable_in_dirs(&name, &dirs),
+                "a non-executable file is not a renderer"
+            );
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(executable_in_dirs(&name, &dirs));
+        assert!(!executable_in_dirs(
+            &format!("mutool{}", std::env::consts::EXE_SUFFIX),
+            &dirs
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
