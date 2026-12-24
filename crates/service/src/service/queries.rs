@@ -3,13 +3,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
-use rstxt_core::registry::{FileRecord, FileStatus, UnsupportedExt, UnsupportedFile};
+use rstxt_core::category::{category_for_path, Category};
+use rstxt_core::registry::{FileRecord, FileStatus, Registry, UnsupportedExt, UnsupportedFile};
+use rstxt_plugins::manifest::PluginManifest;
+use rstxt_plugins::{PluginClaim, PluginStats};
 use rstxt_core::unindexed::UnindexedSource;
 use rstxt_core::unindexed::{self, UnindexedFile, UnindexedGroup, UNINDEXED_GROUPS};
 
-use crate::scanner::{
-    ReparseCounts, UpdateOutcome,
-};
+use crate::scanner::{ReparseCounts, ScanProgress, Scanner, UpdateOutcome};
 
 use super::{Service, ServiceError, UnlockError, ReparseError};
 
@@ -304,6 +305,60 @@ impl Service {
             .collect())
     }
 
+    /// In-memory per-plugin counters since this process started (#329).
+    pub fn plugin_stats(&self) -> BTreeMap<String, PluginStats> {
+        self.plugin_host.stats()
+    }
+
+    /// #329: precise old-file recognition for one built-in plugin. Only files
+    /// the manifest declares (unsupported images, scanned PDFs with
+    /// no_text_layer, and previously failed paths still matching the claim)
+    /// are force-extracted; no full rebuild and no other plugin's index is
+    /// touched. Runs through the scanner's single-commit re-extract loop with
+    /// progress events, across the global library and every in-place library.
+    /// Answers ReparseError::Busy while a scan owns any scanner.
+    pub fn reextract_plugin(
+        &self,
+        manifest: &PluginManifest,
+        emit: impl Fn(&ScanProgress),
+    ) -> Result<ReparseCounts, ReparseError> {
+        let claim = PluginClaim::new(manifest);
+        let Some(scanner) = self.scanner_try() else {
+            return Err(ReparseError::Busy);
+        };
+        let global_paths = claimed_old_files(scanner.registry(), &claim).map_err(ReparseError::Service)?;
+        let mut locals: Vec<(std::sync::Arc<std::sync::Mutex<Scanner>>, Vec<PathBuf>)> = Vec::new();
+        for local in &self.local_indexes {
+            let reg = local.report_registry.lock().unwrap_or_else(PoisonError::into_inner);
+            let paths = claimed_old_files(&reg, &claim).map_err(ReparseError::Service)?;
+            drop(reg);
+            if !paths.is_empty() {
+                locals.push((std::sync::Arc::clone(&local.scanner), paths));
+            }
+        }
+        let mut total = ReparseCounts::default();
+        let mut run = |mut guard: std::sync::MutexGuard<'_, Scanner>, paths: Vec<PathBuf>| -> Result<(), ReparseError> {
+            guard.begin_plugin_batch();
+            let res = guard.reextract_many_with_progress(&paths, &emit);
+            guard.end_plugin_batch();
+            let c = res?;
+            total.indexed += c.indexed;
+            total.still_failed += c.still_failed;
+            total.gone += c.gone;
+            Ok(())
+        };
+        run(scanner, global_paths)?;
+        for (arc, paths) in locals {
+            let guard = match arc.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(g)) => PoisonError::into_inner(g),
+                Err(std::sync::TryLockError::WouldBlock) => return Err(ReparseError::Busy),
+            };
+            run(guard, paths)?;
+        }
+        Ok(total)
+    }
+
     /// #130: unlock one encrypted file with a password and re-index it, a
     /// forced single-file re-extract (the scanner's mtime+size skip would
     /// otherwise never retry it). The password lives in process memory for
@@ -349,4 +404,37 @@ impl Service {
             .collect();
         Ok(scanner.reextract_many(&paths)?)
     }
+}
+
+/// Paths in one registry that the manifest declares and that still need
+/// derived-text recognition (#329).
+pub(super) fn claimed_old_files(
+    reg: &Registry,
+    claim: &PluginClaim,
+) -> Result<Vec<PathBuf>, ServiceError> {
+    let mut paths = Vec::new();
+    for f in reg.list_unsupported_files()? {
+        let path = PathBuf::from(&f.path);
+        if claim.claims(&path) {
+            paths.push(path);
+        }
+    }
+    if claim.no_text_layer() {
+        for f in reg.list_no_text_layer_files()? {
+            let path = PathBuf::from(&f.path);
+            if claim.claims(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    for f in reg.list_failed()? {
+        let path = PathBuf::from(&f.path);
+        let pdf = category_for_path(&path) == Category::Pdf;
+        if claim.claims(&path) && (!pdf || claim.no_text_layer()) {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }

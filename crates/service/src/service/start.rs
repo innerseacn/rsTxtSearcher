@@ -221,6 +221,7 @@ impl Service {
             local_indexes,
             local_roots,
             global_roots,
+            plugin_host,
         };
 
         // initial full scan: flag flips synchronously, so status() never

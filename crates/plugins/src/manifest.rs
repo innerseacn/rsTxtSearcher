@@ -137,6 +137,47 @@ pub fn log_line(log_path: &Path, message: &str) {
     }
 }
 
+/// Last `limit` error summaries for one plugin from `plugins.log` (#329).
+/// Lines use the existing `[ts] plugin <id> ...` shape written by `log_line`;
+/// both startup/transport faults (`faulted:`) and declared engine errors
+/// (`engine_error:`) count. Read from the tail only, bounded so a large log
+/// never stalls the settings page, and returned oldest-first for display.
+pub fn recent_errors(log_path: &Path, id: &str, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(raw) = std::fs::read(log_path) else {
+        return Vec::new();
+    };
+    const TAIL_BYTES: usize = 128 * 1024;
+    let tail = if raw.len() > TAIL_BYTES {
+        &raw[raw.len() - TAIL_BYTES..]
+    } else {
+        &raw[..]
+    };
+    let text = String::from_utf8_lossy(tail);
+    let prefix = format!("plugin {id} ");
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(body) = line.split_once("] ").map(|(_, rest)| rest) else {
+            continue;
+        };
+        if !body.starts_with(&prefix) {
+            continue;
+        }
+        let summary = &body[prefix.len()..];
+        if !(summary.starts_with("faulted:") || summary.starts_with("engine_error:")) {
+            continue;
+        }
+        let excerpt: String = summary.chars().take(160).collect();
+        out.push(excerpt);
+        if out.len() > limit {
+            out.remove(0);
+        }
+    }
+    out
+}
+
 pub fn load(dir: &Path) -> Result<PluginManifest, String> {
     let text = std::fs::read_to_string(dir.join("manifest.toml"))
         .map_err(|e| format!("manifest.toml: {e}"))?;

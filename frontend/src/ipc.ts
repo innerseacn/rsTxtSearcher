@@ -156,6 +156,21 @@ export interface PluginRuntimeInfo {
   bootstrap_available: boolean;
 }
 
+/** #329: per-plugin in-memory counters since the app process started. */
+export interface PluginStats {
+  files: number;
+  ok: number;
+  failed: number;
+  elapsed_ms: number;
+}
+
+/** #329: self-reported per-file ceilings from manifest.toml. */
+export interface PluginLimits {
+  max_input_bytes: number;
+  max_output_chars: number;
+  timeout_ms: number;
+}
+
 /** #319: one first-party plugin as seen by the settings page. */
 export interface PluginInfo {
   id: string;
@@ -167,6 +182,16 @@ export interface PluginInfo {
   enabled: boolean;
   values: Record<string, string>;
   runtime: PluginRuntimeInfo;
+  /** #329: display data for the plugin management card. */
+  limits: PluginLimits;
+  stats: PluginStats;
+  recent_errors: string[];
+  log_path: string;
+  env_os: string | null;
+  env_arch: string | null;
+  env_os_mismatch: boolean;
+  env_arch_mismatch: boolean;
+  env_system_pdf_renderer_required: boolean;
 }
 
 /** #323: result of one confirmed online bootstrap run. */
@@ -186,6 +211,16 @@ export const pluginBootstrap = (
 ): Promise<PluginBootstrapResult> => invoke("plugin_bootstrap", { id, confirm });
 
 /** #323: import a prebuilt offline bundle — no network access involved. */
+export interface PluginReextractOut {
+  indexed: number;
+  still_failed: number;
+  gone: number;
+}
+
+/** #329: recognize old files declared by one plugin after explicit user click. */
+export const pluginReextractOld = (id: string): Promise<PluginReextractOut> =>
+  invoke("plugin_reextract_old", { id });
+
 export const pluginImportOffline = (
   id: string,
   path: string,

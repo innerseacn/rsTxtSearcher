@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::AppState;
 
@@ -481,6 +481,56 @@ pub async fn plugin_import_offline(
     tauri::async_runtime::spawn_blocking(move || import_offline_bundle(&data_dir, &id, &path))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// #329: result of recognizing old files declared by one plugin. Counts come
+/// straight from the scanner's UpdateOutcome buckets.
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginReextractOut {
+    pub indexed: usize,
+    pub still_failed: usize,
+    pub gone: usize,
+}
+
+/// #329: precise old-file recognition for one built-in plugin, launched only
+/// by an explicit user click after saving an enabled/parameter change. Only
+/// files matching the manifest claim (unsupported images, scanned PDFs with
+/// no text layer, and previously failed claimed paths) are force-extracted;
+/// progress flows through the existing scan_progress event.
+#[tauri::command]
+pub async fn plugin_reextract_old(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<PluginReextractOut, String> {
+    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+        return Err(format!("invalid plugin id: {id}"));
+    }
+    let data_dir = state
+        .config_path
+        .parent()
+        .ok_or("config has no parent")?
+        .to_path_buf();
+    let manifest = rstxt_plugins::manifest::load(&data_dir.join("plugins").join(&id))
+        .map_err(|e| format!("plugin {id} is not installed: {e}"))?;
+    let emit = |p: &rstxt_service::scanner::ScanProgress| {
+        let _ = app.emit("scan_progress", super::system::ProgressOut::from(p));
+    };
+    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    let Some(s) = slot.as_ref() else {
+        return Err("service_unavailable".into());
+    };
+    match s.reextract_plugin(&manifest, emit) {
+        Ok(c) => Ok(PluginReextractOut {
+            indexed: c.indexed,
+            still_failed: c.still_failed,
+            gone: c.gone,
+        }),
+        Err(e) => Err(match e {
+            rstxt_service::service::ReparseError::Busy => "scan_in_progress".into(),
+            rstxt_service::service::ReparseError::Service(se) => se.to_string(),
+        }),
+    }
 }
 
 #[cfg(test)]

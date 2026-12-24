@@ -118,35 +118,6 @@
               <label class="lbl" for="context-menu-enabled">{{ tr("labelContextMenu") }}</label>
             </div>
             <div class="set-hint">{{ tr("contextMenuHint") }}</div>
-            <div class="set-hint">{{ tr("pluginsHint") }}</div>
-            <div v-if="pluginForms.length === 0" class="set-hint">{{ tr("pluginsNone") }}</div>
-            <template v-for="p in pluginForms" :key="p.id">
-              <div class="set-row">
-                <input type="checkbox" :id="'plugin-' + p.id + '-enabled'" :checked="p.enabled" :disabled="p.busy" @change="onPluginEnableChange(p, $event)" />
-                <label :for="'plugin-' + p.id + '-enabled'">{{ p.id }} v{{ p.version }}</label>
-              </div>
-              <div class="set-hint plugin-status">
-                <span v-if="p.runtime.total === 0">{{ tr("pluginNoRuntime") }}</span>
-                <span v-else-if="p.runtime.ready">{{ tr("pluginRuntimeReady", { total: p.runtime.total }) }}</span>
-                <span v-else>{{ tr("pluginRuntimeMissing", { n: p.runtime.missing.length, total: p.runtime.total }) }}</span>
-                <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy || !p.runtime.bootstrap_available" @click="onBootstrapClick(p)">{{ p.busy ? tr("pluginBootstrapping") : tr("pluginBootstrapBtn") }}</button>
-                <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy" @click="onImportOfflineClick(p)">{{ tr("pluginImportOfflineBtn") }}</button>
-                <button v-if="p.runtime.licenses_dir" type="button" class="set-btn small" @click="openPluginLicenses(p)">{{ tr("pluginLicensesBtn") }}</button>
-              </div>
-              <div class="set-hint plugin-error" :hidden="!p.error">{{ p.error }}</div>
-              <div class="set-row" v-for="opt in p.options" :key="p.id + '-' + opt.key">
-                <label :for="'plugin-' + p.id + '-' + opt.key">{{ opt.key }}</label>
-                <input v-if="isBoolOption(opt)" type="checkbox" :id="'plugin-' + p.id + '-' + opt.key" :checked="opt.value === 'true'" @change="opt.value = ($event.target as HTMLInputElement).checked ? 'true' : 'false'" />
-                <input v-else :type="isNumberOption(opt) ? 'number' : 'text'" :id="'plugin-' + p.id + '-' + opt.key" :value="opt.value" @input="opt.value = ($event.target as HTMLInputElement).value" />
-              </div>
-              <details v-if="p.runtime.components.length > 0" class="set-hint plugin-licenses">
-                <summary>{{ tr("pluginComponentsSummary", { n: p.runtime.components.length }) }}</summary>
-                <ul>
-                  <li v-for="c in p.runtime.components" :key="c.filename">{{ c.name }} {{ c.version }} — {{ c.license }} — {{ tr(c.installed ? "pluginCompInstalled" : "pluginCompMissing") }}</li>
-                </ul>
-                <div>{{ tr("pluginModelLicenseHint") }}</div>
-              </details>
-            </template>
             <div class="set-row">
               <span id="set-status">{{ statusText }}</span>
               <button type="button" class="set-btn" @click="scanNowClick">{{ tr("scanNowBtn") }}</button>
@@ -161,8 +132,81 @@
             </template>
           </div>
         </div>
+
+      <div class="set-section" id="sec-plugins" :ref="(el) => setSectionEl('sec-plugins', el)">
+        <h2 class="set-collapsible" role="button" :aria-expanded="openSections['sec-plugins'] ? 'true' : 'false'" tabindex="0" @click="toggleSection('sec-plugins')" @keydown="onSectionKey($event, 'sec-plugins')"><span class="set-chevron" aria-hidden="true"></span>{{ tr("secPlugins") }}</h2>
+        <div class="set-inner" :hidden="!openSections['sec-plugins']">
+          <div class="set-hint">{{ tr("pluginsHint") }}</div>
+          <div v-if="pluginForms.length === 0" class="set-hint">{{ tr("pluginsNone") }}</div>
+          <div v-for="p in pluginForms" :key="p.id" class="plugin-card">
+            <div class="pc-head">
+              <input type="checkbox" :id="'plugin-' + p.id + '-enabled'" :checked="p.enabled" :disabled="p.busy" @change="onPluginEnableChange(p, $event)" />
+              <span class="pc-title"><label :for="'plugin-' + p.id + '-enabled'">{{ pluginTitle(p) }}</label></span>
+              <span class="pc-ver">{{ p.id }} v{{ p.version }}</span>
+              <span class="pc-state" :class="pluginStateClass(p)">{{ pluginStateText(p) }}</span>
+            </div>
+            <div v-if="p.runtime.ready && (p.enabled || p.stats.files > 0 || p.stats.failed > 0)" class="pc-metrics">
+              <span class="m">{{ tr("pluginMetricsSinceStart") }}</span>
+              <span class="m">{{ tr("pluginMetricsFiles", { n: p.stats.files }) }}</span>
+              <span class="m">{{ tr("pluginMetricsOk", { n: p.stats.ok }) }}</span>
+              <span class="m">{{ tr("pluginMetricsFailed", { n: p.stats.failed }) }}</span>
+              <span class="m">{{ tr("pluginMetricsElapsed", { secs: (p.stats.elapsed_ms / 1000).toFixed(1) }) }}</span>
+            </div>
+            <div v-if="p.needsReindex" class="pc-banner reindex">
+              <span>{{ tr("pluginReindexHint") }}</span>
+              <span class="spacer"></span>
+              <button type="button" class="set-btn small" :disabled="scanning || p.reindexing" @click="onReindexClick(p)">{{ p.reindexing ? tr("pluginReindexing") : tr("pluginReindexBtn") }}</button>
+            </div>
+            <div v-if="p.recentErrors.length > 0" class="pc-banner error">
+              <div>
+                <div>{{ tr("pluginRecentErrors", { n: p.recentErrors.length }) }}</div>
+                <div v-for="(line, idx) in p.recentErrors" :key="idx" class="err-line">{{ line }}</div>
+              </div>
+              <span class="spacer"></span>
+              <button type="button" class="set-btn small" @click="openPluginLog(p)">{{ tr("pluginOpenLogBtn") }}</button>
+            </div>
+            <div class="pc-actions">
+              <button v-if="p.runtime.ready && p.recentErrors.length === 0 && p.logPath" type="button" class="set-btn small" @click="openPluginLog(p)">{{ tr("pluginOpenLogBtn") }}</button>
+              <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy || !p.runtime.bootstrap_available" @click="onBootstrapClick(p)">{{ p.busy ? tr("pluginBootstrapping") : tr("pluginBootstrapBtn") }}</button>
+              <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy" @click="onImportOfflineClick(p)">{{ tr("pluginImportOfflineBtn") }}</button>
+              <button v-if="p.runtime.licenses_dir" type="button" class="set-btn small" @click="openPluginLicenses(p)">{{ tr("pluginLicensesBtn") }}</button>
+            </div>
+            <div v-if="p.error" class="set-hint plugin-error">{{ p.error }}</div>
+            <details class="pc-details">
+              <summary>{{ tr("pluginDetailsSummary") }}</summary>
+              <dl class="pc-grid">
+                <dt>{{ tr("pluginScopeLabel") }}</dt>
+                <dd>{{ pluginScopeText(p) }}</dd>
+                <dt>{{ tr("pluginLimitsLabel") }}</dt>
+                <dd>{{ pluginLimitsText(p) }}</dd>
+                <dt>{{ tr("pluginRuntimeLabel") }}</dt>
+                <dd v-if="p.runtime.total === 0">{{ tr("pluginNoRuntime") }}</dd>
+                <dd v-else-if="p.runtime.ready">{{ tr("pluginRuntimeReady", { total: p.runtime.total }) }}</dd>
+                <dd v-else>{{ tr("pluginRuntimeMissing", { n: p.runtime.missing.length, total: p.runtime.total }) }}</dd>
+              </dl>
+              <div v-if="p.envOsMismatch || p.envArchMismatch || p.envSystemPdfRendererRequired" class="pc-sub">
+                <div v-if="p.envOsMismatch">{{ tr("pluginEnvOs", { os: p.envOs ?? "?" }) }}</div>
+                <div v-if="p.envArchMismatch">{{ tr("pluginEnvArch", { arch: p.envArch ?? "?" }) }}</div>
+                <div v-if="p.envSystemPdfRendererRequired">{{ tr("pluginEnvPdfRenderer") }}</div>
+              </div>
+              <div class="pc-opt" v-for="opt in p.options" :key="p.id + '-' + opt.key">
+                <label :for="'plugin-' + p.id + '-' + opt.key">{{ opt.key }}</label>
+                <input v-if="isBoolOption(opt)" type="checkbox" :id="'plugin-' + p.id + '-' + opt.key" :checked="opt.value === 'true'" @change="opt.value = ($event.target as HTMLInputElement).checked ? 'true' : 'false'" />
+                <input v-else :type="isNumberOption(opt) ? 'number' : 'text'" :id="'plugin-' + p.id + '-' + opt.key" :value="opt.value" @input="opt.value = ($event.target as HTMLInputElement).value" />
+              </div>
+              <details v-if="p.runtime.components.length > 0" class="pc-sub">
+                <summary>{{ tr("pluginComponentsSummary", { n: p.runtime.components.length }) }}</summary>
+                <ul>
+                  <li v-for="c in p.runtime.components" :key="c.filename">{{ c.name }} {{ c.version }} — {{ c.license }} — {{ tr(c.installed ? "pluginCompInstalled" : "pluginCompMissing") }}</li>
+                </ul>
+                <div>{{ tr("pluginModelLicenseHint") }}</div>
+              </details>
+            </details>
+          </div>
+        </div>
       </div>
     </div>
+  </div>
   </template>
 </template>
 
@@ -201,10 +245,12 @@ import {
   configSet,
   dataDir,
   hotkeyCheck,
+  openFile,
   platform,
   pluginBootstrap,
   pluginImportOffline,
   pluginList,
+  pluginReextractOld,
   pointerStatus as fetchPointerStatus,
   relocateStorage,
   restartApp,
@@ -214,7 +260,9 @@ import {
   type Config,
   type HotkeyCheckStatus,
   type PluginInfo,
+  type PluginLimits,
   type PluginRuntimeInfo,
+  type PluginStats,
   type PointerStatus,
   type Status,
 } from "../ipc";
@@ -244,11 +292,20 @@ const sections: { id: string; key: TKey }[] = [
   { id: "sec-storage", key: "secStorage" },
   { id: "sec-appearance", key: "secAppearance" },
   { id: "sec-service", key: "secService" },
+  { id: "sec-plugins", key: "secPlugins" },
 ];
 const sectionIds = sections.map((s) => s.id);
 
 type PluginOptionForm = { key: string; kind: string; default: string | null; value: string };
-type PluginForm = { id: string; version: string; enabled: boolean; options: PluginOptionForm[]; runtime: PluginRuntimeInfo; busy: boolean; error: string };
+type PluginForm = {
+  id: string; version: string; enabled: boolean; options: PluginOptionForm[];
+  runtime: PluginRuntimeInfo; busy: boolean; error: string;
+  extensions: string[]; noTextLayer: boolean;
+  limits: PluginLimits; stats: PluginStats; recentErrors: string[]; logPath: string;
+  envOs: string | null; envArch: string | null;
+  envOsMismatch: boolean; envArchMismatch: boolean; envSystemPdfRendererRequired: boolean;
+  needsReindex: boolean; reindexing: boolean;
+};
 
 const loading = ref(true);
 const errorText = ref("");
@@ -273,6 +330,7 @@ const watchEnabled = ref(true);
 const scanInterval = ref<string>("1h");
 const contextMenu = ref(false);
 const pluginForms = ref<PluginForm[]>([]);
+const scanning = ref(false);
 const statusText = ref("");
 const autostartChecked = ref(false);
 const autostartBusy = ref(false);
@@ -421,6 +479,65 @@ async function onImportOfflineClick(p: PluginForm): Promise<void> {
     p.busy = false;
   }
 }
+function pluginTitle(p: PluginForm): string {
+  return p.id === "ocr-rapidocr" ? tr("pluginTitleOcr") : p.id;
+}
+function pluginStateClass(p: PluginForm): string {
+  if (p.runtime.total > 0 && !p.runtime.ready) return "warn";
+  if (p.recentErrors.length > 0) return "danger";
+  return p.enabled ? "ok" : "idle";
+}
+function pluginStateText(p: PluginForm): string {
+  if (p.runtime.total > 0 && !p.runtime.ready) {
+    return tr("pluginStateMissing", { installed: p.runtime.installed, total: p.runtime.total });
+  }
+  if (p.recentErrors.length > 0) return tr("pluginStateError");
+  return tr(p.enabled ? "pluginStateOk" : "pluginStateIdle");
+}
+function pluginScopeText(p: PluginForm): string {
+  const parts: string[] = [];
+  if (p.extensions.length > 0) parts.push(tr("pluginScopeImages", { exts: p.extensions.join("/") }));
+  if (p.noTextLayer) parts.push(tr("pluginScopeScanPdf"));
+  return parts.join(tr("pluginScopeSep"));
+}
+function pluginLimitsText(p: PluginForm): string {
+  const mb = Math.round(p.limits.max_input_bytes / 1048576);
+  const wan = Math.round(p.limits.max_output_chars / 10000);
+  const secs = Math.round(p.limits.timeout_ms / 1000);
+  return [
+    tr("pluginMaxInput", { mb }),
+    tr("pluginMaxOutput", { wan }),
+    tr("pluginTimeout", { secs }),
+  ].join(" · ");
+}
+async function openPluginLog(p: PluginForm): Promise<void> {
+  if (!p.logPath) return;
+  try {
+    await openFile(p.logPath);
+  } catch {
+    // ignore
+  }
+}
+async function onReindexClick(p: PluginForm): Promise<void> {
+  if (scanning.value || p.reindexing) return;
+  p.reindexing = true;
+  p.error = "";
+  try {
+    await pluginReextractOld(p.id);
+    p.needsReindex = false;
+    const fresh = await pluginList();
+    const found = fresh.find((x) => x.id === p.id);
+    if (found) {
+      p.stats = found.stats;
+      p.recentErrors = found.recent_errors;
+      p.runtime = found.runtime;
+    }
+  } catch (e) {
+    p.error = tr("pluginReindexFailed") + String(e);
+  } finally {
+    p.reindexing = false;
+  }
+}
 async function openPluginLicenses(p: PluginForm): Promise<void> {
   if (!p.runtime.licenses_dir) return;
   try {
@@ -465,9 +582,11 @@ function buildNext(): Config {
 async function loadStatus(): Promise<void> {
   try {
     const st: Status = await serviceStatus();
+    scanning.value = st.state === "scanning";
     const key = ("state" + st.state.charAt(0).toUpperCase() + st.state.slice(1)) as TKey;
     statusText.value = tr(key);
   } catch {
+    scanning.value = false;
     statusText.value = tr("statusUnknown");
   }
 }
@@ -652,9 +771,20 @@ async function saveForm(): Promise<ConsequencePlan> {
   return plan;
 }
 async function onSaveClick(): Promise<void> {
+  // #329: compare the newly submitted plugin settings against the last
+  // saved snapshot (initialJson), not against the live form — the form is
+  // already edited by the time the user clicks Save.
+  const before: Record<string, unknown> = JSON.parse(initialJson.value || "{}").plugins ?? {};
   try {
     const plan = await saveForm();
-    await load({ saved: true, plan });
+    const after = buildNext().plugins ?? {};
+    const reindexIds = new Set<string>();
+    for (const [id, entry] of Object.entries(after)) {
+      if (JSON.stringify(before[id]) !== JSON.stringify(entry) && entry.enabled) {
+        reindexIds.add(id);
+      }
+    }
+    await load({ saved: true, plan, reindexIds });
   } catch (e) {
     saveErr.value = tr("saveFailed") + String(e);
   }
@@ -698,7 +828,7 @@ async function changeStoragePath(): Promise<void> {
   }
 }
 
-async function load(opts?: { saved?: boolean; plan?: ConsequencePlan }): Promise<void> {
+async function load(opts?: { saved?: boolean; plan?: ConsequencePlan; reindexIds?: Set<string> }): Promise<void> {
   loading.value = true;
   errorText.value = "";
   savedMsg.value = "";
@@ -745,9 +875,29 @@ async function load(opts?: { saved?: boolean; plan?: ConsequencePlan }): Promise
       runtime: p.runtime,
       busy: false,
       error: "",
+      extensions: p.extensions,
+      noTextLayer: p.no_text_layer,
+      limits: p.limits,
+      stats: p.stats,
+      recentErrors: p.recent_errors,
+      logPath: p.log_path,
+      envOs: p.env_os,
+      envArch: p.env_arch,
+      envOsMismatch: p.env_os_mismatch,
+      envArchMismatch: p.env_arch_mismatch,
+      envSystemPdfRendererRequired: p.env_system_pdf_renderer_required,
+      needsReindex: opts?.reindexIds?.has(p.id) ?? false,
+      reindexing: false,
     }));
     sectionIds.forEach((id) => { openSections[id] = false; });
     activeToc.value = "sec-roots";
+    // #329: keep the Plugins section open after a save that changed a plugin,
+    // so the old-file recognition banner is immediately visible.
+    if (opts?.reindexIds && opts.reindexIds.size > 0) {
+      openSections["sec-plugins"] = true;
+      activeToc.value = "sec-plugins";
+      void nextTick(() => jumpToSection("sec-plugins"));
+    }
     initialJson.value = JSON.stringify(buildNext());
     if (opts?.saved) savedMsg.value = tr(savedTipKey(opts.plan));
     loading.value = false;

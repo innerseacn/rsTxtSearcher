@@ -29,10 +29,29 @@ pub struct PluginOut {
     pub values: BTreeMap<String, String>,
     /// #323: pinned runtime components + installed markers for the settings page.
     pub runtime: super::plugins::PluginRuntimeOut,
+    /// #329: self-reported per-file ceilings from the manifest (never enforced
+    /// by the host).
+    pub limits: rstxt_plugins::manifest::Limits,
+    /// #329: in-memory counters since this process started.
+    pub stats: rstxt_plugins::PluginStats,
+    /// #329: last 1-2 error summaries parsed from logs/plugins.log.
+    pub recent_errors: Vec<String>,
+    /// #329: path to logs/plugins.log for the "open log file" action.
+    pub log_path: String,
+    /// #329: technical environment requirements, surfaced in the UI only when
+    /// the current machine does not satisfy them (no Chinese text in Rust).
+    pub env_os: Option<String>,
+    pub env_arch: Option<String>,
+    pub env_os_mismatch: bool,
+    pub env_arch_mismatch: bool,
+    pub env_system_pdf_renderer_required: bool,
 }
 
 #[tauri::command]
-pub fn plugin_list(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<PluginOut>, String> {
+pub fn plugin_list(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<PluginOut>, String> {
     let cfg = config::load(&state.config_path).unwrap_or_default();
     let data_dir = state
         .config_path
@@ -40,17 +59,40 @@ pub fn plugin_list(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<Plu
         .ok_or("config has no parent")?
         .to_path_buf();
     super::plugins::ensure_bundled_plugins(&app, &data_dir);
-    let discovered = rstxt_plugins::discover(
-        &data_dir.join("plugins"),
-        &data_dir.join("logs").join("plugins.log"),
-    );
+    let plugins_log = data_dir.join("logs").join("plugins.log");
+    let discovered = rstxt_plugins::discover(&data_dir.join("plugins"), &plugins_log);
+    let stats = state
+        .service
+        .lock()
+        .map_err(|_| "service lock poisoned")?
+        .as_ref()
+        .map(|s| s.plugin_stats())
+        .unwrap_or_default();
     Ok(discovered
         .into_iter()
         .map(|d| {
             let saved = cfg.plugins.get(&d.manifest.id);
             let runtime = super::plugins::plugin_runtime(&d.dir);
+            let id = d.manifest.id.clone();
             PluginOut {
-                id: d.manifest.id.clone(),
+                limits: d.manifest.limits.clone(),
+                env_os: d.manifest.os.clone(),
+                env_arch: d.manifest.arch.clone(),
+                env_os_mismatch: d
+                    .manifest
+                    .os
+                    .as_deref()
+                    .is_some_and(|os| os != std::env::consts::OS),
+                env_arch_mismatch: d
+                    .manifest
+                    .arch
+                    .as_deref()
+                    .is_some_and(|arch| arch != std::env::consts::ARCH),
+                env_system_pdf_renderer_required: d.manifest.requires_system_pdf_renderer,
+                stats: stats.get(&id).copied().unwrap_or_default(),
+                recent_errors: rstxt_plugins::manifest::recent_errors(&plugins_log, &id, 2),
+                log_path: plugins_log.display().to_string(),
+                id,
                 version: d.manifest.version.clone(),
                 protocol_version: d.manifest.protocol_version,
                 extensions: d.manifest.claims.extensions.clone(),

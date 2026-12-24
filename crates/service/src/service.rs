@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rstxt_core::registry::{FileRecord, Registry, UnsupportedExt, UnsupportedFile};
+use rstxt_plugins::PluginHost;
 use tantivy::Index;
 
 use crate::scheduler::Scheduler;
@@ -100,5 +101,7 @@ pub struct Service {
     /// scanner's full scans (scheduler + manual/startup); local roots are
     /// scanned by their own libraries instead. Invariant 1.
     global_roots: Vec<PathBuf>,
+    /// #329: shared plugin host — exposes in-memory counters and the claim set
+    /// used by precise old-file re-extraction.
+    plugin_host: Arc<PluginHost>,
 }
-

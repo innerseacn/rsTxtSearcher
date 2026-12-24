@@ -622,3 +622,91 @@ fn self_index_stays_excluded_with_hidden_scanning_off() {
     drop(service);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// #329: precise old-file recognition selects only the declared image
+/// extensions, scanned PDFs (no_text_layer), and failed claimed paths — never
+/// other files from the same libraries.
+#[test]
+fn claimed_old_files_only_selects_manifest_claimed_paths() {
+    use rstxt_core::registry::{FailReason, FileRecord, FileStatus, UnsupportedFile};
+    use rstxt_plugins::manifest::PluginManifest;
+    use rstxt_plugins::PluginClaim;
+
+    let base = std::env::temp_dir().join(format!("rstxt-svc-claimed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let reg = Registry::open(&base.join("meta.db")).unwrap();
+    reg.record_unsupported(&UnsupportedFile {
+        ext: "png".into(), path: "/corpus/a.png".into(), size: 1, mtime: 1, seen_at: 1,
+    }).unwrap();
+    reg.record_unsupported(&UnsupportedFile {
+        ext: "txt".into(), path: "/corpus/b.txt".into(), size: 1, mtime: 1, seen_at: 1,
+    }).unwrap();
+    let rec = |path: &str, ext: &str, category: &str, status: FileStatus, no_text_layer: bool| FileRecord {
+        path: path.into(), ext: ext.into(), category: category.into(),
+        mtime_i64: 1, size: 1, indexed_at: Some(1), status,
+        fail_detail: None, failed_at: None, no_text_layer,
+    };
+    reg.upsert(&rec("/corpus/scan.pdf", "pdf", "pdf", FileStatus::Indexed, true)).unwrap();
+    reg.upsert(&rec("/corpus/text.pdf", "pdf", "pdf", FileStatus::Indexed, false)).unwrap();
+    reg.upsert(&rec("/corpus/fail.png", "png", "image", FileStatus::Failed(FailReason::Parse), false)).unwrap();
+    reg.upsert(&rec("/corpus/fail.txt", "txt", "text", FileStatus::Failed(FailReason::Parse), false)).unwrap();
+
+    let manifest: PluginManifest = toml::from_str(r#"id = "ocr"
+version = "0.1.0"
+protocol_version = 1
+executable = "sidecar"
+
+[claims]
+extensions = ["png"]
+categories = ["pdf"]
+no_text_layer = true
+"#).unwrap();
+    let claim = PluginClaim::new(&manifest);
+    let paths = super::queries::claimed_old_files(&reg, &claim).unwrap();
+    assert_eq!(
+        paths,
+        vec![
+            PathBuf::from("/corpus/a.png"),
+            PathBuf::from("/corpus/fail.png"),
+            PathBuf::from("/corpus/scan.pdf"),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #329: precise recognition never waits behind a running scan; it answers
+/// Busy so the UI can disable the button and retry.
+#[test]
+fn reextract_plugin_answers_busy_while_the_scanner_is_held() {
+    use rstxt_plugins::manifest::PluginManifest;
+
+    let base = std::env::temp_dir().join(format!("rstxt-svc-plugin-busy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let service = Arc::new(Service::start_in(Config::default(), vec![], &base, |_| {}).unwrap());
+    assert!(service.wait_idle(Duration::from_secs(5)), "empty-roots scan ends");
+
+    let holder = Arc::clone(&service);
+    let held = std::thread::spawn(move || {
+        let _busy = holder.scanner.lock().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    });
+
+    let asker = Arc::clone(&service);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let manifest: PluginManifest = toml::from_str(r#"id = "ocr"
+version = "0.1.0"
+protocol_version = 1
+executable = "sidecar"
+[claims]
+extensions = ["png"]
+"#).unwrap();
+        let _ = tx.send(asker.reextract_plugin(&manifest, |_| {}));
+    });
+    let res = rx.recv_timeout(Duration::from_secs(2)).expect("must answer promptly");
+    assert!(matches!(res, Err(ReparseError::Busy)));
+    held.join().unwrap();
+    drop(service);
+    let _ = std::fs::remove_dir_all(&base);
+}

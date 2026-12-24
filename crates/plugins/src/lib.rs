@@ -10,5 +10,5 @@ pub mod host;
 pub mod manifest;
 
 pub use claim::PluginClaim;
-pub use host::{DerivedSegment, PluginConfig, PluginHost};
+pub use host::{DerivedSegment, PluginConfig, PluginHost, PluginStats};
 pub use manifest::{discover, Discovered, PluginManifest};

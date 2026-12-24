@@ -1,6 +1,7 @@
 //! Extraction, shard storage, failure/coverage bookkeeping and re-extraction.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use rstxt_core::category::category_for_path;
 use rstxt_core::registry::{
@@ -13,7 +14,7 @@ use crate::profile::Stage;
 use super::admit::{Admit, AdmitMode};
 use super::errors::StoreError;
 use super::rules::{ext_key, now_unix};
-use super::{ReextractError, ReparseCounts, ScanError, Scanner, UpdateOutcome};
+use super::{ReextractError, ReparseCounts, ScanError, ScanProgress, Scanner, UpdateOutcome};
 
 impl Scanner {
     /// Idempotent single entry point (batch scan, notify events, races all
@@ -96,7 +97,21 @@ impl Scanner {
     /// unlocks encrypted containers, so a still-encrypted file simply fails
     /// again instead of pretending to succeed.
     pub fn reextract_many(&mut self, paths: &[PathBuf]) -> Result<ReparseCounts, ScanError> {
+        self.reextract_many_with_progress(paths, |_| {})
+    }
+
+    /// Same single-commit forced loop, with throttled `ScanProgress` events so
+    /// the existing scan progress bar can show a precise re-extract (#329).
+    pub fn reextract_many_with_progress(
+        &mut self,
+        paths: &[PathBuf],
+        emit: impl Fn(&ScanProgress),
+    ) -> Result<ReparseCounts, ScanError> {
         let mut counts = ReparseCounts::default();
+        let mut progress = ScanProgress::zero();
+        progress.files_total = Some(paths.len() as u64);
+        let started = Instant::now();
+        let mut last_emit = None;
         for path in paths {
             let outcome = match self.reextract_one_forced(path, None) {
                 Ok(outcome) => outcome,
@@ -105,10 +120,22 @@ impl Scanner {
                 Err(ReextractError::WrongPassword) => UpdateOutcome::Failed,
                 Err(ReextractError::Scan(e)) => return Err(e),
             };
+            progress.files_seen += 1;
+            progress.record_outcome(path, Ok(outcome), &mut std::collections::HashSet::new());
             counts.record(outcome);
+            if last_emit.is_none_or(|t: Instant| t.elapsed() >= super::PROGRESS_INTERVAL) {
+                progress.elapsed = started.elapsed();
+                progress.refresh_eta(paths.len() as u64);
+                emit(&progress);
+                last_emit = Some(Instant::now());
+            }
         }
         // One commit for the whole group — never one per file.
         self.commit()?;
+        progress.elapsed = started.elapsed();
+        progress.eta = None;
+        progress.done = true;
+        emit(&progress);
         Ok(counts)
     }
 

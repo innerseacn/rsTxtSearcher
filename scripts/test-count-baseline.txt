@@ -1,4 +1,6 @@
-726
+729
+# 2026-12-24: #329 adds 3 cross-platform tests (plugin stats/recent_errors,
+# claimed_old_files selection, plugin reextract Busy); measured WSL 729.
 # 2026-12-21: #323 review fix adds 1 app test (offline bundle import);
 # measured WSL 726 with `scripts/check-test-count.sh`.
 # 2026-12-20: #323 adds 8 cross-platform tests (plugins host launcher unit

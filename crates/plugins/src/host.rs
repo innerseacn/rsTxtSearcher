@@ -20,7 +20,8 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -250,6 +251,20 @@ struct HostState {
     in_batch: bool,
 }
 
+/// In-memory counters accumulated since this process started (#329). Process-
+/// wide so a settings save that rebuilds the service does not zero the numbers,
+/// and separate from `HostState` so `stats()` never waits on a sidecar call.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct PluginStats {
+    pub files: u64,
+    pub ok: u64,
+    pub failed: u64,
+    pub elapsed_ms: u64,
+}
+
+static PLUGIN_STATS: LazyLock<Mutex<BTreeMap<String, PluginStats>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
 #[derive(Debug)]
 pub struct PluginHost {
     state: Mutex<HostState>,
@@ -295,6 +310,24 @@ impl PluginHost {
 
     fn diagnostics(&self, message: &str) {
         manifest::log_line(&self.log_path, message);
+    }
+
+    /// Snapshot of per-plugin counters since process start (#329). Never blocks
+    /// on the sidecar state lock.
+    pub fn stats(&self) -> BTreeMap<String, PluginStats> {
+        PLUGIN_STATS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn record_call(&self, id: &str, started: Instant, ok: bool) {
+        let mut stats = PLUGIN_STATS.lock().unwrap_or_else(|p| p.into_inner());
+        let row = stats.entry(id.to_string()).or_default();
+        row.files += 1;
+        if ok {
+            row.ok += 1;
+        } else {
+            row.failed += 1;
+        }
+        row.elapsed_ms += started.elapsed().as_millis() as u64;
     }
 
     /// Does any enabled plugin declare this path, even one already faulted?
@@ -348,15 +381,19 @@ impl PluginHost {
                 continue;
             }
             let one_shot = !state.in_batch;
+            let started = Instant::now();
+            let id = state.plugins[index].manifest.id.clone();
             let result = Self::call_plugin(&mut state.plugins[index], path, &self.log_path);
             match result {
                 Ok(mut segs) => {
+                    self.record_call(&id, started, true);
                     segments.append(&mut segs);
                     if one_shot {
                         state.plugins[index].stop_process();
                     }
                 }
                 Err(PluginCallError::Transport(message)) => {
+                    self.record_call(&id, started, false);
                     let id = {
                         let plugin = &mut state.plugins[index];
                         plugin.faulted = true;
@@ -368,6 +405,9 @@ impl PluginHost {
                     continue;
                 }
                 Err(PluginCallError::Engine { code, detail }) => {
+                    self.record_call(&id, started, false);
+                    let excerpt: String = detail.chars().take(300).collect();
+                    self.diagnostics(&format!("plugin {id} engine_error: {code}: {excerpt}"));
                     if one_shot {
                         state.plugins[index].stop_process();
                     }

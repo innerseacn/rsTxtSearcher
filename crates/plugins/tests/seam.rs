@@ -476,3 +476,53 @@ fn read_only_agent_surface_is_zero_write_and_never_starts_plugins() {
     assert!(mock::read_lines(&plugin, "requests.log").is_empty());
     assert!(!root.join("logs").join("plugins.log").exists());
 }
+
+/// #329: in-memory counters accumulate both declared engine errors and
+/// startup/transport faults, and plugins.log exposes the last error lines.
+#[test]
+fn runtime_counters_and_recent_errors_track_engine_and_transport_failures() {
+    let root = temp_dir("stats-errors");
+    let plugins_root = root.join("plugins");
+    mock::install_mock_plugin(&plugins_root, "good", "ok");
+    mock::install_mock_plugin(&plugins_root, "eng", "error");
+    mock::install_mock_plugin(&plugins_root, "trans", "crash_always");
+    let log = log_of(&root);
+    let discovered = discover(&plugins_root, &log);
+    let before = PluginHost::new(Vec::new(), &Default::default(), log.clone()).stats();
+    for id in ["good", "eng", "trans"] {
+        let one: Vec<_> = discovered
+            .iter()
+            .filter(|d| d.manifest.id == id)
+            .cloned()
+            .collect();
+        let host = PluginHost::new(one, &settings(&[(id, true, &[])]), log.clone());
+        host.begin_batch();
+        let res = host.derive(Path::new("/a/shot.rstxtimg"));
+        if id == "good" {
+            assert_eq!(res.unwrap().len(), 1);
+        } else if id == "eng" {
+            assert!(res.is_err());
+        } else {
+            assert!(res.unwrap().is_empty());
+        }
+        host.end_batch();
+    }
+
+    let after = PluginHost::new(Vec::new(), &Default::default(), log.clone()).stats();
+    let delta = |id: &str| {
+        let a = after.get(id).copied().unwrap_or_default();
+        let b = before.get(id).copied().unwrap_or_default();
+        (a.files - b.files, a.ok - b.ok, a.failed - b.failed)
+    };
+    assert_eq!(delta("good"), (1, 1, 0));
+    assert_eq!(delta("eng"), (1, 0, 1));
+    assert_eq!(delta("trans"), (1, 0, 1));
+
+    let eng_errs = rstxt_plugins::manifest::recent_errors(&log, "eng", 2);
+    assert_eq!(eng_errs.len(), 1, "{eng_errs:?}");
+    assert!(eng_errs[0].starts_with("engine_error: MODEL_MISSING"), "{:?}", eng_errs[0]);
+    let trans_errs = rstxt_plugins::manifest::recent_errors(&log, "trans", 2);
+    assert_eq!(trans_errs.len(), 1, "{trans_errs:?}");
+    assert!(trans_errs[0].starts_with("faulted:"), "{:?}", trans_errs[0]);
+    assert!(rstxt_plugins::manifest::recent_errors(&log, "good", 2).is_empty());
+}

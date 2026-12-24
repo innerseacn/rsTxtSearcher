@@ -11,6 +11,10 @@
 
 - [ ] **#323 第一个 CPU 离线 OCR 插件（RapidOCR / ocr-rapidocr，非 UI：在线补齐、离线全打包、Windows 渲染路径、派生失败账本）**：Windows 原生 release 用临时 `RSTXT_HOME`，先确认设置页出现 `ocr-rapidocr`；① 默认在线补齐：尚未补齐时状态显示缺失组件，勾选启用先弹「临时联网 + 锁定 URL 下载 + SHA-256 校验」确认，拒绝则零请求且不启用，确认后补齐成功可启用并保存（服务重启）；断网/哈希错/网络中断要有明确错误与可重试入口；② 离线全打包：用 `scripts/package-ocr-offline.py` 产出的目录，经设置页「导入离线包」按钮（或等同的幂等拷贝）装入 `<RSTXT_HOME>/plugins/ocr-rapidocr/` 后全程断网启用/扫描/识别零请求，结果与在线补齐一致；③ 扫含中文 PNG 与扫描件 PDF：文字可搜且预览/片段来自派生 shard，PDF 经插件内 pypdfium2 渲染文本层即可读；④ 失败/超限时失败面板、CSV、coverage 中 `fail_detail` 带 `[ocr-rapidocr]` 且 `files_failed` 与 `unsupported_file` 不相加，卸载不动数据目录。触发词：OCR 插件 / ocr-rapidocr / 在线补齐 / 离线打包 / 派生文本 / pypdfium2。改动文件：`plugins/ocr-rapidocr/`、`scripts/package-ocr-offline.py`、`crates/plugins/src/host.rs`、`crates/app/src/ipc/plugins.rs`、`crates/app/src/ipc/settings.rs`、`crates/app/src/lib.rs`、`frontend/src/components/SettingsPanel.vue`、`frontend/src/i18n.ts`。
 
+## #329 插件管理页：精确重抽旧文件（非 UI：索引重抽）
+
+- [ ] **#329 启用/改参后「补识别旧文件」精确重抽（触发词：插件 / 补识别旧文件 / plugins.log / 旧文件；改动文件 `crates/plugins/src/host.rs`、`crates/plugins/src/manifest.rs`、`crates/service/src/scanner/extract.rs`、`crates/service/src/service/queries.rs`、`crates/app/src/ipc/plugins.rs`、`crates/app/src/ipc/settings.rs`、`crates/app/src/lib.rs`）**：Windows 原生 release 用临时 `RSTXT_HOME`，先把 `ocr-rapidocr` 离线包补齐并关闭；扫含中文 PNG 与扫描件 PDF 的目录（此时图片进「未索引文件」图片组、扫描件 PDF 标「扫描件 / 无文本层」），另放一份普通文本与一份有文本层 PDF 作对照。再打开设置页「插件」节勾选启用、改参数并点「保存设置」，期望出现「有旧文件待识别」提示条与「补识别旧文件」按钮，且卡片显示「本次启动以来」处理/成功/失败/累计耗时与 `plugins.log` 最近错误摘要。扫描进行中按钮禁用、进度条可见。点「补识别旧文件」后期望：仅图片与无文本层 PDF 被重新识别并可搜到 OCR 文字，普通文本与有文本层 PDF 的索引/正文不变、不重建全库；再次点保存不再出现提示条。故障场景（人为破坏 sidecar 触发 `faulted:` / 引擎报错 `engine_error:`）期望计数失败数增加、错误摘要出现在卡片，点「打开日志文件」能打开 `<RSTXT_HOME>/logs/plugins.log`。
+
 ## C. 待办（暂缓，等条件）
 
 - [ ] 性能基准：1 万文件首屏 <1s、增量增删改正确性（测试数据够了再开票）
