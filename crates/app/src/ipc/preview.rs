@@ -5,7 +5,6 @@ use rstxt_core::preview::{
     PreviewSource as CorePreviewSource, TablePreview as CoreTablePreview,
     TableRows, TableWindowParser, WorkbookGrid,
 };
-#[cfg(test)]
 use rstxt_core::preview::TablePreviewCache;
 use rstxt_parsers::table::{
     delimited_row_offsets, delimited_rows_window, delimiter_for_ext, workbook_rows_all,
@@ -87,16 +86,26 @@ pub async fn preview(
     path: String,
     offset: Option<u64>,
 ) -> Result<PreviewOut, String> {
-    let generation = next_preview_generation(&state);
-    let reader = acquire_preview_reader(&state, &path)?;
-    let core = tauri::async_runtime::spawn_blocking(move || {
-        rstxt_core::preview::preview_of(&reader, &path, offset)
+    preview_with_state(&state, path, offset, |reader, path, offset| {
+        rstxt_core::preview::preview_of(reader, path, offset)
     })
     .await
-    .map_err(|e| e.to_string())?;
-    if !is_current_generation(&state, generation) {
-        return Ok(stale_preview_out());
-    }
+}
+
+/// Body of [`preview`], split out so generation gating and the blocking-pool
+/// handoff are testable with genuinely concurrent calls (no Tauri `State`).
+async fn preview_with_state<F>(
+    state: &AppState,
+    path: String,
+    offset: Option<u64>,
+    work: F,
+) -> Result<PreviewOut, String>
+where
+    F: FnOnce(&tantivy::IndexReader, &str, Option<u64>) -> CorePreview + Send + 'static,
+{
+    let generation = next_preview_generation(state);
+    let reader = acquire_preview_reader(state, &path)?;
+    let core = gated_preview(state, generation, move || work(&reader, &path, offset)).await?;
     Ok(core.into())
 }
 
@@ -118,17 +127,24 @@ fn is_current_generation(state: &AppState, generation: u64) -> bool {
     state.preview_generation.load(Ordering::SeqCst) == generation
 }
 
-/// A superseded preview result is discarded (no stale text shipped to the UI,
-/// and no error surfaced for an obsolete scroll / file switch).
-fn stale_preview_out() -> PreviewOut {
-    PreviewOut {
-        text: None,
-        next_offset: None,
-        eof: true,
-        source: PreviewSource::Disk,
-        reason: None,
-        total_bytes: None,
+/// Discard a superseded result with an honest error instead of a fabricated
+/// `source: disk, text: none, eof: true` preview (which would mislead the UI
+/// into rendering 「无法读取文件内容」). Frontend callers ignore this error
+/// when their session has been superseded.
+const PREVIEW_SUPERSEDED: &str = "preview superseded";
+
+async fn gated_preview<T, F>(state: &AppState, generation: u64, work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let core = tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !is_current_generation(state, generation) {
+        return Err(PREVIEW_SUPERSEDED.to_string());
     }
+    Ok(core)
 }
 
 impl From<CorePreview> for PreviewOut {
@@ -258,29 +274,39 @@ pub async fn preview_table(
     path: String,
     offset: Option<u64>,
 ) -> Result<TablePreviewOut, String> {
-    let generation = next_preview_generation(&state);
-    let reader = acquire_preview_reader(&state, &path)?;
-    let cache = state.preview_cache.clone();
-    let core = tauri::async_runtime::spawn_blocking(move || {
-        preview_table_cached(&ParserTableWindow, &reader, &path, offset, &cache)
+    preview_table_with_state(&state, path, offset, |parser, reader, path, offset, cache| {
+        preview_table_cached(parser, reader, path, offset, cache)
     })
     .await
-    .map_err(|e| e.to_string())?;
-    if !is_current_generation(&state, generation) {
-        return Ok(stale_table_out());
-    }
-    Ok(core.into())
 }
 
-fn stale_table_out() -> TablePreviewOut {
-    TablePreviewOut {
-        rows: Vec::new(),
-        next_offset: None,
-        eof: true,
-        source: PreviewSource::Disk,
-        reason: None,
-        total_rows: None,
-    }
+/// Body of [`preview_table`], split out like [`preview_with_state`] so the
+/// generation gate is exercised by concurrent in-flight calls in tests.
+async fn preview_table_with_state<F>(
+    state: &AppState,
+    path: String,
+    offset: Option<u64>,
+    work: F,
+) -> Result<TablePreviewOut, String>
+where
+    F: FnOnce(
+            &ParserTableWindow,
+            &tantivy::IndexReader,
+            &str,
+            Option<u64>,
+            &TablePreviewCache,
+        ) -> CoreTablePreview
+        + Send
+        + 'static,
+{
+    let generation = next_preview_generation(state);
+    let reader = acquire_preview_reader(state, &path)?;
+    let cache = state.preview_cache.clone();
+    let core = gated_preview(state, generation, move || {
+        work(&ParserTableWindow, &reader, &path, offset, &cache)
+    })
+    .await?;
+    Ok(core.into())
 }
 
 /// Body of [`preview_table`] for one library set, split out like
@@ -522,20 +548,130 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
 
     #[test]
     fn preview_generation_discards_superseded_results_and_reader_lock_is_released() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use std::sync::Arc;
+
         let set = reader_set(preview_reader("gen-index", &[]), vec![]);
-        let state = app_state(set);
+        let state = Arc::new(app_state(set));
         let g1 = next_preview_generation(&state);
         assert!(is_current_generation(&state, g1));
         let g2 = next_preview_generation(&state);
         assert!(!is_current_generation(&state, g1), "older request is superseded");
         assert!(is_current_generation(&state, g2));
-        let stale = stale_preview_out();
-        assert!(stale.text.is_none() && stale.total_bytes.is_none());
-        let stale_table = stale_table_out();
-        assert!(stale_table.rows.is_empty() && stale_table.total_rows.is_none());
 
         let reader = acquire_preview_reader(&state, "/any.txt").unwrap();
         assert!(state.readers.try_lock().is_ok(), "readers lock is released before parsing");
         let _ = reader;
+
+        // Two real preview command bodies in flight on the blocking pool: the
+        // old one is held until the new generation finishes, so its result is
+        // genuinely late and must be discarded with an honest error (never a
+        // fabricated disk EOF).
+        let (old_started_tx, old_started_rx) = mpsc::channel();
+        let (release_old_tx, release_old_rx) = mpsc::channel();
+        let s = state.clone();
+        let old = tauri::async_runtime::spawn(async move {
+            preview_with_state(&s, "/any.txt".to_string(), None, move |_, _, _| {
+                let _ = old_started_tx.send(());
+                let _ = release_old_rx.recv();
+                CorePreview {
+                    text: Some("stale body".into()),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_bytes: Some(10),
+                }
+            })
+            .await
+        });
+        old_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("old preview is genuinely in flight");
+
+        let s = state.clone();
+        let fresh = tauri::async_runtime::spawn(async move {
+            preview_with_state(&s, "/any.txt".to_string(), None, |_, _, _| CorePreview {
+                text: Some("current body".into()),
+                next_offset: None,
+                eof: true,
+                source: CorePreviewSource::Disk,
+                reason: None,
+                total_bytes: Some(12),
+            })
+            .await
+        });
+        let current = tauri::async_runtime::block_on(fresh)
+            .expect("join current future")
+            .expect("current generation succeeds");
+        assert_eq!(current.text.as_deref(), Some("current body"));
+        let _ = release_old_tx.send(());
+        let discarded = tauri::async_runtime::block_on(old).expect("join superseded future");
+        assert_eq!(
+            discarded.err().as_deref(),
+            Some(PREVIEW_SUPERSEDED),
+            "superseded preview is discarded"
+        );
+        assert!(state.readers.try_lock().is_ok(), "readers lock stays released");
+    }
+
+    #[test]
+    fn concurrent_table_generations_discard_superseded_windows() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use std::sync::Arc;
+
+        let set = reader_set(preview_reader("gen-table-index", &[]), vec![]);
+        let state = Arc::new(app_state(set));
+        let (old_started_tx, old_started_rx) = mpsc::channel();
+        let (release_old_tx, release_old_rx) = mpsc::channel();
+        let s = state.clone();
+        let old = tauri::async_runtime::spawn(async move {
+            preview_table_with_state(&s, "/any.csv".to_string(), None, move |_, _, _, _, _| {
+                let _ = old_started_tx.send(());
+                let _ = release_old_rx.recv();
+                CoreTablePreview {
+                    rows: table_grid(&[&["stale"]]),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_rows: Some(1),
+                }
+            })
+            .await
+        });
+        old_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("old preview_table is genuinely in flight");
+
+        let s = state.clone();
+        let fresh = tauri::async_runtime::spawn(async move {
+            preview_table_with_state(&s, "/any.csv".to_string(), None, |_, _, _, _, _| {
+                CoreTablePreview {
+                    rows: table_grid(&[&["current"]]),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_rows: Some(1),
+                }
+            })
+            .await
+        });
+        let current = tauri::async_runtime::block_on(fresh)
+            .expect("join current future")
+            .expect("current generation succeeds");
+        assert_eq!(current.rows, table_grid(&[&["current"]]));
+        let _ = release_old_tx.send(());
+        let discarded = tauri::async_runtime::block_on(old).expect("join superseded future");
+        assert_eq!(
+            discarded.err().as_deref(),
+            Some(PREVIEW_SUPERSEDED),
+            "superseded table window is discarded"
+        );
     }
 }

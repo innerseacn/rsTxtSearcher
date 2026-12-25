@@ -473,6 +473,16 @@ fn workbook_rows_all_xls_and_timeout_cancel() {
         workbook_rows_all(&bytes, "xls", Duration::ZERO, 70_000, 256 * 1024 * 1024),
         Err(ExtractError::Timeout)
     );
+    // A tiny real deadline that actually cancels the worker, followed by a
+    // normal request: the per-call cancel flag must not poison later parses.
+    assert_eq!(
+        workbook_rows_all(&bytes, "xls", Duration::from_millis(1), 70_000, 256 * 1024 * 1024),
+        Err(ExtractError::Timeout)
+    );
+    let after = workbook_rows_all(&bytes, "xls", SHEET_TIMEOUT, 70_000, 256 * 1024 * 1024)
+        .expect("a subsequent request succeeds after a timeout");
+    assert_eq!(after.len(), 65_536);
+    assert_eq!(after[65_535][0], "65536");
 }
 
 // -- million-row stress (ignored: needs generator) --

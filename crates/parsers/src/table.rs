@@ -117,6 +117,7 @@ pub fn delimited_row_offsets(
     // The quote rule mirrors delimited_rows_window: a quote opens quoted
     // mode only at the start of a cell; "" inside quotes is one literal quote.
     let mut cell_non_empty = false;
+    let mut delimiter_seen = false;
     let mut in_quotes = false;
     let mut chars = body.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
@@ -134,7 +135,10 @@ pub fn delimited_row_offsets(
         match c {
             '"' if !cell_non_empty => in_quotes = true,
             '"' => cell_non_empty = true,
-            c if c == delim => cell_non_empty = false,
+            c if c == delim => {
+                delimiter_seen = true;
+                cell_non_empty = false;
+            }
             '\n' | '\r' => {
                 let end = if c == '\r' && chars.peek().map(|(_, next)| *next) == Some('\n') {
                     chars.next().unwrap().0 + 1
@@ -147,11 +151,14 @@ pub fn delimited_row_offsets(
                 offsets.push((row_start + shift, end + shift));
                 row_start = end;
                 cell_non_empty = false;
+                delimiter_seen = false;
             }
             _ => cell_non_empty = true,
         }
     }
-    if row_start < body.len() {
+    // Mirror delimited_rows_window's final-row rule: an empty tail with no
+    // cell content and no delimiter since the last line break is not a row.
+    if cell_non_empty || delimiter_seen {
         if offsets.len() >= max_rows || offsets.len().saturating_mul(16) >= max_bytes {
             return Err(ExtractError::TooLarge);
         }
@@ -351,5 +358,35 @@ mod tests {
             "index byte budget (3 rows * 16B = 48B)"
         );
         assert_eq!(delimited_row_offsets(csv, ',', 3, 100).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn row_offsets_agree_with_window_on_empty_quoted_tails_and_unterminated_rows() {
+        // The final-row rule must be shared, not just "row_start < body.len()":
+        // '""' parses to zero rows, while a lone delimiter or text is one row.
+        for (text, expected_rows) in [
+            ("\"\"", vec![]),
+            ("", vec![]),
+            ("a,b\n\"\"", vec![vec!["a", "b"]]),
+            ("\"\",", vec![vec!["", ""]]),
+            ("a,", vec![vec!["a", ""]]),
+            ("a,b\nc,d", vec![vec!["a", "b"], vec!["c", "d"]]),
+            ("a,b\r\n", vec![vec!["a", "b"]]),
+            ("\"\"\n", vec![vec![""]]),
+        ] {
+            let offsets = delimited_row_offsets(text, ',', 100, 10_000).expect("offsets");
+            let window = delimited_rows_window(text, ',', 0, 100);
+            assert_eq!(
+                offsets.len(),
+                window.rows.len(),
+                "offset count must match parsed rows for {text:?}"
+            );
+            assert_eq!(window.rows, expected_rows, "parsed rows for {text:?}");
+            let mut assembled = Vec::new();
+            for &(s, e) in &offsets {
+                assembled.extend(delimited_rows_window(&text[s..e], ',', 0, 100).rows);
+            }
+            assert_eq!(assembled, window.rows, "offset slices reproduce window for {text:?}");
+        }
     }
 }

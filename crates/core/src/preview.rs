@@ -1005,6 +1005,7 @@ impl TableWindowParser for TestTableParser {
         let mut offsets = Vec::new();
         let mut row_start = 0usize;
         let mut cell_non_empty = false;
+        let mut delimiter_seen = false;
         let mut in_quotes = false;
         let mut chars = body.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
@@ -1022,7 +1023,10 @@ impl TableWindowParser for TestTableParser {
             match c {
                 '"' if !cell_non_empty => in_quotes = true,
                 '"' => cell_non_empty = true,
-                c if c == delim => cell_non_empty = false,
+                c if c == delim => {
+                    delimiter_seen = true;
+                    cell_non_empty = false;
+                }
                 '\n' | '\r' => {
                     let end = if c == '\r' && chars.peek().map(|(_, x)| *x) == Some('\n') {
                         chars.next().unwrap().0 + 1
@@ -1035,11 +1039,12 @@ impl TableWindowParser for TestTableParser {
                     offsets.push((row_start + shift, end + shift));
                     row_start = end;
                     cell_non_empty = false;
+                    delimiter_seen = false;
                 }
                 _ => cell_non_empty = true,
             }
         }
-        if row_start < body.len() {
+        if cell_non_empty || delimiter_seen {
             if offsets.len() >= max_rows || offsets.len().saturating_mul(16) >= max_bytes {
                 return None;
             }
@@ -1378,6 +1383,26 @@ mod tests {
     }
 
     #[test]
+    fn cached_delimited_total_rows_matches_parsed_rows_on_quoted_empty_tail() {
+        let dir = scratch("table-empty-quoted-tail");
+        let reader = preview_reader("table-empty-quoted-tail-index", &[]);
+        let cache = TablePreviewCache::default();
+
+        for (name, body, expected_rows) in [
+            ("only-quoted.csv", "\"\"", 0),
+            ("quoted-tail.csv", "a,b\n\"\"", 1),
+            ("unterminated.csv", "a,b\nc,d", 2),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            let p = path.to_string_lossy().to_string();
+            let out = preview_table_cached(&TestTableParser, &reader, &p, None, &cache);
+            assert_eq!(out.rows.len(), expected_rows, "{name}: parsed rows");
+            assert_eq!(out.total_rows, Some(expected_rows), "{name}: total_rows agrees");
+        }
+    }
+
+    #[test]
     fn table_preview_windows_advance_by_offset_and_end_exactly_at_eof() {
         let dir = scratch("table-window");
         let path = dir.join("big.csv");
@@ -1685,6 +1710,34 @@ mod tests {
                     let start = k * 37;
                     let out = preview_table_cached(&TestTableParser, &reader, &p, Some(start), &cache);
                     assert_eq!(out.rows[0][0], format!("r{start}"));
+                    assert_eq!(out.total_rows, Some(n));
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(cache.stats().sessions <= 2);
+
+        // Session expiry under concurrent requests: a version change while
+        // windows are in flight must never serve an old-version row.
+        let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, (0..n).map(|i| format!("N{i},v{i}\n")).collect::<String>()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime + Duration::from_secs(5))
+            .unwrap();
+        let handles: Vec<_> = (0..16)
+            .map(|k| {
+                let reader = reader.clone();
+                let p = p.clone();
+                let cache = cache.clone();
+                std::thread::spawn(move || {
+                    let start = k * 37;
+                    let out = preview_table_cached(&TestTableParser, &reader, &p, Some(start), &cache);
+                    assert_eq!(out.rows[0][0], format!("N{start}"), "expired session must not leak");
                     assert_eq!(out.total_rows, Some(n));
                 })
             })
