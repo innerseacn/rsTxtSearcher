@@ -38,12 +38,22 @@
           <input id="preview-header-row" type="number" min="1" :max="Math.max(1, session.rows.length)" step="1" :value="headerRowValue" :aria-label="tr('previewHeaderRowTitle')" @change="onHeaderRowChange" @keydown.enter.prevent="onHeaderRowChange" />
         </label>
         <div class="preview-tool-tabs">
-          <button type="button" data-tool="hits" :class="{ active: tool === 'hits' }" @click="toggleTool('hits')">{{ tr("previewToolHits", { n: hits.length }) }}</button>
+          <button type="button" data-tool="hits" :class="{ active: tool === 'hits' }" @click="toggleTool('hits')">{{ tr("previewToolHits", { n: hitCount }) }}</button>
           <button type="button" data-tool="dist" :class="{ active: tool === 'dist' }" @click="toggleTool('dist')">{{ tr("previewToolDist") }}</button>
           <button type="button" data-tool="phrase" :class="{ active: tool === 'phrase' }" @click="toggleTool('phrase')">{{ tr("previewToolPhrase") }}</button>
         </div>
       </div>
       <span id="preview-action-err">{{ actionsError }}</span>
+    </div>
+
+    <div id="preview-progress" :hidden="!progressView.visible"
+         :class="progressView.indeterminate ? 'indeterminate' : 'determinate'"
+         role="status" aria-live="polite">
+      <span class="pv-progress-label">{{ progressStageLabel }}</span>
+      <span class="pv-progress-bar">
+        <span class="pv-progress-fill" :style="progressView.indeterminate ? {} : { width: (progressView.percent ?? 0) + '%' }"></span>
+      </span>
+      <span class="pv-progress-count">{{ progressCountLabel }}</span>
     </div>
 
     <div id="preview-tool-panel" :hidden="tool === null">
@@ -89,21 +99,31 @@
     <div id="preview-body" ref="bodyEl" :class="{ 'pv-wrap': session.mode === 'text' && previewWrapPref }" @scroll="onBodyScroll">
       <template v-if="session.mode === 'text'">
         <template v-if="textLines.length > 0">
-          <div v-for="(line, i) in textLines" :key="i" class="pl">
-            <span class="ln">{{ i + 1 }}</span>
+          <div class="pv-vspacer" :style="{ height: textTopSpacer + 'px' }"></div>
+          <div v-for="(line, i) in visibleTextLines" :key="visibleStart + i" :data-pv-line="visibleStart + i + 1" class="pl">
+            <span class="ln">{{ visibleStart + i + 1 }}</span>
             <span class="lt" v-html="highlightHtml(line, state.terms, innerTerm)"></span>
           </div>
+          <div class="pv-vspacer" :style="{ height: textBottomSpacer + 'px' }"></div>
         </template>
         <template v-else>{{ bodyMessage }}</template>
       </template>
       <template v-else>
         <table v-if="session.rows.length > 0" class="pv-table">
           <tbody>
-            <tr v-for="(cells, i) in session.rows" :key="i" :class="{ 'pv-header': i === headerRow }">
-              <td class="pv-rowno">{{ i + 1 }}</td>
-              <td v-for="(cell, j) in cells" :key="j" v-html="highlightHtml(cell, state.terms, innerTerm)"></td>
-              <td v-for="k in Math.max(0, session.cols - cells.length)" :key="'pad' + k" class="pv-pad"></td>
+            <tr v-if="headerOutside" class="pv-header" :key="'hdr-' + headerRow">
+              <td class="pv-rowno">{{ headerRow + 1 }}</td>
+              <td v-for="(cell, j) in session.rows[headerRow]" :key="j" v-html="highlightHtml(cell, state.terms, innerTerm)"></td>
+              <td v-for="k in Math.max(0, session.cols - session.rows[headerRow].length)" :key="'hpad' + k" class="pv-pad"></td>
             </tr>
+            <tr v-if="headerLeadGap > 0" class="pv-vspacer" :style="{ height: headerLeadGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
+            <tr v-if="tableTopGap > 0" class="pv-vspacer" :style="{ height: tableTopGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
+            <tr v-for="i in visibleRowIndices" :key="i" :class="{ 'pv-header': i === headerRow }">
+              <td class="pv-rowno">{{ i + 1 }}</td>
+              <td v-for="(cell, j) in session.rows[i]" :key="j" v-html="highlightHtml(cell, state.terms, innerTerm)"></td>
+              <td v-for="k in Math.max(0, session.cols - session.rows[i].length)" :key="'pad' + k" class="pv-pad"></td>
+            </tr>
+            <tr v-if="tableBottomGap > 0" class="pv-vspacer" :style="{ height: tableBottomGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
           </tbody>
         </table>
         <template v-else>{{ bodyMessage }}</template>
@@ -115,7 +135,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { configGet, configSet, openFile, preview, previewTable, revealDir } from "../ipc";
+import { configGet, configSet, openFile, preview, previewTable, revealDir, type PreviewOut, type TablePreviewOut } from "../ipc";
 import {
   applyChunk,
   applyTableWindow,
@@ -128,30 +148,48 @@ import {
   openPreview,
   planLoad,
   prevMatchTarget,
-  previewLines,
   setHeaderRow,
   supersede,
   wrapMatch,
   type PreviewSession,
 } from "../preview-session";
 import {
+  OVERSCAN_ROWS,
+  PreviewDeriver,
+  TABLE_ROW_H,
+  TEXT_ROW_H,
+  virtualRange,
+  virtualSpacers,
+} from "../preview-derive";
+import {
+  PREVIEW_PROGRESS_DELAY_MS,
+  derivePreviewProgress,
+  formatProgressBytes,
+  progressContext,
+  type PreviewProgressStage,
+} from "../preview-progress";
+import {
   DIST_BUCKETS,
   bucketCounts,
   bucketOf,
   highlightHtml,
-  phraseLines,
   phrasePairs,
-  previewHits,
-  previewUnitLines,
-  previewUnits,
   type PreviewHit,
 } from "../preview-tools";
 import { state } from "../state";
 import { tr } from "../i18n-reactive";
+import type { TKey } from "../i18n";
 import { previewWrapPref } from "../ui-prefs";
 
 const TABLE_EXTS = new Set(["csv", "tsv", "xlsx", "xls"]);
 const PREVIEW_LIST_MAX = 200;
+const STAGE_KEYS: Record<PreviewProgressStage, TKey> = {
+  reading: "previewProgressReading",
+  "parsing-table": "previewProgressParsingTable",
+  "next-window": "previewProgressNextWindow",
+  locating: "previewProgressLocating",
+  extract: "previewProgressExtract",
+};
 
 const session = ref<PreviewSession | null>(null);
 const version = ref(0);
@@ -165,22 +203,35 @@ const innerTerm = ref("");
 const innerMatch = ref(-1);
 const outerMatch = ref(-1);
 const tool = ref<"hits" | "dist" | "phrase" | null>(null);
+const scrollTop = ref(0);
+const viewportHeight = ref(600);
+const wrapRowHeight = ref(TEXT_ROW_H);
+const locating = ref(false);
+const progressShown = ref(false);
+const priorPercent = ref<number | null>(null);
 let pvFindTimer: number | undefined;
 let wrapPersist: Promise<void> = Promise.resolve();
 let loadSeq = 0;
+let progressTimer: number | undefined;
+let progressHideTimer: number | undefined;
+const deriver = new PreviewDeriver();
 
 function bump(): void {
   version.value++;
+}
+
+function syncDeriver(): void {
+  version.value;
+  const s = session.value;
+  if (s) deriver.sync(s, state.terms, innerTerm.value);
 }
 
 const fileName = computed(() => currentPath.value.split("/").pop() || currentPath.value);
 const isPdf = computed(() => ext.value === "pdf");
 
 const textLines = computed(() => {
-  version.value;
-  const s = session.value;
-  if (!s || s.mode !== "text" || s.text === "") return [];
-  return previewLines(s.text);
+  syncDeriver();
+  return session.value?.mode === "text" ? deriver.textLines : [];
 });
 const bodyMessage = computed(() => {
   version.value;
@@ -203,30 +254,26 @@ const sourceNote = computed(() => {
   if (!s || s.source !== "snapshot") return "";
   return s.reason === "non_utf8" ? tr("previewSourceNonUtf8") : tr("previewSourceUnavailable");
 });
+
+/** Fast count from the incremental index; the full projected hit list is only
+ *  materialised when the hits / distribution panel is actually open. */
+const hitCount = computed(() => {
+  syncDeriver();
+  return deriver.hits.length;
+});
 const hits = computed<PreviewHit[]>(() => {
-  version.value;
+  syncDeriver();
   const s = session.value;
-  if (!s) return [];
-  const total = s.mode === "table" ? s.rows.length : s.rowCount;
-  return previewHits(previewUnits(s), state.terms, innerTerm.value, total);
+  if (!s || (tool.value !== "hits" && tool.value !== "dist")) return [];
+  const total = s.mode === "table" ? s.rows.length : deriver.textLines.length;
+  return deriver.projectHits(total);
 });
 const innerTotal = computed(() => {
-  version.value;
-  const s = session.value;
-  if (!s || !innerTerm.value) return 0;
-  let n = 0;
-  for (const line of previewUnitLines(s)) {
-    const re = new RegExp(innerTerm.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(line)) !== null) {
-      n++;
-      if (m.index === re.lastIndex) re.lastIndex++;
-    }
-  }
-  return n;
+  syncDeriver();
+  return deriver.innerTotal;
 });
 const navCountLabel = computed(() => {
-  const total = hits.value.length;
+  const total = hitCount.value;
   const cur = outerMatch.value >= 0 && outerMatch.value < total ? outerMatch.value + 1 : 0;
   return cur + "/" + total;
 });
@@ -237,6 +284,7 @@ const findCountLabel = computed(() => {
 });
 const hitList = computed(() => hits.value.slice(0, PREVIEW_LIST_MAX));
 const distBuckets = computed(() => {
+  if (tool.value !== "dist") return [];
   const hs = hits.value;
   if (hs.length === 0) return [];
   const counts = bucketCounts(hs.map((h) => h.ratio), DIST_BUCKETS);
@@ -252,56 +300,183 @@ const distBuckets = computed(() => {
   });
 });
 const phraseModel = computed(() => {
-  version.value;
-  const s = session.value;
-  if (!s) return { note: "", rows: [] as ReturnType<typeof phraseLines>, list: [] as ReturnType<typeof phraseLines> };
-  if (state.terms.length < 2) return { note: tr("previewToolsPhraseSingle"), rows: [] as ReturnType<typeof phraseLines>, list: [] as ReturnType<typeof phraseLines> };
-  const rows = phraseLines(previewUnitLines(s), state.terms);
-  if (rows.length === 0) return { note: tr("previewToolsPhraseNone"), rows, list: rows };
+  syncDeriver();
+  const empty = { note: "", rows: [] as ReturnType<typeof deriver.phrases>, list: [] as ReturnType<typeof deriver.phrases> };
+  if (tool.value !== "phrase") return empty;
+  if (state.terms.length < 2) return { ...empty, note: tr("previewToolsPhraseSingle") };
+  const rows = Array.from(deriver.phrases);
+  if (rows.length === 0) return { ...empty, note: tr("previewToolsPhraseNone") };
   const pairs = phrasePairs(rows);
   const summary = tr("previewToolsPhraseSummary", { n: rows.length });
   const note = pairs.length > 0 ? summary + " · " + pairs.map((p) => p.pair + " ×" + p.n).join("、") : summary;
   return { note, rows, list: rows.slice(0, PREVIEW_LIST_MAX) };
 });
 
+// ---- virtual windowing: DOM bounded by viewport + overscan --------------
+const rowHeight = computed(() =>
+  session.value?.mode === "table" ? TABLE_ROW_H : previewWrapPref.value ? wrapRowHeight.value : TEXT_ROW_H,
+);
+const totalRows = computed(() => {
+  syncDeriver();
+  const s = session.value;
+  return s ? (s.mode === "table" ? s.rows.length : deriver.textLines.length) : 0;
+});
+const visRange = computed(() =>
+  virtualRange(totalRows.value, scrollTop.value, viewportHeight.value, rowHeight.value, OVERSCAN_ROWS),
+);
+const visibleStart = computed(() => visRange.value.start);
+const visibleTextLines = computed(() => {
+  syncDeriver();
+  if (session.value?.mode !== "text") return [];
+  return deriver.textLines.slice(visRange.value.start, visRange.value.end);
+});
+const visibleRowIndices = computed(() => {
+  const s = session.value;
+  if (!s || s.mode !== "table") return [];
+  const out: number[] = [];
+  for (let i = visRange.value.start; i < visRange.value.end; i++) out.push(i);
+  return out;
+});
+const textSpacers = computed(() => virtualSpacers(totalRows.value, visRange.value, rowHeight.value));
+const textTopSpacer = computed(() => textSpacers.value.top);
+const textBottomSpacer = computed(() => textSpacers.value.bottom);
+const headerOutside = computed(() => headerRow.value >= 0 && headerRow.value < visRange.value.start);
+const headerLeadGap = computed(() => headerOutside.value ? (visRange.value.start - headerRow.value - 1) * TABLE_ROW_H : 0);
+const tableTopGap = computed(() => headerOutside.value ? 0 : visRange.value.start * TABLE_ROW_H);
+const tableBottomGap = computed(() => Math.max(0, (totalRows.value - visRange.value.end) * TABLE_ROW_H));
+const tableColSpan = computed(() => Math.max(1, (session.value?.cols ?? 0) + 1));
+
+// ---- progress strip (derived from session state, no event stream) -------
+function progressStage(): PreviewProgressStage {
+  const s = session.value;
+  if (!s) return "reading";
+  const hasContent = s.mode === "table" ? s.rows.length > 0 : s.text !== "";
+  return progressContext(s.mode, ext.value, hasContent, locating.value).stage;
+}
+function progressLoaded(): number {
+  const s = session.value;
+  if (!s) return 0;
+  return s.mode === "table" ? s.rows.length : s.source === "disk" ? (s.nextOffset ?? s.totalBytes ?? 0) : 0;
+}
+function progressTotal(): number | null {
+  const s = session.value;
+  if (!s) return null;
+  return s.mode === "table" ? s.totalRows : s.source === "disk" ? s.totalBytes : null;
+}
+const progressView = computed(() => {
+  version.value; // session state is mutated in place; each load bump refreshes it
+  const s = session.value;
+  return derivePreviewProgress({
+    active: !!s?.loading,
+    shown: progressShown.value,
+    stage: progressStage(),
+    unit: s?.mode === "table" ? "rows" : "bytes",
+    loaded: progressLoaded(),
+    total: progressTotal(),
+    previousPercent: priorPercent.value,
+  });
+});
+watch(progressView, (v) => {
+  if (v.percent != null) priorPercent.value = v.percent;
+});
+const progressStageLabel = computed(() => tr(STAGE_KEYS[progressView.value.stage]));
+const progressCountLabel = computed(() => {
+  const v = progressView.value;
+  if (!v.visible) return "";
+  if (v.unit === "rows") {
+    return v.percent !== null && v.total !== null
+      ? tr("previewProgressRows", { loaded: v.loaded.toLocaleString(), total: v.total.toLocaleString(), pct: v.percent })
+      : v.loaded > 0 ? tr("previewProgressLoadedRows", { loaded: v.loaded.toLocaleString() }) : "";
+  }
+  return v.percent !== null && v.total !== null
+    ? tr("previewProgressBytes", { loaded: formatProgressBytes(v.loaded), total: formatProgressBytes(v.total), pct: v.percent })
+    : v.loaded > 0 ? tr("previewProgressLoadedBytes", { loaded: formatProgressBytes(v.loaded) }) : "";
+});
+
+function beginProgressActivity(): void {
+  window.clearTimeout(progressHideTimer);
+  progressHideTimer = undefined;
+  if (progressShown.value || progressTimer !== undefined) return;
+  progressTimer = window.setTimeout(() => {
+    progressTimer = undefined;
+    progressShown.value = true;
+  }, PREVIEW_PROGRESS_DELAY_MS);
+}
+/** Short debounce keeps the strip stable across consecutive loadMore calls
+ *  (e.g. locate / nextMatch) instead of flickering between windows. */
+function endProgressActivity(): void {
+  window.clearTimeout(progressHideTimer);
+  progressHideTimer = window.setTimeout(() => {
+    progressHideTimer = undefined;
+    window.clearTimeout(progressTimer);
+    progressTimer = undefined;
+    progressShown.value = false;
+    priorPercent.value = null;
+  }, 80);
+}
+function cancelProgress(): void {
+  window.clearTimeout(progressTimer);
+  window.clearTimeout(progressHideTimer);
+  progressTimer = undefined;
+  progressHideTimer = undefined;
+  progressShown.value = false;
+  priorPercent.value = null;
+}
+
+// ---- hit / find navigation over the full incrementally-derived index -----
 function bodyMarks(selector: string): HTMLElement[] {
   const body = bodyEl.value;
   return body ? Array.from(body.querySelectorAll<HTMLElement>(selector)) : [];
 }
 function ringMarks(): void {
+  syncDeriver();
   const marks = bodyMarks("mark.pv-hit");
-  if (outerMatch.value >= marks.length) outerMatch.value = marks.length - 1;
-  marks.forEach((m, i) => m.classList.toggle("pv-current", i === outerMatch.value));
+  const firstHit = deriver.firstHitAtLine(visRange.value.start + 1);
+  if (outerMatch.value >= deriver.hits.length) outerMatch.value = deriver.hits.length - 1;
+  marks.forEach((m, i) => m.classList.toggle("pv-current", firstHit + i === outerMatch.value));
   const inner = bodyMarks("mark.pv-inner");
-  if (innerMatch.value >= inner.length) innerMatch.value = inner.length - 1;
-  inner.forEach((m, i) => m.classList.toggle("pv-inner-current", i === innerMatch.value));
+  const firstInner = deriver.firstInnerAtLine(visRange.value.start + 1);
+  if (innerMatch.value >= deriver.innerTotal) innerMatch.value = deriver.innerTotal - 1;
+  inner.forEach((m, i) => m.classList.toggle("pv-inner-current", firstInner + i === innerMatch.value));
+}
+function scrollToLine(line: number): void {
+  const body = bodyEl.value;
+  if (!body) return;
+  const h = rowHeight.value;
+  body.scrollTop = Math.max(0, (line - 1) * h - body.clientHeight / 2 + h / 2);
+  scrollTop.value = body.scrollTop;
 }
 function showMatch(idx: number): void {
-  const marks = bodyMarks("mark.pv-hit");
-  if (marks.length === 0) {
+  syncDeriver();
+  const list = deriver.hits;
+  if (list.length === 0) {
     outerMatch.value = -1;
     return;
   }
-  outerMatch.value = Math.min(Math.max(idx, 0), marks.length - 1);
-  marks.forEach((m, i) => m.classList.toggle("pv-current", i === outerMatch.value));
-  marks[outerMatch.value].scrollIntoView({ block: "center", inline: "nearest" });
+  outerMatch.value = Math.min(Math.max(idx, 0), list.length - 1);
+  scrollToLine(list[outerMatch.value].line);
+  nextTick(() => ringMarks());
 }
 function showInnerMatch(idx: number): void {
-  const marks = bodyMarks("mark.pv-inner");
-  if (marks.length === 0) {
+  syncDeriver();
+  const lines = deriver.innerHitLines;
+  if (lines.length === 0) {
     innerMatch.value = -1;
     return;
   }
-  innerMatch.value = Math.min(Math.max(idx, 0), marks.length - 1);
-  marks.forEach((m, i) => m.classList.toggle("pv-inner-current", i === innerMatch.value));
-  marks[innerMatch.value].scrollIntoView({ block: "center", inline: "nearest" });
+  innerMatch.value = Math.min(Math.max(idx, 0), lines.length - 1);
+  scrollToLine(lines[innerMatch.value]);
+  nextTick(() => ringMarks());
 }
 function jumpToLine(line: number): void {
-  const hit = hits.value.find((h) => h.line === line);
+  syncDeriver();
+  const hit = deriver.hits.find((h) => h.line === line);
   if (hit) showMatch(hit.index);
 }
 function jumpToBucket(b: number): void {
-  const first = hits.value.find((h) => bucketOf(h.ratio, DIST_BUCKETS) === b);
+  syncDeriver();
+  const hs = hits.value;
+  const first = hs.find((h) => bucketOf(h.ratio, DIST_BUCKETS) === b);
   if (first) showMatch(first.index);
 }
 function toggleTool(t: "hits" | "dist" | "phrase"): void {
@@ -309,76 +484,102 @@ function toggleTool(t: "hits" | "dist" | "phrase"): void {
 }
 
 async function loadMore(s: PreviewSession): Promise<boolean> {
+  const my = loadSeq;
   const req = planLoad(s);
   if (req.kind === "idle") return false;
   beginLoad(s);
+  beginProgressActivity();
   bump();
   try {
+    const res =
+      req.kind === "table"
+        ? await previewTable(s.path, req.row)
+        : await preview(s.path, req.offset);
+    if (s.superseded || my !== loadSeq) return false;
     const trans =
       req.kind === "table"
-        ? applyTableWindow(s, await previewTable(s.path, req.row))
-        : applyChunk(s, await preview(s.path, req.offset));
-    if (s.superseded) return false;
+        ? applyTableWindow(s, res as TablePreviewOut)
+        : applyChunk(s, res as PreviewOut);
     if (trans.render.kind === "replace-text") outerMatch.value = -1;
     bump();
     await nextTick();
-    if (session.value === s) ringMarks();
+    if (!s.superseded) ringMarks();
     return trans.render.kind === "append-text" || trans.render.kind === "replace-text" || trans.render.kind === "append-table";
   } catch (e) {
+    if (s.superseded || my !== loadSeq) return false;
+    console.error("preview load failed", e);
     fail(s, e);
     bump();
     return false;
   } finally {
     endLoad(s);
-    if (session.value === s) bump();
+    if (!s.superseded && my === loadSeq) {
+      bump();
+      endProgressActivity();
+    } else {
+      cancelProgress();
+    }
   }
 }
 
+/** Background match location: never awaited by open(), so the first window
+ *  paints immediately even when the match is near the end of a huge file. */
 async function locateFirstMatch(s: PreviewSession): Promise<void> {
-  let marks = bodyMarks("mark.pv-hit");
-  while (marks.length === 0 && canLoad(s)) {
-    await loadMore(s);
-    if (s.superseded) return;
-    marks = bodyMarks("mark.pv-hit");
+  const my = loadSeq;
+  try {
+    syncDeriver();
+    while (deriver.hits.length === 0 && canLoad(s)) {
+      await loadMore(s);
+      if (s.superseded || my !== loadSeq) return;
+      syncDeriver();
+    }
+    if (s.superseded || my !== loadSeq) return;
+    if (deriver.hits.length > 0) showMatch(0);
+  } finally {
+    if (!s.superseded && my === loadSeq) locating.value = false;
   }
-  if (s.superseded) return;
-  if (marks.length > 0) showMatch(0);
 }
 function prevMatch(): void {
-  const marks = bodyMarks("mark.pv-hit");
-  if (marks.length === 0) return;
-  showMatch(prevMatchTarget(outerMatch.value, marks.length));
+  syncDeriver();
+  const count = deriver.hits.length;
+  if (count === 0) return;
+  showMatch(prevMatchTarget(outerMatch.value, count));
 }
 async function nextMatch(): Promise<void> {
   const s = session.value;
   if (!s) return;
+  const my = loadSeq;
+  syncDeriver();
   const next = nextMatchTarget(outerMatch.value);
-  let marks = bodyMarks("mark.pv-hit");
-  while (next >= marks.length && canLoad(s)) {
+  while (next >= deriver.hits.length && canLoad(s)) {
     await loadMore(s);
-    if (s.superseded) return;
-    marks = bodyMarks("mark.pv-hit");
+    if (s.superseded || my !== loadSeq) return;
+    syncDeriver();
   }
-  if (marks.length === 0) return;
-  showMatch(wrapMatch(next, marks.length));
+  const count = deriver.hits.length;
+  if (count === 0) return;
+  showMatch(wrapMatch(next, count));
 }
 function innerPrev(): void {
-  const marks = bodyMarks("mark.pv-inner");
-  if (marks.length === 0) return;
-  showInnerMatch(innerMatch.value <= 0 ? marks.length - 1 : innerMatch.value - 1);
+  syncDeriver();
+  const count = deriver.innerTotal;
+  if (count === 0) return;
+  showInnerMatch(innerMatch.value <= 0 ? count - 1 : innerMatch.value - 1);
 }
 async function innerNext(): Promise<void> {
   const s = session.value;
   if (!s) return;
-  let marks = bodyMarks("mark.pv-inner");
+  const my = loadSeq;
+  syncDeriver();
   const next = innerMatch.value < 0 ? 0 : innerMatch.value + 1;
-  while (next >= marks.length && canLoad(s)) {
+  while (next >= deriver.innerTotal && canLoad(s)) {
     await loadMore(s);
-    if (s.superseded) return;
-    marks = bodyMarks("mark.pv-inner");
+    if (s.superseded || my !== loadSeq) return;
+    syncDeriver();
   }
-  if (marks.length === 0) return;
-  showInnerMatch(next >= marks.length ? 0 : next);
+  const count = deriver.innerTotal;
+  if (count === 0) return;
+  showInnerMatch(next >= count ? 0 : next);
 }
 function applyInnerTerm(term: string): void {
   if (term === innerTerm.value) return;
@@ -386,7 +587,8 @@ function applyInnerTerm(term: string): void {
   innerMatch.value = -1;
   bump();
   nextTick(() => {
-    if (bodyMarks("mark.pv-inner").length > 0) showInnerMatch(0);
+    syncDeriver();
+    if (deriver.innerTotal > 0) showInnerMatch(0);
   });
 }
 function onFindInput(): void {
@@ -417,11 +619,35 @@ function onHeaderRowChange(e: Event): void {
   bump();
   nextTick(() => ringMarks());
 }
+function measureWrapHeight(): void {
+  if (!previewWrapPref.value || session.value?.mode !== "text") return;
+  const body = bodyEl.value;
+  if (!body) return;
+  const rows = Array.from(body.querySelectorAll<HTMLElement>(".pl"));
+  if (rows.length === 0) return;
+  let sum = 0;
+  for (const r of rows) sum += r.getBoundingClientRect().height;
+  const avg = sum / rows.length;
+  if (Number.isFinite(avg) && avg > 0 && Math.abs(avg - wrapRowHeight.value) > 2) {
+    wrapRowHeight.value = Math.min(400, Math.max(TEXT_ROW_H, avg));
+  }
+}
+function maybePrefetch(s: PreviewSession): void {
+  if (!canLoad(s)) return;
+  const total = totalRows.value;
+  if (total === 0) return;
+  const prefetch = Math.max(60, Math.ceil(viewportHeight.value / rowHeight.value));
+  if (visRange.value.end >= total - prefetch) void loadMore(s);
+}
 function onBodyScroll(): void {
   const s = session.value;
   const body = bodyEl.value;
   if (!s || !body || s.superseded) return;
-  if (body.scrollTop + body.clientHeight >= body.scrollHeight - 48) void loadMore(s);
+  scrollTop.value = body.scrollTop;
+  maybePrefetch(s);
+}
+function onResize(): void {
+  if (bodyEl.value) viewportHeight.value = bodyEl.value.clientHeight;
 }
 async function openCurrentFile(): Promise<void> {
   try {
@@ -453,17 +679,21 @@ function toggleWrap(): void {
   const body = bodyEl.value;
   if (!s || s.mode !== "text" || !body) return;
   const bodyTop = body.getBoundingClientRect().top;
-  let anchor: HTMLElement | null = null;
-  for (const pl of Array.from(body.querySelectorAll<HTMLElement>(".pl"))) {
-    if (pl.getBoundingClientRect().bottom > bodyTop) {
-      anchor = pl;
-      break;
-    }
-  }
+  const els = Array.from(body.querySelectorAll<HTMLElement>(".pl"));
+  const idx = els.findIndex((pl) => pl.getBoundingClientRect().bottom > bodyTop);
+  const anchor = idx >= 0 ? els[idx] : null;
+  const anchorLine = anchor ? Number(anchor.dataset.pvLine) : 0;
+  const anchorTop = anchor ? anchor.getBoundingClientRect().top - bodyTop : 0;
   previewWrapPref.value = !previewWrapPref.value;
   nextTick(() => {
     body.scrollLeft = 0;
-    if (anchor) body.scrollTop += anchor.getBoundingClientRect().top - bodyTop;
+    if (anchorLine) {
+      const nextAnchor = Array.from(body.querySelectorAll<HTMLElement>(".pl"))
+        .find((pl) => Number(pl.dataset.pvLine) === anchorLine);
+      if (nextAnchor) body.scrollTop += nextAnchor.getBoundingClientRect().top - bodyTop - anchorTop;
+    }
+    scrollTop.value = body.scrollTop;
+    measureWrapHeight();
   });
   persistWrap();
 }
@@ -477,6 +707,8 @@ async function open(path: string, extName: string, mode?: "text" | "table"): Pro
   const old = session.value;
   if (old) supersede(old);
   const my = ++loadSeq;
+  cancelProgress();
+  locating.value = false;
   const can = TABLE_EXTS.has(extName.toLowerCase());
   const view = mode ?? (can ? "table" : "text");
   currentPath.value = path;
@@ -488,16 +720,21 @@ async function open(path: string, extName: string, mode?: "text" | "table"): Pro
   innerMatch.value = -1;
   outerMatch.value = -1;
   tool.value = null;
+  scrollTop.value = 0;
+  wrapRowHeight.value = TEXT_ROW_H;
   window.clearTimeout(pvFindTimer);
   const s = openPreview(path, view);
   session.value = s;
+  deriver.sync(s, state.terms, innerTerm.value);
   bump();
   await nextTick();
   if (my !== loadSeq) return;
+  if (bodyEl.value) bodyEl.value.scrollTop = 0;
   await loadMore(s);
   if (my !== loadSeq || s.superseded) return;
-  if (s.mode === "table" ? s.rows.length === 0 : s.text === "") return;
-  await locateFirstMatch(s);
+  // First window is on screen; match location streams in the background.
+  locating.value = true;
+  void locateFirstMatch(s);
 }
 
 watch(
@@ -506,13 +743,17 @@ watch(
     if (!session.value) return;
     bump();
     nextTick(() => {
+      syncDeriver();
       ringMarks();
-      if (outerMatch.value < 0 && bodyMarks("mark.pv-hit").length > 0) showMatch(0);
+      if (outerMatch.value < 0 && deriver.hits.length > 0) showMatch(0);
     });
   },
 );
 watch(version, () => {
-  nextTick(() => ringMarks());
+  nextTick(() => {
+    ringMarks();
+    measureWrapHeight();
+  });
 });
 
 function onF3(e: KeyboardEvent): void {
@@ -526,10 +767,15 @@ function onF3(e: KeyboardEvent): void {
   else void nextMatch();
 }
 onMounted(() => {
+  onResize();
+  window.addEventListener("resize", onResize);
   document.addEventListener("keydown", onF3);
 });
 onBeforeUnmount(() => {
+  window.removeEventListener("resize", onResize);
   document.removeEventListener("keydown", onF3);
+  cancelProgress();
+  window.clearTimeout(pvFindTimer);
 });
 
 defineExpose({ open });

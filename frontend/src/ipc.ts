@@ -255,6 +255,8 @@ export interface PreviewOut {
   source: PreviewSource;
   /** Only when `source === "snapshot"`. */
   reason?: PreviewReason;
+  /** #339: total file bytes when known (disk mode); absent = indeterminate. */
+  total_bytes?: number;
 }
 
 export const preview = (path: string, offset?: number): Promise<PreviewOut> =>
@@ -272,6 +274,8 @@ export interface TablePreviewOut {
   source: PreviewSource;
   /** Only when `source === "snapshot"`. */
   reason?: PreviewReason;
+  /** #339: total row count when known; absent = indeterminate. */
+  total_rows?: number;
 }
 
 export const previewTable = (path: string, offset?: number): Promise<TablePreviewOut> =>

@@ -606,6 +606,38 @@ input:focus-visible,
 #preview-actions button:hover { border-color: var(--accent); color: var(--accent); }
 #preview-action-err { display: block; color: var(--danger); font-size: var(--fs-xs); }
 #preview-action-err:empty { display: none; }
+/* #331 方案 A / #339: 工具条下方、正文上方的 26px 细进度区，不遮正文、不改正文交互。
+   250ms 后出现、完成后隐藏；总量未知时只跑不确定动画，不猜百分比/ETA。 */
+#preview-progress {
+  flex: none; height: 26px; display: flex; align-items: center;
+  gap: var(--sp-2); padding: 0 var(--sp-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-soft); color: var(--accent);
+  font-size: var(--fs-xs); overflow: hidden;
+}
+.pv-progress-label { flex: none; font-weight: 600; white-space: nowrap; }
+.pv-progress-bar {
+  flex: 1 1 auto; min-width: 24px; height: 4px;
+  border-radius: 2px; background: var(--panel);
+  position: relative; overflow: hidden;
+}
+.pv-progress-fill {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 0;
+  background: var(--accent); border-radius: 2px;
+  transition: width 200ms linear;
+}
+#preview-progress.indeterminate .pv-progress-fill {
+  width: 30%; transition: none;
+  animation: pv-indeterminate 1.4s ease-in-out infinite;
+}
+@keyframes pv-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(400%); }
+}
+.pv-progress-count { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* #339 虚拟渲染的占位撑高层：文本用 div，表格用无边框 tr/td。 */
+.pv-vspacer { flex: none; }
+.pv-table tr.pv-vspacer td { border: none; padding: 0; }
 /* One scroll container for both axes (#89 D): long lines scroll horizontally
    here, while the line numbers stay pinned to the left edge (sticky). */
 #preview-body {

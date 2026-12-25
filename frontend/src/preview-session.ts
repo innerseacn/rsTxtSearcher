@@ -28,6 +28,9 @@ export interface PreviewSession {
   nextRow: number | null;
   /** Widest row loaded so far; pad cells keep every column visible (#87/#90). */
   cols: number;
+  /** #339: optional backend totals for determinate progress; null = unknown. */
+  totalBytes: number | null;
+  totalRows: number | null;
   /** Active sheet id for the header-row state (票 #216). The preview IPC has
    *  one sheet per file today (key ""), but keying by sheet keeps overrides
    *  independent when multi-sheet preview lands. */
@@ -59,6 +62,8 @@ export function openPreview(path: string, mode: PreviewMode): PreviewSession {
     rows: [],
     nextRow: 0,
     cols: 0,
+    totalBytes: null,
+    totalRows: null,
     sheet: "",
     headerState: new Map(),
     eof: false,
@@ -167,6 +172,7 @@ export function applyChunk(session: PreviewSession, res: PreviewOut): PreviewTra
     session.nextOffset = null;
     session.source = res.source;
     session.reason = res.reason ?? null;
+    if (res.total_bytes != null) session.totalBytes = res.total_bytes;
     return { session, render: { kind: "eof-text" } };
   }
   if (res.source !== "disk") {
@@ -178,6 +184,7 @@ export function applyChunk(session: PreviewSession, res: PreviewOut): PreviewTra
     session.eof = res.eof;
     session.source = res.source;
     session.reason = res.reason ?? null;
+    if (res.total_bytes != null) session.totalBytes = res.total_bytes;
     return { session, render: { kind: "replace-text" } };
   }
   const oldCount = session.rowCount;
@@ -187,6 +194,7 @@ export function applyChunk(session: PreviewSession, res: PreviewOut): PreviewTra
   session.rowCount = grownRows(oldCount, previewLines(res.text).length);
   session.nextOffset = res.next_offset ?? null;
   session.eof = res.eof;
+  if (res.total_bytes != null) session.totalBytes = res.total_bytes;
   return { session, render: { kind: "append-text", chunk: res.text, oldCount, tail } };
 }
 
@@ -202,6 +210,7 @@ export function applyTableWindow(
   session.reason = res.reason ?? null;
   session.eof = res.eof;
   session.nextRow = res.next_offset ?? null;
+  if (res.total_rows != null) session.totalRows = res.total_rows;
   if (res.rows.length === 0) return { session, render: { kind: "empty-table" } };
   const from = session.rows.length;
   const widened = res.rows.some((cells) => cells.length > session.cols);

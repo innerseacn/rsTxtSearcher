@@ -49,29 +49,56 @@ export function matchRanges(text: string, term: string): Array<[number, number]>
  *  Overlapping outer / inner matches stay exact because each character is
  *  classified independently before the runs are merged. */
 export function classifyLine(line: string, outerTerms: string[], innerTerm: string): Segment[] {
+  const outer = outerTerms.map((t) => new RegExp(escapeRegExp(t), "gi"));
+  const inner = innerTerm ? new RegExp(escapeRegExp(innerTerm), "gi") : null;
+  return classifyCompiled(line, outer, inner);
+}
+
+/** Same per-character classification with precompiled patterns. The incremental
+ *  deriver compiles once per term signature instead of once per cell/line. */
+export function classifyCompiled(
+  line: string,
+  outer: RegExp[],
+  inner: RegExp | null,
+): Segment[] {
   const n = line.length;
   if (n === 0) return [];
   const hit = new Uint8Array(n);
-  const inner = new Uint8Array(n);
-  for (const term of outerTerms) {
-    for (const [s, e] of matchRanges(line, term)) {
-      for (let i = s; i < e; i++) hit[i] = 1;
+  const innerMask = new Uint8Array(n);
+  for (const re of outer) {
+    re.lastIndex = 0;
+    for (let m = re.exec(line); m !== null; m = re.exec(line)) {
+      for (let i = m.index; i < m.index + m[0].length; i++) hit[i] = 1;
+      if (m.index === re.lastIndex) re.lastIndex++;
     }
   }
-  if (innerTerm) {
-    for (const [s, e] of matchRanges(line, innerTerm)) {
-      for (let i = s; i < e; i++) inner[i] = 1;
+  if (inner) {
+    inner.lastIndex = 0;
+    for (let m = inner.exec(line); m !== null; m = inner.exec(line)) {
+      for (let i = m.index; i < m.index + m[0].length; i++) innerMask[i] = 1;
+      if (m.index === inner.lastIndex) inner.lastIndex++;
     }
   }
   const segs: Segment[] = [];
   let start = 0;
   for (let i = 1; i <= n; i++) {
-    if (i === n || hit[i] !== hit[start] || inner[i] !== inner[start]) {
-      segs.push({ text: line.slice(start, i), hit: hit[start] === 1, inner: inner[start] === 1 });
+    if (i === n || hit[i] !== hit[start] || innerMask[i] !== innerMask[start]) {
+      segs.push({ text: line.slice(start, i), hit: hit[start] === 1, inner: innerMask[start] === 1 });
       start = i;
     }
   }
   return segs;
+}
+
+/** Precompiled patterns for one (outerTerms, innerTerm) pair. */
+export function compileClassifier(terms: string[], innerTerm: string): {
+  outer: RegExp[];
+  inner: RegExp | null;
+} {
+  return {
+    outer: terms.filter((t) => t.length > 0).map((t) => new RegExp(escapeRegExp(t), "gi")),
+    inner: innerTerm ? new RegExp(escapeRegExp(innerTerm), "gi") : null,
+  };
 }
 
 /** `classifyLine` rendered as HTML: outer marks carry `pv-hit`, find marks
@@ -110,18 +137,26 @@ export interface PhraseLine {
   terms: string[];
 }
 
+/** Distinct query terms present in one line as case-folded substrings, in
+ *  argument order. Shared by `phraseLines` and the incremental deriver. */
+export function phraseLineTerms(line: string, terms: string[]): string[] {
+  const needles = terms.filter((t) => t.length > 0);
+  if (needles.length < 2) return [];
+  const hay = line.toLowerCase();
+  const present: string[] = [];
+  for (const n of needles) {
+    if (hay.includes(n.toLowerCase())) present.push(n);
+  }
+  return present;
+}
+
 /** Lines (1-based) holding at least two distinct `terms` as case-folded
  *  substrings — the co-occurrence list behind the phrase tool. */
 export function phraseLines(lines: string[], terms: string[]): PhraseLine[] {
   const out: PhraseLine[] = [];
-  const needles = terms.filter((t) => t.length > 0);
-  if (needles.length < 2) return out;
+  if (terms.length < 2) return out;
   for (let i = 0; i < lines.length; i++) {
-    const hay = lines[i].toLowerCase();
-    const present: string[] = [];
-    for (const n of needles) {
-      if (hay.includes(n.toLowerCase())) present.push(n);
-    }
+    const present = phraseLineTerms(lines[i], terms);
     if (present.length >= 2) out.push({ line: i + 1, terms: present });
   }
   return out;
