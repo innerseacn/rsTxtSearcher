@@ -111,19 +111,20 @@
       <template v-else>
         <table v-if="session.rows.length > 0" class="pv-table">
           <tbody>
+            <tr v-if="tableSpacers.leadSpacer > 0" class="pv-vspacer" :style="{ height: tableSpacers.leadSpacer + 'px' }"><td :colspan="tableColSpan"></td></tr>
             <tr v-if="headerOutside" class="pv-header" :key="'hdr-' + headerRow">
               <td class="pv-rowno">{{ headerRow + 1 }}</td>
               <td v-for="(cell, j) in session.rows[headerRow]" :key="j" v-html="highlightHtml(cell, state.terms, innerTerm)"></td>
               <td v-for="k in Math.max(0, session.cols - session.rows[headerRow].length)" :key="'hpad' + k" class="pv-pad"></td>
             </tr>
-            <tr v-if="headerLeadGap > 0" class="pv-vspacer" :style="{ height: headerLeadGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
-            <tr v-if="tableTopGap > 0" class="pv-vspacer" :style="{ height: tableTopGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
+            <tr v-if="tableSpacers.headerLeadGap > 0" class="pv-vspacer" :style="{ height: tableSpacers.headerLeadGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
+            <tr v-if="tableSpacers.topGap > 0" class="pv-vspacer" :style="{ height: tableSpacers.topGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
             <tr v-for="i in visibleRowIndices" :key="i" :class="{ 'pv-header': i === headerRow }">
               <td class="pv-rowno">{{ i + 1 }}</td>
               <td v-for="(cell, j) in session.rows[i]" :key="j" v-html="highlightHtml(cell, state.terms, innerTerm)"></td>
               <td v-for="k in Math.max(0, session.cols - session.rows[i].length)" :key="'pad' + k" class="pv-pad"></td>
             </tr>
-            <tr v-if="tableBottomGap > 0" class="pv-vspacer" :style="{ height: tableBottomGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
+            <tr v-if="tableSpacers.bottomGap > 0" class="pv-vspacer" :style="{ height: tableSpacers.bottomGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
           </tbody>
         </table>
         <template v-else>{{ bodyMessage }}</template>
@@ -158,6 +159,8 @@ import {
   PreviewDeriver,
   TABLE_ROW_H,
   TEXT_ROW_H,
+  renderedMarkOrdinal,
+  tableVirtualSpacers,
   virtualRange,
   virtualSpacers,
 } from "../preview-derive";
@@ -340,10 +343,10 @@ const visibleRowIndices = computed(() => {
 const textSpacers = computed(() => virtualSpacers(totalRows.value, visRange.value, rowHeight.value));
 const textTopSpacer = computed(() => textSpacers.value.top);
 const textBottomSpacer = computed(() => textSpacers.value.bottom);
-const headerOutside = computed(() => headerRow.value >= 0 && headerRow.value < visRange.value.start);
-const headerLeadGap = computed(() => headerOutside.value ? (visRange.value.start - headerRow.value - 1) * TABLE_ROW_H : 0);
-const tableTopGap = computed(() => headerOutside.value ? 0 : visRange.value.start * TABLE_ROW_H);
-const tableBottomGap = computed(() => Math.max(0, (totalRows.value - visRange.value.end) * TABLE_ROW_H));
+const tableSpacers = computed(() =>
+  tableVirtualSpacers(totalRows.value, visRange.value, headerRow.value, TABLE_ROW_H),
+);
+const headerOutside = computed(() => tableSpacers.value.headerOutside);
 const tableColSpan = computed(() => Math.max(1, (session.value?.cols ?? 0) + 1));
 
 // ---- progress strip (derived from session state, no event stream) -------
@@ -430,20 +433,44 @@ function bodyMarks(selector: string): HTMLElement[] {
 }
 function ringMarks(): void {
   syncDeriver();
+  const outside = headerOutside.value;
+  const hdrLine = headerRow.value + 1;
+  const headerHitCount = outside
+    ? deriver.firstHitAtLine(hdrLine + 1) - deriver.firstHitAtLine(hdrLine)
+    : 0;
+  const firstHitAtHeader = deriver.firstHitAtLine(hdrLine);
+  const firstHitAtVisible = deriver.firstHitAtLine(visRange.value.start + 1);
   const marks = bodyMarks("mark.pv-hit");
-  const firstHit = deriver.firstHitAtLine(visRange.value.start + 1);
   if (outerMatch.value >= deriver.hits.length) outerMatch.value = deriver.hits.length - 1;
-  marks.forEach((m, i) => m.classList.toggle("pv-current", firstHit + i === outerMatch.value));
+  marks.forEach((m, i) =>
+    m.classList.toggle(
+      "pv-current",
+      renderedMarkOrdinal(i, headerHitCount, firstHitAtHeader, firstHitAtVisible) === outerMatch.value,
+    ),
+  );
+
+  const headerInnerCount = outside
+    ? deriver.firstInnerAtLine(hdrLine + 1) - deriver.firstInnerAtLine(hdrLine)
+    : 0;
+  const firstInnerAtHeader = deriver.firstInnerAtLine(hdrLine);
+  const firstInnerAtVisible = deriver.firstInnerAtLine(visRange.value.start + 1);
   const inner = bodyMarks("mark.pv-inner");
-  const firstInner = deriver.firstInnerAtLine(visRange.value.start + 1);
   if (innerMatch.value >= deriver.innerTotal) innerMatch.value = deriver.innerTotal - 1;
-  inner.forEach((m, i) => m.classList.toggle("pv-inner-current", firstInner + i === innerMatch.value));
+  inner.forEach((m, i) =>
+    m.classList.toggle(
+      "pv-inner-current",
+      renderedMarkOrdinal(i, headerInnerCount, firstInnerAtHeader, firstInnerAtVisible) === innerMatch.value,
+    ),
+  );
 }
 function scrollToLine(line: number): void {
   const body = bodyEl.value;
   if (!body) return;
   const h = rowHeight.value;
-  body.scrollTop = Math.max(0, (line - 1) * h - body.clientHeight / 2 + h / 2);
+  // The external sticky header reserves one extra 26px row band above the
+  // visible rows, so line offsets shift by TABLE_ROW_H whenever it is pinned.
+  const headerOffset = session.value?.mode === "table" && headerOutside.value ? TABLE_ROW_H : 0;
+  body.scrollTop = Math.max(0, (line - 1) * h - body.clientHeight / 2 + h / 2 + headerOffset);
   scrollTop.value = body.scrollTop;
 }
 function showMatch(idx: number): void {

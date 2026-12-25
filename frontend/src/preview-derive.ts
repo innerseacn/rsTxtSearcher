@@ -61,6 +61,51 @@ export function virtualSpacers(
   };
 }
 
+/** Spacer heights for the virtual table, including the external sticky header.
+ *  When the header is pinned above the visible window it reserves one extra
+ *  row band (26px) at the top: rows 0..headerRow-1 take `leadSpacer`, the
+ *  header takes one row, and the remaining rows up to `range.start` take
+ *  `headerLeadGap`. Total height is then `totalRows * rowHeight + rowHeight`,
+ *  so every visible row is shifted down by exactly one header band. */
+export function tableVirtualSpacers(
+  totalRows: number,
+  range: { start: number; end: number },
+  headerRow: number,
+  rowHeight = TABLE_ROW_H,
+): {
+  headerOutside: boolean;
+  leadSpacer: number;
+  headerLeadGap: number;
+  topGap: number;
+  bottomGap: number;
+  totalHeight: number;
+} {
+  const h = rowHeight > 0 ? rowHeight : TABLE_ROW_H;
+  const headerOutside = headerRow >= 0 && headerRow < range.start;
+  const leadSpacer = headerOutside ? headerRow * h : 0;
+  const headerLeadGap = headerOutside ? Math.max(0, range.start - headerRow) * h : 0;
+  const topGap = headerOutside ? 0 : Math.max(0, range.start) * h;
+  const bottomGap = Math.max(0, totalRows - range.end) * h;
+  const rendered = Math.max(0, range.end - range.start) * h;
+  const totalHeight = leadSpacer + (headerOutside ? h : 0) + headerLeadGap + topGap + rendered + bottomGap;
+  return { headerOutside, leadSpacer, headerLeadGap, topGap, bottomGap, totalHeight };
+}
+
+/** Global ordinal of the `domIndex`-th mark in the rendered rows. When the
+ *  header is pinned above the visible window its marks come first in DOM order
+ *  and use `firstAtHeader`; visible-window marks use `firstAtVisible`, which
+ *  also skips hits in non-rendered rows between the header and the window. */
+export function renderedMarkOrdinal(
+  domIndex: number,
+  headerMarkCount: number,
+  firstAtHeader: number,
+  firstAtVisible: number,
+): number {
+  return domIndex < headerMarkCount
+    ? firstAtHeader + domIndex
+    : firstAtVisible + (domIndex - headerMarkCount);
+}
+
 /** First index whose value is >= `line` (sorted line arrays). */
 export function firstNumberAtLeast(values: readonly number[], line: number): number {
   let lo = 0;

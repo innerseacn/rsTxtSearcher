@@ -7,6 +7,8 @@ import {
   TABLE_ROW_H,
   TEXT_ROW_H,
   firstIndexAtLeastLine,
+  renderedMarkOrdinal,
+  tableVirtualSpacers,
   virtualRange,
   virtualSpacers,
   type DeriveSource,
@@ -118,6 +120,76 @@ test("virtualRange and spacers stay bounded and preserve total scroll height", (
   assert.equal(spacers.top + (range.end - range.start) * TABLE_ROW_H + spacers.bottom, total * TABLE_ROW_H);
   assert.deepEqual(virtualRange(0, 0, 600, TEXT_ROW_H), { start: 0, end: 0 });
   assert.equal(virtualRange(total, 10 ** 9, 600, TEXT_ROW_H).end, total);
+});
+
+test("headerRow > 0 virtual spacer geometry reserves one header band", () => {
+  const total = 200;
+  const headerRow = 2; // leading title rows 0..1, header on row 2
+  const range = virtualRange(total, 60 * TABLE_ROW_H, 600, TABLE_ROW_H);
+  assert.equal(range.start, 36);
+  assert.ok(headerRow < range.start);
+  const sp = tableVirtualSpacers(total, range, headerRow, TABLE_ROW_H);
+  assert.equal(sp.headerOutside, true);
+  assert.equal(sp.leadSpacer, headerRow * TABLE_ROW_H);
+  assert.equal(sp.headerLeadGap, (range.start - headerRow) * TABLE_ROW_H);
+  assert.equal(sp.topGap, 0);
+  assert.equal(sp.bottomGap, (total - range.end) * TABLE_ROW_H);
+  assert.equal(sp.totalHeight, total * TABLE_ROW_H + TABLE_ROW_H);
+  // Visible row i (1-based line i+1) sits at (i+1)*rowHeight, i.e. one extra
+  // header band below the non-virtual (line-1)*rowHeight position.
+  assert.equal(sp.leadSpacer + TABLE_ROW_H + sp.headerLeadGap, (range.start + 1) * TABLE_ROW_H);
+  const inline = tableVirtualSpacers(total, { start: headerRow, end: range.end }, headerRow, TABLE_ROW_H);
+  assert.equal(inline.headerOutside, false);
+  assert.equal(inline.leadSpacer, 0);
+  assert.equal(inline.topGap, headerRow * TABLE_ROW_H);
+  assert.equal(inline.totalHeight, total * TABLE_ROW_H);
+});
+
+test("headerRow > 0 pinned header marks map DOM rings to global ordinals", () => {
+  const total = 120;
+  const headerRow = 2;
+  const rows: string[][] = Array.from({ length: total }, (_, i) => [String(i), i === headerRow ? "报告 备忘 报告" : "普通内容"]);
+  rows[6] = ["报告 备忘", "甲"];
+  rows[40] = ["报告 备忘", "报告"];
+  rows[41] = ["备忘"];
+  const terms = ["报告"];
+  const inner = "备";
+  const d = new PreviewDeriver();
+  d.sync({ mode: "table", text: "", rows }, terms, inner);
+  const range = virtualRange(total, 60 * TABLE_ROW_H, 600, TABLE_ROW_H);
+  assert.ok(headerRow < range.start);
+
+  const hdrLine = headerRow + 1; // 1-based line of the header row
+  const headerHits = d.firstHitAtLine(hdrLine + 1) - d.firstHitAtLine(hdrLine);
+  const firstAtHeader = d.firstHitAtLine(hdrLine);
+  const firstAtVisible = d.firstHitAtLine(range.start + 1);
+  assert.equal(headerHits, 2);
+  // DOM order is external header marks followed by visible-window marks;
+  // hits in non-rendered rows between them are skipped by the deriver.
+  const domHitCount = headerHits + (d.hits.length - firstAtVisible);
+  const domHitOrdinals = Array.from({ length: domHitCount }, (_, i) =>
+    renderedMarkOrdinal(i, headerHits, firstAtHeader, firstAtVisible),
+  );
+  assert.deepEqual(
+    domHitOrdinals,
+    d.hits.flatMap((h, i) => (h.line === hdrLine || h.line > range.start ? [i] : [])),
+  );
+  assert.equal(new Set(domHitOrdinals).size, domHitOrdinals.length);
+
+  const headerInner = d.firstInnerAtLine(hdrLine + 1) - d.firstInnerAtLine(hdrLine);
+  const firstInnerAtHeader = d.firstInnerAtLine(hdrLine);
+  const firstInnerAtVisible = d.firstInnerAtLine(range.start + 1);
+  assert.equal(headerInner, 1);
+  const domInnerCount = headerInner + (d.innerTotal - firstInnerAtVisible);
+  const domInnerOrdinals = Array.from({ length: domInnerCount }, (_, i) =>
+    renderedMarkOrdinal(i, headerInner, firstInnerAtHeader, firstInnerAtVisible),
+  );
+  assert.deepEqual(domInnerOrdinals, Array.from({ length: d.innerTotal }, (_, i) => i).filter((i) => {
+    const line = d.innerHitLines[i];
+    return line === hdrLine || line > range.start;
+  }));
+  // When the header is inline, no external marks precede the visible window.
+  assert.equal(renderedMarkOrdinal(3, 0, firstAtHeader, firstAtVisible), firstAtVisible + 3);
 });
 
 test("50k-row incremental derivation keeps per-window work far below 100ms", () => {
