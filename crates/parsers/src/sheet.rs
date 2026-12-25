@@ -37,11 +37,13 @@
 
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use calamine::{Reader, ReaderRef, Xls, Xlsx};
 use rstxt_core::category::{declared_sheet, SheetFormat};
+use rstxt_core::preview::estimated_row_bytes;
 
 use crate::container;
 use crate::table::{RowSink, RowsWindow};
@@ -333,7 +335,7 @@ pub(crate) fn xlsx_rows_window(
     max_rows: usize,
     timeout: Duration,
 ) -> Result<RowsWindow, ExtractError> {
-    windowed(timeout, bytes, move |input| {
+    windowed(timeout, bytes, move |input, cancel| {
         let mut workbook = Xlsx::new(Cursor::new(input))
             .map_err(|e: calamine::XlsxError| ExtractError::Parse(e.to_string()))?;
         let mut sink = RowSink::new(start, max_rows);
@@ -342,6 +344,9 @@ pub(crate) fn xlsx_rows_window(
                 .worksheet_range_ref(&sheet_name)
                 .map_err(|e| ExtractError::Parse(e.to_string()))?;
             for row in range.rows() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(ExtractError::Timeout);
+                }
                 if !sink.row(xlsx_row_cells(row)) {
                     break 'sheets;
                 }
@@ -358,12 +363,15 @@ pub(crate) fn xls_rows_window(
     max_rows: usize,
     timeout: Duration,
 ) -> Result<RowsWindow, ExtractError> {
-    windowed(timeout, bytes, move |input| {
+    windowed(timeout, bytes, move |input, cancel| {
         let mut workbook = Xls::new(Cursor::new(input)).map_err(xls_error)?;
         let mut sink = RowSink::new(start, max_rows);
         'sheets: for sheet_name in workbook.sheet_names() {
             let range = workbook.worksheet_range(&sheet_name).map_err(xls_error)?;
             for row in range.rows() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(ExtractError::Timeout);
+                }
                 if !sink.row(xls_row_cells(row)) {
                     break 'sheets;
                 }
@@ -371,6 +379,65 @@ pub(crate) fn xls_rows_window(
         }
         Ok(sink.finish())
     })
+}
+
+/// Whole-workbook grid parse for the table preview session cache (#338): one
+/// parse per file version, then every window is a slice of the returned grid.
+/// `ExtractError::TooLarge` signals a budget overrun (caller falls back
+/// to per-window parsing); parse/encrypt/timeout errors stay as-is.
+pub(crate) fn workbook_rows_all(
+    bytes: &[u8],
+    ext: &str,
+    timeout: Duration,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<Vec<Vec<String>>, ExtractError> {
+    match ext.to_ascii_lowercase().as_str() {
+        "xlsx" => windowed(timeout, bytes, move |input, cancel| {
+            let mut workbook = Xlsx::new(Cursor::new(input))
+                .map_err(|e: calamine::XlsxError| ExtractError::Parse(e.to_string()))?;
+            let mut rows = Vec::new();
+            let mut estimated = 0usize;
+            for sheet_name in workbook.sheet_names() {
+                let range = workbook
+                    .worksheet_range_ref(&sheet_name)
+                    .map_err(|e| ExtractError::Parse(e.to_string()))?;
+                for row in range.rows() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ExtractError::Timeout);
+                    }
+                    let cells = xlsx_row_cells(row);
+                    estimated += estimated_row_bytes(&cells);
+                    if rows.len() >= max_rows || estimated > max_bytes {
+                        return Err(ExtractError::TooLarge);
+                    }
+                    rows.push(cells);
+                }
+            }
+            Ok(rows)
+        }),
+        "xls" => windowed(timeout, bytes, move |input, cancel| {
+            let mut workbook = Xls::new(Cursor::new(input)).map_err(xls_error)?;
+            let mut rows = Vec::new();
+            let mut estimated = 0usize;
+            for sheet_name in workbook.sheet_names() {
+                let range = workbook.worksheet_range(&sheet_name).map_err(xls_error)?;
+                for row in range.rows() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ExtractError::Timeout);
+                    }
+                    let cells = xls_row_cells(row);
+                    estimated += estimated_row_bytes(&cells);
+                    if rows.len() >= max_rows || estimated > max_bytes {
+                        return Err(ExtractError::TooLarge);
+                    }
+                    rows.push(cells);
+                }
+            }
+            Ok(rows)
+        }),
+        _ => Err(ExtractError::Unsupported),
+    }
 }
 
 /// calamine's failure → our class. `Password` is the parser-level backstop for
@@ -387,19 +454,27 @@ fn xls_error(e: calamine::XlsError) -> ExtractError {
 /// Run a window build on its own thread under a wall-clock `timeout`,
 /// mirroring the `extract_*_within` guard: a workbook that takes the
 /// extraction down must not pin a preview request either.
-fn windowed(
+fn windowed<T: Send + 'static>(
     timeout: Duration,
     bytes: &[u8],
-    work: impl FnOnce(Vec<u8>) -> Result<RowsWindow, ExtractError> + Send + 'static,
-) -> Result<RowsWindow, ExtractError> {
+    work: impl FnOnce(Vec<u8>, Arc<AtomicBool>) -> Result<T, ExtractError> + Send + 'static,
+) -> Result<T, ExtractError> {
     let input = bytes.to_vec();
-    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    // Rendezvous-capacity(1): a late send never blocks even after the receiver
+    // gave up on timeout. The cancel flag stops the worker at the next row so
+    // timed-out parses cannot pile up or delay following requests.
+    let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let _ = tx.send(work(input));
+        let _ = tx.send(work(input, flag));
     });
     match rx.recv_timeout(timeout) {
         Ok(result) => result,
-        Err(_) => Err(ExtractError::Timeout),
+        Err(_) => {
+            cancel.store(true, Ordering::Relaxed);
+            Err(ExtractError::Timeout)
+        }
     }
 }
 

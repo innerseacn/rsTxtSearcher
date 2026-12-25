@@ -1,16 +1,18 @@
 #[cfg(test)]
 use rstxt_core::library_set::LibrarySet;
 use rstxt_core::preview::{
-    Preview as CorePreview, PreviewReason as CorePreviewReason,
-    PreviewSource as CorePreviewSource, TablePreview as CoreTablePreview, TableRows,
-    TableWindowParser,
+    preview_table_cached, Preview as CorePreview, PreviewReason as CorePreviewReason,
+    PreviewSource as CorePreviewSource, TablePreview as CoreTablePreview,
+    TableRows, TableWindowParser, WorkbookGrid,
 };
 #[cfg(test)]
-use rstxt_core::preview;
+use rstxt_core::preview::TablePreviewCache;
 use rstxt_parsers::table::{
-    delimited_rows_window, delimiter_for_ext, workbook_rows_window, RowsWindow,
+    delimited_row_offsets, delimited_rows_window, delimiter_for_ext, workbook_rows_all,
+    workbook_rows_window, RowsWindow,
 };
 use serde::Serialize;
+use std::sync::atomic::Ordering;
 use tauri::State;
 
 use super::AppState;
@@ -74,20 +76,59 @@ pub struct PreviewOut {
     /// Only when `source: snapshot`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<PreviewReason>,
+    /// Total bytes of the file on disk; only `source: disk` (#331).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
 }
 
 #[tauri::command]
-pub fn preview(
+pub async fn preview(
     state: State<'_, AppState>,
     path: String,
     offset: Option<u64>,
 ) -> Result<PreviewOut, String> {
+    let generation = next_preview_generation(&state);
+    let reader = acquire_preview_reader(&state, &path)?;
+    let core = tauri::async_runtime::spawn_blocking(move || {
+        rstxt_core::preview::preview_of(&reader, &path, offset)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !is_current_generation(&state, generation) {
+        return Ok(stale_preview_out());
+    }
+    Ok(core.into())
+}
+
+/// #232/#338: path→library ownership is decided in core; the owning library is
+/// the *only* one consulted. The readers lock is held only long enough to pick
+/// and reload that reader — parsing runs afterwards on the blocking threadpool.
+fn acquire_preview_reader(state: &AppState, path: &str) -> Result<tantivy::IndexReader, String> {
     let readers = state.readers.lock().map_err(|_| "reader lock poisoned")?;
-    // #232: path→library ownership is decided in core. The owning library is
-    // the *only* one consulted — a container with no body there stays empty
-    // instead of falling back to the main library's body.
-    readers.reload_all();
-    Ok(readers.preview_of(&path, offset).into())
+    let reader = readers.reader_for(path).clone();
+    let _ = reader.reload();
+    Ok(reader)
+}
+
+fn next_preview_generation(state: &AppState) -> u64 {
+    state.preview_generation.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn is_current_generation(state: &AppState, generation: u64) -> bool {
+    state.preview_generation.load(Ordering::SeqCst) == generation
+}
+
+/// A superseded preview result is discarded (no stale text shipped to the UI,
+/// and no error surfaced for an obsolete scroll / file switch).
+fn stale_preview_out() -> PreviewOut {
+    PreviewOut {
+        text: None,
+        next_offset: None,
+        eof: true,
+        source: PreviewSource::Disk,
+        reason: None,
+        total_bytes: None,
+    }
 }
 
 impl From<CorePreview> for PreviewOut {
@@ -98,6 +139,7 @@ impl From<CorePreview> for PreviewOut {
             eof: core.eof,
             source: core.source.into(),
             reason: core.reason.map(Into::into),
+            total_bytes: core.total_bytes,
         }
     }
 }
@@ -108,7 +150,7 @@ impl From<CorePreview> for PreviewOut {
 /// only: the UI DTO has no `path` field.
 #[cfg(test)]
 fn preview_of(reader: &tantivy::IndexReader, path: &str, offset: Option<u64>) -> PreviewOut {
-    preview::preview_of(reader, path, offset).into()
+    rstxt_core::preview::preview_of(reader, path, offset).into()
 }
 
 /// One window of the preview table view: `rows` is the grid
@@ -126,6 +168,10 @@ pub struct TablePreviewOut {
     /// Only when `source: snapshot`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<PreviewReason>,
+    /// Total row count when known (cached session / row index); absent on
+    /// budget fallback (#331).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_rows: Option<usize>,
 }
 
 impl From<CoreTablePreview> for TablePreviewOut {
@@ -136,6 +182,7 @@ impl From<CoreTablePreview> for TablePreviewOut {
             eof: core.eof,
             source: core.source.into(),
             reason: core.reason.map(Into::into),
+            total_rows: core.total_rows,
         }
     }
 }
@@ -178,21 +225,62 @@ impl TableWindowParser for ParserTableWindow {
             .ok()
             .map(|RowsWindow { rows, next_row }| TableRows { rows, next_row })
     }
+
+    fn delimited_row_offsets(
+        &self,
+        text: &str,
+        delim: char,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Option<Vec<(usize, usize)>> {
+        delimited_row_offsets(text, delim, max_rows, max_bytes).ok()
+    }
+
+    fn workbook_rows_all(
+        &self,
+        bytes: &[u8],
+        ext: &str,
+        timeout: std::time::Duration,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> WorkbookGrid {
+        match workbook_rows_all(bytes, ext, timeout, max_rows, max_bytes) {
+            Ok(rows) => WorkbookGrid::Ready(rows),
+            Err(rstxt_parsers::ExtractError::TooLarge) => WorkbookGrid::Budget,
+            Err(_) => WorkbookGrid::Failed,
+        }
+    }
 }
 
 #[tauri::command]
-pub fn preview_table(
+pub async fn preview_table(
     state: State<'_, AppState>,
     path: String,
     offset: Option<u64>,
 ) -> Result<TablePreviewOut, String> {
-    let readers = state.readers.lock().map_err(|_| "reader lock poisoned")?;
-    // #305/#311: the same path→library ownership routing as text preview,
-    // then the shared core seam. This command only maps the result to the DTO.
-    let _ = readers.reader_for(&path).reload();
-    Ok(readers
-        .preview_table_of(&ParserTableWindow, &path, offset)
-        .into())
+    let generation = next_preview_generation(&state);
+    let reader = acquire_preview_reader(&state, &path)?;
+    let cache = state.preview_cache.clone();
+    let core = tauri::async_runtime::spawn_blocking(move || {
+        preview_table_cached(&ParserTableWindow, &reader, &path, offset, &cache)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !is_current_generation(&state, generation) {
+        return Ok(stale_table_out());
+    }
+    Ok(core.into())
+}
+
+fn stale_table_out() -> TablePreviewOut {
+    TablePreviewOut {
+        rows: Vec::new(),
+        next_offset: None,
+        eof: true,
+        source: PreviewSource::Disk,
+        reason: None,
+        total_rows: None,
+    }
 }
 
 /// Body of [`preview_table`] for one library set, split out like
@@ -201,12 +289,13 @@ pub fn preview_table(
 #[cfg(test)]
 fn table_preview_of(
     readers: &LibrarySet,
+    cache: &TablePreviewCache,
     path: &str,
     offset: Option<u64>,
 ) -> TablePreviewOut {
-    readers
-        .preview_table_of(&ParserTableWindow, path, offset)
-        .into()
+    let reader = readers.reader_for(path);
+    let _ = reader.reload();
+    preview_table_cached(&ParserTableWindow, reader, path, offset, cache).into()
 }
 
 #[cfg(test)]
@@ -222,7 +311,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         let p = path.to_string_lossy().to_string();
         let set = reader_set(preview_reader("table-csv-index", &[]), vec![]);
 
-        let out = table_preview_of(&set, &p, None);
+        let out = table_preview_of(&set, &TablePreviewCache::default(), &p, None);
         assert_eq!(out.source, PreviewSource::Disk);
         assert_eq!(out.reason, None);
         assert!(out.eof, "three rows fit in one window");
@@ -244,7 +333,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         let p = fixture.to_string_lossy().to_string();
         let set = reader_set(preview_reader("table-xlsx-index", &[]), vec![]);
 
-        let out = table_preview_of(&set, &p, None);
+        let out = table_preview_of(&set, &TablePreviewCache::default(), &p, None);
         assert_eq!(out.source, PreviewSource::Extract, "container reparsed from disk");
         assert_eq!(out.reason, None);
         assert!(out.eof, "11 rows fit in one window");
@@ -337,5 +426,116 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
             out.text.as_deref().unwrap_or("").contains("正文来自就地库"),
             "an exact-case path must resolve to the in-place reader"
         );
+    }
+    fn app_state(readers: LibrarySet) -> AppState {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::{Arc, Mutex};
+        AppState {
+            service: Mutex::new(None),
+            restart: Mutex::new(()),
+            readers: Mutex::new(readers),
+            preview_cache: Arc::new(TablePreviewCache::default()),
+            preview_generation: AtomicU64::new(0),
+            config_path: std::env::temp_dir().join("rstxt-preview-state/config.toml"),
+        }
+    }
+
+    #[test]
+    fn optional_total_fields_serialize_only_when_known() {
+        use rstxt_core::preview::{TableCacheLimits, TableWindowParser};
+
+        let dir = scratch("total-fields");
+        let path = dir.join("note.txt");
+        let body = "hello 中文\n";
+        std::fs::write(&path, body).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("total-fields-index", &[]);
+        let out = preview_of(&reader, &p, None);
+        assert_eq!(out.total_bytes, Some(body.len() as u64));
+        assert_eq!(serde_json::to_value(&out).unwrap()["total_bytes"], body.len());
+
+        // extract (container) and snapshot fallbacks omit total_bytes
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&pdf, b"%PDF").unwrap();
+        let pp = pdf.to_string_lossy().to_string();
+        let reader2 = preview_reader("total-fields-extract", &[(&pp, "extracted")]);
+        let extract = preview_of(&reader2, &pp, None);
+        assert_eq!(extract.source, PreviewSource::Extract);
+        assert!(serde_json::to_value(&extract).unwrap().get("total_bytes").is_none());
+        let snap = preview_of(&reader2, &dir.join("gone.txt").to_string_lossy(), None);
+        assert_eq!(snap.source, PreviewSource::Snapshot);
+        assert!(serde_json::to_value(&snap).unwrap().get("total_bytes").is_none());
+
+        // cached delimited window knows total_rows; budget fallback and snapshot do not
+        let csv = dir.join("rows.csv");
+        std::fs::write(&csv, "a,1\nb,2\n").unwrap();
+        let cp = csv.to_string_lossy().to_string();
+        let set = reader_set(preview_reader("total-fields-table", &[]), vec![]);
+        let cache = TablePreviewCache::default();
+        let table = table_preview_of(&set, &cache, &cp, None);
+        assert_eq!(table.total_rows, Some(2));
+        assert_eq!(serde_json::to_value(&table).unwrap()["total_rows"], 2);
+
+        let tight = TablePreviewCache::new(TableCacheLimits {
+            max_index_rows: 1,
+            ..Default::default()
+        });
+        let fallback = table_preview_of(&set, &tight, &cp, None);
+        assert_eq!(fallback.total_rows, None);
+        assert!(serde_json::to_value(&fallback).unwrap().get("total_rows").is_none());
+        let _ = ParserTableWindow.delimiter_for_ext("csv");
+    }
+
+    #[test]
+    fn cached_table_windows_hit_real_parsers_once() {
+        let dir = scratch("app-cache");
+        let csv = dir.join("many.csv");
+        let n = 1200usize;
+        std::fs::write(&csv, (0..n).map(|i| format!("r{i},v{i}\n")).collect::<String>()).unwrap();
+        let p = csv.to_string_lossy().to_string();
+        let set = reader_set(preview_reader("app-cache-index", &[]), vec![]);
+        let cache = TablePreviewCache::default();
+
+        let first = table_preview_of(&set, &cache, &p, None);
+        assert_eq!(first.total_rows, Some(n));
+        assert_eq!(first.rows.len(), 500);
+        for w in 1..3 {
+            let out = table_preview_of(&set, &cache, &p, Some((w * 500) as u64));
+            assert_eq!(out.rows[0][0], format!("r{}", w * 500));
+            assert_eq!(out.total_rows, Some(n));
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.full_loads, 1, "csv read and indexed once");
+        assert_eq!(stats.session_hits, 2, "first window built the index; 2 later windows hit it");
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/corpus/office/xlsx/cjk_rows10.xlsx");
+        let xp = fixture.to_string_lossy().to_string();
+        let xcache = TablePreviewCache::default();
+        let out1 = table_preview_of(&set, &xcache, &xp, None);
+        let out2 = table_preview_of(&set, &xcache, &xp, None);
+        assert_eq!(out1.rows, out2.rows);
+        assert_eq!(out1.total_rows, Some(11));
+        assert_eq!(xcache.stats().full_loads, 1, "xlsx parsed once");
+        assert_eq!(xcache.stats().session_hits, 1);
+    }
+
+    #[test]
+    fn preview_generation_discards_superseded_results_and_reader_lock_is_released() {
+        let set = reader_set(preview_reader("gen-index", &[]), vec![]);
+        let state = app_state(set);
+        let g1 = next_preview_generation(&state);
+        assert!(is_current_generation(&state, g1));
+        let g2 = next_preview_generation(&state);
+        assert!(!is_current_generation(&state, g1), "older request is superseded");
+        assert!(is_current_generation(&state, g2));
+        let stale = stale_preview_out();
+        assert!(stale.text.is_none() && stale.total_bytes.is_none());
+        let stale_table = stale_table_out();
+        assert!(stale_table.rows.is_empty() && stale_table.total_rows.is_none());
+
+        let reader = acquire_preview_reader(&state, "/any.txt").unwrap();
+        assert!(state.readers.try_lock().is_ok(), "readers lock is released before parsing");
+        let _ = reader;
     }
 }

@@ -437,6 +437,44 @@ fn xls_window_reads_a_middle_slice_without_materializing_the_head() {
     assert_eq!(tail.next_row, None);
 }
 
+
+#[test]
+fn workbook_rows_all_matches_window_and_enforces_budget() {
+    let bytes = std::fs::read(fixture("xlsx/cjk_rows10.xlsx")).unwrap();
+    let all = workbook_rows_all(&bytes, "xlsx", SHEET_TIMEOUT, 100, 1024 * 1024)
+        .expect("full grid");
+    assert_eq!(all.len(), 11);
+    assert_eq!(all[0], ["编号", "姓名", "部门", "备注"]);
+    assert_eq!(all[1][1], "张伟");
+    let win = xlsx_rows_window(&bytes, 3, 2, SHEET_TIMEOUT).expect("window");
+    assert_eq!(&all[3..5], &win.rows[..]);
+
+    assert_eq!(
+        workbook_rows_all(&bytes, "xlsx", SHEET_TIMEOUT, 5, 1024 * 1024),
+        Err(ExtractError::TooLarge),
+        "row budget"
+    );
+    assert_eq!(
+        workbook_rows_all(&bytes, "xlsx", SHEET_TIMEOUT, 100, 10),
+        Err(ExtractError::TooLarge),
+        "byte budget"
+    );
+}
+
+#[test]
+fn workbook_rows_all_xls_and_timeout_cancel() {
+    let bytes = std::fs::read(fixture("xls/rows_65536.xls")).unwrap();
+    let all = workbook_rows_all(&bytes, "xls", SHEET_TIMEOUT, 70_000, 256 * 1024 * 1024)
+        .expect("full xls grid");
+    assert_eq!(all.len(), 65_536);
+    assert_eq!(all[32_767][0], "32768");
+    assert_eq!(all[65_535][0], "65536");
+    assert_eq!(
+        workbook_rows_all(&bytes, "xls", Duration::ZERO, 70_000, 256 * 1024 * 1024),
+        Err(ExtractError::Timeout)
+    );
+}
+
 // -- million-row stress (ignored: needs generator) --
 // -- empty-cell column alignment (#87) --
 

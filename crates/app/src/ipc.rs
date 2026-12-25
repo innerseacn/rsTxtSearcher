@@ -2,9 +2,11 @@
 //! DTOs stay plain serde structs here; service/core stay serde-free.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
 use rstxt_core::library_set::{LibrarySet, LocalOpenError};
+use rstxt_core::preview::TablePreviewCache;
 use rstxt_service::config::{self, Config};
 use rstxt_service::scanner::ScanProgress;
 use rstxt_service::service::Service;
@@ -35,6 +37,12 @@ pub(crate) struct AppState {
     /// fan out; with no in-place roots this degrades to exactly one reader.
     /// #232: the set and its path→library rule now live in `rstxt_core`.
     pub readers: Mutex<LibrarySet>,
+    /// #338: versioned (path, mtime, size) table preview session cache. Shared
+    /// by the async preview commands so a window hit never re-reads/reparses.
+    pub preview_cache: Arc<TablePreviewCache>,
+    /// #338: bumped by every incoming preview command; results from a
+    /// superseded generation are discarded.
+    pub preview_generation: AtomicU64,
     pub config_path: PathBuf,
 }
 
@@ -94,6 +102,8 @@ pub fn setup_state(app: &AppHandle) -> Result<(), String> {
         service: Mutex::new(Some(service)),
         restart: Mutex::new(()),
         readers: Mutex::new(readers),
+        preview_cache: Arc::new(TablePreviewCache::default()),
+        preview_generation: AtomicU64::new(0),
         config_path,
     });
     Ok(())
