@@ -2,7 +2,6 @@
 //! DTOs stay plain serde structs here; service/core stay serde-free.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use rstxt_core::library_set::{LibrarySet, LocalOpenError};
@@ -40,9 +39,9 @@ pub(crate) struct AppState {
     /// #338: versioned (path, mtime, size) table preview session cache. Shared
     /// by the async preview commands so a window hit never re-reads/reparses.
     pub preview_cache: Arc<TablePreviewCache>,
-    /// #338: bumped by every incoming preview command; results from a
-    /// superseded generation are discarded.
-    pub preview_generation: AtomicU64,
+    /// #338: per-(path, command kind) generation counters; only a newer
+    /// request for the same preview session supersedes a late result.
+    pub preview_generations: preview::PreviewGenerations,
     pub config_path: PathBuf,
 }
 
@@ -103,7 +102,7 @@ pub fn setup_state(app: &AppHandle) -> Result<(), String> {
         restart: Mutex::new(()),
         readers: Mutex::new(readers),
         preview_cache: Arc::new(TablePreviewCache::default()),
-        preview_generation: AtomicU64::new(0),
+        preview_generations: preview::PreviewGenerations::default(),
         config_path,
     });
     Ok(())

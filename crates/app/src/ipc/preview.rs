@@ -11,10 +11,24 @@ use rstxt_parsers::table::{
     workbook_rows_window, RowsWindow,
 };
 use serde::Serialize;
-use std::sync::atomic::Ordering;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use tauri::State;
 
 use super::AppState;
+
+/// #338: text previews and table windows are distinct sessions for the same
+/// path, so neither may supersede the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PreviewKind {
+    Text,
+    Table,
+}
+
+/// #338: per-session generation counters keyed by (path, command kind).
+/// A late result is discarded only when a newer request arrived for the same
+/// path and mode; unrelated previews keep their own sequence.
+pub(crate) type PreviewGenerations = Mutex<HashMap<(String, PreviewKind), u64>>;
 
 /// Where a preview's text came from (票 #89, ADR-0004).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -103,9 +117,13 @@ async fn preview_with_state<F>(
 where
     F: FnOnce(&tantivy::IndexReader, &str, Option<u64>) -> CorePreview + Send + 'static,
 {
-    let generation = next_preview_generation(state);
+    let generation = next_preview_generation(state, &path, PreviewKind::Text)?;
     let reader = acquire_preview_reader(state, &path)?;
-    let core = gated_preview(state, generation, move || work(&reader, &path, offset)).await?;
+    let session = path.clone();
+    let core = gated_preview(state, &session, PreviewKind::Text, generation, move || {
+        work(&reader, &path, offset)
+    })
+    .await?;
     Ok(core.into())
 }
 
@@ -119,12 +137,33 @@ fn acquire_preview_reader(state: &AppState, path: &str) -> Result<tantivy::Index
     Ok(reader)
 }
 
-fn next_preview_generation(state: &AppState) -> u64 {
-    state.preview_generation.fetch_add(1, Ordering::SeqCst) + 1
+fn next_preview_generation(
+    state: &AppState,
+    path: &str,
+    kind: PreviewKind,
+) -> Result<u64, String> {
+    let mut generations = state
+        .preview_generations
+        .lock()
+        .map_err(|_| "preview generation lock poisoned")?;
+    let gen = generations.entry((path.to_string(), kind)).or_insert(0);
+    *gen += 1;
+    Ok(*gen)
 }
 
-fn is_current_generation(state: &AppState, generation: u64) -> bool {
-    state.preview_generation.load(Ordering::SeqCst) == generation
+fn is_current_generation(
+    state: &AppState,
+    path: &str,
+    kind: PreviewKind,
+    generation: u64,
+) -> bool {
+    state
+        .preview_generations
+        .lock()
+        .map(|generations| {
+            generations.get(&(path.to_string(), kind)).copied() == Some(generation)
+        })
+        .unwrap_or(false)
 }
 
 /// Discard a superseded result with an honest error instead of a fabricated
@@ -133,7 +172,13 @@ fn is_current_generation(state: &AppState, generation: u64) -> bool {
 /// when their session has been superseded.
 const PREVIEW_SUPERSEDED: &str = "preview superseded";
 
-async fn gated_preview<T, F>(state: &AppState, generation: u64, work: F) -> Result<T, String>
+async fn gated_preview<T, F>(
+    state: &AppState,
+    path: &str,
+    kind: PreviewKind,
+    generation: u64,
+    work: F,
+) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -141,7 +186,7 @@ where
     let core = tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|e| e.to_string())?;
-    if !is_current_generation(state, generation) {
+    if !is_current_generation(state, path, kind, generation) {
         return Err(PREVIEW_SUPERSEDED.to_string());
     }
     Ok(core)
@@ -299,10 +344,11 @@ where
         + Send
         + 'static,
 {
-    let generation = next_preview_generation(state);
+    let generation = next_preview_generation(state, &path, PreviewKind::Table)?;
     let reader = acquire_preview_reader(state, &path)?;
     let cache = state.preview_cache.clone();
-    let core = gated_preview(state, generation, move || {
+    let session = path.clone();
+    let core = gated_preview(state, &session, PreviewKind::Table, generation, move || {
         work(&ParserTableWindow, &reader, &path, offset, &cache)
     })
     .await?;
@@ -454,14 +500,13 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         );
     }
     fn app_state(readers: LibrarySet) -> AppState {
-        use std::sync::atomic::AtomicU64;
         use std::sync::{Arc, Mutex};
         AppState {
             service: Mutex::new(None),
             restart: Mutex::new(()),
             readers: Mutex::new(readers),
             preview_cache: Arc::new(TablePreviewCache::default()),
-            preview_generation: AtomicU64::new(0),
+            preview_generations: PreviewGenerations::default(),
             config_path: std::env::temp_dir().join("rstxt-preview-state/config.toml"),
         }
     }
@@ -555,11 +600,18 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
 
         let set = reader_set(preview_reader("gen-index", &[]), vec![]);
         let state = Arc::new(app_state(set));
-        let g1 = next_preview_generation(&state);
-        assert!(is_current_generation(&state, g1));
-        let g2 = next_preview_generation(&state);
-        assert!(!is_current_generation(&state, g1), "older request is superseded");
-        assert!(is_current_generation(&state, g2));
+        let g1 = next_preview_generation(&state, "/any.txt", PreviewKind::Text).unwrap();
+        assert!(is_current_generation(&state, "/any.txt", PreviewKind::Text, g1));
+        let g2 = next_preview_generation(&state, "/any.txt", PreviewKind::Text).unwrap();
+        assert!(
+            !is_current_generation(&state, "/any.txt", PreviewKind::Text, g1),
+            "older request in the same session is superseded"
+        );
+        assert!(is_current_generation(&state, "/any.txt", PreviewKind::Text, g2));
+        assert!(
+            !is_current_generation(&state, "/any.txt", PreviewKind::Table, g2),
+            "table windows have their own generation sequence"
+        );
 
         let reader = acquire_preview_reader(&state, "/any.txt").unwrap();
         assert!(state.readers.try_lock().is_ok(), "readers lock is released before parsing");
@@ -673,5 +725,96 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
             Some(PREVIEW_SUPERSEDED),
             "superseded table window is discarded"
         );
+    }
+
+    #[test]
+    fn concurrent_previews_for_distinct_sessions_do_not_supersede() {
+        use std::sync::{mpsc, Arc, Barrier};
+        use std::time::Duration;
+
+        let set = reader_set(preview_reader("gen-sessions-index", &[]), vec![]);
+        let state = Arc::new(app_state(set));
+        // Three genuinely overlapping requests: text on two paths and text +
+        // table on the same path. None of them may discard another's result.
+        let (a_started_tx, a_started_rx) = mpsc::channel();
+        let (b_started_tx, b_started_rx) = mpsc::channel();
+        let (t_started_tx, t_started_rx) = mpsc::channel();
+        let release = Arc::new(Barrier::new(4));
+
+        let s = state.clone();
+        let gate = release.clone();
+        let text_a = tauri::async_runtime::spawn(async move {
+            preview_with_state(&s, "/a.txt".to_string(), None, move |_, _, _| {
+                let _ = a_started_tx.send(());
+                gate.wait();
+                CorePreview {
+                    text: Some("body A".into()),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_bytes: Some(6),
+                }
+            })
+            .await
+        });
+
+        let s = state.clone();
+        let gate = release.clone();
+        let text_b = tauri::async_runtime::spawn(async move {
+            preview_with_state(&s, "/b.txt".to_string(), None, move |_, _, _| {
+                let _ = b_started_tx.send(());
+                gate.wait();
+                CorePreview {
+                    text: Some("body B".into()),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_bytes: Some(6),
+                }
+            })
+            .await
+        });
+
+        let s = state.clone();
+        let gate = release.clone();
+        let table_a = tauri::async_runtime::spawn(async move {
+            preview_table_with_state(&s, "/a.txt".to_string(), None, move |_, _, _, _, _| {
+                let _ = t_started_tx.send(());
+                gate.wait();
+                CoreTablePreview {
+                    rows: table_grid(&[&["table A"]]),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_rows: Some(1),
+                }
+            })
+            .await
+        });
+
+        for rx in [&a_started_rx, &b_started_rx, &t_started_rx] {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("all three previews are in flight together");
+        }
+        assert!(is_current_generation(&state, "/a.txt", PreviewKind::Text, 1));
+        assert!(is_current_generation(&state, "/b.txt", PreviewKind::Text, 1));
+        assert!(is_current_generation(&state, "/a.txt", PreviewKind::Table, 1));
+        release.wait();
+
+        let a = tauri::async_runtime::block_on(text_a)
+            .expect("join text /a.txt")
+            .expect("text /a.txt is not falsely superseded");
+        assert_eq!(a.text.as_deref(), Some("body A"));
+        let b = tauri::async_runtime::block_on(text_b)
+            .expect("join text /b.txt")
+            .expect("text /b.txt is not falsely superseded");
+        assert_eq!(b.text.as_deref(), Some("body B"));
+        let t = tauri::async_runtime::block_on(table_a)
+            .expect("join table /a.txt")
+            .expect("table /a.txt is not falsely superseded by text /a.txt");
+        assert_eq!(t.rows, table_grid(&[&["table A"]]));
     }
 }

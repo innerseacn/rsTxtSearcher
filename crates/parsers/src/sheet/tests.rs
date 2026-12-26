@@ -485,6 +485,22 @@ fn workbook_rows_all_xls_and_timeout_cancel() {
     assert_eq!(after[65_535][0], "65536");
 }
 
+#[test]
+fn workbook_rows_all_dispatches_via_declared_sheet() {
+    let bytes = std::fs::read(fixture("xls/cjk.et")).unwrap();
+    let xls = workbook_rows_all(&bytes, "xls", SHEET_TIMEOUT, 70_000, 256 * 1024 * 1024)
+        .expect("xls bytes parse as xls");
+    let et = workbook_rows_all(&bytes, "et", SHEET_TIMEOUT, 70_000, 256 * 1024 * 1024)
+        .expect(".et follows the single declared-sheet mapping");
+    assert_eq!(et, xls);
+    assert!(!et.is_empty());
+    assert_eq!(
+        workbook_rows_all(&bytes, "ods", SHEET_TIMEOUT, 70_000, 256 * 1024 * 1024),
+        Err(ExtractError::Unsupported),
+        "ods is a sheet category with no binary workbook parser"
+    );
+}
+
 // -- million-row stress (ignored: needs generator) --
 // -- empty-cell column alignment (#87) --
 

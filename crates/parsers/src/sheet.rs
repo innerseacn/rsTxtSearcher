@@ -392,8 +392,16 @@ pub(crate) fn workbook_rows_all(
     max_rows: usize,
     max_bytes: usize,
 ) -> Result<Vec<Vec<String>>, ExtractError> {
-    match ext.to_ascii_lowercase().as_str() {
-        "xlsx" => windowed(timeout, bytes, move |input, cancel| {
+    // Extension→format mapping has one source of truth (`declared_sheet`);
+    // deriving from a synthetic path keeps `.xlsx`, `.xls` and `.et` in step
+    // with the extractor registry.
+    let declared = declared_sheet(Path::new(&format!(
+        "preview.{}",
+        ext.trim_start_matches('.')
+    )))
+    .ok_or(ExtractError::Unsupported)?;
+    match declared {
+        SheetFormat::Xlsx => windowed(timeout, bytes, move |input, cancel| {
             let mut workbook = Xlsx::new(Cursor::new(input))
                 .map_err(|e: calamine::XlsxError| ExtractError::Parse(e.to_string()))?;
             let mut rows = Vec::new();
@@ -416,7 +424,7 @@ pub(crate) fn workbook_rows_all(
             }
             Ok(rows)
         }),
-        "xls" => windowed(timeout, bytes, move |input, cancel| {
+        SheetFormat::Xls => windowed(timeout, bytes, move |input, cancel| {
             let mut workbook = Xls::new(Cursor::new(input)).map_err(xls_error)?;
             let mut rows = Vec::new();
             let mut estimated = 0usize;
@@ -436,7 +444,6 @@ pub(crate) fn workbook_rows_all(
             }
             Ok(rows)
         }),
-        _ => Err(ExtractError::Unsupported),
     }
 }
 
