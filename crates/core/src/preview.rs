@@ -20,6 +20,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::category::{category_for_path, is_delimited_sheet, Category};
 use crate::indexer::get_stored_content;
+use crate::rootset;
 
 /// Disk preview reads come back in chunks of this many bytes; the caller asks
 /// for the next one with the previous `next_offset` (票 #89, ADR-0004). 256KB
@@ -426,12 +427,24 @@ pub fn estimated_row_bytes(row: &[String]) -> usize {
 
 /// Identity of one on-disk version of a previewed table. Path, mtime and size
 /// together invalidate the cached parse when the file changes or is replaced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Path identity goes through `rootset::same` so two spellings of the same
+/// file (Windows drive case / verbatim prefix) share one cached version.
+#[derive(Debug, Clone)]
 pub struct TableFileVersion {
     pub path: PathBuf,
     pub mtime_nanos: u128,
     pub size: u64,
 }
+
+impl PartialEq for TableFileVersion {
+    fn eq(&self, other: &Self) -> bool {
+        rootset::same(&self.path, &other.path)
+            && self.mtime_nanos == other.mtime_nanos
+            && self.size == other.size
+    }
+}
+
+impl Eq for TableFileVersion {}
 
 impl TableFileVersion {
     /// Snapshot the current disk version, or `None` if metadata is gone.
@@ -536,6 +549,9 @@ struct Session {
     version: TableFileVersion,
     view: SessionView,
     estimated_bytes: usize,
+    /// Load ticket taken when this parse began; prevents a stale parse that
+    /// finishes late from evicting a newer session for the same path.
+    ticket: u64,
 }
 
 impl Session {
@@ -544,12 +560,14 @@ impl Session {
         delim: Option<char>,
         data: CachedTable,
         total_rows: Option<usize>,
+        ticket: u64,
     ) -> Self {
         let estimated_bytes = data.estimated_bytes();
         Self {
             version,
             view: SessionView { delim, data, total_rows },
             estimated_bytes,
+            ticket,
         }
     }
 }
@@ -569,6 +587,7 @@ struct CacheInner {
     /// Front = most recently used; bounded by limits.max_fallback_windows.
     fallback_windows: VecDeque<FallbackWindow>,
     stats: TableCacheStats,
+    next_ticket: u64,
 }
 
 /// Versioned LRU session cache for the table preview seam (#338). Shared by
@@ -603,6 +622,14 @@ impl TablePreviewCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Take a monotonically increasing ticket at the start of a cache-miss
+    /// load so late-arriving stale parses cannot displace newer sessions.
+    fn begin_load(&self) -> u64 {
+        let mut inner = self.lock();
+        inner.next_ticket += 1;
+        inner.next_ticket
+    }
+
     fn get_session(
         &self,
         version: &TableFileVersion,
@@ -622,8 +649,15 @@ impl TablePreviewCache {
 
     fn insert_session(&self, session: Session) {
         let mut inner = self.lock();
+        // A parse that started before a newer load for the same path must not
+        // overwrite the current session when it finishes late.
+        if inner.sessions.iter().any(|s| {
+            rootset::same(&s.version.path, &session.version.path) && s.ticket > session.ticket
+        }) {
+            return;
+        }
         // Old versions of the same path never stay resident after a change.
-        inner.sessions.retain(|s| s.version.path != session.version.path);
+        inner.sessions.retain(|s| !rootset::same(&s.version.path, &session.version.path));
         let version = session.version.clone();
         inner.sessions.push_front(session);
         while inner.sessions.len() > self.limits.max_sessions
@@ -843,6 +877,7 @@ pub fn preview_table_cached<P: TableWindowParser>(
     }
 
     cache.record_load();
+    let ticket = cache.begin_load();
     let limits = cache.limits();
     if let Some(delim) = delim {
         match read_table_text(path) {
@@ -862,7 +897,7 @@ pub fn preview_table_cached<P: TableWindowParser>(
                                 text: text.clone(),
                                 offsets: offsets.clone(),
                             };
-                            cache.insert_session(Session::new(v, Some(delim), data, total_rows));
+                            cache.insert_session(Session::new(v, Some(delim), data, total_rows, ticket));
                             index_window(parser, &text, &offsets, delim, start, total_rows)
                         }
                         None => {
@@ -875,6 +910,7 @@ pub fn preview_table_cached<P: TableWindowParser>(
                                     Some(delim),
                                     CachedTable::DelimitedText(text.clone()),
                                     None,
+                                    ticket,
                                 ));
                             }
                             delimited_fallback(parser, &v, &text, delim, start, cache)
@@ -906,6 +942,7 @@ pub fn preview_table_cached<P: TableWindowParser>(
                             None,
                             CachedTable::Grid(rows.clone()),
                             total_rows,
+                            ticket,
                         ));
                     }
                     grid_window(&rows, start, total_rows, PreviewSource::Extract)
@@ -919,6 +956,7 @@ pub fn preview_table_cached<P: TableWindowParser>(
                                 None,
                                 CachedTable::WorkbookBytes(bytes.clone()),
                                 None,
+                                ticket,
                             ));
                         }
                     }
@@ -1719,8 +1757,10 @@ mod tests {
         }
         assert!(cache.stats().sessions <= 2);
 
-        // Session expiry under concurrent requests: a version change while
-        // windows are in flight must never serve an old-version row.
+        // Session expiry: once the file is replaced, subsequent window
+        // requests must see the new version. A version change that genuinely
+        // overlaps an in-flight old-version parse is covered deterministically
+        // by table_cache_stale_parse_does_not_evict_current_session below.
         let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::write(&path, (0..n).map(|i| format!("N{i},v{i}\n")).collect::<String>()).unwrap();
         std::fs::File::options()
@@ -1746,5 +1786,155 @@ mod tests {
             h.join().unwrap();
         }
         assert!(cache.stats().sessions <= 2);
+    }
+
+    #[test]
+    fn table_version_uses_rootset_identity() {
+        let a = TableFileVersion {
+            path: std::path::PathBuf::from("data/./a.csv/"),
+            mtime_nanos: 42,
+            size: 7,
+        };
+        let b = TableFileVersion {
+            path: std::path::PathBuf::from("data/a.csv"),
+            mtime_nanos: 42,
+            size: 7,
+        };
+        assert_eq!(a, b, "rootset::same-equivalent spellings share one version");
+        let changed = TableFileVersion { mtime_nanos: 43, ..b.clone() };
+        assert_ne!(a, changed, "mtime still invalidates the version");
+
+        #[cfg(windows)]
+        {
+            let verbatim = TableFileVersion {
+                path: std::path::PathBuf::from(r"\\?\D:\Docs\a.csv"),
+                mtime_nanos: 42,
+                size: 7,
+            };
+            let ordinary = TableFileVersion {
+                path: std::path::PathBuf::from(r"D:\docs\A.csv"),
+                mtime_nanos: 42,
+                size: 7,
+            };
+            assert_eq!(verbatim, ordinary, "verbatim and case variants share one version");
+        }
+    }
+
+    #[test]
+    fn table_cache_stale_parse_does_not_evict_current_session() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        /// Stalls the first row-index parse between reading the old disk text
+        /// and installing its session, so the version change deterministically
+        /// overlaps an in-flight load.
+        struct BlockingOffsetsParser {
+            started: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+            first: AtomicBool,
+        }
+
+        impl TableWindowParser for BlockingOffsetsParser {
+            fn delimiter_for_ext(&self, ext: &str) -> Option<char> {
+                TestTableParser.delimiter_for_ext(ext)
+            }
+            fn delimited_rows_window(
+                &self,
+                text: &str,
+                delim: char,
+                start: usize,
+                max_rows: usize,
+            ) -> TableRows {
+                TestTableParser.delimited_rows_window(text, delim, start, max_rows)
+            }
+            fn workbook_rows_window(
+                &self,
+                bytes: &[u8],
+                ext: &str,
+                start: usize,
+                max_rows: usize,
+                timeout: Duration,
+            ) -> Option<TableRows> {
+                TestTableParser.workbook_rows_window(bytes, ext, start, max_rows, timeout)
+            }
+            fn delimited_row_offsets(
+                &self,
+                text: &str,
+                delim: char,
+                max_rows: usize,
+                max_bytes: usize,
+            ) -> Option<Vec<(usize, usize)>> {
+                if self.first.swap(false, Ordering::SeqCst) {
+                    let _ = self.started.send(());
+                    let _ = self.release.recv_timeout(Duration::from_secs(10));
+                }
+                TestTableParser.delimited_row_offsets(text, delim, max_rows, max_bytes)
+            }
+            fn workbook_rows_all(
+                &self,
+                bytes: &[u8],
+                ext: &str,
+                timeout: Duration,
+                max_rows: usize,
+                max_bytes: usize,
+            ) -> WorkbookGrid {
+                TestTableParser.workbook_rows_all(bytes, ext, timeout, max_rows, max_bytes)
+            }
+        }
+
+        let dir = scratch("cache-stale-session");
+        let path = dir.join("many.csv");
+        let n = 4;
+        std::fs::write(&path, (0..n).map(|i| format!("O{i},v{i}\n")).collect::<String>()).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("cache-stale-session-index", &[]);
+        let cache = Arc::new(TablePreviewCache::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let parser = BlockingOffsetsParser {
+            started: started_tx,
+            release: release_rx,
+            first: AtomicBool::new(true),
+        };
+
+        let s = cache.clone();
+        let reader_old = reader.clone();
+        let p_old = p.clone();
+        let old = std::thread::spawn(move || {
+            preview_table_cached(&parser, &reader_old, &p_old, Some(0), &s)
+        });
+
+        // The old load has read O0..O3 and is blocked before installing its
+        // session. Replace the file underneath it now.
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("old parse is blocked on the old version");
+        let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, (0..n).map(|i| format!("N{i},v{i}\n")).collect::<String>()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime + Duration::from_secs(5))
+            .unwrap();
+
+        // A newer load installs the N0..N3 session while the old parse is
+        // still in flight.
+        let fresh = preview_table_cached(&TestTableParser, &reader, &p, Some(0), &cache);
+        assert_eq!(fresh.rows[0][0], "N0");
+        assert_eq!(cache.stats().sessions, 1);
+        let loads_before = cache.stats().full_loads;
+
+        // Let the stale parse finish; it must not evict the current session.
+        release_tx.send(()).expect("release the old parse");
+        let stale = old.join().unwrap();
+        assert_eq!(stale.rows[0][0], "O0", "in-flight request keeps its own version");
+        assert_eq!(cache.stats().sessions, 1, "stale parse must not displace the current session");
+        let after = preview_table_cached(&TestTableParser, &reader, &p, Some(1), &cache);
+        assert_eq!(after.rows[0][0], "N1");
+        assert_eq!(
+            cache.stats().full_loads, loads_before,
+            "current session survives the late stale parse"
+        );
     }
 }

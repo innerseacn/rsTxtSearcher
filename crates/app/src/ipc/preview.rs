@@ -6,12 +6,13 @@ use rstxt_core::preview::{
     TableRows, TableWindowParser, WorkbookGrid,
 };
 use rstxt_core::preview::TablePreviewCache;
+use rstxt_core::rootset;
 use rstxt_parsers::table::{
     delimited_row_offsets, delimited_rows_window, delimiter_for_ext, workbook_rows_all,
     workbook_rows_window, RowsWindow,
 };
 use serde::Serialize;
-use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use tauri::State;
 
@@ -25,10 +26,59 @@ pub(crate) enum PreviewKind {
     Table,
 }
 
+/// Bound on retained (path, kind) generation entries so a long session
+/// cannot grow the map without limit.
+const MAX_PREVIEW_GENERATIONS: usize = 64;
+
 /// #338: per-session generation counters keyed by (path, command kind).
 /// A late result is discarded only when a newer request arrived for the same
-/// path and mode; unrelated previews keep their own sequence.
-pub(crate) type PreviewGenerations = Mutex<HashMap<(String, PreviewKind), u64>>;
+/// path and mode; unrelated previews keep their own sequence. Path identity
+/// uses `rstxt_core::rootset::same`, so spelling variants of the same file
+/// share one sequence.
+pub(crate) type PreviewGenerations = Mutex<PreviewGenerationMap>;
+
+#[derive(Debug)]
+struct PreviewGeneration {
+    path: String,
+    kind: PreviewKind,
+    generation: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PreviewGenerationMap {
+    /// Front = oldest insertion; paths compared with rootset::same.
+    entries: Vec<PreviewGeneration>,
+}
+
+impl PreviewGenerationMap {
+    fn next(&mut self, path: &str, kind: PreviewKind) -> u64 {
+        let entry = self.entries.iter_mut().find(|e| {
+            e.kind == kind && rootset::same(Path::new(&e.path), Path::new(path))
+        });
+        if let Some(entry) = entry {
+            entry.path = path.to_string();
+            entry.generation += 1;
+            return entry.generation;
+        }
+        if self.entries.len() >= MAX_PREVIEW_GENERATIONS {
+            self.entries.remove(0);
+        }
+        self.entries.push(PreviewGeneration {
+            path: path.to_string(),
+            kind,
+            generation: 1,
+        });
+        1
+    }
+
+    fn current(&self, path: &str, kind: PreviewKind, generation: u64) -> bool {
+        self.entries.iter().any(|e| {
+            e.kind == kind
+                && e.generation == generation
+                && rootset::same(Path::new(&e.path), Path::new(path))
+        })
+    }
+}
 
 /// Where a preview's text came from (票 #89, ADR-0004).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -146,9 +196,7 @@ fn next_preview_generation(
         .preview_generations
         .lock()
         .map_err(|_| "preview generation lock poisoned")?;
-    let gen = generations.entry((path.to_string(), kind)).or_insert(0);
-    *gen += 1;
-    Ok(*gen)
+    Ok(generations.next(path, kind))
 }
 
 fn is_current_generation(
@@ -160,9 +208,7 @@ fn is_current_generation(
     state
         .preview_generations
         .lock()
-        .map(|generations| {
-            generations.get(&(path.to_string(), kind)).copied() == Some(generation)
-        })
+        .map(|generations| generations.current(path, kind, generation))
         .unwrap_or(false)
 }
 
@@ -816,5 +862,36 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
             .expect("join table /a.txt")
             .expect("table /a.txt is not falsely superseded by text /a.txt");
         assert_eq!(t.rows, table_grid(&[&["table A"]]));
+    }
+
+    #[test]
+    fn preview_generations_share_rootset_equivalent_spellings_and_stay_bounded() {
+        let set = reader_set(preview_reader("gen-identity-index", &[]), vec![]);
+        let state = app_state(set);
+
+        let g1 = next_preview_generation(&state, "data/./a.csv/", PreviewKind::Table).unwrap();
+        let g2 = next_preview_generation(&state, "data/a.csv", PreviewKind::Table).unwrap();
+        assert_eq!(g2, g1 + 1, "rootset::same-equivalent spellings share one sequence");
+        assert!(!is_current_generation(&state, "data/./a.csv/", PreviewKind::Table, g1));
+        assert!(is_current_generation(&state, "data/a.csv", PreviewKind::Table, g2));
+        assert!(is_current_generation(&state, "data/./a.csv/", PreviewKind::Table, g2));
+        assert!(!is_current_generation(&state, "data/a.csv", PreviewKind::Text, g2));
+
+        #[cfg(windows)]
+        {
+            let g3 = next_preview_generation(&state, r"\\?\D:\Docs\a.csv", PreviewKind::Text).unwrap();
+            let g4 = next_preview_generation(&state, r"D:\docs\A.csv", PreviewKind::Text).unwrap();
+            assert_eq!(g4, g3 + 1, "verbatim and case variants share one sequence");
+            assert!(is_current_generation(&state, r"D:\docs\A.csv", PreviewKind::Text, g4));
+        }
+
+        for i in 0..MAX_PREVIEW_GENERATIONS + 10 {
+            next_preview_generation(&state, &format!("/distinct-{i}.txt"), PreviewKind::Text)
+                .unwrap();
+        }
+        assert!(
+            state.preview_generations.lock().unwrap().entries.len() <= MAX_PREVIEW_GENERATIONS,
+            "generation entries stay bounded"
+        );
     }
 }
