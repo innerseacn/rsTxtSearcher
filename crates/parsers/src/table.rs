@@ -97,6 +97,90 @@ pub fn delimited_rows_window(
     sink.finish()
 }
 
+/// Quote-aware byte ranges `[row_start, row_end)` of every row in a
+/// delimited sheet, offsets into the original `text` (BOM included in the
+/// first range). The row ranges include their trailing line terminator so a
+/// window can be parsed from `text[offsets[start].0..offsets[end-1].1]`
+/// without touching a single byte before `start`. Returns
+/// `ExtractError::TooLarge` when the row count or 16B/row index estimate
+/// exceeds the budget.
+pub fn delimited_row_offsets(
+    text: &str,
+    delim: char,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<Vec<(usize, usize)>, ExtractError> {
+    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let shift = text.len() - body.len();
+    let mut offsets = Vec::new();
+    let mut row_start = 0usize;
+    // The quote rule mirrors delimited_rows_window: a quote opens quoted
+    // mode only at the start of a cell; "" inside quotes is one literal quote.
+    let mut cell_non_empty = false;
+    let mut delimiter_seen = false;
+    let mut in_quotes = false;
+    let mut chars = body.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' if chars.peek().map(|(_, next)| *next) == Some('"') => {
+                    chars.next();
+                    cell_non_empty = true;
+                }
+                '"' => in_quotes = false,
+                _ => cell_non_empty = true,
+            }
+            continue;
+        }
+        match c {
+            '"' if !cell_non_empty => in_quotes = true,
+            '"' => cell_non_empty = true,
+            c if c == delim => {
+                delimiter_seen = true;
+                cell_non_empty = false;
+            }
+            '\n' | '\r' => {
+                let end = if c == '\r' && chars.peek().map(|(_, next)| *next) == Some('\n') {
+                    chars.next().unwrap().0 + 1
+                } else {
+                    i + c.len_utf8()
+                };
+                if offsets.len() >= max_rows || offsets.len().saturating_mul(16) >= max_bytes {
+                    return Err(ExtractError::TooLarge);
+                }
+                offsets.push((row_start + shift, end + shift));
+                row_start = end;
+                cell_non_empty = false;
+                delimiter_seen = false;
+            }
+            _ => cell_non_empty = true,
+        }
+    }
+    // Mirror delimited_rows_window's final-row rule: an empty tail with no
+    // cell content and no delimiter since the last line break is not a row.
+    if cell_non_empty || delimiter_seen {
+        if offsets.len() >= max_rows || offsets.len().saturating_mul(16) >= max_bytes {
+            return Err(ExtractError::TooLarge);
+        }
+        offsets.push((row_start + shift, body.len() + shift));
+    }
+    Ok(offsets)
+}
+
+/// Parse a whole binary workbook (xlsx/xls) into a row grid once. The preview
+/// session cache uses this so subsequent windows only slice the grid.
+/// `ExtractError::TooLarge` means the grid exceeded `max_rows` /
+/// `max_bytes` (window fallback); other errors mean parse failure.
+pub fn workbook_rows_all(
+    bytes: &[u8],
+    ext: &str,
+    timeout: Duration,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<Vec<Vec<String>>, ExtractError> {
+    sheet::workbook_rows_all(bytes, ext, timeout, max_rows, max_bytes)
+}
+
 /// Window of a binary workbook (xlsx/xls) reparsed from `bytes`.
 pub fn workbook_rows_window(
     bytes: &[u8],
@@ -239,5 +323,70 @@ mod tests {
         let w = delimited_rows_window("尺寸,备注\n3,5\" x 7,qty\n", ',', 0, 10);
         assert_eq!(w.rows[1], ["3", "5\" x 7", "qty"]);
         assert_eq!(w.rows.len(), 2, "the trailing newline adds no row");
+    }
+
+    #[test]
+    fn row_offsets_cover_quoted_cells_and_match_window_slices() {
+        let csv = "\u{FEFF}姓名,备注\r\n张三,\"负责,索引\"\r\n李四,\"say \"\"hi\"\"\"\n王五,\"两\n行\"\n尾,行";
+        let offsets = delimited_row_offsets(csv, ',', 100, 10_000).expect("offsets");
+        assert_eq!(offsets.len(), 5, "one range per logical row (quoted newline stays inside)");
+        let all = delimited_rows_window(csv, ',', 0, 100);
+        assert_eq!(all.rows.len(), 5);
+        let mut assembled = Vec::new();
+        let mut start = 0;
+        while start < offsets.len() {
+            let end = (start + 2).min(offsets.len());
+            let slice = &csv[offsets[start].0..offsets[end - 1].1];
+            let win = delimited_rows_window(slice, ',', 0, 2);
+            assembled.extend(win.rows);
+            start = end;
+        }
+        assert_eq!(assembled, all.rows, "slice-by-offset windows reproduce full parse exactly");
+    }
+
+    #[test]
+    fn row_offsets_enforce_explicit_row_and_byte_budgets() {
+        let csv = "a,1\nb,2\nc,3\n";
+        assert_eq!(
+            delimited_row_offsets(csv, ',', 2, 10_000),
+            Err(ExtractError::TooLarge),
+            "row budget"
+        );
+        assert_eq!(
+            delimited_row_offsets(csv, ',', 100, 16),
+            Err(ExtractError::TooLarge),
+            "index byte budget (3 rows * 16B = 48B)"
+        );
+        assert_eq!(delimited_row_offsets(csv, ',', 3, 100).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn row_offsets_agree_with_window_on_empty_quoted_tails_and_unterminated_rows() {
+        // The final-row rule must be shared, not just "row_start < body.len()":
+        // '""' parses to zero rows, while a lone delimiter or text is one row.
+        for (text, expected_rows) in [
+            ("\"\"", vec![]),
+            ("", vec![]),
+            ("a,b\n\"\"", vec![vec!["a", "b"]]),
+            ("\"\",", vec![vec!["", ""]]),
+            ("a,", vec![vec!["a", ""]]),
+            ("a,b\nc,d", vec![vec!["a", "b"], vec!["c", "d"]]),
+            ("a,b\r\n", vec![vec!["a", "b"]]),
+            ("\"\"\n", vec![vec![""]]),
+        ] {
+            let offsets = delimited_row_offsets(text, ',', 100, 10_000).expect("offsets");
+            let window = delimited_rows_window(text, ',', 0, 100);
+            assert_eq!(
+                offsets.len(),
+                window.rows.len(),
+                "offset count must match parsed rows for {text:?}"
+            );
+            assert_eq!(window.rows, expected_rows, "parsed rows for {text:?}");
+            let mut assembled = Vec::new();
+            for &(s, e) in &offsets {
+                assembled.extend(delimited_rows_window(&text[s..e], ',', 0, 100).rows);
+            }
+            assert_eq!(assembled, window.rows, "offset slices reproduce window for {text:?}");
+        }
     }
 }

@@ -1,19 +1,84 @@
 #[cfg(test)]
 use rstxt_core::library_set::LibrarySet;
 use rstxt_core::preview::{
-    Preview as CorePreview, PreviewReason as CorePreviewReason,
-    PreviewSource as CorePreviewSource, TablePreview as CoreTablePreview, TableRows,
-    TableWindowParser,
+    preview_table_cached, Preview as CorePreview, PreviewReason as CorePreviewReason,
+    PreviewSource as CorePreviewSource, TablePreview as CoreTablePreview,
+    TableRows, TableWindowParser, WorkbookGrid,
 };
-#[cfg(test)]
-use rstxt_core::preview;
+use rstxt_core::preview::TablePreviewCache;
+use rstxt_core::rootset;
 use rstxt_parsers::table::{
-    delimited_rows_window, delimiter_for_ext, workbook_rows_window, RowsWindow,
+    delimited_row_offsets, delimited_rows_window, delimiter_for_ext, workbook_rows_all,
+    workbook_rows_window, RowsWindow,
 };
 use serde::Serialize;
+use std::path::Path;
+use std::sync::Mutex;
 use tauri::State;
 
 use super::AppState;
+
+/// #338: text previews and table windows are distinct sessions for the same
+/// path, so neither may supersede the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PreviewKind {
+    Text,
+    Table,
+}
+
+/// Bound on retained (path, kind) generation entries so a long session
+/// cannot grow the map without limit.
+const MAX_PREVIEW_GENERATIONS: usize = 64;
+
+/// #338: per-session generation counters keyed by (path, command kind).
+/// A late result is discarded only when a newer request arrived for the same
+/// path and mode; unrelated previews keep their own sequence. Path identity
+/// uses `rstxt_core::rootset::same`, so spelling variants of the same file
+/// share one sequence.
+pub(crate) type PreviewGenerations = Mutex<PreviewGenerationMap>;
+
+#[derive(Debug)]
+struct PreviewGeneration {
+    path: String,
+    kind: PreviewKind,
+    generation: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PreviewGenerationMap {
+    /// Front = oldest insertion; paths compared with rootset::same.
+    entries: Vec<PreviewGeneration>,
+}
+
+impl PreviewGenerationMap {
+    fn next(&mut self, path: &str, kind: PreviewKind) -> u64 {
+        let entry = self.entries.iter_mut().find(|e| {
+            e.kind == kind && rootset::same(Path::new(&e.path), Path::new(path))
+        });
+        if let Some(entry) = entry {
+            entry.path = path.to_string();
+            entry.generation += 1;
+            return entry.generation;
+        }
+        if self.entries.len() >= MAX_PREVIEW_GENERATIONS {
+            self.entries.remove(0);
+        }
+        self.entries.push(PreviewGeneration {
+            path: path.to_string(),
+            kind,
+            generation: 1,
+        });
+        1
+    }
+
+    fn current(&self, path: &str, kind: PreviewKind, generation: u64) -> bool {
+        self.entries.iter().any(|e| {
+            e.kind == kind
+                && e.generation == generation
+                && rootset::same(Path::new(&e.path), Path::new(path))
+        })
+    }
+}
 
 /// Where a preview's text came from (票 #89, ADR-0004).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -74,20 +139,103 @@ pub struct PreviewOut {
     /// Only when `source: snapshot`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<PreviewReason>,
+    /// Total bytes of the file on disk; only `source: disk` (#331).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
 }
 
 #[tauri::command]
-pub fn preview(
+pub async fn preview(
     state: State<'_, AppState>,
     path: String,
     offset: Option<u64>,
 ) -> Result<PreviewOut, String> {
+    preview_with_state(&state, path, offset, |reader, path, offset| {
+        rstxt_core::preview::preview_of(reader, path, offset)
+    })
+    .await
+}
+
+/// Body of [`preview`], split out so generation gating and the blocking-pool
+/// handoff are testable with genuinely concurrent calls (no Tauri `State`).
+async fn preview_with_state<F>(
+    state: &AppState,
+    path: String,
+    offset: Option<u64>,
+    work: F,
+) -> Result<PreviewOut, String>
+where
+    F: FnOnce(&tantivy::IndexReader, &str, Option<u64>) -> CorePreview + Send + 'static,
+{
+    let generation = next_preview_generation(state, &path, PreviewKind::Text)?;
+    let reader = acquire_preview_reader(state, &path)?;
+    let session = path.clone();
+    let core = gated_preview(state, &session, PreviewKind::Text, generation, move || {
+        work(&reader, &path, offset)
+    })
+    .await?;
+    Ok(core.into())
+}
+
+/// #232/#338: path→library ownership is decided in core; the owning library is
+/// the *only* one consulted. The readers lock is held only long enough to pick
+/// and reload that reader — parsing runs afterwards on the blocking threadpool.
+fn acquire_preview_reader(state: &AppState, path: &str) -> Result<tantivy::IndexReader, String> {
     let readers = state.readers.lock().map_err(|_| "reader lock poisoned")?;
-    // #232: path→library ownership is decided in core. The owning library is
-    // the *only* one consulted — a container with no body there stays empty
-    // instead of falling back to the main library's body.
-    readers.reload_all();
-    Ok(readers.preview_of(&path, offset).into())
+    let reader = readers.reader_for(path).clone();
+    let _ = reader.reload();
+    Ok(reader)
+}
+
+fn next_preview_generation(
+    state: &AppState,
+    path: &str,
+    kind: PreviewKind,
+) -> Result<u64, String> {
+    let mut generations = state
+        .preview_generations
+        .lock()
+        .map_err(|_| "preview generation lock poisoned")?;
+    Ok(generations.next(path, kind))
+}
+
+fn is_current_generation(
+    state: &AppState,
+    path: &str,
+    kind: PreviewKind,
+    generation: u64,
+) -> bool {
+    state
+        .preview_generations
+        .lock()
+        .map(|generations| generations.current(path, kind, generation))
+        .unwrap_or(false)
+}
+
+/// Discard a superseded result with an honest error instead of a fabricated
+/// `source: disk, text: none, eof: true` preview (which would mislead the UI
+/// into rendering 「无法读取文件内容」). Frontend callers ignore this error
+/// when their session has been superseded.
+const PREVIEW_SUPERSEDED: &str = "preview superseded";
+
+async fn gated_preview<T, F>(
+    state: &AppState,
+    path: &str,
+    kind: PreviewKind,
+    generation: u64,
+    work: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let core = tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !is_current_generation(state, path, kind, generation) {
+        return Err(PREVIEW_SUPERSEDED.to_string());
+    }
+    Ok(core)
 }
 
 impl From<CorePreview> for PreviewOut {
@@ -98,6 +246,7 @@ impl From<CorePreview> for PreviewOut {
             eof: core.eof,
             source: core.source.into(),
             reason: core.reason.map(Into::into),
+            total_bytes: core.total_bytes,
         }
     }
 }
@@ -108,7 +257,7 @@ impl From<CorePreview> for PreviewOut {
 /// only: the UI DTO has no `path` field.
 #[cfg(test)]
 fn preview_of(reader: &tantivy::IndexReader, path: &str, offset: Option<u64>) -> PreviewOut {
-    preview::preview_of(reader, path, offset).into()
+    rstxt_core::preview::preview_of(reader, path, offset).into()
 }
 
 /// One window of the preview table view: `rows` is the grid
@@ -126,6 +275,10 @@ pub struct TablePreviewOut {
     /// Only when `source: snapshot`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<PreviewReason>,
+    /// Total row count when known (cached session / row index); absent on
+    /// budget fallback (#331).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_rows: Option<usize>,
 }
 
 impl From<CoreTablePreview> for TablePreviewOut {
@@ -136,6 +289,7 @@ impl From<CoreTablePreview> for TablePreviewOut {
             eof: core.eof,
             source: core.source.into(),
             reason: core.reason.map(Into::into),
+            total_rows: core.total_rows,
         }
     }
 }
@@ -178,21 +332,73 @@ impl TableWindowParser for ParserTableWindow {
             .ok()
             .map(|RowsWindow { rows, next_row }| TableRows { rows, next_row })
     }
+
+    fn delimited_row_offsets(
+        &self,
+        text: &str,
+        delim: char,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Option<Vec<(usize, usize)>> {
+        delimited_row_offsets(text, delim, max_rows, max_bytes).ok()
+    }
+
+    fn workbook_rows_all(
+        &self,
+        bytes: &[u8],
+        ext: &str,
+        timeout: std::time::Duration,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> WorkbookGrid {
+        match workbook_rows_all(bytes, ext, timeout, max_rows, max_bytes) {
+            Ok(rows) => WorkbookGrid::Ready(rows),
+            Err(rstxt_parsers::ExtractError::TooLarge) => WorkbookGrid::Budget,
+            Err(_) => WorkbookGrid::Failed,
+        }
+    }
 }
 
 #[tauri::command]
-pub fn preview_table(
+pub async fn preview_table(
     state: State<'_, AppState>,
     path: String,
     offset: Option<u64>,
 ) -> Result<TablePreviewOut, String> {
-    let readers = state.readers.lock().map_err(|_| "reader lock poisoned")?;
-    // #305/#311: the same path→library ownership routing as text preview,
-    // then the shared core seam. This command only maps the result to the DTO.
-    let _ = readers.reader_for(&path).reload();
-    Ok(readers
-        .preview_table_of(&ParserTableWindow, &path, offset)
-        .into())
+    preview_table_with_state(&state, path, offset, |parser, reader, path, offset, cache| {
+        preview_table_cached(parser, reader, path, offset, cache)
+    })
+    .await
+}
+
+/// Body of [`preview_table`], split out like [`preview_with_state`] so the
+/// generation gate is exercised by concurrent in-flight calls in tests.
+async fn preview_table_with_state<F>(
+    state: &AppState,
+    path: String,
+    offset: Option<u64>,
+    work: F,
+) -> Result<TablePreviewOut, String>
+where
+    F: FnOnce(
+            &ParserTableWindow,
+            &tantivy::IndexReader,
+            &str,
+            Option<u64>,
+            &TablePreviewCache,
+        ) -> CoreTablePreview
+        + Send
+        + 'static,
+{
+    let generation = next_preview_generation(state, &path, PreviewKind::Table)?;
+    let reader = acquire_preview_reader(state, &path)?;
+    let cache = state.preview_cache.clone();
+    let session = path.clone();
+    let core = gated_preview(state, &session, PreviewKind::Table, generation, move || {
+        work(&ParserTableWindow, &reader, &path, offset, &cache)
+    })
+    .await?;
+    Ok(core.into())
 }
 
 /// Body of [`preview_table`] for one library set, split out like
@@ -201,12 +407,13 @@ pub fn preview_table(
 #[cfg(test)]
 fn table_preview_of(
     readers: &LibrarySet,
+    cache: &TablePreviewCache,
     path: &str,
     offset: Option<u64>,
 ) -> TablePreviewOut {
-    readers
-        .preview_table_of(&ParserTableWindow, path, offset)
-        .into()
+    let reader = readers.reader_for(path);
+    let _ = reader.reload();
+    preview_table_cached(&ParserTableWindow, reader, path, offset, cache).into()
 }
 
 #[cfg(test)]
@@ -222,7 +429,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         let p = path.to_string_lossy().to_string();
         let set = reader_set(preview_reader("table-csv-index", &[]), vec![]);
 
-        let out = table_preview_of(&set, &p, None);
+        let out = table_preview_of(&set, &TablePreviewCache::default(), &p, None);
         assert_eq!(out.source, PreviewSource::Disk);
         assert_eq!(out.reason, None);
         assert!(out.eof, "three rows fit in one window");
@@ -244,7 +451,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         let p = fixture.to_string_lossy().to_string();
         let set = reader_set(preview_reader("table-xlsx-index", &[]), vec![]);
 
-        let out = table_preview_of(&set, &p, None);
+        let out = table_preview_of(&set, &TablePreviewCache::default(), &p, None);
         assert_eq!(out.source, PreviewSource::Extract, "container reparsed from disk");
         assert_eq!(out.reason, None);
         assert!(out.eof, "11 rows fit in one window");
@@ -336,6 +543,355 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         assert!(
             out.text.as_deref().unwrap_or("").contains("正文来自就地库"),
             "an exact-case path must resolve to the in-place reader"
+        );
+    }
+    fn app_state(readers: LibrarySet) -> AppState {
+        use std::sync::{Arc, Mutex};
+        AppState {
+            service: Mutex::new(None),
+            restart: Mutex::new(()),
+            readers: Mutex::new(readers),
+            preview_cache: Arc::new(TablePreviewCache::default()),
+            preview_generations: PreviewGenerations::default(),
+            config_path: std::env::temp_dir().join("rstxt-preview-state/config.toml"),
+        }
+    }
+
+    #[test]
+    fn optional_total_fields_serialize_only_when_known() {
+        use rstxt_core::preview::{TableCacheLimits, TableWindowParser};
+
+        let dir = scratch("total-fields");
+        let path = dir.join("note.txt");
+        let body = "hello 中文\n";
+        std::fs::write(&path, body).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("total-fields-index", &[]);
+        let out = preview_of(&reader, &p, None);
+        assert_eq!(out.total_bytes, Some(body.len() as u64));
+        assert_eq!(serde_json::to_value(&out).unwrap()["total_bytes"], body.len());
+
+        // extract (container) and snapshot fallbacks omit total_bytes
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&pdf, b"%PDF").unwrap();
+        let pp = pdf.to_string_lossy().to_string();
+        let reader2 = preview_reader("total-fields-extract", &[(&pp, "extracted")]);
+        let extract = preview_of(&reader2, &pp, None);
+        assert_eq!(extract.source, PreviewSource::Extract);
+        assert!(serde_json::to_value(&extract).unwrap().get("total_bytes").is_none());
+        let snap = preview_of(&reader2, &dir.join("gone.txt").to_string_lossy(), None);
+        assert_eq!(snap.source, PreviewSource::Snapshot);
+        assert!(serde_json::to_value(&snap).unwrap().get("total_bytes").is_none());
+
+        // cached delimited window knows total_rows; budget fallback and snapshot do not
+        let csv = dir.join("rows.csv");
+        std::fs::write(&csv, "a,1\nb,2\n").unwrap();
+        let cp = csv.to_string_lossy().to_string();
+        let set = reader_set(preview_reader("total-fields-table", &[]), vec![]);
+        let cache = TablePreviewCache::default();
+        let table = table_preview_of(&set, &cache, &cp, None);
+        assert_eq!(table.total_rows, Some(2));
+        assert_eq!(serde_json::to_value(&table).unwrap()["total_rows"], 2);
+
+        let tight = TablePreviewCache::new(TableCacheLimits {
+            max_index_rows: 1,
+            ..Default::default()
+        });
+        let fallback = table_preview_of(&set, &tight, &cp, None);
+        assert_eq!(fallback.total_rows, None);
+        assert!(serde_json::to_value(&fallback).unwrap().get("total_rows").is_none());
+        let _ = ParserTableWindow.delimiter_for_ext("csv");
+    }
+
+    #[test]
+    fn cached_table_windows_hit_real_parsers_once() {
+        let dir = scratch("app-cache");
+        let csv = dir.join("many.csv");
+        let n = 1200usize;
+        std::fs::write(&csv, (0..n).map(|i| format!("r{i},v{i}\n")).collect::<String>()).unwrap();
+        let p = csv.to_string_lossy().to_string();
+        let set = reader_set(preview_reader("app-cache-index", &[]), vec![]);
+        let cache = TablePreviewCache::default();
+
+        let first = table_preview_of(&set, &cache, &p, None);
+        assert_eq!(first.total_rows, Some(n));
+        assert_eq!(first.rows.len(), 500);
+        for w in 1..3 {
+            let out = table_preview_of(&set, &cache, &p, Some((w * 500) as u64));
+            assert_eq!(out.rows[0][0], format!("r{}", w * 500));
+            assert_eq!(out.total_rows, Some(n));
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.full_loads, 1, "csv read and indexed once");
+        assert_eq!(stats.session_hits, 2, "first window built the index; 2 later windows hit it");
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/corpus/office/xlsx/cjk_rows10.xlsx");
+        let xp = fixture.to_string_lossy().to_string();
+        let xcache = TablePreviewCache::default();
+        let out1 = table_preview_of(&set, &xcache, &xp, None);
+        let out2 = table_preview_of(&set, &xcache, &xp, None);
+        assert_eq!(out1.rows, out2.rows);
+        assert_eq!(out1.total_rows, Some(11));
+        assert_eq!(xcache.stats().full_loads, 1, "xlsx parsed once");
+        assert_eq!(xcache.stats().session_hits, 1);
+    }
+
+    #[test]
+    fn preview_generation_discards_superseded_results_and_reader_lock_is_released() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use std::sync::Arc;
+
+        let set = reader_set(preview_reader("gen-index", &[]), vec![]);
+        let state = Arc::new(app_state(set));
+        let g1 = next_preview_generation(&state, "/any.txt", PreviewKind::Text).unwrap();
+        assert!(is_current_generation(&state, "/any.txt", PreviewKind::Text, g1));
+        let g2 = next_preview_generation(&state, "/any.txt", PreviewKind::Text).unwrap();
+        assert!(
+            !is_current_generation(&state, "/any.txt", PreviewKind::Text, g1),
+            "older request in the same session is superseded"
+        );
+        assert!(is_current_generation(&state, "/any.txt", PreviewKind::Text, g2));
+        assert!(
+            !is_current_generation(&state, "/any.txt", PreviewKind::Table, g2),
+            "table windows have their own generation sequence"
+        );
+
+        let reader = acquire_preview_reader(&state, "/any.txt").unwrap();
+        assert!(state.readers.try_lock().is_ok(), "readers lock is released before parsing");
+        let _ = reader;
+
+        // Two real preview command bodies in flight on the blocking pool: the
+        // old one is held until the new generation finishes, so its result is
+        // genuinely late and must be discarded with an honest error (never a
+        // fabricated disk EOF).
+        let (old_started_tx, old_started_rx) = mpsc::channel();
+        let (release_old_tx, release_old_rx) = mpsc::channel();
+        let s = state.clone();
+        let old = tauri::async_runtime::spawn(async move {
+            preview_with_state(&s, "/any.txt".to_string(), None, move |_, _, _| {
+                let _ = old_started_tx.send(());
+                let _ = release_old_rx.recv();
+                CorePreview {
+                    text: Some("stale body".into()),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_bytes: Some(10),
+                }
+            })
+            .await
+        });
+        old_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("old preview is genuinely in flight");
+
+        let s = state.clone();
+        let fresh = tauri::async_runtime::spawn(async move {
+            preview_with_state(&s, "/any.txt".to_string(), None, |_, _, _| CorePreview {
+                text: Some("current body".into()),
+                next_offset: None,
+                eof: true,
+                source: CorePreviewSource::Disk,
+                reason: None,
+                total_bytes: Some(12),
+            })
+            .await
+        });
+        let current = tauri::async_runtime::block_on(fresh)
+            .expect("join current future")
+            .expect("current generation succeeds");
+        assert_eq!(current.text.as_deref(), Some("current body"));
+        let _ = release_old_tx.send(());
+        let discarded = tauri::async_runtime::block_on(old).expect("join superseded future");
+        assert_eq!(
+            discarded.err().as_deref(),
+            Some(PREVIEW_SUPERSEDED),
+            "superseded preview is discarded"
+        );
+        assert!(state.readers.try_lock().is_ok(), "readers lock stays released");
+    }
+
+    #[test]
+    fn concurrent_table_generations_discard_superseded_windows() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use std::sync::Arc;
+
+        let set = reader_set(preview_reader("gen-table-index", &[]), vec![]);
+        let state = Arc::new(app_state(set));
+        let (old_started_tx, old_started_rx) = mpsc::channel();
+        let (release_old_tx, release_old_rx) = mpsc::channel();
+        let s = state.clone();
+        let old = tauri::async_runtime::spawn(async move {
+            preview_table_with_state(&s, "/any.csv".to_string(), None, move |_, _, _, _, _| {
+                let _ = old_started_tx.send(());
+                let _ = release_old_rx.recv();
+                CoreTablePreview {
+                    rows: table_grid(&[&["stale"]]),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_rows: Some(1),
+                }
+            })
+            .await
+        });
+        old_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("old preview_table is genuinely in flight");
+
+        let s = state.clone();
+        let fresh = tauri::async_runtime::spawn(async move {
+            preview_table_with_state(&s, "/any.csv".to_string(), None, |_, _, _, _, _| {
+                CoreTablePreview {
+                    rows: table_grid(&[&["current"]]),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_rows: Some(1),
+                }
+            })
+            .await
+        });
+        let current = tauri::async_runtime::block_on(fresh)
+            .expect("join current future")
+            .expect("current generation succeeds");
+        assert_eq!(current.rows, table_grid(&[&["current"]]));
+        let _ = release_old_tx.send(());
+        let discarded = tauri::async_runtime::block_on(old).expect("join superseded future");
+        assert_eq!(
+            discarded.err().as_deref(),
+            Some(PREVIEW_SUPERSEDED),
+            "superseded table window is discarded"
+        );
+    }
+
+    #[test]
+    fn concurrent_previews_for_distinct_sessions_do_not_supersede() {
+        use std::sync::{mpsc, Arc, Barrier};
+        use std::time::Duration;
+
+        let set = reader_set(preview_reader("gen-sessions-index", &[]), vec![]);
+        let state = Arc::new(app_state(set));
+        // Three genuinely overlapping requests: text on two paths and text +
+        // table on the same path. None of them may discard another's result.
+        let (a_started_tx, a_started_rx) = mpsc::channel();
+        let (b_started_tx, b_started_rx) = mpsc::channel();
+        let (t_started_tx, t_started_rx) = mpsc::channel();
+        let release = Arc::new(Barrier::new(4));
+
+        let s = state.clone();
+        let gate = release.clone();
+        let text_a = tauri::async_runtime::spawn(async move {
+            preview_with_state(&s, "/a.txt".to_string(), None, move |_, _, _| {
+                let _ = a_started_tx.send(());
+                gate.wait();
+                CorePreview {
+                    text: Some("body A".into()),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_bytes: Some(6),
+                }
+            })
+            .await
+        });
+
+        let s = state.clone();
+        let gate = release.clone();
+        let text_b = tauri::async_runtime::spawn(async move {
+            preview_with_state(&s, "/b.txt".to_string(), None, move |_, _, _| {
+                let _ = b_started_tx.send(());
+                gate.wait();
+                CorePreview {
+                    text: Some("body B".into()),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_bytes: Some(6),
+                }
+            })
+            .await
+        });
+
+        let s = state.clone();
+        let gate = release.clone();
+        let table_a = tauri::async_runtime::spawn(async move {
+            preview_table_with_state(&s, "/a.txt".to_string(), None, move |_, _, _, _, _| {
+                let _ = t_started_tx.send(());
+                gate.wait();
+                CoreTablePreview {
+                    rows: table_grid(&[&["table A"]]),
+                    next_offset: None,
+                    eof: true,
+                    source: CorePreviewSource::Disk,
+                    reason: None,
+                    total_rows: Some(1),
+                }
+            })
+            .await
+        });
+
+        for rx in [&a_started_rx, &b_started_rx, &t_started_rx] {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("all three previews are in flight together");
+        }
+        assert!(is_current_generation(&state, "/a.txt", PreviewKind::Text, 1));
+        assert!(is_current_generation(&state, "/b.txt", PreviewKind::Text, 1));
+        assert!(is_current_generation(&state, "/a.txt", PreviewKind::Table, 1));
+        release.wait();
+
+        let a = tauri::async_runtime::block_on(text_a)
+            .expect("join text /a.txt")
+            .expect("text /a.txt is not falsely superseded");
+        assert_eq!(a.text.as_deref(), Some("body A"));
+        let b = tauri::async_runtime::block_on(text_b)
+            .expect("join text /b.txt")
+            .expect("text /b.txt is not falsely superseded");
+        assert_eq!(b.text.as_deref(), Some("body B"));
+        let t = tauri::async_runtime::block_on(table_a)
+            .expect("join table /a.txt")
+            .expect("table /a.txt is not falsely superseded by text /a.txt");
+        assert_eq!(t.rows, table_grid(&[&["table A"]]));
+    }
+
+    #[test]
+    fn preview_generations_share_rootset_equivalent_spellings_and_stay_bounded() {
+        let set = reader_set(preview_reader("gen-identity-index", &[]), vec![]);
+        let state = app_state(set);
+
+        let g1 = next_preview_generation(&state, "data/./a.csv/", PreviewKind::Table).unwrap();
+        let g2 = next_preview_generation(&state, "data/a.csv", PreviewKind::Table).unwrap();
+        assert_eq!(g2, g1 + 1, "rootset::same-equivalent spellings share one sequence");
+        assert!(!is_current_generation(&state, "data/./a.csv/", PreviewKind::Table, g1));
+        assert!(is_current_generation(&state, "data/a.csv", PreviewKind::Table, g2));
+        assert!(is_current_generation(&state, "data/./a.csv/", PreviewKind::Table, g2));
+        assert!(!is_current_generation(&state, "data/a.csv", PreviewKind::Text, g2));
+
+        #[cfg(windows)]
+        {
+            let g3 = next_preview_generation(&state, r"\\?\D:\Docs\a.csv", PreviewKind::Text).unwrap();
+            let g4 = next_preview_generation(&state, r"D:\docs\A.csv", PreviewKind::Text).unwrap();
+            assert_eq!(g4, g3 + 1, "verbatim and case variants share one sequence");
+            assert!(is_current_generation(&state, r"D:\docs\A.csv", PreviewKind::Text, g4));
+        }
+
+        for i in 0..MAX_PREVIEW_GENERATIONS + 10 {
+            next_preview_generation(&state, &format!("/distinct-{i}.txt"), PreviewKind::Text)
+                .unwrap();
+        }
+        assert!(
+            state.preview_generations.lock().unwrap().entries.len() <= MAX_PREVIEW_GENERATIONS,
+            "generation entries stay bounded"
         );
     }
 }
