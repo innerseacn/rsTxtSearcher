@@ -1,4 +1,6 @@
-732
+753
+# 2026-12-26: #338 + #339 add 21 cross-platform tests; Windows 732 + 21 = 753
+# (new #[cfg(windows)] blocks add assertions inside existing tests, not new tests).
 # 2026-12-25: #329 round-2 review fix adds 1 cross-platform test; Windows 731 + 1 = 732.
 # 2026-12-25: #329 review fixes add 3 cross-platform tests; Windows 728 + 3 = 731.
 # 2026-12-24: #329 adds 3 cross-platform tests; Windows 725 + 3 = 728.

@@ -1,4 +1,7 @@
-733
+754
+# 2026-12-26: #338 + #339 add 21 cross-platform tests (table cache/async
+# preview, optional total fields, rootset path identity, incremental derive
+# and progress); measured WSL 754 on the merged tree (619d8f11).
 # 2026-12-25: #329 round-2 review fix adds 1 cross-platform scanner test
 # (OCR failure keeps no_text_layer on the failed PDF row); measured WSL 733.
 # 2026-12-25: #329 review fixes add 3 cross-platform tests (row-level
