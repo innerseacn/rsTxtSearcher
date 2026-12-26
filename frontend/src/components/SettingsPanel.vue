@@ -562,6 +562,7 @@ function buildNext(): Config {
     language: language.value,
     hotkey: hotkey.value.trim(),
     preview_wrap: base ? base.preview_wrap : true,
+    preview_panel_default_open: base ? base.preview_panel_default_open : false,
     ...(pluginForms.value.length > 0
       ? {
           plugins: Object.fromEntries(

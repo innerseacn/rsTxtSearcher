@@ -569,6 +569,10 @@ input:focus-visible,
   font-family: var(--mono); font-size: var(--fs-xs); color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* #334 定案 A / #342: 父目录中间省略，收缩前缀、保留末级目录；目录文本默认可选择。 */
+.path-dir { display: flex; align-items: baseline; width: 100%; min-width: 0; }
+.path-prefix { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.path-tail { flex: 0 0 auto; max-width: 62%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .preview-note {
   font-size: var(--fs-xs); color: var(--muted); opacity: 0.85;
   margin-top: 2px;
@@ -650,8 +654,10 @@ input:focus-visible,
 .pv-table tr.pv-vspacer td { border: none; padding: 0; }
 /* One scroll container for both axes (#89 D): long lines scroll horizontally
    here, while the line numbers stay pinned to the left edge (sticky). */
+/* #343: 正文与右侧 36px 迷你小地图并排，共享同一滚动容器高度。 */
+.preview-main { flex: 1; min-height: 0; display: flex; }
 #preview-body {
-  flex: 1; min-height: 0; overflow: auto;
+  flex: 1; min-width: 0; min-height: 0; overflow: auto;
   padding: 0 0 var(--sp-5);
 }
 #preview-body:focus { outline: none; }
@@ -749,7 +755,7 @@ input:focus-visible,
 .pl mark.pv-inner-current,
 .pv-table mark.pv-inner-current { outline: 2px dashed var(--inner-line); outline-offset: -1px; }
 
-/* ---- preview tools row (票 #104): find + hits / distribution / co-occurrence ---- */
+/* ---- preview tools row (#343 定案 F): find + unified hits panel + minimap ---- */
 .preview-tools {
   display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1);
   margin-top: var(--sp-2);
@@ -767,6 +773,7 @@ input:focus-visible,
   font-variant-numeric: tabular-nums;
 }
 .preview-tool-tabs { margin-left: auto; display: flex; gap: var(--sp-1); }
+#preview-tools-toggle.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .preview-tool-tabs button.active {
   background: var(--accent-soft); border-color: var(--accent); color: var(--accent);
 }
@@ -810,20 +817,59 @@ input:focus-visible,
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .tool-row .th-terms { flex: 1; min-width: 0; }
-.tool-hist { padding: var(--sp-2) 0; }
-.hist-bars {
-  display: flex; align-items: flex-end; gap: 2px;
-  height: 96px; padding: 0 var(--sp-1);
+/* #343 统一面板头部：左标题+摘要，右「默认展开」开关 →「仅共现行」 */
+.f-head {
+  display: flex; align-items: center; gap: var(--sp-2); flex-wrap: nowrap;
+  padding-bottom: var(--sp-1); margin-bottom: 2px;
+  border-bottom: 1px solid var(--border);
 }
-.hist-col {
-  flex: 1; display: flex; flex-direction: column; justify-content: flex-end;
-  align-items: center; gap: 2px; height: 100%;
-  padding: 0; border: none; background: transparent; cursor: pointer;
+.f-left { flex: 1 1 auto; min-width: 0; display: flex; align-items: baseline; gap: var(--sp-2); overflow: hidden; }
+.f-left .panel-title { flex: none; font-weight: 600; }
+.f-left .merged-sum { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.f-right { flex: none; display: flex; align-items: center; gap: var(--sp-2); margin-left: auto; }
+#preview-actions button.pv-switch {
+  display: inline-flex; align-items: center; gap: var(--sp-1);
+  padding: 0; border: none; background: none; color: inherit;
 }
-.hist-col:disabled { cursor: default; opacity: 0.5; }
-.hist-n { font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
-.hist-bar { width: 100%; background: var(--accent); border-radius: 2px 2px 0 0; }
-.hist-col:not(:disabled):hover .hist-bar { filter: brightness(1.15); }
+#preview-actions button.pv-switch:hover { border: none; color: inherit; }
+#preview-actions button.pv-switch[aria-checked="true"] .switch-track { background: var(--accent); }
+#preview-actions button.pv-switch[aria-checked="true"] .switch-knob { left: 18px; }
+.cooc-toggle {
+  padding: 2px var(--sp-2); font-size: var(--fs-xs); font-family: inherit;
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--input); color: var(--muted); cursor: pointer; white-space: nowrap;
+}
+.cooc-toggle:hover { border-color: var(--accent); color: var(--accent); }
+.cooc-toggle.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.cooc-toggle:disabled { opacity: 0.5; cursor: default; }
+.th-badge {
+  flex: none; font-size: 10px; line-height: 15px; align-self: center;
+  color: var(--accent); background: var(--accent-soft);
+  border: 1px solid var(--accent); border-radius: 4px; padding: 0 4px;
+}
+/* 正文右侧 36px 竖条迷你分布小地图：按窗口可见行数分片，叠加视口框 */
+.pv-minimap {
+  flex: none; width: 36px; padding: 6px 5px; box-sizing: border-box;
+  border-left: 1px solid var(--border); background: var(--input);
+  position: relative; user-select: none;
+}
+.mm-track { position: relative; width: 100%; height: 100%; display: flex; flex-direction: column; gap: 1px; }
+.mm-seg {
+  position: relative; flex: 1 1 0; min-height: 0; border: none; padding: 0; margin: 0;
+  background: var(--accent-soft); cursor: pointer; display: block; border-radius: 1px;
+}
+.mm-seg:disabled { cursor: default; opacity: 0.55; }
+.mm-seg .mm-bar {
+  position: absolute; left: 0; top: 1px; bottom: 1px; background: var(--accent);
+  opacity: 0.55; border-radius: 0 2px 2px 0;
+}
+.mm-seg:hover:not(:disabled) .mm-bar { opacity: 0.95; }
+.mm-seg.current { box-shadow: inset 0 0 0 1px var(--accent); }
+.mm-seg.current .mm-bar { opacity: 0.95; }
+.mm-viewport {
+  position: absolute; left: 0; right: 0; border: 1.5px solid var(--muted);
+  border-radius: 2px; pointer-events: none; z-index: 2; opacity: 0.75; box-sizing: border-box;
+}
 
 #status-bar {
   display: flex; align-items: center;

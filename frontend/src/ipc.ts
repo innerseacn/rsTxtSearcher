@@ -121,6 +121,9 @@ export interface Config {
   hotkey: string;
   /** Preview soft-wrap preference (票 #139). Text-only; table mode ignores it. */
   preview_wrap: boolean;
+  /** Preview tool panel default-open preference (票 #335 定案 F / #343).
+   *  Applied on the next preview open; pure UI preference. */
+  preview_panel_default_open: boolean;
   /** Explorer right-click "Search here" entry (票 #123, Windows-only). */
   context_menu: boolean;
   /** #319: discovered plugins are off until enabled here. One flat object per

@@ -354,3 +354,86 @@ export function visibleColumns(cols: number, seenNonEmpty: ReadonlySet<number>):
   }
   return out;
 }
+/** Disabled placeholder slices shown in the minimap while loading (#343). */
+export const MINIMAP_LOADING_SLICES = 10;
+
+/** How many whole body rows fit in the preview viewport at once. Top padding
+ *  comes from #preview-body::before (var(--sp-3) = 12px). Returns 0 when no
+ *  content is loaded yet. */
+export function windowRowsOf(
+  bodyHeight: number,
+  rowHeight: number,
+  totalLines: number,
+  topPad = 12,
+): number {
+  if (totalLines <= 0 || rowHeight <= 0) return 0;
+  const rows = Math.floor((Math.max(0, bodyHeight) - topPad) / rowHeight);
+  return Math.max(1, Math.min(totalLines, rows));
+}
+
+/** One minimap slice per window of `windowRows` lines (#335 定案 F / #343).
+ *  Slices are 1-based by line number (top = document start, bottom = end),
+ *  with percentage positions along the loaded content and a hit count each. */
+export interface MinimapSlice {
+  index: number;
+  fromLine: number;
+  toLine: number;
+  fromPct: number;
+  toPct: number;
+  n: number;
+  loading: boolean;
+}
+
+export function minimapSlices(
+  totalLines: number,
+  windowRows: number,
+  hits: readonly { line: number }[],
+): MinimapSlice[] {
+  if (totalLines <= 0) {
+    return Array.from({ length: MINIMAP_LOADING_SLICES }, (_, i) => ({
+      index: i,
+      fromLine: 0,
+      toLine: 0,
+      fromPct: (i * 100) / MINIMAP_LOADING_SLICES,
+      toPct: ((i + 1) * 100) / MINIMAP_LOADING_SLICES,
+      n: 0,
+      loading: true,
+    }));
+  }
+  const wr = Math.max(1, Math.min(totalLines, windowRows || 1));
+  const count = Math.max(1, Math.ceil(totalLines / wr));
+  const slices: MinimapSlice[] = Array.from({ length: count }, (_, i) => {
+    const fromLine = i * wr + 1;
+    const toLine = Math.min(totalLines, (i + 1) * wr);
+    return {
+      index: i,
+      fromLine,
+      toLine,
+      fromPct: ((fromLine - 1) / totalLines) * 100,
+      toPct: (toLine / totalLines) * 100,
+      n: 0,
+      loading: false,
+    };
+  });
+  for (const h of hits) {
+    const idx = Math.max(0, Math.min(count - 1, Math.floor((h.line - 1) / wr)));
+    slices[idx].n++;
+  }
+  return slices;
+}
+
+/** Co-occurrence terms by 1-based line, for the unified hit list badge. */
+export function coocByLine(rows: readonly PhraseLine[]): Map<number, string[]> {
+  return new Map(rows.map((r) => [r.line, r.terms]));
+}
+
+/** Co-occurrence-only filter over the outer hit list (#343). Keeps the original
+ *  hit order and indices so clicking a row still jumps to the same hit. */
+export function filterCoocHits(
+  hits: readonly PreviewHit[],
+  phraseRows: readonly PhraseLine[],
+): PreviewHit[] {
+  if (phraseRows.length === 0) return [];
+  const lines = new Set(phraseRows.map((r) => r.line));
+  return hits.filter((h) => lines.has(h.line));
+}

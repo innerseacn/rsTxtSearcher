@@ -26,6 +26,7 @@
     "theme": "system",
     "language": "zh",
     "preview_wrap": true,
+    "preview_panel_default_open": false,
     "context_menu": true,
     "hotkey": "CommandOrControl+Shift+Space",
     "plugins": {}
@@ -209,8 +210,8 @@
     {
       "id": "config-set-ui-only",
       "command": "config_set",
-      "old": { "preview_wrap": true },
-      "new": { "preview_wrap": false, "theme": "dark" },
+      "old": { "preview_wrap": true, "preview_panel_default_open": false },
+      "new": { "preview_wrap": false, "preview_panel_default_open": true, "theme": "dark" },
       "expect": ["save"],
       "note": "UI-only fields never reach the service"
     },
@@ -230,6 +231,7 @@
         "hotkey": "CommandOrControl+K",
         "theme": "dark",
         "preview_wrap": false,
+        "preview_panel_default_open": true,
         "context_menu": false
       },
       "expect": [

@@ -120,6 +120,11 @@ pub struct Config {
     /// 维持横向滚动（`white-space: pre`）。纯前端偏好 —— 见
     /// [`ConfigTransition::classify`]：改动只有「落盘」，没有别的后果。
     pub preview_wrap: bool,
+    /// 预览「命中」面板下次打开时是否默认展开（票 #335 定案 F / #343）。
+    /// 默认 `false` 保持旧行为；纯前端偏好 —— 见
+    /// [`ConfigTransition::classify`]：改动只有「落盘」，没有别的后果。容器级
+    /// `#[serde(default)]` 让旧 config.toml 缺字段时加载为 `false`。
+    pub preview_panel_default_open: bool,
     /// 资源管理器右键「在此搜索」（票 #123，#120 定案第 5 条）。`true`（默认）
     /// 在 Windows 注册两棵 HKCU 右键键，`false` 删除。纯 UI 偏好 —— 见
     /// [`ConfigTransition::classify`]：只有 `context_menu` 后果，绝无服务重启。容器级
@@ -243,6 +248,7 @@ impl Default for Config {
             scan_interval: ScanInterval::ThirtyMinutes,
             watch_enabled: true,
             preview_wrap: true,
+            preview_panel_default_open: false,
             context_menu: true,
             theme: Theme::default(),
             language: Language::default(),
@@ -803,6 +809,26 @@ dpi = "200"
     }
 
     #[test]
+    fn preview_panel_default_open_round_trips() {
+        // 票 #343: the default-expand preference survives save/load, and a
+        // config written before the field existed loads as closed (false).
+        let path = tmp_path("preview-panel-default-open");
+        std::fs::write(&path, "preview_panel_default_open = true\n").unwrap();
+        let on = load(&path).unwrap();
+        assert!(on.preview_panel_default_open);
+        save(&on, &path).unwrap();
+        assert_eq!(load(&path).unwrap(), on, "explicit true round-trips");
+
+        let path_old = tmp_path("preview-panel-default-open-old");
+        std::fs::write(&path_old, "preview_wrap = false\n").unwrap();
+        let old = load(&path_old).unwrap();
+        assert!(!old.preview_panel_default_open, "missing field defaults to closed");
+        save(&old, &path_old).unwrap();
+        let text = std::fs::read_to_string(&path_old).unwrap();
+        assert!(text.contains("preview_panel_default_open = false"), "field is written out: {text}");
+    }
+
+    #[test]
     fn preview_wrap_round_trips() {
         // 票 #139: the wrap preference survives save/load, and a config written
         // before the field existed loads as wrap-on (container-level serde
@@ -1190,6 +1216,7 @@ dpi = "200"
             hotkey: "CommandOrControl+K".into(),
             theme: Theme::Dark,
             preview_wrap: false,
+            preview_panel_default_open: true,
             context_menu: !old.context_menu,
             plugins: BTreeMap::new(),
         };
@@ -1253,6 +1280,7 @@ dpi = "200"
         let old = Config::default();
         let new = Config {
             preview_wrap: !old.preview_wrap,
+            preview_panel_default_open: !old.preview_panel_default_open,
             theme: Theme::Dark,
             ..Default::default()
         };

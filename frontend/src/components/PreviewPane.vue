@@ -3,7 +3,7 @@
     <div id="preview-actions">
       <div class="preview-top">
         <div class="preview-meta">
-          <strong id="preview-name" :title="currentPath">{{ fileName }}</strong>
+          <strong id="preview-name" :title="currentPath">{{ pathParts.name }}</strong>
         </div>
         <div class="preview-modes" v-if="canTable">
           <button id="preview-mode-table" type="button" :class="{ active: session.mode === 'table' }" @click="switchMode('table')">{{ tr("previewModeTable") }}</button>
@@ -23,7 +23,7 @@
           <button id="preview-dir" type="button" @click="revealCurrentDir">{{ tr("openDir") }}</button>
         </div>
       </div>
-      <span id="preview-path" :title="currentPath">{{ currentPath }}</span>
+      <span id="preview-path" :title="currentPath"><span class="path-dir"><template v-if="pathParts.dir"><span class="path-prefix">{{ dirParts.prefix }}</span><span class="path-tail">{{ dirParts.tail }}</span></template><span v-else class="path-prefix">（无父目录）</span></span></span>
       <span v-if="isPdf" id="preview-text-note" class="preview-note">{{ tr("pdfTextLayerNote") }}</span>
       <span id="preview-source-note" class="preview-note" :hidden="!sourceNote">{{ sourceNote }}</span>
 
@@ -38,9 +38,7 @@
           <input id="preview-header-row" type="number" min="1" :max="Math.max(1, session.rows.length)" step="1" :value="headerRowValue" :aria-label="tr('previewHeaderRowTitle')" @change="onHeaderRowChange" @keydown.enter.prevent="onHeaderRowChange" />
         </label>
         <div class="preview-tool-tabs">
-          <button type="button" data-tool="hits" :class="{ active: tool === 'hits' }" @click="toggleTool('hits')">{{ tr("previewToolHits", { n: hitCount }) }}</button>
-          <button type="button" data-tool="dist" :class="{ active: tool === 'dist' }" @click="toggleTool('dist')">{{ tr("previewToolDist") }}</button>
-          <button type="button" data-tool="phrase" :class="{ active: tool === 'phrase' }" @click="toggleTool('phrase')">{{ tr("previewToolPhrase") }}</button>
+          <button id="preview-tools-toggle" type="button" :class="{ active: toolOpen }" :aria-expanded="toolOpen ? 'true' : 'false'" aria-controls="preview-tool-panel" @click="toggleToolPanel">{{ tr("previewToolHits", { n: hitCount }) }}</button>
         </div>
       </div>
       <span id="preview-action-err">{{ actionsError }}</span>
@@ -56,47 +54,37 @@
       <span class="pv-progress-count">{{ progressCountLabel }}</span>
     </div>
 
-    <div id="preview-tool-panel" :hidden="tool === null">
-      <template v-if="tool === 'hits'">
-        <div v-if="hits.length === 0" class="tool-note">{{ tr("previewToolsNoHits") }}</div>
-        <div v-else class="tool-list">
+    <div id="preview-tool-panel" :hidden="!toolOpen">
+      <div class="f-head">
+        <div class="f-left">
+          <span class="panel-title">{{ tr("previewToolsTitle") }}</span>
+          <span class="merged-sum" :title="panelSummary">{{ panelSummary }}</span>
+        </div>
+        <div class="f-right">
+          <button id="preview-panel-default-open" type="button" class="pv-switch" role="switch" :class="{ on: previewPanelDefaultOpenPref }" :aria-checked="previewPanelDefaultOpenPref ? 'true' : 'false'" @click="toggleDefaultOpen">
+            <span class="switch-track"><span class="switch-knob"></span></span>
+            <span class="switch-label">{{ tr("previewPanelDefaultOpen") }}</span>
+          </button>
+          <button id="preview-tools-only-cooc" type="button" class="cooc-toggle" :class="{ active: onlyCooc }" :aria-pressed="onlyCooc ? 'true' : 'false'" :disabled="state.terms.length < 2" @click="toggleOnlyCooc">{{ tr("previewToolsOnlyCooc") }}</button>
+        </div>
+      </div>
+      <div v-if="session.loading" class="tool-note">{{ tr("previewToolsLoading") }}</div>
+      <div v-else-if="visibleHits.length === 0" class="tool-note">{{ tr(onlyCooc ? "previewToolsPhraseNone" : "previewToolsNoHits") }}</div>
+      <template v-else>
+        <div class="tool-list">
           <button v-for="h in hitList" :key="h.index" type="button" class="tool-row" :class="{ current: outerMatch === h.index }" @click="showMatch(h.index)">
             <span class="th-line">{{ tr("previewToolsLine", { n: h.line }) }}</span>
+            <span v-if="coocTerms.has(h.line)" class="th-badge" :title="tr('previewToolsCoocBadgeTitle', { terms: coocTerms.get(h.line)!.join(' + ') })">{{ tr("previewToolsCoocBadge") }}</span>
             <span class="th-snip" v-html="highlightHtml(h.snippet, state.terms, innerTerm)"></span>
           </button>
         </div>
-        <div v-if="hits.length > hitList.length" class="tool-note">{{ tr("previewToolsMore", { n: hits.length - hitList.length }) }}</div>
+        <div v-if="visibleHits.length > hitList.length" class="tool-note">{{ tr("previewToolsMore", { n: visibleHits.length - hitList.length }) }}</div>
         <div v-if="session && !session.eof" class="tool-note">{{ tr("previewToolsPartial") }}</div>
-      </template>
-      <template v-else-if="tool === 'dist'">
-        <div v-if="hits.length === 0" class="tool-note">{{ tr("previewToolsNoHits") }}</div>
-        <template v-else>
-          <div class="tool-note">{{ tr("previewToolsDistSummary", { n: hits.length }) }}</div>
-          <div class="tool-hist">
-            <div class="hist-bars">
-              <button v-for="(b, bi) in distBuckets" :key="bi" type="button" class="hist-col" :disabled="b.n === 0" :title="b.title" @click="jumpToBucket(bi)">
-                <span class="hist-n">{{ b.n > 0 ? b.n : "" }}</span>
-                <span class="hist-bar" :style="{ height: b.height }"></span>
-              </button>
-            </div>
-          </div>
-        </template>
-        <div v-if="session && !session.eof" class="tool-note">{{ tr("previewToolsPartial") }}</div>
-      </template>
-      <template v-else-if="tool === 'phrase'">
-        <div v-if="phraseModel.note" class="tool-note">{{ phraseModel.note }}</div>
-        <div v-if="phraseModel.rows.length > 0" class="tool-list">
-          <button v-for="row in phraseModel.list" :key="row.line" type="button" class="tool-row tool-phrase" @click="jumpToLine(row.line)">
-            <span class="th-line">{{ tr("previewToolsLine", { n: row.line }) }}</span>
-            <span class="th-terms">{{ row.terms.join(" + ") }}</span>
-          </button>
-        </div>
-        <div v-if="phraseModel.rows.length > phraseModel.list.length" class="tool-note">{{ tr("previewToolsMore", { n: phraseModel.rows.length - phraseModel.list.length }) }}</div>
-        <div v-if="phraseModel.rows.length > 0 && session && !session.eof" class="tool-note">{{ tr("previewToolsPartial") }}</div>
       </template>
     </div>
 
-    <div id="preview-body" ref="bodyEl" tabindex="0" :class="{ 'pv-wrap': session.mode === 'text' && previewWrapPref }" @scroll="onBodyScroll" @keydown="onBodyKeydown">
+    <div class="preview-main">
+      <div id="preview-body" ref="bodyEl" tabindex="0" :class="{ 'pv-wrap': session.mode === 'text' && previewWrapPref }" @scroll="onBodyScroll" @keydown="onBodyKeydown">
       <template v-if="session.mode === 'text'">
         <template v-if="textLines.length > 0">
           <div class="pv-vspacer" :style="{ height: textTopSpacer + 'px' }"></div>
@@ -138,6 +126,15 @@
         </table>
         <template v-else>{{ bodyMessage }}</template>
       </template>
+      </div>
+      <div v-if="minimapVisible" id="preview-minimap" class="pv-minimap" :aria-label="tr('previewMinimapLabel')">
+        <div class="mm-track">
+          <button v-for="s in miniSlices" :key="s.index" type="button" class="mm-seg" :class="{ current: s.index === miniCurrentIndex }" :data-slice="s.index" :disabled="s.loading || s.n === 0" :title="miniSliceTitle(s)" @click="jumpToSlice(s)">
+            <span class="mm-bar" :style="{ width: miniBarWidth(s) }"></span>
+          </button>
+          <div class="mm-viewport" :style="miniViewportStyle"></div>
+        </div>
+      </div>
     </div>
   </template>
   <div v-else id="preview-empty">{{ tr("previewHint") }}</div>
@@ -181,20 +178,23 @@ import {
   type PreviewProgressStage,
 } from "../preview-progress";
 import {
-  DIST_BUCKETS,
-  bucketCounts,
-  bucketOf,
+  MINIMAP_LOADING_SLICES,
+  coocByLine,
+  filterCoocHits,
   highlightHtml,
   hitLinesOf,
-  phrasePairs,
+  minimapSlices,
   stepSelectedLine,
   visibleColumns,
+  windowRowsOf,
+  type MinimapSlice,
   type PreviewHit,
 } from "../preview-tools";
 import { state } from "../state";
 import { tr } from "../i18n-reactive";
 import type { TKey } from "../i18n";
-import { previewWrapPref } from "../ui-prefs";
+import { previewPanelDefaultOpenPref, previewWrapPref } from "../ui-prefs";
+import { splitPreviewDir, splitPreviewPath } from "../preview-path";
 
 const TABLE_EXTS = new Set(["csv", "tsv", "xlsx", "xls"]);
 const PREVIEW_LIST_MAX = 200;
@@ -220,7 +220,12 @@ const outerMatch = ref(-1);
 /** #340: 1-based independently selected row; null = none. Survives chunk /
  *  window appends and is cleared only when the preview file changes. */
 const selectedLine = ref<number | null>(null);
-const tool = ref<"hits" | "dist" | "phrase" | null>(null);
+/** #343: unified panel open state; initialised from previewPanelDefaultOpenPref on open(). */
+const toolOpen = ref(previewPanelDefaultOpenPref.value);
+/** #343: co-occurrence-only filter, reset per preview. */
+const onlyCooc = ref(false);
+/** Bumped after layout changes so the minimap re-measures window rows. */
+const minimapTick = ref(0);
 const scrollTop = ref(0);
 const viewportHeight = ref(600);
 const wrapRowHeight = ref(TEXT_ROW_H);
@@ -228,7 +233,8 @@ const locating = ref(false);
 const progressShown = ref(false);
 const priorPercent = ref<number | null>(null);
 let pvFindTimer: number | undefined;
-let wrapPersist: Promise<void> = Promise.resolve();
+let uiPrefsPersist: Promise<void> = Promise.resolve();
+let bodyResizeObserver: ResizeObserver | undefined;
 let loadSeq = 0;
 let progressTimer: number | undefined;
 let progressHideTimer: number | undefined;
@@ -244,7 +250,8 @@ function syncDeriver(): void {
   if (s) deriver.sync(s, state.terms, innerTerm.value);
 }
 
-const fileName = computed(() => currentPath.value.split("/").pop() || currentPath.value);
+const pathParts = computed(() => splitPreviewPath(currentPath.value));
+const dirParts = computed(() => splitPreviewDir(pathParts.value.dir));
 const isPdf = computed(() => ext.value === "pdf");
 
 const textLines = computed(() => {
@@ -282,9 +289,23 @@ const hitCount = computed(() => {
 const hits = computed<PreviewHit[]>(() => {
   syncDeriver();
   const s = session.value;
-  if (!s || (tool.value !== "hits" && tool.value !== "dist")) return [];
+  if (!s) return [];
   const total = s.mode === "table" ? s.rows.length : deriver.textLines.length;
   return deriver.projectHits(total);
+});
+const phraseRows = computed(() => {
+  syncDeriver();
+  return state.terms.length >= 2 ? Array.from(deriver.phrases) : [];
+});
+const coocTerms = computed(() => coocByLine(phraseRows.value));
+const visibleHits = computed(() =>
+  onlyCooc.value && state.terms.length >= 2
+    ? filterCoocHits(hits.value, phraseRows.value)
+    : hits.value,
+);
+const panelSummary = computed(() => {
+  if (state.terms.length < 2) return tr("previewToolsNeedTwoTerms");
+  return tr("previewToolsSummary", { n: hitCount.value, m: phraseRows.value.length });
 });
 const innerTotal = computed(() => {
   syncDeriver();
@@ -300,35 +321,7 @@ const findCountLabel = computed(() => {
   const cur = innerMatch.value >= 0 && innerMatch.value < total ? innerMatch.value + 1 : 0;
   return cur + "/" + total;
 });
-const hitList = computed(() => hits.value.slice(0, PREVIEW_LIST_MAX));
-const distBuckets = computed(() => {
-  if (tool.value !== "dist") return [];
-  const hs = hits.value;
-  if (hs.length === 0) return [];
-  const counts = bucketCounts(hs.map((h) => h.ratio), DIST_BUCKETS);
-  const peak = Math.max(...counts, 1);
-  return counts.map((n, b) => {
-    const from = Math.round((b * 100) / DIST_BUCKETS);
-    const to = Math.round(((b + 1) * 100) / DIST_BUCKETS);
-    return {
-      n,
-      title: tr("previewToolsBucket", { from, to, n }),
-      height: Math.max(n > 0 ? 6 : 0, Math.round((n / peak) * 100)) + "%",
-    };
-  });
-});
-const phraseModel = computed(() => {
-  syncDeriver();
-  const empty = { note: "", rows: [] as ReturnType<typeof deriver.phrases>, list: [] as ReturnType<typeof deriver.phrases> };
-  if (tool.value !== "phrase") return empty;
-  if (state.terms.length < 2) return { ...empty, note: tr("previewToolsPhraseSingle") };
-  const rows = Array.from(deriver.phrases);
-  if (rows.length === 0) return { ...empty, note: tr("previewToolsPhraseNone") };
-  const pairs = phrasePairs(rows);
-  const summary = tr("previewToolsPhraseSummary", { n: rows.length });
-  const note = pairs.length > 0 ? summary + " · " + pairs.map((p) => p.pair + " ×" + p.n).join("、") : summary;
-  return { note, rows, list: rows.slice(0, PREVIEW_LIST_MAX) };
-});
+const hitList = computed(() => visibleHits.value.slice(0, PREVIEW_LIST_MAX));
 
 // ---- virtual windowing: DOM bounded by viewport + overscan --------------
 const rowHeight = computed(() =>
@@ -361,7 +354,7 @@ const textBottomSpacer = computed(() => textSpacers.value.bottom);
 const tableSpacers = computed(() =>
   tableVirtualSpacers(totalRows.value, visRange.value, headerRow.value, TABLE_ROW_H),
 );
-const headerOutside = computed(() => tableSpacers.value.headerOutside);
+const headerOutside = computed(() => session.value?.mode === "table" && tableSpacers.value.headerOutside);
 /** #340: every logical line holding an outer hit, derived from deriver.hits. */
 const hitLines = computed(() => {
   syncDeriver();
@@ -374,6 +367,74 @@ const visibleCols = computed(() => {
   return s && s.mode === "table" ? visibleColumns(s.cols, s.nonEmptyCols) : [];
 });
 const tableColSpan = computed(() => Math.max(1, visibleCols.value.length + 1));
+
+// ---- minimap: window-sized slices along the body's right edge (#343) ------
+function bumpMinimap(): void {
+  minimapTick.value++;
+}
+const minimapVisible = computed(() => {
+  version.value;
+  const s = session.value;
+  return !!s && (s.loading || hits.value.length > 0);
+});
+const minimapWindowRows = computed(() => {
+  version.value;
+  minimapTick.value;
+  const s = session.value;
+  const total = totalRows.value;
+  const body = bodyEl.value;
+  if (!s || total <= 0 || !body) return 0;
+  const probe = s.mode === "table"
+    ? body.querySelector<HTMLElement>(".pv-table tbody tr:not(.pv-vspacer)")
+    : body.querySelector<HTMLElement>(".pl");
+  const measured = probe?.getBoundingClientRect().height ?? 0;
+  const fallback = s.mode === "table" ? TABLE_ROW_H : TEXT_ROW_H;
+  return windowRowsOf(body.clientHeight, measured > 0 ? measured : fallback, total);
+});
+const miniSlices = computed<MinimapSlice[]>(() => {
+  version.value;
+  const s = session.value;
+  return minimapSlices(s?.loading ? 0 : totalRows.value, minimapWindowRows.value, hits.value);
+});
+const miniPeak = computed(() => Math.max(...miniSlices.value.map((x) => x.n), 1));
+const miniCurrentIndex = computed(() => {
+  const h = outerMatch.value >= 0 ? hits.value[outerMatch.value] : undefined;
+  const wr = minimapWindowRows.value;
+  if (!h || wr <= 0 || miniSlices.value.length === 0 || miniSlices.value[0].loading) return -1;
+  return Math.min(miniSlices.value.length - 1, Math.max(0, Math.floor((h.line - 1) / wr)));
+});
+const miniViewportStyle = computed(() => {
+  scrollTop.value;
+  viewportHeight.value;
+  minimapTick.value;
+  const body = bodyEl.value;
+  const sh = body?.scrollHeight ?? 0;
+  const ch = body?.clientHeight ?? viewportHeight.value;
+  const frac = sh > 0 ? Math.min(1, ch / sh) : 1;
+  const max = Math.max(0, sh - ch);
+  const ratio = max > 0 ? Math.min(1, Math.max(0, scrollTop.value / max)) : 0;
+  return {
+    top: (ratio * (1 - frac) * 100) + "%",
+    height: (Math.max(frac, 0.04) * 100) + "%",
+  };
+});
+function miniBarWidth(slice: MinimapSlice): string {
+  return Math.round((slice.n / miniPeak.value) * 100) + "%";
+}
+function miniSliceTitle(slice: MinimapSlice): string {
+  return slice.loading
+    ? tr("previewMinimapLoading")
+    : tr("previewToolsSliceTitle", {
+        from: slice.fromLine,
+        to: slice.toLine,
+        step: minimapWindowRows.value,
+        n: slice.n,
+      });
+}
+function jumpToSlice(slice: MinimapSlice): void {
+  const first = hits.value.find((h) => h.line >= slice.fromLine && h.line <= slice.toLine);
+  if (first) showMatch(first.index);
+}
 
 // ---- progress strip (derived from session state, no event stream) -------
 function progressStage(): PreviewProgressStage {
@@ -542,14 +603,16 @@ function onBodyKeydown(e: KeyboardEvent): void {
   selectedLine.value = next;
   if (next !== null) scrollToLine(next);
 }
-function jumpToBucket(b: number): void {
-  syncDeriver();
-  const hs = hits.value;
-  const first = hs.find((h) => bucketOf(h.ratio, DIST_BUCKETS) === b);
-  if (first) showMatch(first.index);
+function toggleToolPanel(): void {
+  toolOpen.value = !toolOpen.value;
+  nextTick(bumpMinimap);
 }
-function toggleTool(t: "hits" | "dist" | "phrase"): void {
-  tool.value = tool.value === t ? null : t;
+function toggleOnlyCooc(): void {
+  onlyCooc.value = !onlyCooc.value;
+}
+function toggleDefaultOpen(): void {
+  previewPanelDefaultOpenPref.value = !previewPanelDefaultOpenPref.value;
+  persistUiPrefs();
 }
 
 async function loadMore(s: PreviewSession): Promise<boolean> {
@@ -717,6 +780,7 @@ function onBodyScroll(): void {
 }
 function onResize(): void {
   if (bodyEl.value) viewportHeight.value = bodyEl.value.clientHeight;
+  bumpMinimap();
 }
 async function openCurrentFile(): Promise<void> {
   try {
@@ -734,14 +798,17 @@ async function revealCurrentDir(): Promise<void> {
     actionsError.value = tr("revealFailed") + JSON.stringify(e);
   }
 }
-function persistWrap(): void {
-  wrapPersist = wrapPersist
+/** Serial config queue for pure preview UI preferences (#139 / #343): both
+ *  fields are written together so concurrent toggles never clobber each other. */
+function persistUiPrefs(): void {
+  uiPrefsPersist = uiPrefsPersist
     .then(async () => {
       const cfg = await configGet();
       cfg.preview_wrap = previewWrapPref.value;
+      cfg.preview_panel_default_open = previewPanelDefaultOpenPref.value;
       await configSet(cfg);
     })
-    .catch((e) => console.error("preview wrap persist failed", e));
+    .catch((e) => console.error("preview prefs persist failed", e));
 }
 function toggleWrap(): void {
   const s = session.value;
@@ -764,7 +831,8 @@ function toggleWrap(): void {
     scrollTop.value = body.scrollTop;
     measureWrapHeight();
   });
-  persistWrap();
+  persistUiPrefs();
+  nextTick(bumpMinimap);
 }
 function switchMode(mode: "text" | "table"): void {
   const s = session.value;
@@ -789,7 +857,8 @@ async function open(path: string, extName: string, mode?: "text" | "table"): Pro
   innerMatch.value = -1;
   outerMatch.value = -1;
   selectedLine.value = null;
-  tool.value = null;
+  toolOpen.value = previewPanelDefaultOpenPref.value;
+  onlyCooc.value = false;
   scrollTop.value = 0;
   wrapRowHeight.value = TEXT_ROW_H;
   window.clearTimeout(pvFindTimer);
@@ -800,7 +869,9 @@ async function open(path: string, extName: string, mode?: "text" | "table"): Pro
   await nextTick();
   if (my !== loadSeq) return;
   if (bodyEl.value) bodyEl.value.scrollTop = 0;
+  nextTick(bumpMinimap);
   await loadMore(s);
+  nextTick(bumpMinimap);
   if (my !== loadSeq || s.superseded) return;
   // First window is on screen; match location streams in the background.
   locating.value = true;
@@ -823,7 +894,22 @@ watch(version, () => {
   nextTick(() => {
     ringMarks();
     measureWrapHeight();
+    bumpMinimap();
   });
+});
+/** Virtual window re-renders on scroll; re-apply the blue ring to the newly
+ *  rendered marks so long jumps (hit list / minimap / F3) keep it visible. */
+watch(visRange, () => {
+  nextTick(() => ringMarks());
+});
+watch(bodyEl, (el) => {
+  bodyResizeObserver?.disconnect();
+  bodyResizeObserver = undefined;
+  if (el && typeof ResizeObserver !== "undefined") {
+    bodyResizeObserver = new ResizeObserver(() => onResize());
+    bodyResizeObserver.observe(el);
+    onResize();
+  }
 });
 
 function onF3(e: KeyboardEvent): void {
@@ -842,6 +928,8 @@ onMounted(() => {
   document.addEventListener("keydown", onF3);
 });
 onBeforeUnmount(() => {
+  bodyResizeObserver?.disconnect();
+  bodyResizeObserver = undefined;
   window.removeEventListener("resize", onResize);
   document.removeEventListener("keydown", onF3);
   cancelProgress();

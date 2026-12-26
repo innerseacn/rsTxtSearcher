@@ -208,7 +208,7 @@ import { VirtualTable } from "./table";
 import SettingsPanel from "./components/SettingsPanel.vue";
 import FailuresPanel from "./components/FailuresPanel.vue";
 import PreviewPane from "./components/PreviewPane.vue";
-import { previewWrapPref } from "./ui-prefs";
+import { previewPanelDefaultOpenPref, previewWrapPref } from "./ui-prefs";
 import { traced } from "./search-profile";
 
 type FilterTab = "name" | "kind" | "time";
@@ -900,6 +900,7 @@ onMounted(async () => {
     const cfg = await configGet();
     setLang(cfg.language);
     previewWrapPref.value = cfg.preview_wrap;
+    previewPanelDefaultOpenPref.value = cfg.preview_panel_default_open;
     if (cfg.theme !== "system") document.documentElement.dataset.theme = cfg.theme;
   } catch (e) {
     console.error("config load failed", e);

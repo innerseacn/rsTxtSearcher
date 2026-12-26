@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 
 import {
   bucketCounts,
+  coocByLine,
+  filterCoocHits,
+  minimapSlices,
+  MINIMAP_LOADING_SLICES,
+  windowRowsOf,
   bucketOf,
   classifyLine,
   detectHeaderRow,
@@ -396,4 +401,55 @@ test("markNonEmptyColumns / visibleColumns fold all-empty columns monotonically 
   const fifth = markNonEmptyColumns(fourth, [["x", "y"]]);
   assert.deepEqual(visibleColumns(4, fifth), [0, 1, 2]);
   assert.deepEqual(visibleColumns(0, fifth), []);
+});
+test("windowRowsOf measures whole visible body rows and clamps to total (#343)", () => {
+  assert.equal(windowRowsOf(532, 20, 100), 26); // (532 - 12) / 20
+  assert.equal(windowRowsOf(232, 20, 100), 11);
+  assert.equal(windowRowsOf(1000, 20, 10), 10); // never more slices than lines
+  assert.equal(windowRowsOf(100, 20, 0), 0);
+  assert.equal(windowRowsOf(100, 0, 10), 0);
+  assert.equal(windowRowsOf(5, 20, 10), 1); // at least 1 row
+});
+
+test("minimapSlices slices by window rows with 1-based line intervals (#343)", () => {
+  // 26 lines with an 11-line window -> 3 slices [1..11], [12..22], [23..26].
+  const hits = [
+    { line: 1 }, { line: 11 }, { line: 12 }, { line: 22 }, { line: 23 }, { line: 26 },
+  ];
+  const slices = minimapSlices(26, 11, hits);
+  assert.equal(slices.length, 3);
+  assert.deepEqual(slices.map((s) => [s.fromLine, s.toLine, s.n]), [
+    [1, 11, 2], [12, 22, 2], [23, 26, 2],
+  ]);
+  assert.equal(slices[0].fromPct, 0);
+  assert.equal(slices[2].toPct, 100);
+  assert.ok(slices.every((s) => !s.loading));
+  // First hit of a clicked slice is the earliest hit inside its interval.
+  assert.equal(hits.find((h) => h.line >= slices[1].fromLine && h.line <= slices[1].toLine)?.line, 12);
+});
+
+test("minimapSlices handles single-slice, empty and loading states (#343)", () => {
+  const one = minimapSlices(10, 50, [{ line: 3 }, { line: 10 }]);
+  assert.equal(one.length, 1);
+  assert.deepEqual([one[0].fromLine, one[0].toLine, one[0].n], [1, 10, 2]);
+  const load = minimapSlices(0, 0, []);
+  assert.equal(load.length, MINIMAP_LOADING_SLICES);
+  assert.ok(load.every((s) => s.loading && s.n === 0));
+});
+
+test("filterCoocHits keeps original hit order and indices (#343)", () => {
+  const hits = [
+    { index: 0, line: 1, ratio: 0.1, snippet: "a" },
+    { index: 1, line: 2, ratio: 0.2, snippet: "ab" },
+    { index: 2, line: 3, ratio: 0.3, snippet: "b" },
+    { index: 3, line: 4, ratio: 0.4, snippet: "ab" },
+  ];
+  const phrases = [
+    { line: 2, terms: ["a", "b"] },
+    { line: 4, terms: ["a", "b"] },
+  ];
+  const out = filterCoocHits(hits, phrases);
+  assert.deepEqual(out.map((h) => [h.index, h.line]), [[1, 2], [3, 4]]);
+  assert.deepEqual(coocByLine(phrases).get(2), ["a", "b"]);
+  assert.equal(filterCoocHits(hits, []).length, 0);
 });
