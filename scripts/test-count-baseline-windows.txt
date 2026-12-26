@@ -1,4 +1,6 @@
-753
+754
+# 2026-12-27: #343 adds 1 cross-platform config test; Windows 753 + 1 = 754
+# (no #[cfg(windows)] or #[cfg(unix)] branch in the new test).
 # 2026-12-26: #338 + #339 add 21 cross-platform tests; Windows 732 + 21 = 753
 # (new #[cfg(windows)] blocks add assertions inside existing tests, not new tests).
 # 2026-12-25: #329 round-2 review fix adds 1 cross-platform test; Windows 731 + 1 = 732.

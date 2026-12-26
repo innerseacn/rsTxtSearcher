@@ -1,4 +1,7 @@
-754
+755
+# 2026-12-27: #343 adds 1 cross-platform config test (preview_panel_default_open
+# round-trip / missing-field default); measured WSL 755 on the merged #342/#343
+# tree (754 + 1).
 # 2026-12-26: #338 + #339 add 21 cross-platform tests (table cache/async
 # preview, optional total fields, rootset path identity, incremental derive
 # and progress); measured WSL 754 on the merged tree (619d8f11).
