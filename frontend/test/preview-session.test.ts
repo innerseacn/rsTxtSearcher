@@ -278,3 +278,14 @@ test("previewLines splits on newlines and drops the CR of a CRLF", () => {
   assert.deepEqual(previewLines("a\rb"), ["a\rb"]); // lone CR is not a break (old render)
   assert.deepEqual(previewLines(""), [""]);
 });
+
+test("applyTableWindow tracks non-empty columns across appended windows (#341)", () => {
+  const s = openPreview("/a.csv", "table");
+  assert.equal(s.nonEmptyCols.size, 0);
+  applyTableWindow(s, { source: "disk", rows: [["名称", "", "  "], ["甲", "", ""]], next_offset: 2, eof: false });
+  assert.deepEqual(Array.from(s.nonEmptyCols), [0]);
+  assert.equal(s.cols, 3);
+  applyTableWindow(s, { source: "disk", rows: [["乙", "出现"], ["丙", ""]], next_offset: 4, eof: true });
+  assert.deepEqual(Array.from(s.nonEmptyCols).sort((a, b) => a - b), [0, 1]);
+  assert.equal(s.cols, 3); // max column count stays monotonic
+});

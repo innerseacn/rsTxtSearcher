@@ -29,6 +29,10 @@
   --inner-bg: #b7f0c4;
   --inner-fg: #10251a;
   --inner-line: #2f9e58;
+  /* #340 预览命中行 / 行选择（悬停与选中同紫，不另设 hover 色） */
+  --hit-row-bg: rgba(47, 111, 237, 0.06);
+  --selected-row-bg: #ece9ff;
+  --selected-bar: #7c5cff;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
 
   --sp-1: 4px;
@@ -73,6 +77,9 @@
   --inner-bg: #14532d;
   --inner-fg: #b7f0c4;
   --inner-line: #4ade80;
+  --hit-row-bg: rgba(110, 160, 255, 0.09);
+  --selected-row-bg: #352f55;
+  --selected-bar: #a78bfa;
   --overlay-bg: rgba(35, 38, 45, 0.72);
 }
 
@@ -97,6 +104,9 @@
     --inner-bg: #14532d;
     --inner-fg: #b7f0c4;
     --inner-line: #4ade80;
+    --hit-row-bg: rgba(110, 160, 255, 0.09);
+    --selected-row-bg: #352f55;
+    --selected-bar: #a78bfa;
     --overlay-bg: rgba(35, 38, 45, 0.72);
   }
 }
@@ -644,6 +654,8 @@ input:focus-visible,
   flex: 1; min-height: 0; overflow: auto;
   padding: 0 0 var(--sp-5);
 }
+#preview-body:focus { outline: none; }
+#preview-body:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
 /* 顶部留白交由首行前的 spacer 承担（票 #266）：初始仍是 12px，滚动后随内容
    滚走，表头 sticky top:0 才能贴紧工具栏下边缘，不在上方露缝。 */
 #preview-body::before {
@@ -662,10 +674,17 @@ input:focus-visible,
   color: var(--muted); user-select: none; opacity: 0.7;
   background: var(--panel);
 }
+.ln-btn { all: unset; cursor: pointer; font: inherit; color: inherit; }
+.ln-btn:hover { color: var(--accent); text-decoration: underline; }
 .pl .lt { flex: none; white-space: pre; padding-right: var(--sp-4); }
 .pl mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 2px; }
 /* current hit in the ⌃ n/m ⌄ walk (#89 C): a ring keeps it apart from plain marks */
 .pl mark.pv-current { outline: 2px solid var(--accent); outline-offset: -1px; }
+/* #340 命中行淡底；悬停与选中同一紫色，选中行左侧 2px 紫条 */
+.pl.row-hit, .pl.row-hit .ln { background: var(--hit-row-bg); }
+.pl:hover, .pl:hover .ln { background: var(--selected-row-bg); }
+.pl.row-selected, .pl.row-selected .ln { background: var(--selected-row-bg); }
+.pl.row-selected .ln { box-shadow: inset 2px 0 0 var(--selected-bar); }
 
 /* 自动换行（票 #139）：#preview-body 挂 .pv-wrap 时文本行折行。光给 .lt 加
    pre-wrap 不够——max-content 按「不取软换行点」测量，行盒仍会撑到整行宽、
@@ -688,6 +707,7 @@ input:focus-visible,
   border: 1px solid var(--border);
   padding: 2px 8px; line-height: 20px;
   white-space: pre; font-family: var(--mono); font-size: var(--fs-sm);
+  background: var(--panel);
 }
 .pv-table td.pv-rowno {
   position: sticky; left: 0; z-index: 1;
@@ -702,6 +722,17 @@ input:focus-visible,
   background: var(--panel); font-weight: 600;
 }
 .pv-table tr.pv-header td.pv-rowno { z-index: 3; opacity: 1; }
+/* #341 列宽由浏览器按已加载内容自适应，夹在 4–28ch 并省略号截断 + title */
+.pv-table .pv-cell {
+  display: inline-block; vertical-align: bottom;
+  min-width: 4ch; max-width: 28ch;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* #340 命中行淡底；悬停与选中同一紫色，行级底色落到每个 td（含 sticky 列） */
+.pv-table tr.row-hit td, .pv-table tr.row-hit td.pv-rowno { background: var(--hit-row-bg); }
+.pv-table tbody tr:not(.pv-vspacer):hover td { background: var(--selected-row-bg); }
+.pv-table tbody tr.row-selected td, .pv-table tr.pv-header.row-selected td { background: var(--selected-row-bg); }
+.pv-table tr.row-selected td.pv-rowno { box-shadow: inset 2px 0 0 var(--selected-bar); }
 .pv-table mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 2px; }
 .pv-table mark.pv-current { outline: 2px solid var(--accent); outline-offset: -1px; }
 

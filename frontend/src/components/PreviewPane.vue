@@ -96,12 +96,15 @@
       </template>
     </div>
 
-    <div id="preview-body" ref="bodyEl" :class="{ 'pv-wrap': session.mode === 'text' && previewWrapPref }" @scroll="onBodyScroll">
+    <div id="preview-body" ref="bodyEl" tabindex="0" :class="{ 'pv-wrap': session.mode === 'text' && previewWrapPref }" @scroll="onBodyScroll" @keydown="onBodyKeydown">
       <template v-if="session.mode === 'text'">
         <template v-if="textLines.length > 0">
           <div class="pv-vspacer" :style="{ height: textTopSpacer + 'px' }"></div>
-          <div v-for="(line, i) in visibleTextLines" :key="visibleStart + i" :data-pv-line="visibleStart + i + 1" class="pl">
-            <span class="ln">{{ visibleStart + i + 1 }}</span>
+          <div v-for="(line, i) in visibleTextLines" :key="visibleStart + i"
+               :data-pv-line="visibleStart + i + 1" class="pl"
+               :class="{ 'row-hit': hitLines.has(visibleStart + i + 1), 'row-selected': selectedLine === visibleStart + i + 1 }"
+               @click="selectLine(visibleStart + i + 1)">
+            <span class="ln"><button type="button" class="ln-btn" @click.stop="jumpToLine(visibleStart + i + 1)">{{ visibleStart + i + 1 }}</button></span>
             <span class="lt" v-html="highlightHtml(line, state.terms, innerTerm)"></span>
           </div>
           <div class="pv-vspacer" :style="{ height: textBottomSpacer + 'px' }"></div>
@@ -112,17 +115,23 @@
         <table v-if="session.rows.length > 0" class="pv-table">
           <tbody>
             <tr v-if="tableSpacers.leadSpacer > 0" class="pv-vspacer" :style="{ height: tableSpacers.leadSpacer + 'px' }"><td :colspan="tableColSpan"></td></tr>
-            <tr v-if="headerOutside" class="pv-header" :key="'hdr-' + headerRow">
-              <td class="pv-rowno">{{ headerRow + 1 }}</td>
-              <td v-for="(cell, j) in session.rows[headerRow]" :key="j" v-html="highlightHtml(cell, state.terms, innerTerm)"></td>
-              <td v-for="k in Math.max(0, session.cols - session.rows[headerRow].length)" :key="'hpad' + k" class="pv-pad"></td>
+            <tr v-if="headerOutside" class="pv-header" :key="'hdr-' + headerRow"
+                :class="{ 'row-hit': hitLines.has(headerRow + 1), 'row-selected': selectedLine === headerRow + 1 }"
+                @click="selectLine(headerRow + 1)">
+              <td class="pv-rowno"><button type="button" class="ln-btn" @click.stop="jumpToLine(headerRow + 1)">{{ headerRow + 1 }}</button></td>
+              <td v-for="j in visibleCols" :key="j">
+                <span class="pv-cell" :title="session.rows[headerRow][j] || null" v-html="highlightHtml(session.rows[headerRow][j] ?? '', state.terms, innerTerm)"></span>
+              </td>
             </tr>
             <tr v-if="tableSpacers.headerLeadGap > 0" class="pv-vspacer" :style="{ height: tableSpacers.headerLeadGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
             <tr v-if="tableSpacers.topGap > 0" class="pv-vspacer" :style="{ height: tableSpacers.topGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
-            <tr v-for="i in visibleRowIndices" :key="i" :class="{ 'pv-header': i === headerRow }">
-              <td class="pv-rowno">{{ i + 1 }}</td>
-              <td v-for="(cell, j) in session.rows[i]" :key="j" v-html="highlightHtml(cell, state.terms, innerTerm)"></td>
-              <td v-for="k in Math.max(0, session.cols - session.rows[i].length)" :key="'pad' + k" class="pv-pad"></td>
+            <tr v-for="i in visibleRowIndices" :key="i"
+                :class="{ 'pv-header': i === headerRow, 'row-hit': hitLines.has(i + 1), 'row-selected': selectedLine === i + 1 }"
+                @click="selectLine(i + 1)">
+              <td class="pv-rowno"><button type="button" class="ln-btn" @click.stop="jumpToLine(i + 1)">{{ i + 1 }}</button></td>
+              <td v-for="j in visibleCols" :key="j">
+                <span class="pv-cell" :title="session.rows[i][j] || null" v-html="highlightHtml(session.rows[i][j] ?? '', state.terms, innerTerm)"></span>
+              </td>
             </tr>
             <tr v-if="tableSpacers.bottomGap > 0" class="pv-vspacer" :style="{ height: tableSpacers.bottomGap + 'px' }"><td :colspan="tableColSpan"></td></tr>
           </tbody>
@@ -176,7 +185,10 @@ import {
   bucketCounts,
   bucketOf,
   highlightHtml,
+  hitLinesOf,
   phrasePairs,
+  stepSelectedLine,
+  visibleColumns,
   type PreviewHit,
 } from "../preview-tools";
 import { state } from "../state";
@@ -205,6 +217,9 @@ const findDraft = ref("");
 const innerTerm = ref("");
 const innerMatch = ref(-1);
 const outerMatch = ref(-1);
+/** #340: 1-based independently selected row; null = none. Survives chunk /
+ *  window appends and is cleared only when the preview file changes. */
+const selectedLine = ref<number | null>(null);
 const tool = ref<"hits" | "dist" | "phrase" | null>(null);
 const scrollTop = ref(0);
 const viewportHeight = ref(600);
@@ -347,7 +362,18 @@ const tableSpacers = computed(() =>
   tableVirtualSpacers(totalRows.value, visRange.value, headerRow.value, TABLE_ROW_H),
 );
 const headerOutside = computed(() => tableSpacers.value.headerOutside);
-const tableColSpan = computed(() => Math.max(1, (session.value?.cols ?? 0) + 1));
+/** #340: every logical line holding an outer hit, derived from deriver.hits. */
+const hitLines = computed(() => {
+  syncDeriver();
+  return hitLinesOf(deriver.hits);
+});
+/** #341: data columns to render; all-empty columns are folded away. */
+const visibleCols = computed(() => {
+  version.value;
+  const s = session.value;
+  return s && s.mode === "table" ? visibleColumns(s.cols, s.nonEmptyCols) : [];
+});
+const tableColSpan = computed(() => Math.max(1, visibleCols.value.length + 1));
 
 // ---- progress strip (derived from session state, no event stream) -------
 function progressStage(): PreviewProgressStage {
@@ -499,6 +525,22 @@ function jumpToLine(line: number): void {
   syncDeriver();
   const hit = deriver.hits.find((h) => h.line === line);
   if (hit) showMatch(hit.index);
+}
+/** #340: select a logical line on click and focus the body for ↑/↓. */
+function selectLine(line: number): void {
+  selectedLine.value = line;
+  bodyEl.value?.focus({ preventScroll: true });
+}
+function onBodyKeydown(e: KeyboardEvent): void {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  const target = e.target;
+  if (target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
+  const total = totalRows.value;
+  if (total === 0) return;
+  e.preventDefault();
+  const next = stepSelectedLine(selectedLine.value, e.key === "ArrowDown" ? 1 : -1, total);
+  selectedLine.value = next;
+  if (next !== null) scrollToLine(next);
 }
 function jumpToBucket(b: number): void {
   syncDeriver();
@@ -746,6 +788,7 @@ async function open(path: string, extName: string, mode?: "text" | "table"): Pro
   innerTerm.value = "";
   innerMatch.value = -1;
   outerMatch.value = -1;
+  selectedLine.value = null;
   tool.value = null;
   scrollTop.value = 0;
   wrapRowHeight.value = TEXT_ROW_H;

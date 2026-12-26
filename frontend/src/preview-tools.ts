@@ -307,3 +307,50 @@ export function previewHits(
   }
   return out;
 }
+
+/** 1-based logical lines holding at least one outer (query) hit (#340).
+ *  Derived from the same hit list that drives the blue-ring walk, so row
+ *  tinting never needs per-hit DOM. */
+export function hitLinesOf(hits: readonly { line: number }[]): Set<number> {
+  const out = new Set<number>();
+  for (const h of hits) out.add(h.line);
+  return out;
+}
+
+/** 1-based selected line after one ArrowUp / ArrowDown step (#340), clamped to
+ *  the loaded range [1, total] without wrapping. `null` when nothing is loaded. */
+export function stepSelectedLine(
+  selected: number | null,
+  delta: -1 | 1,
+  total: number,
+): number | null {
+  if (total <= 0) return null;
+  if (selected === null) return 1;
+  return Math.max(1, Math.min(total, selected + delta));
+}
+
+/** Monotonic set of 0-based data-column indices that have held a non-empty
+ *  cell (trimmed) in any loaded table window (#341). Once seen, a column stays
+ *  visible even if later rows are blank in it. */
+export function markNonEmptyColumns(
+  seen: ReadonlySet<number>,
+  rows: readonly (readonly string[])[],
+): Set<number> {
+  const out = new Set(seen);
+  for (const cells of rows) {
+    for (let j = 0; j < cells.length; j++) {
+      if (cells[j].trim() !== "") out.add(j);
+    }
+  }
+  return out;
+}
+
+/** Ascending 0-based data-column indices to render (#341): all-empty columns
+ *  are folded away; the sticky row-number column is outside this list. */
+export function visibleColumns(cols: number, seenNonEmpty: ReadonlySet<number>): number[] {
+  const out: number[] = [];
+  for (let j = 0; j < cols; j++) {
+    if (seenNonEmpty.has(j)) out.push(j);
+  }
+  return out;
+}

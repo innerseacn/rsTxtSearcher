@@ -8,12 +8,16 @@ import {
   detectHeaderRow,
   escapeRegExp,
   highlightHtml,
+  hitLinesOf,
+  markNonEmptyColumns,
   previewHits,
   previewUnitLines,
   previewUnits,
   phraseLines,
   phrasePairs,
   snippet,
+  stepSelectedLine,
+  visibleColumns,
   type PreviewHitUnit,
   type PreviewUnitSource,
 } from "../src/preview-tools.ts";
@@ -344,4 +348,52 @@ test("innerTerm toggles projection and rendered marks together", () => {
   // the overlapping find term splits the single outer run into two marks.
   assert.equal(offHits.length, 1);
   assert.equal(onHits.length, 2);
+});
+
+test("hitLinesOf deduplicates projected hits into 1-based logical lines (#340)", () => {
+  const hits = [{ line: 2 }, { line: 2 }, { line: 5 }, { line: 9 }];
+  assert.deepEqual(Array.from(hitLinesOf(hits)).sort((a, b) => a - b), [2, 5, 9]);
+  assert.equal(hitLinesOf([]).size, 0);
+});
+
+test("stepSelectedLine clamps to loaded rows without wrapping (#340)", () => {
+  assert.equal(stepSelectedLine(null, 1, 0), null);
+  assert.equal(stepSelectedLine(null, -1, 0), null);
+  assert.equal(stepSelectedLine(null, 1, 7), 1);
+  assert.equal(stepSelectedLine(null, -1, 7), 1);
+  assert.equal(stepSelectedLine(1, -1, 7), 1);
+  assert.equal(stepSelectedLine(7, 1, 7), 7);
+  assert.equal(stepSelectedLine(3, 1, 7), 4);
+  assert.equal(stepSelectedLine(3, -1, 7), 2);
+  // switching the selected row is a bounded walk, never a cycle
+  let sel: number | null = 3;
+  sel = stepSelectedLine(sel, 1, 4);
+  assert.equal(sel, 4);
+  sel = stepSelectedLine(sel, 1, 4);
+  assert.equal(sel, 4);
+  sel = stepSelectedLine(sel, -1, 4);
+  assert.equal(sel, 3);
+});
+
+test("markNonEmptyColumns / visibleColumns fold all-empty columns monotonically (#341)", () => {
+  const first = markNonEmptyColumns(new Set(), [
+    ["名称", "", "  "],
+    ["甲", "", ""],
+  ]);
+  assert.deepEqual(visibleColumns(3, first), [0]);
+  // A later window reveals a previously empty column; folded columns never come back.
+  const second = markNonEmptyColumns(first, [
+    ["乙", "出现", ""],
+    ["丙", "", ""],
+  ]);
+  assert.deepEqual(visibleColumns(3, second), [0, 1]);
+  const third = markNonEmptyColumns(second, [["丁", "", ""]]);
+  assert.deepEqual(visibleColumns(4, third), [0, 1]);
+  // Blank-only follow-up never hides a column that has had content.
+  const fourth = markNonEmptyColumns(third, [["", "", "新列"], ["", "", "  "]]);
+  assert.deepEqual(visibleColumns(4, fourth), [0, 1, 2]);
+  // Ragged rows are padded by missing indices and contribute no non-empty column.
+  const fifth = markNonEmptyColumns(fourth, [["x", "y"]]);
+  assert.deepEqual(visibleColumns(4, fifth), [0, 1, 2]);
+  assert.deepEqual(visibleColumns(0, fifth), []);
 });

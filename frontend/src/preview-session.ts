@@ -1,5 +1,5 @@
 import type { PreviewOut, PreviewReason, PreviewSource, TablePreviewOut } from "./ipc";
-import { detectHeaderRow, previewLines } from "./preview-tools.ts";
+import { detectHeaderRow, markNonEmptyColumns, previewLines } from "./preview-tools.ts";
 
 // `previewLines` lives in the DOM-free helper module (票 #262) so the session
 // row count, the rendered rows and the unit derivation all split text with one
@@ -28,6 +28,9 @@ export interface PreviewSession {
   nextRow: number | null;
   /** Widest row loaded so far; pad cells keep every column visible (#87/#90). */
   cols: number;
+  /** #341: 0-based columns that have held a non-empty cell so far. All-empty
+   *  columns are folded from rendering; once non-empty, a column never hides. */
+  nonEmptyCols: Set<number>;
   /** #339: optional backend totals for determinate progress; null = unknown. */
   totalBytes: number | null;
   totalRows: number | null;
@@ -62,6 +65,7 @@ export function openPreview(path: string, mode: PreviewMode): PreviewSession {
     rows: [],
     nextRow: 0,
     cols: 0,
+    nonEmptyCols: new Set(),
     totalBytes: null,
     totalRows: null,
     sheet: "",
@@ -218,6 +222,7 @@ export function applyTableWindow(
     session.rows.push(cells);
     session.cols = Math.max(session.cols, cells.length);
   }
+  session.nonEmptyCols = markNonEmptyColumns(session.nonEmptyCols, res.rows);
   detectHeaderOnce(session);
   return { session, render: { kind: "append-table", rows: res.rows, from, widened } };
 }
