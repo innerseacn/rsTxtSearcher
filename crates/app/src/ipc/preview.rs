@@ -1,7 +1,8 @@
 #[cfg(test)]
 use rstxt_core::library_set::LibrarySet;
 use rstxt_core::preview::{
-    preview_table_cached, Preview as CorePreview, PreviewReason as CorePreviewReason,
+    preview_table_cached, serves_disk_text, Preview as CorePreview,
+    PreviewHint as CorePreviewHint, PreviewReason as CorePreviewReason,
     PreviewSource as CorePreviewSource, TablePreview as CoreTablePreview,
     TableRows, TableWindowParser, WorkbookGrid,
 };
@@ -125,6 +126,39 @@ impl From<CorePreviewReason> for PreviewReason {
     }
 }
 
+/// Additive preview capability hint (#349), computed by core
+/// `preview_hint` from `category_for_path` + `serves_disk_text`. The UI asks
+/// for this before the first `preview`/`preview_table` response so its initial
+/// `source` (`disk` vs `extract`), table capability and PDF note come from the
+/// backend, never from a frontend extension/category guess.
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewHintOut {
+    /// `Category::as_str()` registry key.
+    pub category: String,
+    pub can_table: bool,
+    /// Whether the text preview reads disk bytes (`true`) or serves the
+    /// indexed extraction one shot (`false`).
+    pub disk_text: bool,
+    pub is_pdf: bool,
+}
+
+impl From<CorePreviewHint> for PreviewHintOut {
+    fn from(hint: CorePreviewHint) -> Self {
+        PreviewHintOut {
+            category: hint.category.to_string(),
+            can_table: hint.can_table,
+            disk_text: hint.disk_text,
+            is_pdf: hint.is_pdf,
+        }
+    }
+}
+
+/// Pure-path preview classification hint (#349); no state, no file I/O.
+#[tauri::command]
+pub fn preview_hint(path: String) -> PreviewHintOut {
+    rstxt_core::preview::preview_hint(&path).into()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PreviewOut {
     /// Chunk text for `source: disk`; the complete body one-shot for
@@ -142,6 +176,11 @@ pub struct PreviewOut {
     /// Total bytes of the file on disk; only `source: disk` (#331).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
+    /// #349 additive hint: whether this path's bytes are the preview text
+    /// (core `serves_disk_text`). `false` for container formats including
+    /// binary workbooks (`.et`/`.xls`/`.xlsx`); independent of `source`,
+    /// which may still be `snapshot` for a disk-text path.
+    pub disk_text: bool,
 }
 
 #[tauri::command]
@@ -170,11 +209,12 @@ where
     let generation = next_preview_generation(state, &path, PreviewKind::Text)?;
     let reader = acquire_preview_reader(state, &path)?;
     let session = path.clone();
+    let disk_text = serves_disk_text(&path);
     let core = gated_preview(state, &session, PreviewKind::Text, generation, move || {
         work(&reader, &path, offset)
     })
     .await?;
-    Ok(core.into())
+    Ok(PreviewOut::from_core(core, disk_text))
 }
 
 /// #232/#338: path→library ownership is decided in core; the owning library is
@@ -238,8 +278,8 @@ where
     Ok(core)
 }
 
-impl From<CorePreview> for PreviewOut {
-    fn from(core: CorePreview) -> Self {
+impl PreviewOut {
+    fn from_core(core: CorePreview, disk_text: bool) -> Self {
         PreviewOut {
             text: core.text,
             next_offset: core.next_offset,
@@ -247,6 +287,7 @@ impl From<CorePreview> for PreviewOut {
             source: core.source.into(),
             reason: core.reason.map(Into::into),
             total_bytes: core.total_bytes,
+            disk_text,
         }
     }
 }
@@ -257,7 +298,7 @@ impl From<CorePreview> for PreviewOut {
 /// only: the UI DTO has no `path` field.
 #[cfg(test)]
 fn preview_of(reader: &tantivy::IndexReader, path: &str, offset: Option<u64>) -> PreviewOut {
-    rstxt_core::preview::preview_of(reader, path, offset).into()
+    PreviewOut::from_core(rstxt_core::preview::preview_of(reader, path, offset), serves_disk_text(path))
 }
 
 /// One window of the preview table view: `rows` is the grid
@@ -279,10 +320,12 @@ pub struct TablePreviewOut {
     /// budget fallback (#331).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_rows: Option<usize>,
+    /// #349 additive hint from core `serves_disk_text` (see `PreviewOut`).
+    pub disk_text: bool,
 }
 
-impl From<CoreTablePreview> for TablePreviewOut {
-    fn from(core: CoreTablePreview) -> Self {
+impl TablePreviewOut {
+    fn from_core(core: CoreTablePreview, disk_text: bool) -> Self {
         TablePreviewOut {
             rows: core.rows,
             next_offset: core.next_offset,
@@ -290,6 +333,7 @@ impl From<CoreTablePreview> for TablePreviewOut {
             source: core.source.into(),
             reason: core.reason.map(Into::into),
             total_rows: core.total_rows,
+            disk_text,
         }
     }
 }
@@ -394,11 +438,12 @@ where
     let reader = acquire_preview_reader(state, &path)?;
     let cache = state.preview_cache.clone();
     let session = path.clone();
+    let disk_text = serves_disk_text(&path);
     let core = gated_preview(state, &session, PreviewKind::Table, generation, move || {
         work(&ParserTableWindow, &reader, &path, offset, &cache)
     })
     .await?;
-    Ok(core.into())
+    Ok(TablePreviewOut::from_core(core, disk_text))
 }
 
 /// Body of [`preview_table`] for one library set, split out like
@@ -413,7 +458,10 @@ fn table_preview_of(
 ) -> TablePreviewOut {
     let reader = readers.reader_for(path);
     let _ = reader.reload();
-    preview_table_cached(&ParserTableWindow, reader, path, offset, cache).into()
+    TablePreviewOut::from_core(
+        preview_table_cached(&ParserTableWindow, reader, path, offset, cache),
+        serves_disk_text(path),
+    )
 }
 
 #[cfg(test)]
@@ -495,7 +543,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         let main = preview_reader("owner-main", &[(shared, "MAIN 不应出现")]);
         let local = preview_reader("owner-local", &[]);
         let set = reader_set(main, vec![("/private", local)]);
-        let out: PreviewOut = set.preview_of(shared, None).into();
+        let out = PreviewOut::from_core(set.preview_of(shared, None), serves_disk_text(shared));
         assert_eq!(out.source, PreviewSource::Extract);
         assert!(out.text.is_none(), "no body in the owning library stays empty");
         assert!(out.eof && out.next_offset.is_none());
@@ -513,7 +561,10 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         let local = preview_reader("table-owner-local", &[(shared, "本地\t正文\n")]);
         let set = reader_set(main, vec![("/private", local)]);
 
-        let out: TablePreviewOut = set.preview_table_of(&ParserTableWindow, shared, None).into();
+        let out = TablePreviewOut::from_core(
+            set.preview_table_of(&ParserTableWindow, shared, None),
+            serves_disk_text(shared),
+        );
         assert_eq!(out.source, PreviewSource::Snapshot);
         assert_eq!(out.reason, Some(PreviewReason::Unreadable));
         assert_eq!(out.rows, table_grid(&[&["本地", "正文"]]));
@@ -601,6 +652,51 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         assert_eq!(fallback.total_rows, None);
         assert!(serde_json::to_value(&fallback).unwrap().get("total_rows").is_none());
         let _ = ParserTableWindow.delimiter_for_ext("csv");
+    }
+
+    #[test]
+    fn preview_hint_and_response_disk_text_follow_core_serves_disk_text() {
+        // #349: the UI asks preview_hint before the first response, and the
+        // response echoes the same core disk_text classification as an additive
+        // field. .et/.xls/.xlsx are sheet containers -> extract, csv/tsv -> disk.
+        let cases = [
+            ("a.et", "sheet", true, false),
+            ("a.xls", "sheet", true, false),
+            ("a.xlsx", "sheet", true, false),
+            ("a.csv", "sheet", true, true),
+            ("a.tsv", "sheet", true, true),
+            ("a.pdf", "pdf", false, false),
+            ("a.docx", "word", false, false),
+            ("a.txt", "text", false, true),
+        ];
+        let dir = scratch("hint-wire");
+        for (name, category, can_table, disk_text) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, "磁盘正文\n").unwrap();
+            let p = path.to_string_lossy().to_string();
+            let hint = preview_hint(p.clone());
+            assert_eq!(hint.category, category, "{name}");
+            assert_eq!(hint.can_table, can_table, "{name}");
+            assert_eq!(hint.disk_text, disk_text, "{name}");
+            assert_eq!(hint.is_pdf, name == "a.pdf", "{name}");
+            assert_eq!(serde_json::to_value(&hint).unwrap()["disk_text"], disk_text, "{name}");
+
+            let reader = preview_reader("hint-wire-index", &[(&p, "抽取正文\n")]);
+            let out = preview_of(&reader, &p, None);
+            assert_eq!(out.disk_text, disk_text, "{name}");
+            assert_eq!(serde_json::to_value(&out).unwrap()["disk_text"], disk_text, "{name}");
+        }
+        // The additive field also agrees on the table-preview wire DTO.
+        let csv = dir.join("a.csv");
+        let cp = csv.to_string_lossy().to_string();
+        let set = reader_set(preview_reader("hint-wire-table", &[]), vec![]);
+        let table = table_preview_of(&set, &TablePreviewCache::default(), &cp, None);
+        assert!(table.disk_text);
+        assert_eq!(serde_json::to_value(&table).unwrap()["disk_text"], true);
+        let et = dir.join("a.et");
+        let ep = et.to_string_lossy().to_string();
+        let et_table = table_preview_of(&set, &TablePreviewCache::default(), &ep, None);
+        assert!(!et_table.disk_text);
     }
 
     #[test]

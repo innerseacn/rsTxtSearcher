@@ -142,7 +142,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { configGet, configSet, openFile, preview, previewTable, revealDir, type PreviewOut, type TablePreviewOut } from "../ipc";
+import { configGet, configSet, openFile, preview, previewHint, previewTable, revealDir, type PreviewOut, type TablePreviewOut } from "../ipc";
 import {
   applyChunk,
   applyTableWindow,
@@ -175,6 +175,7 @@ import {
   PREVIEW_PROGRESS_DELAY_MS,
   derivePreviewProgress,
   formatProgressBytes,
+  initialSourceFromHint,
   previewClassification,
   progressContext,
   type PreviewProgressStage,
@@ -255,6 +256,8 @@ function syncDeriver(): void {
 
 const pathParts = computed(() => splitPreviewPath(currentPath.value));
 const dirParts = computed(() => splitPreviewDir(pathParts.value.dir));
+/** Backend hint category from preview_hint (core category_for_path), so the
+ *  PDF text-layer note still appears when the search Hit carries no category. */
 const isPdf = computed(() => category.value === "pdf");
 
 const textLines = computed(() => {
@@ -843,29 +846,24 @@ function switchMode(mode: "text" | "table"): void {
   void open(currentPath.value, ext.value, mode);
 }
 
-/** Backend category_for_path value carried on the selected search Hit; the
- *  frontend never maintains its own extension->format table. */
-function categoryForPath(path: string): string | undefined {
-  const selected = state.rows[state.selectedIndex];
-  if (selected && selected.path === path) return selected.category;
-  return state.rows.find((r) => r.path === path)?.category
-    ?? state.hits.find((r) => r.path === path)?.category;
-}
-
 /** extName is kept for the App.vue open(path, ext, mode?) signature; preview
- *  classification comes from the backend category_for_path value on Hit. */
+ *  classification comes from the backend preview_hint IPC (core
+ *  category_for_path + serves_disk_text), so the view, the initial progress
+ *  source and the PDF note share one source of truth with no frontend
+ *  extension->format table. */
 async function open(path: string, extName: string, mode?: "text" | "table"): Promise<void> {
   const old = session.value;
   if (old) supersede(old);
   const my = ++loadSeq;
   cancelProgress();
   locating.value = false;
-  const cat = categoryForPath(path) ?? "";
-  const hint = previewClassification(cat);
-  const view = mode ?? hint.defaultMode;
+  const hint = await previewHint(path);
+  if (my !== loadSeq) return;
+  const classification = previewClassification(hint.category);
+  const view = mode ?? classification.defaultMode;
   currentPath.value = path;
   ext.value = extName;
-  category.value = cat;
+  category.value = hint.category;
   canTable.value = hint.canTable;
   actionsError.value = "";
   findDraft.value = "";
@@ -879,7 +877,7 @@ async function open(path: string, extName: string, mode?: "text" | "table"): Pro
   wrapRowHeight.value = TEXT_ROW_H;
   window.clearTimeout(pvFindTimer);
   const s = openPreview(path, view);
-  s.source = hint.initialSource;
+  s.source = initialSourceFromHint(hint);
   session.value = s;
   deriver.sync(s, state.terms, innerTerm.value);
   bump();

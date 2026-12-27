@@ -108,14 +108,46 @@ pub fn preview_of(reader: &tantivy::IndexReader, path: &str, offset: Option<u64>
 }
 
 /// Formats whose disk bytes *are* the preview text. Container formats carry no
-/// readable byte stream (pdf/docx/pptx and binary workbooks); csv/tsv are
-/// delimited text despite the `sheet` category, so they stay on the disk path.
-fn serves_disk_text(path: &str) -> bool {
+/// readable byte stream (pdf/docx/pptx and binary workbooks, including `.et`);
+/// csv/tsv are delimited text despite the `sheet` category, so they stay on the
+/// disk path. Single source of truth for both `preview_of` and the IPC hint
+/// (#349): the frontend never guesses `disk` vs `extract` from a category.
+pub fn serves_disk_text(path: &str) -> bool {
     let path = std::path::Path::new(path);
     match category_for_path(path) {
         Category::Word | Category::Slides | Category::Pdf => false,
         Category::Sheet => is_delimited_sheet(path),
         _ => true,
+    }
+}
+
+/// Preview capability hint for one path, derived solely from core's
+/// `category_for_path` and `serves_disk_text` (#349). Exposed via the additive
+/// `preview_hint` IPC command so the UI knows the initial `source` (`disk` vs
+/// `extract`), the table capability and the PDF text-layer note before the
+/// first preview response arrives — without any frontend extension table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewHint {
+    /// `category_for_path` registry key (`Category::as_str()`).
+    pub category: &'static str,
+    /// Whether the sheet/table view applies (`Category::Sheet`).
+    pub can_table: bool,
+    /// Whether the text preview reads disk bytes (`true`) or serves the
+    /// indexed extraction one shot (`false`, `source: extract`).
+    pub disk_text: bool,
+    /// Whether the PDF "行号取自文本层" note applies (`Category::Pdf`).
+    pub is_pdf: bool,
+}
+
+/// Pure-path preview hint; touches no files or index readers.
+pub fn preview_hint(path: &str) -> PreviewHint {
+    let p = std::path::Path::new(path);
+    let category = category_for_path(p);
+    PreviewHint {
+        category: category.as_str(),
+        can_table: category == Category::Sheet,
+        disk_text: serves_disk_text(path),
+        is_pdf: category == Category::Pdf,
     }
 }
 
@@ -1432,6 +1464,50 @@ mod tests {
         let out = preview_of(&reader, &p, None);
         assert_eq!(out.source, PreviewSource::Disk, "csv is line-oriented text");
         assert_eq!(out.text.as_deref(), Some("fresh,磁盘,内容\n"), "disk wins over the index");
+    }
+
+    #[test]
+    fn preview_hint_is_the_single_source_of_truth_for_disk_text_and_extract() {
+        // #349: hint consumed by the UI before the first preview response must
+        // agree with the actual preview_of source for every supported format.
+        let cases: &[(&str, &str, bool, bool, bool)] = &[
+            // (name, category, can_table, disk_text, is_pdf)
+            ("a.et", "sheet", true, false, false),
+            ("a.xls", "sheet", true, false, false),
+            ("a.xlsx", "sheet", true, false, false),
+            ("a.csv", "sheet", true, true, false),
+            ("a.tsv", "sheet", true, true, false),
+            ("a.pdf", "pdf", false, false, true),
+            ("a.docx", "word", false, false, false),
+            ("a.txt", "text", false, true, false),
+            ("a.md", "text", false, true, false),
+            ("a.rs", "code", false, true, false),
+        ];
+        let dir = scratch("preview-hint");
+        for (name, category, can_table, disk_text, is_pdf) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, "磁盘原文\n").unwrap();
+            let p = path.to_string_lossy().to_string();
+            let body = format!("{name} 的抽取正文\n");
+            let reader = preview_reader("hint-index", &[(&p, &body)]);
+
+            assert_eq!(
+                preview_hint(&p),
+                PreviewHint {
+                    category,
+                    can_table: *can_table,
+                    disk_text: *disk_text,
+                    is_pdf: *is_pdf,
+                },
+                "{name}"
+            );
+            let out = preview_of(&reader, &p, None);
+            assert_eq!(
+                out.source,
+                if *disk_text { PreviewSource::Disk } else { PreviewSource::Extract },
+                "{name}: preview_of must follow serves_disk_text"
+            );
+        }
     }
 
     // ---- table preview seam (票 #305/#311): same taxonomy, one pipeline ----

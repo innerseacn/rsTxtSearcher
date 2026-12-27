@@ -1,4 +1,4 @@
-import type { PreviewSource } from "./ipc.ts";
+import type { PreviewHintOut, PreviewSource } from "./ipc.ts";
 import type { PreviewMode } from "./preview-session.ts";
 
 /** Delay before the thin progress strip appears, matching App.vue's search
@@ -103,29 +103,28 @@ export type BackendCategory =
 
 export interface PreviewClassification {
   canTable: boolean;
-  /** Default mode for a fresh preview of this category. */
+  /** Default mode for a fresh preview of this backend category. */
   defaultMode: PreviewMode;
-  /** Expected source before the first preview response; overwritten by the
-   *  backend PreviewOut.source / TablePreviewOut.source on load. */
-  initialSource: PreviewSource;
 }
 
-/** Category-level preview capability and initial progress source (#349).
- *  word/slides/pdf are container formats (serves_disk_text = false), so their
- *  body is always a one-shot extract; sheet covers both delimited text
- *  (csv/tsv, disk) and binary workbooks (xls/xlsx/et, extract) and is served by
- *  preview_table, so the backend response decides its actual source. */
+/** Category-level view capability from the backend `Category` vocabulary (#349).
+ *  No extension list and no guessed source: whether a path is disk text or a
+ *  one-shot extract comes from core `serves_disk_text` via `preview_hint`. */
 export function previewClassification(category: BackendCategory | string | undefined): PreviewClassification {
   switch (category) {
     case "sheet":
-      return { canTable: true, defaultMode: "table", initialSource: "disk" };
-    case "word":
-    case "slides":
-    case "pdf":
-      return { canTable: false, defaultMode: "text", initialSource: "extract" };
+      return { canTable: true, defaultMode: "table" };
     default:
-      return { canTable: false, defaultMode: "text", initialSource: "disk" };
+      return { canTable: false, defaultMode: "text" };
   }
+}
+
+/** Initial `source` before the first preview response, taken verbatim from the
+ *  backend hint's `disk_text` (core `serves_disk_text`). `.et`/`.xls`/`.xlsx`
+ *  and pdf/docx are `extract`, while csv/tsv/txt are `disk`; the response's
+ *  own `source` overwrites this on load. */
+export function initialSourceFromHint(hint: Pick<PreviewHintOut, "disk_text">): PreviewSource {
+  return hint.disk_text ? "disk" : "extract";
 }
 
 /** Stage and unit implied by the session state -- derived, never pushed as an

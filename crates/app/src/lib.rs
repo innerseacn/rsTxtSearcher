@@ -79,6 +79,7 @@ pub fn run() {
             ipc::search::explain,
             ipc::preview::preview,
             ipc::preview::preview_table,
+            ipc::preview::preview_hint,
             ipc::settings::config_get,
             ipc::settings::config_set,
             ipc::settings::plugin_list,
