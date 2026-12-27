@@ -1,4 +1,6 @@
-755
+773
+# 2026-12-27: #346–#351 batch: conservative Linux-4 bound (777 - 4); Windows
+# native re-measure pending with scripts/measure-windows-test-count.ps1.
 # 2026-12-27: #345 adds 1 cross-platform cancel_scan round test; Windows 754 + 1 = 755
 # 2026-12-27: #343 adds 1 cross-platform config test; Windows 753 + 1 = 754
 # (no #[cfg(windows)] or #[cfg(unix)] branch in the new test).
