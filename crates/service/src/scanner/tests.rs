@@ -428,8 +428,15 @@ fn candidate_total_matches_files_seen_under_all_exclusion_rules() {
         .scan_cancellable(std::slice::from_ref(&root), &stop, |_| {})
         .unwrap();
 
-    assert_eq!(result.files_total, Some(2), "only a.txt and b.txt are candidates");
-    assert_eq!(result.files_seen, 2, "main walk sees the same set");
+    // The parallel pre-scan may be cut short when the main walk finishes
+    // first (late count ignored because `done` hides the bar), leaving
+    // `files_total = None`; when it lands it must match the walked set.
+    assert!(
+        result.files_total.is_none_or(|n| n == result.files_seen),
+        "candidate total must agree with files_seen: {:?}",
+        result.files_total
+    );
+    assert_eq!(result.files_seen, 2, "only a.txt and b.txt are candidates");
     assert!(result.done);
     let _ = std::fs::remove_dir_all(&base);
 }

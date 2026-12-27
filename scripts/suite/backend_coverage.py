@@ -259,10 +259,10 @@ HIGHLIGHT = (
 )
 
 PREVIEW_DISK = (
-    T("rstxt-app", "lib", "table_windows_advance_by_offset_and_end_exactly_at_eof"),
-    T("rstxt-app", "lib", "unreadable_sheet_windows_the_snapshot_and_names_the_reason"),
-    T("rstxt-app", "lib", "non_utf8_csv_windows_the_decoded_snapshot"),
-    T("rstxt-app", "lib", "oversize_delimited_file_falls_back_to_the_snapshot_window"),
+    T("rstxt-core", "lib", "table_preview_windows_advance_by_offset_and_end_exactly_at_eof"),
+    T("rstxt-core", "lib", "table_preview_windows_the_snapshot_with_the_shared_reason"),
+    T("rstxt-core", "lib", "table_preview_non_utf8_csv_windows_the_decoded_snapshot"),
+    T("rstxt-core", "lib", "table_preview_oversize_delimited_file_falls_back_to_the_snapshot"),
 )
 
 RELOCATE = (
@@ -390,7 +390,7 @@ GATE_LOCAL_SUBSET = T("rstxt-service", "lib", "validate_rejects_local_root_outsi
 GATE_SYMLINK = T("rstxt-service", "lib", "validate_rejects_symlink_alias_nesting", "unix")
 GATE_CASE = T("rstxt-service", "lib", "validate_accepts_case_different_equal_roots", "windows")
 GATE_SAVE_REFUSES = T("rstxt-service", "lib", "save_refuses_invalid_subset_without_writing_file")
-GATE_GOLDEN = T("rstxt-service", "lib", "golden_fixture_derives_identical_local_dirs_on_both_sides")
+GATE_GOLDEN = T("rstxt-service", "lib", "golden_fixture_service_load_pairs_roots_and_dirs_without_rewriting")
 GATE_OLD_CONFIG = T("rstxt-service", "lib", "old_config_loads_without_local_index_roots")
 GATE_MALFORMED = T("rstxt-service", "lib", "malformed_config_is_an_error_on_both_sides")
 GATE = (
@@ -1300,7 +1300,7 @@ CARGO_GROUPS: tuple[CargoGroup, ...] = (
             "validate_accepts_equal_local_and_include_root",
             "validate_rejects_local_root_outside_include_roots",
             "save_refuses_invalid_subset_without_writing_file",
-            "golden_fixture_derives_identical_local_dirs_on_both_sides",
+            "golden_fixture_service_load_pairs_roots_and_dirs_without_rewriting",
             "old_config_loads_without_local_index_roots",
             "malformed_config_is_an_error_on_both_sides",
         ),

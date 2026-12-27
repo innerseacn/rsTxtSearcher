@@ -15,7 +15,7 @@ scenario-private temporary DataDir. The script:
 What this slice may and may not claim
 -------------------------------------
 The command seam under test is the **Tauri IPC boundary** (``#[tauri::command]
-search`` at crates/app/src/ipc.rs:425, ``preview`` at :614). Those commands need
+search`` at crates/app/src/ipc/search.rs, ``preview`` at crates/app/src/ipc/preview.rs). Those commands need
 a running window and cannot be driven headlessly under WSL, so this slice uses
 the ``rstxt-agent`` CLI/MCP command boundary as a **headless proxy** for that
 seam — a second view of the same search/preview contract, not the IPC command
@@ -23,9 +23,9 @@ itself. It therefore asserts only the fields the agent DTO and the app IPC DTO
 share:
 
   search   hits / total / truncated / total_is_lower_bound / elapsed_ms / terms
-           (app ``SearchOut``, crates/app/src/ipc.rs:299; ``HitOut`` at :269)
+           (app ``SearchOut`` / ``HitOut``, crates/app/src/ipc/search.rs)
   preview  text / next_offset / eof / source / reason
-           (app ``PreviewOut``, crates/app/src/ipc.rs:599)
+           (app ``PreviewOut``, crates/app/src/ipc/preview.rs)
 
 Fields that exist only on the agent side are recorded in the evidence and
 labelled agent-only — never asserted as IPC contract:
@@ -79,28 +79,33 @@ MCP_TIMEOUT_S = 90
 
 # ---- the seam this slice is allowed to claim -----------------------------------
 #
-# crates/app/src/ipc.rs is the contract; crates/agent/src/model.rs is the only
+# crates/app/src/ipc/{search,preview}.rs are the contract; crates/agent/src/model.rs is the only
 # headless view of it. These tuples name exactly what the two DTOs share, in app
 # source order, with the app struct each one comes from. They must stay equal to
 # the parsed app struct fields: assert_shared_fields_match_app_dto() re-reads
 # both Rust files on every run and fails on any divergence, in either direction.
-APP_IPC_RS = ROOT / "crates" / "app" / "src" / "ipc.rs"
+APP_IPC_SOURCES = (
+    ROOT / "crates" / "app" / "src" / "ipc" / "search.rs",
+    ROOT / "crates" / "app" / "src" / "ipc" / "preview.rs",
+)
 AGENT_MODEL_RS = ROOT / "crates" / "agent" / "src" / "model.rs"
 
-# crates/app/src/ipc.rs:299 `SearchOut`
+# crates/app/src/ipc/search.rs `SearchOut`
 SHARED_SEARCH_FIELDS = ("hits", "total", "truncated", "total_is_lower_bound", "elapsed_ms", "terms")
 # Agent diagnostics the app SearchOut does not carry.
 AGENT_ONLY_SEARCH_FIELDS = ("query", "mode", "filtered_total", "offset", "limit")
 
-# crates/app/src/ipc.rs:269 `HitOut`
+# crates/app/src/ipc/search.rs `HitOut`
 SHARED_HIT_FIELDS = ("path", "name", "ext", "category", "mtime", "size", "ext_group")
 # Precise-verify diagnostics the app HitOut drops.
 AGENT_ONLY_HIT_FIELDS = ("score", "matched_shards", "verified")
 
-# crates/app/src/ipc.rs:599 `PreviewOut`
+# crates/app/src/ipc/preview.rs `PreviewOut`
 SHARED_PREVIEW_FIELDS = ("text", "next_offset", "eof", "source", "reason")
 # The app preview already knows the path it asked for; only the agent echoes it.
 AGENT_ONLY_PREVIEW_FIELDS = ("path",)
+# UI-only hints added by #331 / #349; the read-only agent DTO does not carry them.
+APP_ONLY_PREVIEW_FIELDS = ("total_bytes", "disk_text")
 
 
 def artifact(key: str, value: object) -> None:
@@ -172,10 +177,12 @@ def seed(data_dir: Path, env: dict[str, str]) -> None:
 # ---- shared-field guard: the declaration above must match the Rust DTOs ----
 
 
-def struct_fields(source: str, name: str) -> list[str]:
+def struct_fields(sources: tuple[Path, ...], name: str) -> list[str]:
     """`pub` field names of `pub struct <name>`, in source order."""
-    lines = source.splitlines()
     header = f"pub struct {name} {{"
+    lines: list[str] = []
+    for path in sources:
+        lines.extend(path.read_text(encoding="utf-8").splitlines())
     start = next((i for i, line in enumerate(lines) if line.strip() == header), None)
     if start is None:
         raise AssertionError(f"pub struct {name} not found (renamed or moved?)")
@@ -197,20 +204,19 @@ def assert_shared_fields_match_app_dto() -> None:
     check, an agent field added/removed breaks the second. Legit changes update
     the declarations (and their line-number comments) in the same commit.
     """
-    app_source = APP_IPC_RS.read_text(encoding="utf-8")
     agent_source = AGENT_MODEL_RS.read_text(encoding="utf-8")
-    for name, shared, agent_only in (
-        ("SearchOut", SHARED_SEARCH_FIELDS, AGENT_ONLY_SEARCH_FIELDS),
-        ("HitOut", SHARED_HIT_FIELDS, AGENT_ONLY_HIT_FIELDS),
-        ("PreviewOut", SHARED_PREVIEW_FIELDS, AGENT_ONLY_PREVIEW_FIELDS),
+    for name, shared, agent_only, app_only in (
+        ("SearchOut", SHARED_SEARCH_FIELDS, AGENT_ONLY_SEARCH_FIELDS, ()),
+        ("HitOut", SHARED_HIT_FIELDS, AGENT_ONLY_HIT_FIELDS, ()),
+        ("PreviewOut", SHARED_PREVIEW_FIELDS, AGENT_ONLY_PREVIEW_FIELDS, APP_ONLY_PREVIEW_FIELDS),
     ):
-        app_fields = struct_fields(app_source, name)
-        assert app_fields, f"app {name}: no fields parsed from {APP_IPC_RS}"
-        assert tuple(app_fields) == shared, (
-            f"app {name} fields {app_fields} != declared shared {list(shared)} — "
-            "update the declaration and the contract assertions together"
+        app_fields = struct_fields(APP_IPC_SOURCES, name)
+        assert app_fields, f"app {name}: no fields parsed from {APP_IPC_SOURCES}"
+        assert tuple(app_fields) == (*shared, *app_only), (
+            f"app {name} fields {app_fields} != declared shared + app-only "
+            f"{[*shared, *app_only]} — update the declaration and the contract assertions together"
         )
-        agent_fields = struct_fields(agent_source, name)
+        agent_fields = struct_fields((AGENT_MODEL_RS,), name)
         assert sorted(agent_fields) == sorted([*shared, *agent_only]), (
             f"agent {name} fields {agent_fields} != shared + agent-only "
             f"{sorted([*shared, *agent_only])} — update the agent-only record"
@@ -223,8 +229,8 @@ def assert_shared_fields_match_app_dto() -> None:
 def assert_search_contract(payload: dict, *, expected_path: str, label: str) -> None:
     """Assert only the fields the agent SearchOut shares with the app IPC DTO.
 
-    Contract fields: app `SearchOut` (crates/app/src/ipc.rs:299) and `HitOut`
-    (:269). `query`/`mode`/`filtered_total`/`offset`/`limit` and the hit
+    Contract fields: app `SearchOut` and `HitOut` (crates/app/src/ipc/search.rs).
+    `query`/`mode`/`filtered_total`/`offset`/`limit` and the hit
     `score`/`matched_shards`/`verified` are agent-only diagnostics — recorded
     as evidence by agent_only_evidence(), never asserted as IPC contract.
     """
@@ -249,7 +255,7 @@ def assert_preview_contract(payload: dict, *, label: str) -> None:
     """ADR-0004 preview, restricted to the fields the app `PreviewOut` carries.
 
     `path` is agent-only (crates/agent/src/model.rs:70 has it, the app DTO at
-    crates/app/src/ipc.rs:599 does not), so it is checked as track evidence in
+    crates/app/src/ipc/preview.rs does not), so it is checked as track evidence in
     main() instead of being asserted here as contract.
     """
     assert payload.get("source") == "disk", f"{label}: source {payload.get('source')!r}"

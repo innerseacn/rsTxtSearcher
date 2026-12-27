@@ -69,7 +69,7 @@ fn is_within(path: &std::path::Path, base: &std::path::Path) -> bool {
     let target = canonical_for_compare(path);
     rstxt_core::rootset::spellings(base)
         .iter()
-        .any(|spelling| rstxt_core::rootset::under(&target, spelling))
+        .any(|spelling| rstxt_core::rootset::under(&target, &canonical_for_compare(spelling)))
 }
 
 /// Write beside the target, then atomically replace it — the Windows
@@ -254,6 +254,22 @@ use crate::ipc::test_support::scratch;
         let target = alias.join("index").join("x.csv");
         assert_eq!(
             export_csv_to(&data, target.to_str().unwrap(), "x"),
+            Err("export_reserved_path".to_string())
+        );
+    }
+
+    /// The reserved target itself may not exist, so `spellings` cannot resolve
+    /// it; its parent still gets canonicalized (Windows 8.3 short name vs long
+    /// name, or a symlinked data dir) and must compare equal on both sides.
+    #[cfg(unix)]
+    #[test]
+    fn export_reserved_guard_folds_canonical_parent_of_absent_meta_db() {
+        let (root, data) = export_scratch("export-db-parent");
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&data, &alias).unwrap();
+        let target = alias.join("meta.db");
+        assert_eq!(
+            export_csv_to(&alias, target.to_str().unwrap(), "x"),
             Err("export_reserved_path".to_string())
         );
     }

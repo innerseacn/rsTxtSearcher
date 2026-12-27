@@ -10,7 +10,7 @@ supplies the GREEN evidence against the real binaries.
 The fixtures below are `rstxt-agent` responses, which is what this slice can
 observe headlessly: shared fields are asserted, agent-only fields are asserted
 to be *outside* the contract, and `test_shared_fields_match_app_dto` re-reads
-the Rust DTOs so the shared set cannot drift from crates/app/src/ipc.rs.
+the Rust DTOs so the shared set cannot drift from crates/app/src/ipc/{search,preview}.rs.
 
 Run: python3 -m unittest discover -s scripts/suite -p 'test_*.py' -v
 """

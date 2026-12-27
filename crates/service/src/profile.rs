@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +22,9 @@ const TOP_N: usize = 10;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static INIT: OnceLock<()> = OnceLock::new();
+/// Monotonic millisecond clock for run ids: two passes finishing within the
+/// same millisecond of the same process must still get distinct ids.
+static LAST_RUN_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Pure gate: `RSTXT_PROFILE` present and not exactly `"0"` enables profiling.
 /// An empty value still enables (shell templates commonly emit `KEY=`).
@@ -172,7 +175,18 @@ impl ScanProfile {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let run_id = format!("{}-{}", now.as_millis(), std::process::id());
+        let now_ms = now.as_millis() as u64;
+        let run_ms = loop {
+            let prev = LAST_RUN_MS.load(Ordering::Relaxed);
+            let next = now_ms.max(prev.saturating_add(1));
+            if LAST_RUN_MS
+                .compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break next;
+            }
+        };
+        let run_id = format!("{run_ms}-{}", std::process::id());
         let mut line = format!(
             "run={run_id} version={} platform={}-{:?} roots={:?} status={status} elapsed_us={} ",
             env!("CARGO_PKG_VERSION"),
