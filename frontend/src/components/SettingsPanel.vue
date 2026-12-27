@@ -152,7 +152,7 @@
               <span class="m">{{ tr("pluginMetricsFailed", { n: p.stats.failed }) }}</span>
               <span class="m">{{ tr("pluginMetricsElapsed", { secs: (p.stats.elapsed_ms / 1000).toFixed(1) }) }}</span>
             </div>
-            <div v-if="p.needsReindex" class="pc-banner reindex">
+            <div v-if="p.enabled && p.pendingReextract" class="pc-banner reindex">
               <span>{{ tr("pluginReindexHint") }}</span>
               <span class="spacer"></span>
               <button type="button" class="set-btn small" :disabled="scanning || p.reindexing" @click="onReindexClick(p)">{{ p.reindexing ? tr("pluginReindexing") : tr("pluginReindexBtn") }}</button>
@@ -232,6 +232,8 @@
 #roots-list button.set-toggle[aria-checked="true"]::after {
   left: 18px; background: #fff;
 }
+/* #347: fourth card state — a single accent-colored tag, no extra icons. */
+.pc-state.pending { background: var(--accent-soft); color: var(--accent); }
 </style>
 
 <script setup lang="ts">
@@ -304,7 +306,7 @@ type PluginForm = {
   limits: PluginLimits; stats: PluginStats; recentErrors: string[]; logPath: string;
   envOs: string | null; envArch: string | null;
   envOsMismatch: boolean; envArchMismatch: boolean; envSystemPdfRendererRequired: boolean;
-  needsReindex: boolean; reindexing: boolean;
+  pendingReextract: boolean; reindexing: boolean;
 };
 
 const loading = ref(true);
@@ -482,9 +484,12 @@ async function onImportOfflineClick(p: PluginForm): Promise<void> {
 function pluginTitle(p: PluginForm): string {
   return p.id === "ocr-rapidocr" ? tr("pluginTitleOcr") : p.id;
 }
+// #347: priority — missing runtime > recent errors > pending recognition > ready.
+// One color tag per state, no decorative icons.
 function pluginStateClass(p: PluginForm): string {
   if (p.runtime.total > 0 && !p.runtime.ready) return "warn";
   if (p.recentErrors.length > 0) return "danger";
+  if (p.enabled && p.pendingReextract) return "pending";
   return p.enabled ? "ok" : "idle";
 }
 function pluginStateText(p: PluginForm): string {
@@ -492,6 +497,7 @@ function pluginStateText(p: PluginForm): string {
     return tr("pluginStateMissing", { installed: p.runtime.installed, total: p.runtime.total });
   }
   if (p.recentErrors.length > 0) return tr("pluginStateError");
+  if (p.enabled && p.pendingReextract) return tr("pluginStatePending");
   return tr(p.enabled ? "pluginStateOk" : "pluginStateIdle");
 }
 function pluginScopeText(p: PluginForm): string {
@@ -524,10 +530,12 @@ async function onReindexClick(p: PluginForm): Promise<void> {
   p.error = "";
   try {
     await pluginReextractOld(p.id);
-    p.needsReindex = false;
+    // #347: the backend clears the persisted flag only after a successful
+    // run; read it back instead of clearing a local transient flag.
     const fresh = await pluginList();
     const found = fresh.find((x) => x.id === p.id);
     if (found) {
+      p.pendingReextract = found.pending_reextract;
       p.stats = found.stats;
       p.recentErrors = found.recent_errors;
       p.runtime = found.runtime;
@@ -772,20 +780,11 @@ async function saveForm(): Promise<ConsequencePlan> {
   return plan;
 }
 async function onSaveClick(): Promise<void> {
-  // #329: compare the newly submitted plugin settings against the last
-  // saved snapshot (initialJson), not against the live form — the form is
-  // already edited by the time the user clicks Save.
-  const before: Record<string, unknown> = JSON.parse(initialJson.value || "{}").plugins ?? {};
   try {
     const plan = await saveForm();
-    const after = buildNext().plugins ?? {};
-    const reindexIds = new Set<string>();
-    for (const [id, entry] of Object.entries(after)) {
-      if (JSON.stringify(before[id]) !== JSON.stringify(entry) && entry.enabled) {
-        reindexIds.add(id);
-      }
-    }
-    await load({ saved: true, plan, reindexIds });
+    // #347: the backend decides which plugins are pending from the on-disk
+    // baseline and persists it; load() reads the flags back from plugin_list.
+    await load({ saved: true, plan });
   } catch (e) {
     saveErr.value = tr("saveFailed") + String(e);
   }
@@ -829,7 +828,7 @@ async function changeStoragePath(): Promise<void> {
   }
 }
 
-async function load(opts?: { saved?: boolean; plan?: ConsequencePlan; reindexIds?: Set<string> }): Promise<void> {
+async function load(opts?: { saved?: boolean; plan?: ConsequencePlan }): Promise<void> {
   loading.value = true;
   errorText.value = "";
   savedMsg.value = "";
@@ -887,14 +886,15 @@ async function load(opts?: { saved?: boolean; plan?: ConsequencePlan; reindexIds
       envOsMismatch: p.env_os_mismatch,
       envArchMismatch: p.env_arch_mismatch,
       envSystemPdfRendererRequired: p.env_system_pdf_renderer_required,
-      needsReindex: opts?.reindexIds?.has(p.id) ?? false,
+      pendingReextract: p.pending_reextract,
       reindexing: false,
     }));
     sectionIds.forEach((id) => { openSections[id] = false; });
     activeToc.value = "sec-roots";
-    // #329: keep the Plugins section open after a save that changed a plugin,
-    // so the old-file recognition banner is immediately visible.
-    if (opts?.reindexIds && opts.reindexIds.size > 0) {
+    // #347: surface the persisted pending banner whenever any plugin still
+    // needs recognition — including after reopening settings or restarting
+    // the app, not just on the save that produced it.
+    if (pluginForms.value.some((p) => p.enabled && p.pendingReextract)) {
       openSections["sec-plugins"] = true;
       activeToc.value = "sec-plugins";
       void nextTick(() => jumpToSection("sec-plugins"));

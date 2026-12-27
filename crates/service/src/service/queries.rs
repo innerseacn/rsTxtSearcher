@@ -1,9 +1,10 @@
 //! Failure/coverage report queries and per-file unlock/reparse operations.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use rstxt_core::category::{category_for_path, Category};
+use rstxt_core::rootset;
 use rstxt_core::registry::{FileRecord, FileStatus, Registry, UnsupportedExt, UnsupportedFile};
 use rstxt_plugins::manifest::PluginManifest;
 use rstxt_plugins::{PluginClaim, PluginStats};
@@ -437,6 +438,157 @@ pub(crate) fn claimed_old_files(
         }
     }
     paths.sort();
-    paths.dedup();
-    Ok(paths)
+    Ok(dedup_by_identity(paths, rootset::same))
+}
+
+/// #347: deduplicate sorted paths by path identity rather than byte equality,
+/// so Windows spellings of one file (case, `\\?\` verbatim prefix, UNC form)
+/// are recognised as one entry while non-Windows behaviour stays unchanged.
+/// `same` is authoritative (`rootset::same` in production); the bucket key is
+/// only a coarse grouping hint so a large corpus stays linear.
+fn dedup_by_identity(paths: Vec<PathBuf>, same: impl Fn(&Path, &Path) -> bool) -> Vec<PathBuf> {
+    let mut buckets: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut out = Vec::new();
+    for path in paths {
+        let key = identity_bucket(&path);
+        let kept = buckets.entry(key).or_default();
+        if !kept.iter().any(|existing| same(existing, &path)) {
+            kept.push(path.clone());
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Coarse bucket that groups equivalent spellings without deciding identity:
+/// folds case and verbatim prefixes so `rootset::same` only compares within
+/// small groups. Over-grouping is harmless — `same` makes the final call.
+fn identity_bucket(path: &Path) -> String {
+    let mut raw = path.to_string_lossy().into_owned();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        raw = format!(r"\\{rest}");
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        raw = rest.to_string();
+    }
+    raw = raw.replace('/', r"\");
+    raw.to_lowercase()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstxt_core::registry::{FailReason, FileStatus, UnsupportedFile};
+    use rstxt_plugins::manifest::PluginManifest;
+
+    fn png_claim() -> PluginClaim {
+        let manifest: PluginManifest = toml::from_str(
+            r#"
+id = "ocr"
+version = "0.1.0"
+protocol_version = 1
+executable = "ocr.py"
+[claims]
+extensions = ["png"]
+"#,
+        )
+        .unwrap();
+        PluginClaim::new(&manifest)
+    }
+
+    fn failed_png(path: &str) -> FileRecord {
+        FileRecord {
+            path: path.into(),
+            ext: "png".into(),
+            category: "other".into(),
+            mtime_i64: 1,
+            size: 10,
+            indexed_at: None,
+            status: FileStatus::Failed(FailReason::Parse),
+            fail_detail: Some("decode failed".into()),
+            failed_at: Some(1),
+            no_text_layer: false,
+        }
+    }
+
+    fn unsupported_png(path: &str) -> UnsupportedFile {
+        UnsupportedFile {
+            ext: "png".into(),
+            path: path.into(),
+            size: 10,
+            mtime: 1,
+            seen_at: 1,
+        }
+    }
+
+    /// #347: ledger union yields one path per identity in stable sorted order,
+    /// on Linux byte-exact and on Windows with rootset's component fold.
+    #[test]
+    fn claimed_old_files_dedups_across_ledgers() {
+        let dir = std::env::temp_dir().join(format!("rstxt-claimed-{}-posix", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::open(&dir.join("meta.db")).unwrap();
+        reg.record_unsupported(&unsupported_png("/data/a.png")).unwrap();
+        reg.upsert(&failed_png("/data/a.png")).unwrap();
+        reg.upsert(&failed_png("/data/b.png")).unwrap();
+        reg.upsert(&failed_png("/data/readme.txt")).unwrap();
+
+        let got = claimed_old_files(&reg, &png_claim()).unwrap();
+        assert_eq!(got, vec![PathBuf::from("/data/a.png"), PathBuf::from("/data/b.png")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #347: inject the Windows identity fold so the dedup algorithm is
+    /// exercised on every host (case, verbatim prefix and UNC spellings).
+    #[test]
+    fn dedup_by_identity_folds_windows_spellings() {
+        let windows_same = |a: &Path, b: &Path| {
+            let norm = |p: &Path| -> String {
+                let mut raw = p.to_string_lossy().into_owned();
+                if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                    raw = format!(r"\\{rest}");
+                } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                    raw = rest.to_string();
+                }
+                raw.replace('/', r"\").to_lowercase()
+            };
+            norm(a) == norm(b)
+        };
+        let input = vec![
+            PathBuf::from(r"C:\Docs\a.png"),
+            PathBuf::from(r"C:\Docs\b.png"),
+            PathBuf::from(r"\\?\C:\Docs\a.png"),
+            PathBuf::from(r"\\srv\share\a.png"),
+            PathBuf::from(r"\\?\UNC\srv\share\a.png"),
+            PathBuf::from(r"c:\docs\a.png"),
+        ];
+        let mut sorted = input.clone();
+        sorted.sort();
+        let got = dedup_by_identity(sorted, windows_same);
+        assert_eq!(got.len(), 3, "three distinct files across case / verbatim / UNC spellings: {got:?}");
+        assert!(got.iter().any(|p| windows_same(p, Path::new(r"C:\Docs\a.png"))));
+        assert!(got.iter().any(|p| windows_same(p, Path::new(r"C:\Docs\b.png"))));
+        assert!(got.iter().any(|p| windows_same(p, Path::new(r"\\srv\share\a.png"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn claimed_old_files_dedups_windows_case_and_verbatim_spellings() {
+        let dir = std::env::temp_dir().join(format!("rstxt-claimed-{}-win", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::open(&dir.join("meta.db")).unwrap();
+        reg.record_unsupported(&unsupported_png(r"D:\Docs\a.png")).unwrap();
+        reg.upsert(&failed_png(r"d:\docs\a.png")).unwrap();
+        reg.upsert(&failed_png(r"\\?\D:\Docs\a.png")).unwrap();
+        reg.upsert(&failed_png(r"\\srv\share\a.png")).unwrap();
+        reg.upsert(&failed_png(r"\\?\UNC\srv\share\a.png")).unwrap();
+
+        let got = claimed_old_files(&reg, &png_claim()).unwrap();
+        assert_eq!(got.len(), 2, "case / verbatim / UNC variants collapse to one entry each: {got:?}");
+        assert!(got.iter().any(|p| rootset::same(p, Path::new(r"D:\Docs\a.png"))));
+        assert!(got.iter().any(|p| rootset::same(p, Path::new(r"\\srv\share\a.png"))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

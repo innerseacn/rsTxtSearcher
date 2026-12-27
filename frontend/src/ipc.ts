@@ -197,6 +197,8 @@ export interface PluginInfo {
   env_os_mismatch: boolean;
   env_arch_mismatch: boolean;
   env_system_pdf_renderer_required: boolean;
+  /** #347: persisted "old files need recognition" flag from config.toml. */
+  pending_reextract: boolean;
 }
 
 /** #323: result of one confirmed online bootstrap run. */

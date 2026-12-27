@@ -45,6 +45,10 @@ pub struct PluginOut {
     pub env_os_mismatch: bool,
     pub env_arch_mismatch: bool,
     pub env_system_pdf_renderer_required: bool,
+    /// #347: persisted "old files still need recognition" flag for this
+    /// plugin. Drives the banner and the fourth card state after reopening
+    /// settings or restarting the app.
+    pub pending_reextract: bool,
 }
 
 /// #329: surface the "missing system PDF renderer" hint only when the
@@ -141,6 +145,7 @@ pub fn plugin_list(
                     d.manifest.requires_system_pdf_renderer,
                     renderer_available,
                 ),
+                pending_reextract: cfg.plugins_pending_reextract.contains(&id),
                 stats: stats.get(&id).copied().unwrap_or_default(),
                 recent_errors: rstxt_plugins::manifest::recent_errors(&plugins_log, &id, 2),
                 log_path: plugins_log.display().to_string(),
@@ -219,6 +224,9 @@ fn config_from_payload(payload: &serde_json::Value, old: &Config) -> Result<Conf
         }
         None => cfg.plugins = old.plugins.clone(),
     }
+    // #347: pending flags are server-owned. The settings form does not send
+    // this field, and a direct invoke must not be able to inject or clear it.
+    cfg.plugins_pending_reextract = old.plugins_pending_reextract.clone();
     Ok(cfg)
 }
 
@@ -239,7 +247,7 @@ pub async fn config_set(
 ) -> Result<ConsequencePlanOut, String> {
     let old = config::load(&state.config_path).unwrap_or_default();
     let payload = cfg; // the wire name is `cfg`; keep it distinct from the typed value
-    let cfg = config_from_payload(&payload, &old)?;
+    let cfg = config_from_payload(&payload, &old)?.with_pending_reextract(&old);
     // #255/#261: the consequence table — not this function — decides what a
     // save implies and in which order. `SaveConfig` is the boundary step: the
     // apply-then-save rows before it must fail *before* the new file is
@@ -509,6 +517,30 @@ use crate::ipc::test_support::scratch;
         let edited = config_from_payload(&payload, &old).unwrap();
         assert!(!edited.plugins["ocr"].enabled);
         assert_eq!(edited.plugins["ocr"].options["lang"], "eng");
+    }
+
+    /// #347: the settings form cannot inject or clear pending flags; only
+    /// `config_set`'s transition rule (against the on-disk baseline) can.
+    #[test]
+    fn pending_reextract_is_server_owned_on_config_from_payload() {
+        let mut old = Config::default();
+        old.plugins_pending_reextract.insert("ocr".into());
+        let mut payload = serde_json::to_value(&old).unwrap();
+        payload["plugins_pending_reextract"] = serde_json::json!(["forged"]);
+        let kept = config_from_payload(&payload, &old).unwrap();
+        assert_eq!(kept.plugins_pending_reextract, old.plugins_pending_reextract);
+
+        let mut next = config_from_payload(&payload, &old).unwrap();
+        next.plugins.insert(
+            "ocr".into(),
+            rstxt_service::config::PluginConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let saved = next.with_pending_reextract(&old);
+        assert!(saved.plugins_pending_reextract.contains("ocr"));
+        assert!(!saved.plugins_pending_reextract.contains("forged"));
     }
 
     #[test]

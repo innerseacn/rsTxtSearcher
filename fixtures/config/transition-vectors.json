@@ -29,7 +29,8 @@
     "preview_panel_default_open": false,
     "context_menu": true,
     "hotkey": "CommandOrControl+Shift+Space",
-    "plugins": {}
+    "plugins": {},
+    "plugins_pending_reextract": []
   },
   "root_identity": [
     {
