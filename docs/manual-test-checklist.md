@@ -15,6 +15,8 @@
 
 - [x] **#329 启用/改参后「补识别旧文件」精确重抽（触发词：插件 / 补识别旧文件 / plugins.log / 旧文件；改动文件 `crates/plugins/src/host.rs`、`crates/plugins/src/manifest.rs`、`crates/service/src/scanner/extract.rs`、`crates/service/src/service/queries.rs`、`crates/app/src/ipc/plugins.rs`、`crates/app/src/ipc/settings.rs`、`crates/app/src/lib.rs`）**：Windows 原生 release 用临时 `RSTXT_HOME`，先把 `ocr-rapidocr` 离线包补齐并关闭；扫含中文 PNG 与扫描件 PDF 的目录（此时图片进「未索引文件」图片组、扫描件 PDF 标「扫描件 / 无文本层」），另放一份普通文本与一份有文本层 PDF 作对照。再打开设置页「插件」节勾选启用、改参数并点「保存设置」，期望出现「有旧文件待识别」提示条与「补识别旧文件」按钮，且卡片显示「本次启动以来」处理/成功/失败/累计耗时与 `plugins.log` 最近错误摘要。扫描进行中按钮禁用、进度条可见。点「补识别旧文件」后期望：仅图片与无文本层 PDF 被重新识别并可搜到 OCR 文字，普通文本与有文本层 PDF 的索引/正文不变、不重建全库；再次点保存不再出现提示条。故障场景（人为破坏 sidecar 触发 `faulted:` / 引擎报错 `engine_error:`）期望计数失败数增加、错误摘要出现在卡片，点「打开日志文件」能打开 `<RSTXT_HOME>/logs/plugins.log`。
 
+- [ ] **#347 插件待重抽状态持久化与四态标签（非 UI：config.toml 新增字段 / 补识别旧文件 / 重启）**：Windows 原生 release 用临时 `RSTXT_HOME`，启用并改动一个内置插件（如 `ocr-rapidocr`）的参数后保存，确认「有旧文件待识别」提示条 +「补识别旧文件」按钮与「启用待重抽」单一颜色标签出现；关闭设置重开、再重启应用后提示条/按钮/状态仍在且默认分区不被强制跳转；扫描中按钮禁用；点「补识别旧文件」成功后清除，失败或 Busy 不清、其他插件不受影响；禁用插件后清除。触发词：插件 / 待重抽 / 补识别旧文件 / 重启。改动文件：`crates/service/src/config.rs`、`crates/service/src/service/queries.rs`、`crates/app/src/ipc/settings.rs`、`crates/app/src/ipc/plugins.rs`、`frontend/src/components/SettingsPanel.vue`、`frontend/src/ipc.ts`、`frontend/src/i18n.ts`、`fixtures/config/transition-vectors.json`。
+
 ## C. 待办（暂缓，等条件）
 
 - [ ] 性能基准：1 万文件首屏 <1s、增量增删改正确性（测试数据够了再开票）
