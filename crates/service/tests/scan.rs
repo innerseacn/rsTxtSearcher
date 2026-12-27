@@ -72,6 +72,7 @@ impl World {
             eta: None,
             done: false,
             cancelled: false,
+            cancellable: true,
         };
         self.scanner
             .scan(roots, |p| last = p.clone())

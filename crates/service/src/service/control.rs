@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
-use crate::scanner::Scanner;
+use crate::scanner::{ScanProgress, Scanner};
 use crate::watcher::Watcher;
 
 use super::start::{run_scan, watch_targets_for};
@@ -120,6 +120,12 @@ impl Service {
         // #345: this round owns `scan_cancel`; clear any latch left by a
         // previous cancel/shutdown before the scan thread starts.
         self.scan_cancel.store(false, Ordering::SeqCst);
+        // #348: a plugin re-extract may have left non-cancellable progress in
+        // the status slot; a fresh scan round is always cancellable.
+        *self
+            .last_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(ScanProgress::default());
         let scanner = self.scanner.clone();
         let roots = self.global_roots.clone();
         let locals: Vec<(PathBuf, Arc<Mutex<Scanner>>)> = self

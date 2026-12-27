@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::rules::ext_key;
 use super::ScanError;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanProgress {
     pub files_seen: u64,
     /// 候选文件总数（票 #209）。`None` = 并行预扫描未完成 / 被取消 / 失败，
@@ -44,6 +44,18 @@ pub struct ScanProgress {
     /// the progress bar on either terminal flag but only shows the cancelled
     /// status hint when this is true.
     pub cancelled: bool,
+    /// #348: whether the progress source has a cancel point. Full scan rounds
+    /// (startup / manual / scheduler) set `true`; plugin old-file re-extraction
+    /// reuses the same `scan_progress` event but has no `scanning` flag and no
+    /// cancel point, so it emits `false` and the UI must not offer a cancel
+    /// button. Carried on every progress tick, so no status-poll race.
+    pub cancellable: bool,
+}
+
+impl Default for ScanProgress {
+    fn default() -> Self {
+        Self::zero()
+    }
 }
 
 impl ScanProgress {
@@ -63,6 +75,7 @@ impl ScanProgress {
             eta: None,
             done: false,
             cancelled: false,
+            cancellable: true,
         }
     }
 

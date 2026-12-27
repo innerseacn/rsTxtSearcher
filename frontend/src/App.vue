@@ -48,7 +48,7 @@
   <div id="progress-bar" :hidden="!progress">
     <div id="progress-fill" :class="progressFillClass" :style="{ width: progressWidth }"></div>
     <span id="progress-text">{{ progressText }}</span>
-    <button id="progress-cancel" type="button" :disabled="cancellingScan" :title="tr('cancelScan')" :aria-label="tr('cancelScan')" @click="onCancelScan">{{ tr("cancelScan") }}</button>
+    <button v-if="canCancelProgress(progress)" id="progress-cancel" type="button" :disabled="cancellingScan" :title="tr('cancelScan')" :aria-label="tr('cancelScan')" @click="onCancelScan">{{ tr("cancelScan") }}</button>
   </div>
 
   <div id="content" ref="contentEl">
@@ -217,7 +217,7 @@ import FailuresPanel from "./components/FailuresPanel.vue";
 import PreviewPane from "./components/PreviewPane.vue";
 import { previewPanelDefaultOpenPref, previewWrapPref } from "./ui-prefs";
 import { traced } from "./search-profile";
-import { CANCEL_NOTICE_MS, cancelNoticeText, cancellingText, resolveProgressEvent } from "./scan-cancel";
+import { CANCEL_NOTICE_MS, canCancelProgress, cancelNoticeText, cancellingText, resolveProgressEvent } from "./scan-cancel";
 import { resultActionErrorText, type ResultAction } from "./result-actions";
 
 type FilterTab = "name" | "kind" | "time";
@@ -739,7 +739,7 @@ function onProgressEvent(p: Progress): void {
   if (outcome.kind === "cancelled") showCancelNotice(outcome.indexed);
 }
 async function onCancelScan(): Promise<void> {
-  if (cancellingScan.value || !progress.value) return;
+  if (cancellingScan.value || !canCancelProgress(progress.value)) return;
   cancellingScan.value = true;
   try {
     if (!await cancelScan()) cancellingScan.value = false;
