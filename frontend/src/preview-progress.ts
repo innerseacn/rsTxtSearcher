@@ -1,3 +1,4 @@
+import type { PreviewSource } from "./ipc.ts";
 import type { PreviewMode } from "./preview-session.ts";
 
 /** Delay before the thin progress strip appears, matching App.vue's search
@@ -93,19 +94,53 @@ export function formatProgressBytes(bytes: number): string {
   return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
 }
 
+/** The nine Category::as_str() names from rstxt_core::category::category_for_path,
+ *  carried on every search Hit.category. The frontend never keeps a second
+ *  extension->format table: backend category is the single source of truth. */
+export type BackendCategory =
+  | "text" | "code" | "word" | "sheet" | "slides"
+  | "pdf" | "email" | "archive" | "other";
+
+export interface PreviewClassification {
+  canTable: boolean;
+  /** Default mode for a fresh preview of this category. */
+  defaultMode: PreviewMode;
+  /** Expected source before the first preview response; overwritten by the
+   *  backend PreviewOut.source / TablePreviewOut.source on load. */
+  initialSource: PreviewSource;
+}
+
+/** Category-level preview capability and initial progress source (#349).
+ *  word/slides/pdf are container formats (serves_disk_text = false), so their
+ *  body is always a one-shot extract; sheet covers both delimited text
+ *  (csv/tsv, disk) and binary workbooks (xls/xlsx/et, extract) and is served by
+ *  preview_table, so the backend response decides its actual source. */
+export function previewClassification(category: BackendCategory | string | undefined): PreviewClassification {
+  switch (category) {
+    case "sheet":
+      return { canTable: true, defaultMode: "table", initialSource: "disk" };
+    case "word":
+    case "slides":
+    case "pdf":
+      return { canTable: false, defaultMode: "text", initialSource: "extract" };
+    default:
+      return { canTable: false, defaultMode: "text", initialSource: "disk" };
+  }
+}
+
 /** Stage and unit implied by the session state -- derived, never pushed as an
- *  event. `extract` covers one-shot extraction / snapshot bodies. */
+ *  event. The backend PreviewSource distinguishes one-shot extract / snapshot
+ *  bodies from byte-chunked disk reads, so no frontend extension list is needed. */
 export function progressContext(
   mode: PreviewMode,
-  ext: string,
+  source: PreviewSource,
   hasContent: boolean,
   locating: boolean,
 ): { stage: PreviewProgressStage; unit: PreviewProgressUnit } {
   if (mode === "table") {
     return { stage: locating ? "locating" : hasContent ? "next-window" : "parsing-table", unit: "rows" };
   }
-  const oneShot = new Set(["pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "odt", "ods", "odp"]);
-  const initial = oneShot.has(ext.toLowerCase()) ? "extract" : "reading";
+  const initial = source === "disk" ? "reading" : "extract";
   return {
     stage: locating ? "locating" : hasContent ? "next-window" : initial,
     unit: "bytes",

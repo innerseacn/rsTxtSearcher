@@ -7,11 +7,20 @@ import {
   type PreviewHit,
   type Segment,
 } from "./preview-tools.ts";
-import { previewLines } from "./preview-session.ts";
+import { previewLines, type PreviewMode } from "./preview-session.ts";
 
-/** Fixed row heights used by the virtual scroller (CSS line-height + cell box). */
+/** Fixed row heights used by the virtual scroller and the minimap fallback.
+ *  Measured against styles.css in headless Chromium: `.pl` = 20px (line-height
+ *  20px), `.pv-table td` = 25px (line-height 20px + 2px*2 padding + 1px collapsed
+ *  border). #343 specifies 20px/25px for the minimap fallback, so the scroller
+ *  constant, the CSS row box and the fallback all share one definition. */
 export const TEXT_ROW_H = 20;
-export const TABLE_ROW_H = 26;
+export const TABLE_ROW_H = 25;
+
+/** Fallback row height for the minimap before a row is rendered (#343). */
+export function minimapFallbackRowHeight(mode: PreviewMode): number {
+  return mode === "table" ? TABLE_ROW_H : TEXT_ROW_H;
+}
 /** Rows kept on each side of the viewport so scrolling never shows a blank gap. */
 export const OVERSCAN_ROWS = 24;
 
@@ -63,7 +72,7 @@ export function virtualSpacers(
 
 /** Spacer heights for the virtual table, including the external sticky header.
  *  When the header is pinned above the visible window it reserves one extra
- *  row band (26px) at the top: rows 0..headerRow-1 take `leadSpacer`, the
+ *  row band (25px) at the top: rows 0..headerRow-1 take `leadSpacer`, the
  *  header takes one row, and the remaining rows up to `range.start` take
  *  `headerLeadGap`. Total height is then `totalRows * rowHeight + rowHeight`,
  *  so every visible row is shifted down by exactly one header band. */
@@ -106,28 +115,30 @@ export function renderedMarkOrdinal(
     : firstAtVisible + (domIndex - headerMarkCount);
 }
 
-/** First index whose value is >= `line` (sorted line arrays). */
-export function firstNumberAtLeast(values: readonly number[], line: number): number {
+/** First index in a sorted list whose numeric key is >= `line`. */
+function firstIndexAtLeastKey(
+  length: number,
+  keyAt: (index: number) => number,
+  line: number,
+): number {
   let lo = 0;
-  let hi = values.length;
+  let hi = length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if (values[mid] < line) lo = mid + 1;
+    if (keyAt(mid) < line) lo = mid + 1;
     else hi = mid;
   }
   return lo;
 }
 
+/** First index whose value is >= `line` (sorted line arrays). */
+export function firstNumberAtLeast(values: readonly number[], line: number): number {
+  return firstIndexAtLeastKey(values.length, (i) => values[i], line);
+}
+
 /** First index whose `line` is >= `line` (hit / phrase arrays are sorted). */
 export function firstIndexAtLeastLine(entries: Array<{ line: number }>, line: number): number {
-  let lo = 0;
-  let hi = entries.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (entries[mid].line < line) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
+  return firstIndexAtLeastKey(entries.length, (i) => entries[i].line, line);
 }
 
 function stripCR(s: string): string {

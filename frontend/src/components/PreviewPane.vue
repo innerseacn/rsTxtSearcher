@@ -23,7 +23,7 @@
           <button id="preview-dir" type="button" @click="revealCurrentDir">{{ tr("openDir") }}</button>
         </div>
       </div>
-      <span id="preview-path" :title="currentPath"><span class="path-dir"><template v-if="pathParts.dir"><span class="path-prefix">{{ dirParts.prefix }}</span><span class="path-tail">{{ dirParts.tail }}</span></template><span v-else class="path-prefix">（无父目录）</span></span></span>
+      <span id="preview-path" :title="currentPath"><span class="path-dir"><template v-if="pathParts.dir"><span class="path-prefix">{{ dirParts.prefix }}</span><span class="path-tail">{{ dirParts.tail }}</span></template><span v-else class="path-prefix">{{ tr("previewNoParentDir") }}</span></span></span>
       <span v-if="isPdf" id="preview-text-note" class="preview-note">{{ tr("pdfTextLayerNote") }}</span>
       <span id="preview-source-note" class="preview-note" :hidden="!sourceNote">{{ sourceNote }}</span>
 
@@ -165,6 +165,7 @@ import {
   PreviewDeriver,
   TABLE_ROW_H,
   TEXT_ROW_H,
+  minimapFallbackRowHeight,
   renderedMarkOrdinal,
   tableVirtualSpacers,
   virtualRange,
@@ -174,6 +175,7 @@ import {
   PREVIEW_PROGRESS_DELAY_MS,
   derivePreviewProgress,
   formatProgressBytes,
+  previewClassification,
   progressContext,
   type PreviewProgressStage,
 } from "../preview-progress";
@@ -196,7 +198,6 @@ import type { TKey } from "../i18n";
 import { previewPanelDefaultOpenPref, previewWrapPref } from "../ui-prefs";
 import { splitPreviewDir, splitPreviewPath } from "../preview-path";
 
-const TABLE_EXTS = new Set(["csv", "tsv", "xlsx", "xls"]);
 const PREVIEW_LIST_MAX = 200;
 const STAGE_KEYS: Record<PreviewProgressStage, TKey> = {
   reading: "previewProgressReading",
@@ -210,6 +211,8 @@ const session = ref<PreviewSession | null>(null);
 const version = ref(0);
 const currentPath = ref("");
 const ext = ref("");
+/** Backend category_for_path name on the selected search Hit. */
+const category = ref("");
 const canTable = ref(false);
 const bodyEl = ref<HTMLElement | null>(null);
 const actionsError = ref("");
@@ -252,7 +255,7 @@ function syncDeriver(): void {
 
 const pathParts = computed(() => splitPreviewPath(currentPath.value));
 const dirParts = computed(() => splitPreviewDir(pathParts.value.dir));
-const isPdf = computed(() => ext.value === "pdf");
+const isPdf = computed(() => category.value === "pdf");
 
 const textLines = computed(() => {
   syncDeriver();
@@ -388,7 +391,7 @@ const minimapWindowRows = computed(() => {
     ? body.querySelector<HTMLElement>(".pv-table tbody tr:not(.pv-vspacer)")
     : body.querySelector<HTMLElement>(".pl");
   const measured = probe?.getBoundingClientRect().height ?? 0;
-  const fallback = s.mode === "table" ? TABLE_ROW_H : TEXT_ROW_H;
+  const fallback = minimapFallbackRowHeight(s.mode);
   return windowRowsOf(body.clientHeight, measured > 0 ? measured : fallback, total);
 });
 const miniSlices = computed<MinimapSlice[]>(() => {
@@ -441,7 +444,7 @@ function progressStage(): PreviewProgressStage {
   const s = session.value;
   if (!s) return "reading";
   const hasContent = s.mode === "table" ? s.rows.length > 0 : s.text !== "";
-  return progressContext(s.mode, ext.value, hasContent, locating.value).stage;
+  return progressContext(s.mode, s.source, hasContent, locating.value).stage;
 }
 function progressLoaded(): number {
   const s = session.value;
@@ -554,7 +557,7 @@ function scrollToLine(line: number): void {
   const body = bodyEl.value;
   if (!body) return;
   const h = rowHeight.value;
-  // The external sticky header reserves one extra 26px row band above the
+  // The external sticky header reserves one extra TABLE_ROW_H (25px) band above the
   // visible rows, so line offsets shift by TABLE_ROW_H whenever it is pinned.
   const headerOffset = session.value?.mode === "table" && headerOutside.value ? TABLE_ROW_H : 0;
   body.scrollTop = Math.max(0, (line - 1) * h - body.clientHeight / 2 + h / 2 + headerOffset);
@@ -840,17 +843,30 @@ function switchMode(mode: "text" | "table"): void {
   void open(currentPath.value, ext.value, mode);
 }
 
+/** Backend category_for_path value carried on the selected search Hit; the
+ *  frontend never maintains its own extension->format table. */
+function categoryForPath(path: string): string | undefined {
+  const selected = state.rows[state.selectedIndex];
+  if (selected && selected.path === path) return selected.category;
+  return state.rows.find((r) => r.path === path)?.category
+    ?? state.hits.find((r) => r.path === path)?.category;
+}
+
+/** extName is kept for the App.vue open(path, ext, mode?) signature; preview
+ *  classification comes from the backend category_for_path value on Hit. */
 async function open(path: string, extName: string, mode?: "text" | "table"): Promise<void> {
   const old = session.value;
   if (old) supersede(old);
   const my = ++loadSeq;
   cancelProgress();
   locating.value = false;
-  const can = TABLE_EXTS.has(extName.toLowerCase());
-  const view = mode ?? (can ? "table" : "text");
+  const cat = categoryForPath(path) ?? "";
+  const hint = previewClassification(cat);
+  const view = mode ?? hint.defaultMode;
   currentPath.value = path;
   ext.value = extName;
-  canTable.value = can;
+  category.value = cat;
+  canTable.value = hint.canTable;
   actionsError.value = "";
   findDraft.value = "";
   innerTerm.value = "";
@@ -863,6 +879,7 @@ async function open(path: string, extName: string, mode?: "text" | "table"): Pro
   wrapRowHeight.value = TEXT_ROW_H;
   window.clearTimeout(pvFindTimer);
   const s = openPreview(path, view);
+  s.source = hint.initialSource;
   session.value = s;
   deriver.sync(s, state.terms, innerTerm.value);
   bump();
