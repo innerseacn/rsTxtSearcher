@@ -1,7 +1,8 @@
 #[cfg(test)]
 use rstxt_core::library_set::LibrarySet;
 use rstxt_core::preview::{
-    preview_table_cached, Preview as CorePreview, PreviewReason as CorePreviewReason,
+    preview_table_cached, Preview as CorePreview,
+    PreviewHint as CorePreviewHint, PreviewReason as CorePreviewReason,
     PreviewSource as CorePreviewSource, TablePreview as CoreTablePreview,
     TableRows, TableWindowParser, WorkbookGrid,
 };
@@ -125,6 +126,39 @@ impl From<CorePreviewReason> for PreviewReason {
     }
 }
 
+/// Additive preview capability hint (#349), computed by core
+/// `preview_hint` from `category_for_path` + `serves_disk_text`. The UI asks
+/// for this before the first `preview`/`preview_table` response so its initial
+/// `source` (`disk` vs `extract`), table capability and PDF note come from the
+/// backend, never from a frontend extension/category guess.
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewHintOut {
+    /// `Category::as_str()` registry key.
+    pub category: String,
+    pub can_table: bool,
+    /// Whether the text preview reads disk bytes (`true`) or serves the
+    /// indexed extraction one shot (`false`).
+    pub disk_text: bool,
+    pub is_pdf: bool,
+}
+
+impl From<CorePreviewHint> for PreviewHintOut {
+    fn from(hint: CorePreviewHint) -> Self {
+        PreviewHintOut {
+            category: hint.category.to_string(),
+            can_table: hint.can_table,
+            disk_text: hint.disk_text,
+            is_pdf: hint.is_pdf,
+        }
+    }
+}
+
+/// Pure-path preview classification hint (#349); no state, no file I/O.
+#[tauri::command]
+pub fn preview_hint(path: String) -> PreviewHintOut {
+    rstxt_core::preview::preview_hint(&path).into()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PreviewOut {
     /// Chunk text for `source: disk`; the complete body one-shot for
@@ -142,6 +176,11 @@ pub struct PreviewOut {
     /// Total bytes of the file on disk; only `source: disk` (#331).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
+    /// #349 additive hint: whether this path's bytes are the preview text
+    /// (core `serves_disk_text`). `false` for container formats including
+    /// binary workbooks (`.et`/`.xls`/`.xlsx`); independent of `source`,
+    /// which may still be `snapshot` for a disk-text path.
+    pub disk_text: bool,
 }
 
 #[tauri::command]
@@ -247,6 +286,7 @@ impl From<CorePreview> for PreviewOut {
             source: core.source.into(),
             reason: core.reason.map(Into::into),
             total_bytes: core.total_bytes,
+            disk_text: core.disk_text,
         }
     }
 }
@@ -279,6 +319,8 @@ pub struct TablePreviewOut {
     /// budget fallback (#331).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_rows: Option<usize>,
+    /// #349 additive hint from core `serves_disk_text` (see `PreviewOut`).
+    pub disk_text: bool,
 }
 
 impl From<CoreTablePreview> for TablePreviewOut {
@@ -290,6 +332,7 @@ impl From<CoreTablePreview> for TablePreviewOut {
             source: core.source.into(),
             reason: core.reason.map(Into::into),
             total_rows: core.total_rows,
+            disk_text: core.disk_text,
         }
     }
 }
@@ -604,6 +647,51 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
     }
 
     #[test]
+    fn preview_hint_and_response_disk_text_follow_core_serves_disk_text() {
+        // #349: the UI asks preview_hint before the first response, and the
+        // response echoes the same core disk_text classification as an additive
+        // field. .et/.xls/.xlsx are sheet containers -> extract, csv/tsv -> disk.
+        let cases = [
+            ("a.et", "sheet", true, false),
+            ("a.xls", "sheet", true, false),
+            ("a.xlsx", "sheet", true, false),
+            ("a.csv", "sheet", true, true),
+            ("a.tsv", "sheet", true, true),
+            ("a.pdf", "pdf", false, false),
+            ("a.docx", "word", false, false),
+            ("a.txt", "text", false, true),
+        ];
+        let dir = scratch("hint-wire");
+        for (name, category, can_table, disk_text) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, "磁盘正文\n").unwrap();
+            let p = path.to_string_lossy().to_string();
+            let hint = preview_hint(p.clone());
+            assert_eq!(hint.category, category, "{name}");
+            assert_eq!(hint.can_table, can_table, "{name}");
+            assert_eq!(hint.disk_text, disk_text, "{name}");
+            assert_eq!(hint.is_pdf, name == "a.pdf", "{name}");
+            assert_eq!(serde_json::to_value(&hint).unwrap()["disk_text"], disk_text, "{name}");
+
+            let reader = preview_reader("hint-wire-index", &[(&p, "抽取正文\n")]);
+            let out = preview_of(&reader, &p, None);
+            assert_eq!(out.disk_text, disk_text, "{name}");
+            assert_eq!(serde_json::to_value(&out).unwrap()["disk_text"], disk_text, "{name}");
+        }
+        // The additive field also agrees on the table-preview wire DTO.
+        let csv = dir.join("a.csv");
+        let cp = csv.to_string_lossy().to_string();
+        let set = reader_set(preview_reader("hint-wire-table", &[]), vec![]);
+        let table = table_preview_of(&set, &TablePreviewCache::default(), &cp, None);
+        assert!(table.disk_text);
+        assert_eq!(serde_json::to_value(&table).unwrap()["disk_text"], true);
+        let et = dir.join("a.et");
+        let ep = et.to_string_lossy().to_string();
+        let et_table = table_preview_of(&set, &TablePreviewCache::default(), &ep, None);
+        assert!(!et_table.disk_text);
+    }
+
+    #[test]
     fn cached_table_windows_hit_real_parsers_once() {
         let dir = scratch("app-cache");
         let csv = dir.join("many.csv");
@@ -679,6 +767,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_bytes: Some(10),
                 }
@@ -696,6 +785,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                 next_offset: None,
                 eof: true,
                 source: CorePreviewSource::Disk,
+                disk_text: true,
                 reason: None,
                 total_bytes: Some(12),
             })
@@ -736,6 +826,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_rows: Some(1),
                 }
@@ -754,6 +845,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_rows: Some(1),
                 }
@@ -798,6 +890,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_bytes: Some(6),
                 }
@@ -816,6 +909,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_bytes: Some(6),
                 }
@@ -834,6 +928,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_rows: Some(1),
                 }

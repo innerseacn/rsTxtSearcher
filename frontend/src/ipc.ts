@@ -256,6 +256,22 @@ export async function search(req: SearchReq): Promise<ResultInput> {
 export type PreviewSource = "disk" | "extract" | "snapshot";
 export type PreviewReason = "unreadable" | "non_utf8";
 
+/** #349: additive backend hint from core `preview_hint` (category_for_path +
+ *  serves_disk_text) so the UI knows the initial source, table capability and
+ *  PDF note before the first preview response arrives. */
+export interface PreviewHintOut {
+  /** `Category::as_str()` registry key. */
+  category: string;
+  can_table: boolean;
+  /** True = disk bytes are the preview text (`source: disk`); false = one-shot
+   *  indexed extraction (`source: extract`, e.g. pdf/docx/xls/xlsx/`.et`). */
+  disk_text: boolean;
+  is_pdf: boolean;
+}
+
+export const previewHint = (path: string): Promise<PreviewHintOut> =>
+  invoke("preview_hint", { path });
+
 export interface PreviewOut {
   /** Chunk text for `disk`; the whole body one-shot for `extract`/`snapshot`. */
   text: string | null;
@@ -267,6 +283,8 @@ export interface PreviewOut {
   reason?: PreviewReason;
   /** #339: total file bytes when known (disk mode); absent = indeterminate. */
   total_bytes?: number;
+  /** #349 additive core `serves_disk_text` hint; independent of `source`. */
+  disk_text: boolean;
 }
 
 export const preview = (path: string, offset?: number): Promise<PreviewOut> =>
@@ -286,6 +304,8 @@ export interface TablePreviewOut {
   reason?: PreviewReason;
   /** #339: total row count when known; absent = indeterminate. */
   total_rows?: number;
+  /** #349 additive core `serves_disk_text` hint (see `PreviewOut`). */
+  disk_text: boolean;
 }
 
 export const previewTable = (path: string, offset?: number): Promise<TablePreviewOut> =>

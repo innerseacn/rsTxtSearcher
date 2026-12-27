@@ -1,3 +1,4 @@
+import type { PreviewHintOut, PreviewSource } from "./ipc.ts";
 import type { PreviewMode } from "./preview-session.ts";
 
 /** Delay before the thin progress strip appears, matching App.vue's search
@@ -93,19 +94,52 @@ export function formatProgressBytes(bytes: number): string {
   return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
 }
 
+/** The nine Category::as_str() names from rstxt_core::category::category_for_path,
+ *  carried on every search Hit.category. The frontend never keeps a second
+ *  extension->format table: backend category is the single source of truth. */
+export type BackendCategory =
+  | "text" | "code" | "word" | "sheet" | "slides"
+  | "pdf" | "email" | "archive" | "other";
+
+export interface PreviewClassification {
+  canTable: boolean;
+  /** Default mode for a fresh preview of this backend category. */
+  defaultMode: PreviewMode;
+}
+
+/** Category-level view capability from the backend `Category` vocabulary (#349).
+ *  No extension list and no guessed source: whether a path is disk text or a
+ *  one-shot extract comes from core `serves_disk_text` via `preview_hint`. */
+export function previewClassification(category: BackendCategory | string | undefined): PreviewClassification {
+  switch (category) {
+    case "sheet":
+      return { canTable: true, defaultMode: "table" };
+    default:
+      return { canTable: false, defaultMode: "text" };
+  }
+}
+
+/** Initial `source` before the first preview response, taken verbatim from the
+ *  backend hint's `disk_text` (core `serves_disk_text`). `.et`/`.xls`/`.xlsx`
+ *  and pdf/docx are `extract`, while csv/tsv/txt are `disk`; the response's
+ *  own `source` overwrites this on load. */
+export function initialSourceFromHint(hint: Pick<PreviewHintOut, "disk_text">): PreviewSource {
+  return hint.disk_text ? "disk" : "extract";
+}
+
 /** Stage and unit implied by the session state -- derived, never pushed as an
- *  event. `extract` covers one-shot extraction / snapshot bodies. */
+ *  event. The backend PreviewSource distinguishes one-shot extract / snapshot
+ *  bodies from byte-chunked disk reads, so no frontend extension list is needed. */
 export function progressContext(
   mode: PreviewMode,
-  ext: string,
+  source: PreviewSource,
   hasContent: boolean,
   locating: boolean,
 ): { stage: PreviewProgressStage; unit: PreviewProgressUnit } {
   if (mode === "table") {
     return { stage: locating ? "locating" : hasContent ? "next-window" : "parsing-table", unit: "rows" };
   }
-  const oneShot = new Set(["pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "odt", "ods", "odp"]);
-  const initial = oneShot.has(ext.toLowerCase()) ? "extract" : "reading";
+  const initial = source === "disk" ? "reading" : "extract";
   return {
     stage: locating ? "locating" : hasContent ? "next-window" : initial,
     unit: "bytes",

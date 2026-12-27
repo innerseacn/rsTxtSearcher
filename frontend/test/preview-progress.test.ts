@@ -51,13 +51,13 @@ test("known totals give monotonic clamped 0..100 percentages", () => {
   assert.equal(z.percent, null);
 });
 
-test("stage and unit derive from mode, extension, content and locating", () => {
-  assert.deepEqual(progressContext("table", "xlsx", false, false), { stage: "parsing-table", unit: "rows" });
-  assert.deepEqual(progressContext("table", "xlsx", true, false), { stage: "next-window", unit: "rows" });
-  assert.deepEqual(progressContext("table", "xlsx", true, true), { stage: "locating", unit: "rows" });
-  assert.deepEqual(progressContext("text", "pdf", false, false), { stage: "extract", unit: "bytes" });
-  assert.deepEqual(progressContext("text", "txt", false, false), { stage: "reading", unit: "bytes" });
-  assert.deepEqual(progressContext("text", "txt", true, true), { stage: "locating", unit: "bytes" });
+test("stage and unit derive from mode, backend source, content and locating (#349)", () => {
+  assert.deepEqual(progressContext("table", "extract", false, false), { stage: "parsing-table", unit: "rows" });
+  assert.deepEqual(progressContext("table", "disk", true, false), { stage: "next-window", unit: "rows" });
+  assert.deepEqual(progressContext("table", "disk", true, true), { stage: "locating", unit: "rows" });
+  assert.deepEqual(progressContext("text", "extract", false, false), { stage: "extract", unit: "bytes" });
+  assert.deepEqual(progressContext("text", "disk", false, false), { stage: "reading", unit: "bytes" });
+  assert.deepEqual(progressContext("text", "disk", true, true), { stage: "locating", unit: "bytes" });
 });
 
 test("formatProgressBytes formats B/KB/MB/GB", () => {

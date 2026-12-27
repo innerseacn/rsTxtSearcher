@@ -74,6 +74,10 @@ pub struct Preview {
     /// Total bytes of the file on disk, only for `source: disk`. `None` for
     /// `extract`/`snapshot` whose text is not a byte-chunked disk stream (#331).
     pub total_bytes: Option<u64>,
+    /// #349 additive hint: whether the path's bytes are the preview text
+    /// (`serves_disk_text`), independent of `source` (which may still be
+    /// `snapshot` for a disk-text path). Set by `preview_of`.
+    pub disk_text: bool,
 }
 
 /// Disk-first preview of `path`.
@@ -97,6 +101,7 @@ pub fn preview_of(reader: &tantivy::IndexReader, path: &str, offset: Option<u64>
             source: PreviewSource::Disk,
             reason: None,
             total_bytes: Some(chunk.total_bytes),
+            disk_text: serves_disk_text(path),
         },
         Err(ChunkError::NonUtf8) => {
             one_shot(reader, path, PreviewSource::Snapshot, Some(PreviewReason::NonUtf8))
@@ -108,14 +113,46 @@ pub fn preview_of(reader: &tantivy::IndexReader, path: &str, offset: Option<u64>
 }
 
 /// Formats whose disk bytes *are* the preview text. Container formats carry no
-/// readable byte stream (pdf/docx/pptx and binary workbooks); csv/tsv are
-/// delimited text despite the `sheet` category, so they stay on the disk path.
-fn serves_disk_text(path: &str) -> bool {
+/// readable byte stream (pdf/docx/pptx and binary workbooks, including `.et`);
+/// csv/tsv are delimited text despite the `sheet` category, so they stay on the
+/// disk path. Single source of truth for both `preview_of` and the IPC hint
+/// (#349): the frontend never guesses `disk` vs `extract` from a category.
+pub fn serves_disk_text(path: &str) -> bool {
     let path = std::path::Path::new(path);
     match category_for_path(path) {
         Category::Word | Category::Slides | Category::Pdf => false,
         Category::Sheet => is_delimited_sheet(path),
         _ => true,
+    }
+}
+
+/// Preview capability hint for one path, derived solely from core's
+/// `category_for_path` and `serves_disk_text` (#349). Exposed via the additive
+/// `preview_hint` IPC command so the UI knows the initial `source` (`disk` vs
+/// `extract`), the table capability and the PDF text-layer note before the
+/// first preview response arrives — without any frontend extension table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewHint {
+    /// `category_for_path` registry key (`Category::as_str()`).
+    pub category: &'static str,
+    /// Whether the sheet/table view applies (`Category::Sheet`).
+    pub can_table: bool,
+    /// Whether the text preview reads disk bytes (`true`) or serves the
+    /// indexed extraction one shot (`false`, `source: extract`).
+    pub disk_text: bool,
+    /// Whether the PDF "行号取自文本层" note applies (`Category::Pdf`).
+    pub is_pdf: bool,
+}
+
+/// Pure-path preview hint; touches no files or index readers.
+pub fn preview_hint(path: &str) -> PreviewHint {
+    let p = std::path::Path::new(path);
+    let category = category_for_path(p);
+    PreviewHint {
+        category: category.as_str(),
+        can_table: category == Category::Sheet,
+        disk_text: serves_disk_text(path),
+        is_pdf: category == Category::Pdf,
     }
 }
 
@@ -132,6 +169,7 @@ fn one_shot(
         source,
         reason,
         total_bytes: None,
+        disk_text: serves_disk_text(path),
     }
 }
 
@@ -297,6 +335,11 @@ pub struct TablePreview {
     /// Total row count when known (cached session / row index); `None` on
     /// budget fallback or when the source row count is unknown (#331).
     pub total_rows: Option<usize>,
+    /// #349 additive hint: whether the path's bytes are the preview text
+    /// (`serves_disk_text`), independent of `source` (a workbook snapshot is
+    /// still `false`, a delimited-text snapshot is `true`). Set by the public
+    /// `preview_table_of` / `preview_table_cached` entry points.
+    pub disk_text: bool,
 }
 
 /// Table-window preview of `path` on one reader (the caller routes ownership).
@@ -308,6 +351,17 @@ pub struct TablePreview {
 /// [`PreviewReason`]. Every source windows — no one-shot — so scrolling past
 /// a fallback keeps working.
 pub fn preview_table_of<P: TableWindowParser>(
+    parser: &P,
+    reader: &tantivy::IndexReader,
+    path: &str,
+    offset: Option<u64>,
+) -> TablePreview {
+    let mut out = preview_table_of_inner(parser, reader, path, offset);
+    out.disk_text = serves_disk_text(path);
+    out
+}
+
+fn preview_table_of_inner<P: TableWindowParser>(
     parser: &P,
     reader: &tantivy::IndexReader,
     path: &str,
@@ -398,6 +452,7 @@ fn snapshot_window<P: TableWindowParser>(
             source: PreviewSource::Snapshot,
             reason: Some(reason),
             total_rows: None,
+            disk_text: false,
         },
     }
 }
@@ -415,6 +470,7 @@ fn from_window(
         source,
         reason,
         total_rows,
+        disk_text: false,
     }
 }
 
@@ -844,6 +900,18 @@ fn workbook_fallback<P: TableWindowParser>(
 /// source once and keep it under `TableCacheLimits`; over-budget sources use
 /// the bounded window LRU with `total_rows: None`.
 pub fn preview_table_cached<P: TableWindowParser>(
+    parser: &P,
+    reader: &tantivy::IndexReader,
+    path: &str,
+    offset: Option<u64>,
+    cache: &TablePreviewCache,
+) -> TablePreview {
+    let mut out = preview_table_cached_inner(parser, reader, path, offset, cache);
+    out.disk_text = serves_disk_text(path);
+    out
+}
+
+fn preview_table_cached_inner<P: TableWindowParser>(
     parser: &P,
     reader: &tantivy::IndexReader,
     path: &str,
@@ -1434,6 +1502,70 @@ mod tests {
         assert_eq!(out.text.as_deref(), Some("fresh,磁盘,内容\n"), "disk wins over the index");
     }
 
+    #[test]
+    fn preview_hint_is_the_single_source_of_truth_for_disk_text_and_extract() {
+        // #349: hint consumed by the UI before the first preview response must
+        // agree with the actual preview_of source for every supported format.
+        let cases: &[(&str, &str, bool, bool, bool)] = &[
+            // (name, category, can_table, disk_text, is_pdf)
+            ("a.et", "sheet", true, false, false),
+            ("a.xls", "sheet", true, false, false),
+            ("a.xlsx", "sheet", true, false, false),
+            ("a.csv", "sheet", true, true, false),
+            ("a.tsv", "sheet", true, true, false),
+            ("a.pdf", "pdf", false, false, true),
+            ("a.docx", "word", false, false, false),
+            ("a.txt", "text", false, true, false),
+            ("a.md", "text", false, true, false),
+            ("a.rs", "code", false, true, false),
+        ];
+        let dir = scratch("preview-hint");
+        for (name, category, can_table, disk_text, is_pdf) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, "磁盘原文\n").unwrap();
+            let p = path.to_string_lossy().to_string();
+            let body = format!("{name} 的抽取正文\n");
+            let reader = preview_reader("hint-index", &[(&p, &body)]);
+
+            assert_eq!(
+                preview_hint(&p),
+                PreviewHint {
+                    category,
+                    can_table: *can_table,
+                    disk_text: *disk_text,
+                    is_pdf: *is_pdf,
+                },
+                "{name}"
+            );
+            let out = preview_of(&reader, &p, None);
+            assert_eq!(
+                out.source,
+                if *disk_text { PreviewSource::Disk } else { PreviewSource::Extract },
+                "{name}: preview_of must follow serves_disk_text"
+            );
+            assert_eq!(out.disk_text, *disk_text, "{name}: core Preview carries the hint");
+        }
+        // Snapshots keep the path's disk_text classification: delimited text
+        // stays disk-backed, a binary workbook snapshot does not (#349).
+        let table_reader = preview_reader("hint-table-index", &[]);
+        let csv = preview_table_of(
+            &TestTableParser,
+            &table_reader,
+            &dir.join("a.csv").to_string_lossy(),
+            None,
+        );
+        assert_eq!(csv.source, PreviewSource::Disk);
+        assert!(csv.disk_text);
+        let et = preview_table_of(
+            &TestTableParser,
+            &table_reader,
+            &dir.join("a.et").to_string_lossy(),
+            None,
+        );
+        assert_eq!(et.source, PreviewSource::Snapshot);
+        assert!(!et.disk_text);
+    }
+
     // ---- table preview seam (票 #305/#311): same taxonomy, one pipeline ----
 
     fn table_grid(rows: &[&[&str]]) -> Vec<Vec<String>> {
@@ -1582,6 +1714,7 @@ mod tests {
         let out = preview_table_of(&TestTableParser, &reader, &p, None);
         assert_eq!(out.source, PreviewSource::Snapshot);
         assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+        assert!(out.disk_text, "a delimited snapshot stays disk-text classified");
         assert_eq!(out.rows, table_grid(&[&["a", "b"]]));
     }
 
