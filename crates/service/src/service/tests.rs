@@ -10,6 +10,23 @@ use rstxt_core::unindexed::UnindexedGroup;
 use crate::config::{self, Config};
 use super::*;
 
+/// Hold the scanner mutex until the caller releases it, so the non-blocking
+/// query paths below always meet a locked scanner regardless of scheduling.
+fn hold_scanner(service: &Arc<Service>) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+    let holder = Arc::clone(service);
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _busy = holder.scanner.lock().unwrap();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    locked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("holder must acquire the scanner lock");
+    (handle, release_tx)
+}
+
 /// 票 #55 regression, and the freeze itself: `service_status` runs on the
 /// UI thread and used to lock the scanner, which a running scan holds for
 /// its whole duration — so adding a large root pinned the window for the
@@ -22,11 +39,7 @@ fn failure_snapshot_answers_while_the_scanner_is_busy() {
     let service = Arc::new(Service::start_in(Config::default(), vec![], &base, |_| {}).unwrap());
     assert!(service.wait_idle(Duration::from_secs(5)), "empty-roots scan ends");
 
-    let holder = Arc::clone(&service);
-    let held = std::thread::spawn(move || {
-        let _busy = holder.scanner.lock().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-    });
+    let (held, release) = hold_scanner(&service);
 
     let asker = Arc::clone(&service);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -40,6 +53,7 @@ fn failure_snapshot_answers_while_the_scanner_is_busy() {
     );
     assert_eq!(answered, (0, 0));
 
+    let _ = release.send(());
     held.join().unwrap();
     assert_eq!(service.failed_count().expect("count"), 0, "refreshed once free");
 
@@ -58,11 +72,7 @@ fn reparse_group_answers_busy_while_the_scanner_is_held() {
         Arc::new(Service::start_in(Config::default(), vec![], &base, |_| {}).unwrap());
     assert!(service.wait_idle(Duration::from_secs(5)), "empty-roots scan ends");
 
-    let holder = Arc::clone(&service);
-    let held = std::thread::spawn(move || {
-        let _busy = holder.scanner.lock().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-    });
+    let (held, release) = hold_scanner(&service);
 
     let asker = Arc::clone(&service);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -75,6 +85,7 @@ fn reparse_group_answers_busy_while_the_scanner_is_held() {
         .expect("reparse_group must answer Busy instead of waiting for the scanner");
     assert!(was_busy);
 
+    let _ = release.send(());
     held.join().unwrap();
     drop(service);
     let _ = std::fs::remove_dir_all(&base);
@@ -748,11 +759,7 @@ fn reextract_plugin_answers_busy_while_the_scanner_is_held() {
     let service = Arc::new(Service::start_in(Config::default(), vec![], &base, |_| {}).unwrap());
     assert!(service.wait_idle(Duration::from_secs(5)), "empty-roots scan ends");
 
-    let holder = Arc::clone(&service);
-    let held = std::thread::spawn(move || {
-        let _busy = holder.scanner.lock().unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-    });
+    let (held, release) = hold_scanner(&service);
 
     let asker = Arc::clone(&service);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -768,6 +775,7 @@ extensions = ["png"]
     });
     let res = rx.recv_timeout(Duration::from_secs(2)).expect("must answer promptly");
     assert!(matches!(res, Err(ReparseError::Busy)));
+    let _ = release.send(());
     held.join().unwrap();
     drop(service);
     let _ = std::fs::remove_dir_all(&base);
