@@ -50,46 +50,25 @@ pub fn delimited_rows_window(
     start: usize,
     max_rows: usize,
 ) -> RowsWindow {
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let (body, _) = strip_bom(text);
+    let mut scanner = DelimitedScanner::new(body, delim);
     let mut sink = RowSink::new(start, max_rows);
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
-    let mut in_quotes = false;
-    let mut chars = text.chars().peekable();
 
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            match c {
-                '"' if chars.peek() == Some(&'"') => {
-                    chars.next();
-                    cell.push('"');
+    for event in &mut scanner {
+        match event {
+            DelimitedEvent::Cell(c) => cell.push(c),
+            DelimitedEvent::CellEnd => row.push(std::mem::take(&mut cell)),
+            DelimitedEvent::RowEnd(_) => {
+                row.push(std::mem::take(&mut cell));
+                if !sink.row(std::mem::take(&mut row)) {
+                    return sink.finish();
                 }
-                '"' => in_quotes = false,
-                _ => cell.push(c),
             }
-            continue;
-        }
-        if c == '"' {
-            if cell.is_empty() {
-                in_quotes = true;
-            } else {
-                cell.push('"');
-            }
-        } else if c == delim {
-            row.push(std::mem::take(&mut cell));
-        } else if c == '\n' || c == '\r' {
-            if c == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            row.push(std::mem::take(&mut cell));
-            if !sink.row(std::mem::take(&mut row)) {
-                return sink.finish();
-            }
-        } else {
-            cell.push(c);
         }
     }
-    if !cell.is_empty() || !row.is_empty() {
+    if scanner.has_pending_row() {
         // Final row without a trailing newline; an empty tail is not a row.
         row.push(cell);
         sink.row(row);
@@ -110,61 +89,131 @@ pub fn delimited_row_offsets(
     max_rows: usize,
     max_bytes: usize,
 ) -> Result<Vec<(usize, usize)>, ExtractError> {
-    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    let shift = text.len() - body.len();
+    let (body, shift) = strip_bom(text);
+    let mut scanner = DelimitedScanner::new(body, delim);
     let mut offsets = Vec::new();
     let mut row_start = 0usize;
-    // The quote rule mirrors delimited_rows_window: a quote opens quoted
-    // mode only at the start of a cell; "" inside quotes is one literal quote.
-    let mut cell_non_empty = false;
-    let mut delimiter_seen = false;
-    let mut in_quotes = false;
-    let mut chars = body.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if in_quotes {
-            match c {
-                '"' if chars.peek().map(|(_, next)| *next) == Some('"') => {
-                    chars.next();
-                    cell_non_empty = true;
-                }
-                '"' => in_quotes = false,
-                _ => cell_non_empty = true,
-            }
-            continue;
-        }
-        match c {
-            '"' if !cell_non_empty => in_quotes = true,
-            '"' => cell_non_empty = true,
-            c if c == delim => {
-                delimiter_seen = true;
-                cell_non_empty = false;
-            }
-            '\n' | '\r' => {
-                let end = if c == '\r' && chars.peek().map(|(_, next)| *next) == Some('\n') {
-                    chars.next().unwrap().0 + 1
-                } else {
-                    i + c.len_utf8()
-                };
-                if offsets.len() >= max_rows || offsets.len().saturating_mul(16) >= max_bytes {
-                    return Err(ExtractError::TooLarge);
-                }
-                offsets.push((row_start + shift, end + shift));
-                row_start = end;
-                cell_non_empty = false;
-                delimiter_seen = false;
-            }
-            _ => cell_non_empty = true,
-        }
-    }
-    // Mirror delimited_rows_window's final-row rule: an empty tail with no
-    // cell content and no delimiter since the last line break is not a row.
-    if cell_non_empty || delimiter_seen {
+    let mut push_row = |start: usize, end: usize| -> Result<(), ExtractError> {
         if offsets.len() >= max_rows || offsets.len().saturating_mul(16) >= max_bytes {
             return Err(ExtractError::TooLarge);
         }
-        offsets.push((row_start + shift, body.len() + shift));
+        offsets.push((start + shift, end + shift));
+        Ok(())
+    };
+
+    for event in &mut scanner {
+        if let DelimitedEvent::RowEnd(end) = event {
+            push_row(row_start, end)?;
+            row_start = end;
+        }
+    }
+    if scanner.has_pending_row() {
+        push_row(row_start, body.len())?;
     }
     Ok(offsets)
+}
+
+/// Drop a leading BOM and report its byte length so offsets can be expressed
+/// in the original text's coordinates.
+fn strip_bom(text: &str) -> (&str, usize) {
+    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    (body, text.len() - body.len())
+}
+
+/// One step of the shared delimited-text scan.
+enum DelimitedEvent {
+    /// A character of the current cell (quote escapes already resolved).
+    Cell(char),
+    /// A delimiter outside quotes ended the current cell.
+    CellEnd,
+    /// A row terminator ended the row; carries the byte offset just past it.
+    RowEnd(usize),
+}
+
+/// The single quote/line state machine for delimited sheets, driving both
+/// [`delimited_rows_window`] (cell strings) and [`delimited_row_offsets`]
+/// (byte ranges). Quote escaping, CRLF collapsing and the final-row rule
+/// live here so the two callers cannot drift apart.
+struct DelimitedScanner<'a> {
+    delim: char,
+    chars: std::iter::Peekable<std::str::CharIndices<'a>>,
+    in_quotes: bool,
+    cell_non_empty: bool,
+    delimiter_seen: bool,
+}
+
+impl<'a> DelimitedScanner<'a> {
+    fn new(body: &'a str, delim: char) -> Self {
+        Self {
+            delim,
+            chars: body.char_indices().peekable(),
+            in_quotes: false,
+            cell_non_empty: false,
+            delimiter_seen: false,
+        }
+    }
+
+    /// Whether content after the last terminator forms a final row: a lone
+    /// empty quoted cell or a trailing newline does not.
+    fn has_pending_row(&self) -> bool {
+        self.cell_non_empty || self.delimiter_seen
+    }
+}
+
+impl Iterator for DelimitedScanner<'_> {
+    type Item = DelimitedEvent;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let (i, c) = self.chars.next()?;
+            if self.in_quotes {
+                match c {
+                    '"' if self.chars.peek().map(|(_, next)| *next) == Some('"') => {
+                        self.chars.next();
+                        self.cell_non_empty = true;
+                        return Some(DelimitedEvent::Cell('"'));
+                    }
+                    '"' => self.in_quotes = false,
+                    _ => {
+                        self.cell_non_empty = true;
+                        return Some(DelimitedEvent::Cell(c));
+                    }
+                }
+                continue;
+            }
+            match c {
+                '"' if !self.cell_non_empty => {
+                    self.in_quotes = true;
+                    continue;
+                }
+                '"' => {
+                    self.cell_non_empty = true;
+                    return Some(DelimitedEvent::Cell('"'));
+                }
+                c if c == self.delim => {
+                    self.cell_non_empty = false;
+                    self.delimiter_seen = true;
+                    return Some(DelimitedEvent::CellEnd);
+                }
+                '\n' | '\r' => {
+                    let end = if c == '\r'
+                        && self.chars.peek().map(|(_, next)| *next) == Some('\n')
+                    {
+                        self.chars.next().unwrap().0 + 1
+                    } else {
+                        i + c.len_utf8()
+                    };
+                    self.cell_non_empty = false;
+                    self.delimiter_seen = false;
+                    return Some(DelimitedEvent::RowEnd(end));
+                }
+                _ => {
+                    self.cell_non_empty = true;
+                    return Some(DelimitedEvent::Cell(c));
+                }
+            }
+        }
+    }
 }
 
 /// Parse a whole binary workbook (xlsx/xls) into a row grid once. The preview
@@ -386,6 +435,69 @@ mod tests {
             for &(s, e) in &offsets {
                 assembled.extend(delimited_rows_window(&text[s..e], ',', 0, 100).rows);
             }
+            assert_eq!(assembled, window.rows, "offset slices reproduce window for {text:?}");
+        }
+    }
+
+    #[test]
+    fn row_offsets_exact_ranges_match_window_on_bom_crlf_quotes_and_tails() {
+        let csv = "\u{FEFF}a,\"x\r\ny\"\r\n\"say \"\"hi\"\"\",\r\n\r\n";
+        let parts = ["a,\"x\r\ny\"\r\n", "\"say \"\"hi\"\"\",\r\n", "\r\n"];
+        let mut expected = Vec::new();
+        let mut pos = csv.len() - csv.trim_start_matches('\u{FEFF}').len();
+        for part in parts {
+            assert!(csv[pos..].starts_with(part), "offset {pos} must start at {part:?}");
+            expected.push((pos, pos + part.len()));
+            pos += part.len();
+        }
+        assert_eq!(pos, csv.len(), "the trailing terminator adds no phantom row");
+        assert_eq!(
+            delimited_row_offsets(csv, ',', 100, 10_000).expect("offsets"),
+            expected
+        );
+        let all = delimited_rows_window(csv, ',', 0, 100);
+        assert_eq!(
+            all.rows,
+            vec![
+                vec!["a", "x\r\ny"],
+                vec!["say \"hi\"", ""],
+                vec![""],
+            ]
+        );
+        for (i, &(s, e)) in expected.iter().enumerate() {
+            assert_eq!(
+                delimited_rows_window(&csv[s..e], ',', 0, 100).rows,
+                vec![all.rows[i].clone()],
+                "each offset slice parses as one window row"
+            );
+        }
+    }
+
+    #[test]
+    fn row_offsets_and_window_agree_on_stray_quotes_and_empty_crlf_tails() {
+        for (text, expected_rows) in [
+            (
+                "尺寸,备注\r\n3,5\" x 7,qty\r\n",
+                vec![vec!["尺寸", "备注"], vec!["3", "5\" x 7", "qty"]],
+            ),
+            ("\"\"\r\n", vec![vec![""]]),
+            ("\"\"", vec![]),
+            ("a,\r\n", vec![vec!["a", ""]]),
+            ("a,\r\n\"\"", vec![vec!["a", ""]]),
+            ("a,\r\n\"\"\r", vec![vec!["a", ""], vec![""]]),
+        ] {
+            let offsets = delimited_row_offsets(text, ',', 100, 10_000).expect("offsets");
+            let window = delimited_rows_window(text, ',', 0, 100);
+            assert_eq!(window.rows, expected_rows, "parsed rows for {text:?}");
+            let mut assembled = Vec::new();
+            for &(s, e) in &offsets {
+                assembled.extend(delimited_rows_window(&text[s..e], ',', 0, 100).rows);
+            }
+            assert_eq!(
+                offsets.len(),
+                window.rows.len(),
+                "offset count must match parsed rows for {text:?}"
+            );
             assert_eq!(assembled, window.rows, "offset slices reproduce window for {text:?}");
         }
     }

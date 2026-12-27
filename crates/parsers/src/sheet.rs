@@ -404,46 +404,70 @@ pub(crate) fn workbook_rows_all(
         SheetFormat::Xlsx => windowed(timeout, bytes, move |input, cancel| {
             let mut workbook = Xlsx::new(Cursor::new(input))
                 .map_err(|e: calamine::XlsxError| ExtractError::Parse(e.to_string()))?;
-            let mut rows = Vec::new();
-            let mut estimated = 0usize;
+            let mut all = AllRows::new(max_rows, max_bytes);
             for sheet_name in workbook.sheet_names() {
                 let range = workbook
                     .worksheet_range_ref(&sheet_name)
-                    .map_err(|e| ExtractError::Parse(e.to_string()))?;
-                for row in range.rows() {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err(ExtractError::Timeout);
-                    }
-                    let cells = xlsx_row_cells(row);
-                    estimated += estimated_row_bytes(&cells);
-                    if rows.len() >= max_rows || estimated > max_bytes {
-                        return Err(ExtractError::TooLarge);
-                    }
-                    rows.push(cells);
-                }
+                    .map_err(|e: calamine::XlsxError| ExtractError::Parse(e.to_string()))?;
+                all.extend(&range, &cancel, xlsx_row_cells)?;
             }
-            Ok(rows)
+            Ok(all.finish())
         }),
         SheetFormat::Xls => windowed(timeout, bytes, move |input, cancel| {
             let mut workbook = Xls::new(Cursor::new(input)).map_err(xls_error)?;
-            let mut rows = Vec::new();
-            let mut estimated = 0usize;
+            let mut all = AllRows::new(max_rows, max_bytes);
             for sheet_name in workbook.sheet_names() {
                 let range = workbook.worksheet_range(&sheet_name).map_err(xls_error)?;
-                for row in range.rows() {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err(ExtractError::Timeout);
-                    }
-                    let cells = xls_row_cells(row);
-                    estimated += estimated_row_bytes(&cells);
-                    if rows.len() >= max_rows || estimated > max_bytes {
-                        return Err(ExtractError::TooLarge);
-                    }
-                    rows.push(cells);
-                }
+                all.extend(&range, &cancel, xls_row_cells)?;
             }
-            Ok(rows)
+            Ok(all.finish())
         }),
+    }
+}
+
+/// The shared row-collection loop of `workbook_rows_all`. Both calamine
+/// flavors hand one borrowed sheet range at a time to [`AllRows::extend`],
+/// which owns the cancel/timeout, TooLarge budgets and row width rule; the
+/// arms only supply their reader, error mapping and cell-to-string helper.
+struct AllRows {
+    rows: Vec<Vec<String>>,
+    estimated: usize,
+    max_rows: usize,
+    max_bytes: usize,
+}
+
+impl AllRows {
+    fn new(max_rows: usize, max_bytes: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            estimated: 0,
+            max_rows,
+            max_bytes,
+        }
+    }
+
+    fn extend<T: calamine::CellType>(
+        &mut self,
+        range: &calamine::Range<T>,
+        cancel: &AtomicBool,
+        cells_of: fn(&[T]) -> Vec<String>,
+    ) -> Result<(), ExtractError> {
+        for row in range.rows() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ExtractError::Timeout);
+            }
+            let cells = cells_of(row);
+            self.estimated += estimated_row_bytes(&cells);
+            if self.rows.len() >= self.max_rows || self.estimated > self.max_bytes {
+                return Err(ExtractError::TooLarge);
+            }
+            self.rows.push(cells);
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<Vec<String>> {
+        self.rows
     }
 }
 
