@@ -9,11 +9,11 @@
     "coldRounds": 1,
     "warmRounds": 3,
     "node": "v26.13.0",
-    "date": "2026-12-27T11:52:07.059Z",
+    "date": "2026-12-27T12:37:03.124Z",
     "loadAvgStart": [
-      2.41,
-      5.48,
-      5.94
+      1.18,
+      3.34,
+      5.73
     ],
     "dataset": {
       "tableRows": 50000,
@@ -27,71 +27,79 @@
     }
   },
   "loadAvgEnd": [
-    1.43,
-    3.97,
-    5.31
+    1.39,
+    2.65,
+    5.12
   ],
   "summary": {
     "table-far": {
       "rounds": 3,
       "firstWindowArrivalToPaintMs": {
         "n": 3,
-        "min": 18.6,
-        "mean": 19.8,
-        "max": 21,
-        "sd": 1.2
+        "min": 20.5,
+        "mean": 21,
+        "max": 21.8,
+        "sd": 0.7,
+        "cv": 3.33
       },
       "firstWindowArrivalToDomCommitMs": {
         "n": 3,
-        "min": 8.7,
-        "mean": 9.17,
-        "max": 9.9,
-        "sd": 0.64
+        "min": 9.1,
+        "mean": 9.5,
+        "max": 9.7,
+        "sd": 0.35,
+        "cv": 3.65
       },
       "clickToFirstPaintMs": {
         "n": 3,
-        "min": 24.4,
-        "mean": 25.77,
-        "max": 27.2,
-        "sd": 1.4
+        "min": 26,
+        "mean": 27.13,
+        "max": 27.9,
+        "sd": 1,
+        "cv": 3.69
       },
       "maxWindowDomCommitMs": {
         "n": 3,
-        "min": 11.4,
-        "mean": 27,
-        "max": 35.4,
-        "sd": 13.52
+        "min": 10.7,
+        "mean": 20.53,
+        "max": 36.9,
+        "sd": 14.27,
+        "cv": 69.5
       },
       "maxTwoFrameScrollStepMs": {
         "n": 3,
-        "min": 48.9,
-        "mean": 58.3,
-        "max": 76.1,
-        "sd": 15.42
+        "min": 54.5,
+        "mean": 62.1,
+        "max": 77.1,
+        "sd": 12.99,
+        "cv": 20.92
       },
       "maxLongTaskMs": {
         "n": 3,
-        "min": 66,
-        "mean": 80,
-        "max": 92,
-        "sd": 13.11
+        "min": 59,
+        "mean": 68.33,
+        "max": 75,
+        "sd": 8.33,
+        "cv": 12.19
       },
       "longTasksOver100": 0,
-      "longTasksOver50": 43,
+      "longTasksOver50": 49,
       "maxDomRows": 71,
       "mockSetupMs": {
         "n": 3,
-        "min": 7.1,
-        "mean": 10.03,
-        "max": 15.9,
-        "sd": 5.08
+        "min": 14.3,
+        "mean": 15.2,
+        "max": 16.5,
+        "sd": 1.15,
+        "cv": 7.59
       },
       "totalArrivals": {
         "n": 3,
-        "min": 113,
-        "mean": 113.33,
-        "max": 114,
-        "sd": 0.58
+        "min": 100,
+        "mean": 100,
+        "max": 100,
+        "sd": 0,
+        "cv": 0
       },
       "errors": []
     },
@@ -99,62 +107,70 @@
       "rounds": 3,
       "firstWindowArrivalToPaintMs": {
         "n": 3,
-        "min": 19.8,
-        "mean": 19.93,
-        "max": 20.1,
-        "sd": 0.15
+        "min": 19.1,
+        "mean": 22.2,
+        "max": 26,
+        "sd": 3.5,
+        "cv": 15.78
       },
       "firstWindowArrivalToDomCommitMs": {
         "n": 3,
-        "min": 8.8,
-        "mean": 9.1,
-        "max": 9.5,
-        "sd": 0.36
+        "min": 8.9,
+        "mean": 10.23,
+        "max": 12.6,
+        "sd": 2.06,
+        "cv": 20.08
       },
       "clickToFirstPaintMs": {
         "n": 3,
-        "min": 25.2,
-        "mean": 25.47,
-        "max": 25.6,
-        "sd": 0.23
+        "min": 24.6,
+        "mean": 28.57,
+        "max": 33.2,
+        "sd": 4.34,
+        "cv": 15.19
       },
       "maxWindowDomCommitMs": {
         "n": 3,
-        "min": 11.3,
-        "mean": 11.93,
-        "max": 12.7,
-        "sd": 0.71
+        "min": 13.4,
+        "mean": 21.37,
+        "max": 36,
+        "sd": 12.69,
+        "cv": 59.39
       },
       "maxTwoFrameScrollStepMs": {
         "n": 3,
-        "min": 38,
-        "mean": 39.37,
-        "max": 41.8,
-        "sd": 2.11
+        "min": 37.8,
+        "mean": 39.5,
+        "max": 40.9,
+        "sd": 1.57,
+        "cv": 3.98
       },
       "maxLongTaskMs": {
         "n": 3,
-        "min": 63,
-        "mean": 75.67,
-        "max": 87,
-        "sd": 12.06
+        "min": 79,
+        "mean": 81.33,
+        "max": 85,
+        "sd": 3.21,
+        "cv": 3.95
       },
       "longTasksOver100": 0,
-      "longTasksOver50": 52,
+      "longTasksOver50": 48,
       "maxDomRows": 71,
       "mockSetupMs": {
         "n": 3,
-        "min": 6.9,
-        "mean": 12.4,
-        "max": 15.3,
-        "sd": 4.77
+        "min": 7,
+        "mean": 12.23,
+        "max": 15,
+        "sd": 4.53,
+        "cv": 37.07
       },
       "totalArrivals": {
         "n": 3,
-        "min": 103,
-        "mean": 103,
-        "max": 103,
-        "sd": 0
+        "min": 100,
+        "mean": 100,
+        "max": 100,
+        "sd": 0,
+        "cv": 0
       },
       "errors": []
     },
@@ -162,62 +178,70 @@
       "rounds": 3,
       "firstWindowArrivalToPaintMs": {
         "n": 3,
-        "min": 49.1,
-        "mean": 50.1,
-        "max": 50.9,
-        "sd": 0.92
+        "min": 45,
+        "mean": 49.57,
+        "max": 53,
+        "sd": 4.12,
+        "cv": 8.31
       },
       "firstWindowArrivalToDomCommitMs": {
         "n": 3,
-        "min": 8,
-        "mean": 8.57,
-        "max": 9.2,
-        "sd": 0.6
+        "min": 7.5,
+        "mean": 8.17,
+        "max": 8.5,
+        "sd": 0.58,
+        "cv": 7.07
       },
       "clickToFirstPaintMs": {
         "n": 3,
-        "min": 65,
-        "mean": 66.2,
-        "max": 67.5,
-        "sd": 1.25
+        "min": 60.9,
+        "mean": 66.1,
+        "max": 70,
+        "sd": 4.69,
+        "cv": 7.09
       },
       "maxWindowDomCommitMs": {
         "n": 3,
-        "min": 7,
-        "mean": 7.63,
-        "max": 8.5,
-        "sd": 0.78
+        "min": 7.2,
+        "mean": 7.87,
+        "max": 8.4,
+        "sd": 0.61,
+        "cv": 7.77
       },
       "maxTwoFrameScrollStepMs": {
         "n": 3,
-        "min": 45,
-        "mean": 53.13,
-        "max": 57.6,
-        "sd": 7.06
+        "min": 55.5,
+        "mean": 68.97,
+        "max": 94.5,
+        "sd": 22.12,
+        "cv": 32.08
       },
       "maxLongTaskMs": {
         "n": 3,
-        "min": 56,
-        "mean": 66.67,
-        "max": 88,
-        "sd": 18.48
+        "min": 0,
+        "mean": 41.33,
+        "max": 70,
+        "sd": 36.68,
+        "cv": 88.74
       },
       "longTasksOver100": 0,
-      "longTasksOver50": 4,
+      "longTasksOver50": 3,
       "maxDomRows": 76,
       "mockSetupMs": {
         "n": 3,
-        "min": 63.2,
-        "mean": 70.07,
-        "max": 74.6,
-        "sd": 6.05
+        "min": 63.8,
+        "mean": 79.97,
+        "max": 108.9,
+        "sd": 25.11,
+        "cv": 31.41
       },
       "totalArrivals": {
         "n": 3,
-        "min": 17,
-        "mean": 17,
-        "max": 17,
-        "sd": 0
+        "min": 14,
+        "mean": 14,
+        "max": 14,
+        "sd": 0,
+        "cv": 0
       },
       "errors": []
     },
@@ -225,62 +249,70 @@
       "rounds": 3,
       "firstWindowArrivalToPaintMs": {
         "n": 3,
-        "min": 27.3,
-        "mean": 27.83,
-        "max": 28.3,
-        "sd": 0.5
+        "min": 27.4,
+        "mean": 28.33,
+        "max": 29.1,
+        "sd": 0.86,
+        "cv": 3.04
       },
       "firstWindowArrivalToDomCommitMs": {
         "n": 3,
-        "min": 7.6,
-        "mean": 8.03,
-        "max": 8.8,
-        "sd": 0.67
+        "min": 7.8,
+        "mean": 7.87,
+        "max": 8,
+        "sd": 0.12,
+        "cv": 1.47
       },
       "clickToFirstPaintMs": {
         "n": 3,
-        "min": 42.5,
-        "mean": 43.97,
-        "max": 45.9,
-        "sd": 1.75
+        "min": 44.7,
+        "mean": 44.97,
+        "max": 45.4,
+        "sd": 0.38,
+        "cv": 0.84
       },
       "maxWindowDomCommitMs": {
         "n": 3,
-        "min": 7.1,
-        "mean": 7.8,
-        "max": 8.2,
-        "sd": 0.61
+        "min": 7.2,
+        "mean": 7.47,
+        "max": 7.9,
+        "sd": 0.38,
+        "cv": 5.07
       },
       "maxTwoFrameScrollStepMs": {
         "n": 3,
-        "min": 53.6,
-        "mean": 73.4,
-        "max": 109,
-        "sd": 30.9
+        "min": 53.4,
+        "mean": 59.53,
+        "max": 66.1,
+        "sd": 6.36,
+        "cv": 10.68
       },
       "maxLongTaskMs": {
         "n": 3,
         "min": 0,
-        "mean": 34.33,
-        "max": 53,
-        "sd": 29.77
+        "mean": 18.33,
+        "max": 55,
+        "sd": 31.75,
+        "cv": 173.21
       },
       "longTasksOver100": 0,
       "longTasksOver50": 2,
       "maxDomRows": 76,
       "mockSetupMs": {
         "n": 3,
-        "min": 70.4,
-        "mean": 73.3,
-        "max": 76.2,
-        "sd": 2.9
+        "min": 61.3,
+        "mean": 69.13,
+        "max": 82.2,
+        "sd": 11.39,
+        "cv": 16.48
       },
       "totalArrivals": {
         "n": 3,
-        "min": 17,
-        "mean": 17,
-        "max": 17,
-        "sd": 0
+        "min": 14,
+        "mean": 14,
+        "max": 14,
+        "sd": 0,
+        "cv": 0
       },
       "errors": []
     }
@@ -290,12 +322,12 @@
       "round": 1,
       "warm": false,
       "scenario": "table-far",
-      "mockSetupMs": 29.2,
+      "mockSetupMs": 25.5,
       "firstWindow": {
         "domRows": 46,
-        "arrivalToDomCommitMs": 11,
-        "arrivalToPaintMs": 57.5,
-        "clickToPaintMs": 76.8,
+        "arrivalToDomCommitMs": 10.5,
+        "arrivalToPaintMs": 56.8,
+        "clickToPaintMs": 74.5,
         "arrivals": 4
       },
       "scroll": {
@@ -304,134 +336,125 @@
         "maxDomRows": 71,
         "twoFrameElapsed": {
           "n": 60,
-          "min": 28.7,
-          "mean": 35.68,
-          "max": 89.2,
-          "sd": 9.34
+          "min": 29.3,
+          "mean": 35.91,
+          "max": 66.5,
+          "sd": 7.67,
+          "cv": 21.36
         }
       },
       "append": {
         "iterations": 92,
         "arrivals": 100,
         "maxDomRows": 71,
-        "domCommitMaxMs": 10.1
+        "domCommitMaxMs": 10.5
       },
       "longtasks": [
         {
-          "duration": 57,
-          "startTime": 309.2,
+          "duration": 56,
+          "startTime": 298.1,
           "name": "self"
         },
         {
           "duration": 50,
-          "startTime": 9235.6,
+          "startTime": 8571.4,
           "name": "self"
         },
         {
           "duration": 51,
-          "startTime": 9689.4,
+          "startTime": 9035.5,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 9168.4,
           "name": "self"
         },
         {
           "duration": 50,
-          "startTime": 9935.9,
+          "startTime": 9284.2,
           "name": "self"
         },
         {
-          "duration": 50,
-          "startTime": 10056.1,
-          "name": "self"
-        },
-        {
-          "duration": 53,
-          "startTime": 10406.5,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 10537.8,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 10655.6,
-          "name": "self"
-        },
-        {
-          "duration": 53,
-          "startTime": 10770,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 10904.2,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 11019,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 11136.7,
-          "name": "self"
-        },
-        {
-          "duration": 57,
-          "startTime": 11255.5,
+          "duration": 52,
+          "startTime": 9521.9,
           "name": "self"
         },
         {
           "duration": 54,
-          "startTime": 11372.8,
-          "name": "self"
-        },
-        {
-          "duration": 57,
-          "startTime": 11505,
-          "name": "self"
-        },
-        {
-          "duration": 53,
-          "startTime": 11624.7,
-          "name": "self"
-        },
-        {
-          "duration": 58,
-          "startTime": 11741.3,
+          "startTime": 10670.4,
           "name": "self"
         },
         {
           "duration": 56,
-          "startTime": 11881.3,
+          "startTime": 10800.3,
           "name": "self"
         },
         {
-          "duration": 53,
-          "startTime": 12005.5,
+          "duration": 55,
+          "startTime": 11039.2,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 11169.6,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 11285.7,
+          "name": "self"
+        },
+        {
+          "duration": 52,
+          "startTime": 11401.3,
           "name": "self"
         },
         {
           "duration": 56,
-          "startTime": 12122,
+          "startTime": 11535.6,
+          "name": "self"
+        },
+        {
+          "duration": 52,
+          "startTime": 11654.1,
+          "name": "self"
+        },
+        {
+          "duration": 61,
+          "startTime": 11889.6,
+          "name": "self"
+        },
+        {
+          "duration": 55,
+          "startTime": 12034.7,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 12150.6,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 12268.8,
           "name": "self"
         }
       ],
       "longtasksOver100": 0,
-      "longtasksOver50": 14,
+      "longtasksOver50": 15,
       "errors": []
     },
     {
       "round": 1,
       "warm": false,
       "scenario": "table-near",
-      "mockSetupMs": 21.6,
+      "mockSetupMs": 15.4,
       "firstWindow": {
         "domRows": 46,
-        "arrivalToDomCommitMs": 8.6,
-        "arrivalToPaintMs": 19.4,
-        "clickToPaintMs": 25.5,
+        "arrivalToDomCommitMs": 8.8,
+        "arrivalToPaintMs": 19.3,
+        "clickToPaintMs": 25.3,
         "arrivals": 1
       },
       "scroll": {
@@ -440,84 +463,115 @@
         "maxDomRows": 71,
         "twoFrameElapsed": {
           "n": 60,
-          "min": 9.1,
-          "mean": 32.92,
-          "max": 38.2,
-          "sd": 3.41
+          "min": 7.1,
+          "mean": 32.82,
+          "max": 38.1,
+          "sd": 3.63,
+          "cv": 11.07
         }
       },
       "append": {
         "iterations": 99,
         "arrivals": 100,
         "maxDomRows": 71,
-        "domCommitMaxMs": 10.8
+        "domCommitMaxMs": 10.7
       },
       "longtasks": [
         {
           "duration": 50,
-          "startTime": 10888.3,
+          "startTime": 8645.6,
           "name": "self"
         },
         {
           "duration": 52,
-          "startTime": 11006.3,
+          "startTime": 9073.9,
           "name": "self"
         },
         {
-          "duration": 50,
-          "startTime": 11254.8,
+          "duration": 52,
+          "startTime": 9508.8,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 9941.7,
           "name": "self"
         },
         {
           "duration": 51,
-          "startTime": 11492,
+          "startTime": 10554.9,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 11010.7,
           "name": "self"
         },
         {
           "duration": 52,
-          "startTime": 11608.9,
+          "startTime": 11273.4,
           "name": "self"
         },
         {
-          "duration": 57,
-          "startTime": 11741.3,
+          "duration": 71,
+          "startTime": 11513.6,
           "name": "self"
         },
         {
-          "duration": 50,
-          "startTime": 11854,
+          "duration": 63,
+          "startTime": 11690.9,
           "name": "self"
         },
         {
-          "duration": 50,
-          "startTime": 11972.7,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 12090.2,
+          "duration": 63,
+          "startTime": 11828.9,
           "name": "self"
         },
         {
           "duration": 60,
-          "startTime": 12324.3,
+          "startTime": 11962.1,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 12091.9,
+          "name": "self"
+        },
+        {
+          "duration": 59,
+          "startTime": 12208.4,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 12340.4,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 12456.4,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 12575,
           "name": "self"
         }
       ],
       "longtasksOver100": 0,
-      "longtasksOver50": 5,
+      "longtasksOver50": 15,
       "errors": []
     },
     {
       "round": 1,
       "warm": false,
       "scenario": "text-far",
-      "mockSetupMs": 73.1,
+      "mockSetupMs": 71.7,
       "firstWindow": {
         "domRows": 76,
-        "arrivalToDomCommitMs": 12.1,
-        "arrivalToPaintMs": 51.5,
-        "clickToPaintMs": 68.9,
+        "arrivalToDomCommitMs": 12.2,
+        "arrivalToPaintMs": 54.2,
+        "clickToPaintMs": 72.4,
         "arrivals": 1
       },
       "scroll": {
@@ -527,38 +581,395 @@
         "twoFrameElapsed": {
           "n": 60,
           "min": 24.4,
-          "mean": 33.9,
-          "max": 62.4,
-          "sd": 5.21
+          "mean": 33.74,
+          "max": 61.3,
+          "sd": 4.49,
+          "cv": 13.31
         }
       },
       "append": {
         "iterations": 13,
         "arrivals": 14,
         "maxDomRows": 76,
-        "domCommitMaxMs": 10.9
+        "domCommitMaxMs": 11.9
       },
       "longtasks": [
         {
-          "duration": 56,
-          "startTime": 3342,
+          "duration": 53,
+          "startTime": 3276.6,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 3412.9,
           "name": "self"
         }
       ],
       "longtasksOver100": 0,
-      "longtasksOver50": 1,
+      "longtasksOver50": 2,
       "errors": []
     },
     {
       "round": 1,
       "warm": false,
       "scenario": "text-near",
-      "mockSetupMs": 68.6,
+      "mockSetupMs": 63.3,
+      "firstWindow": {
+        "domRows": 52,
+        "arrivalToDomCommitMs": 7.1,
+        "arrivalToPaintMs": 27.6,
+        "clickToPaintMs": 42.4,
+        "arrivals": 1
+      },
+      "scroll": {
+        "clientHeight": 555,
+        "scrollHeight": 181516,
+        "maxDomRows": 76,
+        "twoFrameElapsed": {
+          "n": 60,
+          "min": 25.2,
+          "mean": 33.8,
+          "max": 54.2,
+          "sd": 4.26,
+          "cv": 12.61
+        }
+      },
+      "append": {
+        "iterations": 13,
+        "arrivals": 14,
+        "maxDomRows": 76,
+        "domCommitMaxMs": 8.1
+      },
+      "longtasks": [],
+      "longtasksOver100": 0,
+      "longtasksOver50": 0,
+      "errors": []
+    },
+    {
+      "round": 2,
+      "warm": true,
+      "scenario": "table-far",
+      "mockSetupMs": 14.8,
+      "firstWindow": {
+        "domRows": 46,
+        "arrivalToDomCommitMs": 9.1,
+        "arrivalToPaintMs": 20.5,
+        "clickToPaintMs": 26,
+        "arrivals": 4
+      },
+      "scroll": {
+        "clientHeight": 555,
+        "scrollHeight": 116992,
+        "maxDomRows": 71,
+        "twoFrameElapsed": {
+          "n": 60,
+          "min": 24.8,
+          "mean": 33.68,
+          "max": 54.5,
+          "sd": 4.1,
+          "cv": 12.19
+        }
+      },
+      "append": {
+        "iterations": 92,
+        "arrivals": 100,
+        "maxDomRows": 71,
+        "domCommitMaxMs": 10.7
+      },
+      "longtasks": [
+        {
+          "duration": 53,
+          "startTime": 4625.1,
+          "name": "self"
+        },
+        {
+          "duration": 54,
+          "startTime": 9524.8,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 9657.7,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 9775.4,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 10009.1,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 10140.4,
+          "name": "self"
+        },
+        {
+          "duration": 59,
+          "startTime": 10493,
+          "name": "self"
+        },
+        {
+          "duration": 55,
+          "startTime": 10640,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 10756.8,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 11010.2,
+          "name": "self"
+        },
+        {
+          "duration": 52,
+          "startTime": 11124.2,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 11240.5,
+          "name": "self"
+        },
+        {
+          "duration": 57,
+          "startTime": 11360.6,
+          "name": "self"
+        },
+        {
+          "duration": 55,
+          "startTime": 11528.3,
+          "name": "self"
+        },
+        {
+          "duration": 52,
+          "startTime": 11658.6,
+          "name": "self"
+        },
+        {
+          "duration": 59,
+          "startTime": 11777.2,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 11908.7,
+          "name": "self"
+        },
+        {
+          "duration": 58,
+          "startTime": 12024.2,
+          "name": "self"
+        }
+      ],
+      "longtasksOver100": 0,
+      "longtasksOver50": 14,
+      "errors": []
+    },
+    {
+      "round": 2,
+      "warm": true,
+      "scenario": "table-near",
+      "mockSetupMs": 7,
+      "firstWindow": {
+        "domRows": 46,
+        "arrivalToDomCommitMs": 8.9,
+        "arrivalToPaintMs": 19.1,
+        "clickToPaintMs": 24.6,
+        "arrivals": 1
+      },
+      "scroll": {
+        "clientHeight": 555,
+        "scrollHeight": 25992,
+        "maxDomRows": 71,
+        "twoFrameElapsed": {
+          "n": 60,
+          "min": 12.3,
+          "mean": 32.94,
+          "max": 40.9,
+          "sd": 3.32,
+          "cv": 10.09
+        }
+      },
+      "append": {
+        "iterations": 99,
+        "arrivals": 100,
+        "maxDomRows": 71,
+        "domCommitMaxMs": 13.4
+      },
+      "longtasks": [
+        {
+          "duration": 60,
+          "startTime": 5314.4,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 9124.1,
+          "name": "self"
+        },
+        {
+          "duration": 54,
+          "startTime": 9258.6,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 9377,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 9626.2,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 9742.7,
+          "name": "self"
+        },
+        {
+          "duration": 52,
+          "startTime": 9862.8,
+          "name": "self"
+        },
+        {
+          "duration": 79,
+          "startTime": 10004.2,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 10507.7,
+          "name": "self"
+        },
+        {
+          "duration": 52,
+          "startTime": 11109.8,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 11356.7,
+          "name": "self"
+        },
+        {
+          "duration": 52,
+          "startTime": 11473.9,
+          "name": "self"
+        },
+        {
+          "duration": 60,
+          "startTime": 11592.3,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 11740.4,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 11858.5,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 11977.5,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 12226,
+          "name": "self"
+        },
+        {
+          "duration": 54,
+          "startTime": 12340.7,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 12476,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 12590.4,
+          "name": "self"
+        },
+        {
+          "duration": 54,
+          "startTime": 12710.6,
+          "name": "self"
+        },
+        {
+          "duration": 55,
+          "startTime": 12840.9,
+          "name": "self"
+        },
+        {
+          "duration": 58,
+          "startTime": 12957,
+          "name": "self"
+        }
+      ],
+      "longtasksOver100": 0,
+      "longtasksOver50": 20,
+      "errors": []
+    },
+    {
+      "round": 2,
+      "warm": true,
+      "scenario": "text-far",
+      "mockSetupMs": 108.9,
+      "firstWindow": {
+        "domRows": 76,
+        "arrivalToDomCommitMs": 8.5,
+        "arrivalToPaintMs": 53,
+        "clickToPaintMs": 70,
+        "arrivals": 1
+      },
+      "scroll": {
+        "clientHeight": 555,
+        "scrollHeight": 181536,
+        "maxDomRows": 76,
+        "twoFrameElapsed": {
+          "n": 60,
+          "min": 27.3,
+          "mean": 34.19,
+          "max": 94.5,
+          "sd": 8.15,
+          "cv": 23.84
+        }
+      },
+      "append": {
+        "iterations": 13,
+        "arrivals": 14,
+        "maxDomRows": 76,
+        "domCommitMaxMs": 8.4
+      },
+      "longtasks": [],
+      "longtasksOver100": 0,
+      "longtasksOver50": 0,
+      "errors": []
+    },
+    {
+      "round": 2,
+      "warm": true,
+      "scenario": "text-near",
+      "mockSetupMs": 63.9,
       "firstWindow": {
         "domRows": 52,
         "arrivalToDomCommitMs": 7.8,
-        "arrivalToPaintMs": 31.5,
-        "clickToPaintMs": 48.5,
+        "arrivalToPaintMs": 27.4,
+        "clickToPaintMs": 44.8,
         "arrivals": 1
       },
       "scroll": {
@@ -568,365 +979,27 @@
         "twoFrameElapsed": {
           "n": 60,
           "min": 24.5,
-          "mean": 34.23,
-          "max": 56.2,
-          "sd": 4.87
+          "mean": 33.53,
+          "max": 53.4,
+          "sd": 3.96,
+          "cv": 11.81
         }
       },
       "append": {
         "iterations": 13,
         "arrivals": 14,
         "maxDomRows": 76,
-        "domCommitMaxMs": 7.7
+        "domCommitMaxMs": 7.3
       },
       "longtasks": [
-        {
-          "duration": 51,
-          "startTime": 3342,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 3460.5,
-          "name": "self"
-        }
-      ],
-      "longtasksOver100": 0,
-      "longtasksOver50": 1,
-      "errors": []
-    },
-    {
-      "round": 2,
-      "warm": true,
-      "scenario": "table-far",
-      "mockSetupMs": 7.1,
-      "firstWindow": {
-        "domRows": 46,
-        "arrivalToDomCommitMs": 9.9,
-        "arrivalToPaintMs": 21,
-        "clickToPaintMs": 27.2,
-        "arrivals": 5
-      },
-      "scroll": {
-        "clientHeight": 555,
-        "scrollHeight": 116992,
-        "maxDomRows": 71,
-        "twoFrameElapsed": {
-          "n": 60,
-          "min": 24.6,
-          "mean": 33.74,
-          "max": 49.9,
-          "sd": 3.41
-        }
-      },
-      "append": {
-        "iterations": 92,
-        "arrivals": 100,
-        "maxDomRows": 71,
-        "domCommitMaxMs": 11.4
-      },
-      "longtasks": [
-        {
-          "duration": 57,
-          "startTime": 4694.5,
-          "name": "self"
-        },
-        {
-          "duration": 52,
-          "startTime": 7525.2,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 7764.3,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 7975.4,
-          "name": "self"
-        },
-        {
-          "duration": 66,
-          "startTime": 8315.4,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 9725.3,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 9859.2,
-          "name": "self"
-        },
-        {
-          "duration": 53,
-          "startTime": 10211.3,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 10341.6,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 10459.8,
-          "name": "self"
-        },
-        {
-          "duration": 56,
-          "startTime": 11293.9,
-          "name": "self"
-        },
-        {
-          "duration": 58,
-          "startTime": 11444.7,
-          "name": "self"
-        },
         {
           "duration": 55,
-          "startTime": 11591.7,
+          "startTime": 3277.1,
           "name": "self"
         },
         {
           "duration": 53,
-          "startTime": 11708.6,
-          "name": "self"
-        },
-        {
-          "duration": 54,
-          "startTime": 11827.1,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 11957.5,
-          "name": "self"
-        }
-      ],
-      "longtasksOver100": 0,
-      "longtasksOver50": 12,
-      "errors": []
-    },
-    {
-      "round": 2,
-      "warm": true,
-      "scenario": "table-near",
-      "mockSetupMs": 6.9,
-      "firstWindow": {
-        "domRows": 46,
-        "arrivalToDomCommitMs": 9.5,
-        "arrivalToPaintMs": 20.1,
-        "clickToPaintMs": 25.6,
-        "arrivals": 1
-      },
-      "scroll": {
-        "clientHeight": 555,
-        "scrollHeight": 25992,
-        "maxDomRows": 71,
-        "twoFrameElapsed": {
-          "n": 60,
-          "min": 14.8,
-          "mean": 33.06,
-          "max": 38,
-          "sd": 2.68
-        }
-      },
-      "append": {
-        "iterations": 99,
-        "arrivals": 100,
-        "maxDomRows": 71,
-        "domCommitMaxMs": 11.3
-      },
-      "longtasks": [
-        {
-          "duration": 59,
-          "startTime": 5163.9,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 8606.7,
-          "name": "self"
-        },
-        {
-          "duration": 61,
-          "startTime": 8956.8,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 9205.9,
-          "name": "self"
-        },
-        {
-          "duration": 58,
-          "startTime": 9440.1,
-          "name": "self"
-        },
-        {
-          "duration": 62,
-          "startTime": 9549.6,
-          "name": "self"
-        },
-        {
-          "duration": 57,
-          "startTime": 9612.3,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 10091.7,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 10556.6,
-          "name": "self"
-        },
-        {
-          "duration": 58,
-          "startTime": 11041.1,
-          "name": "self"
-        },
-        {
-          "duration": 52,
-          "startTime": 11425.1,
-          "name": "self"
-        },
-        {
-          "duration": 55,
-          "startTime": 11558.2,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 11790.4,
-          "name": "self"
-        },
-        {
-          "duration": 53,
-          "startTime": 11923.1,
-          "name": "self"
-        },
-        {
-          "duration": 55,
-          "startTime": 12040.3,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 12156.2,
-          "name": "self"
-        },
-        {
-          "duration": 63,
-          "startTime": 12275.3,
-          "name": "self"
-        },
-        {
-          "duration": 53,
-          "startTime": 12423.6,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 12540.2,
-          "name": "self"
-        }
-      ],
-      "longtasksOver100": 0,
-      "longtasksOver50": 16,
-      "errors": []
-    },
-    {
-      "round": 2,
-      "warm": true,
-      "scenario": "text-far",
-      "mockSetupMs": 74.6,
-      "firstWindow": {
-        "domRows": 76,
-        "arrivalToDomCommitMs": 8,
-        "arrivalToPaintMs": 49.1,
-        "clickToPaintMs": 65,
-        "arrivals": 1
-      },
-      "scroll": {
-        "clientHeight": 555,
-        "scrollHeight": 181536,
-        "maxDomRows": 76,
-        "twoFrameElapsed": {
-          "n": 60,
-          "min": 25.5,
-          "mean": 33.81,
-          "max": 56.8,
-          "sd": 4.91
-        }
-      },
-      "append": {
-        "iterations": 13,
-        "arrivals": 14,
-        "maxDomRows": 76,
-        "domCommitMaxMs": 7.4
-      },
-      "longtasks": [
-        {
-          "duration": 56,
           "startTime": 3409.4,
-          "name": "self"
-        }
-      ],
-      "longtasksOver100": 0,
-      "longtasksOver50": 1,
-      "errors": []
-    },
-    {
-      "round": 2,
-      "warm": true,
-      "scenario": "text-near",
-      "mockSetupMs": 70.4,
-      "firstWindow": {
-        "domRows": 52,
-        "arrivalToDomCommitMs": 8.8,
-        "arrivalToPaintMs": 27.3,
-        "clickToPaintMs": 43.5,
-        "arrivals": 1
-      },
-      "scroll": {
-        "clientHeight": 555,
-        "scrollHeight": 181516,
-        "maxDomRows": 76,
-        "twoFrameElapsed": {
-          "n": 60,
-          "min": 29.5,
-          "mean": 33.7,
-          "max": 53.6,
-          "sd": 3.33
-        }
-      },
-      "append": {
-        "iterations": 13,
-        "arrivals": 14,
-        "maxDomRows": 76,
-        "domCommitMaxMs": 8.1
-      },
-      "longtasks": [
-        {
-          "duration": 51,
-          "startTime": 3024.1,
-          "name": "self"
-        },
-        {
-          "duration": 50,
-          "startTime": 3140.8,
-          "name": "self"
-        },
-        {
-          "duration": 53,
-          "startTime": 3259,
           "name": "self"
         }
       ],
@@ -938,12 +1011,12 @@
       "round": 3,
       "warm": true,
       "scenario": "table-far",
-      "mockSetupMs": 7.1,
+      "mockSetupMs": 16.5,
       "firstWindow": {
         "domRows": 46,
-        "arrivalToDomCommitMs": 8.7,
-        "arrivalToPaintMs": 18.6,
-        "clickToPaintMs": 24.4,
+        "arrivalToDomCommitMs": 9.7,
+        "arrivalToPaintMs": 21.8,
+        "clickToPaintMs": 27.9,
         "arrivals": 4
       },
       "scroll": {
@@ -953,123 +1026,94 @@
         "twoFrameElapsed": {
           "n": 60,
           "min": 28.2,
-          "mean": 37.58,
-          "max": 76.1,
-          "sd": 7.98
+          "mean": 39.27,
+          "max": 54.7,
+          "sd": 6.27,
+          "cv": 15.98
         }
       },
       "append": {
         "iterations": 92,
         "arrivals": 100,
         "maxDomRows": 71,
-        "domCommitMaxMs": 34.2
+        "domCommitMaxMs": 14
       },
       "longtasks": [
         {
-          "duration": 78,
-          "startTime": 6984.5,
-          "name": "self"
-        },
-        {
-          "duration": 52,
-          "startTime": 9275.9,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 9747.5,
-          "name": "self"
-        },
-        {
-          "duration": 53,
-          "startTime": 10074.2,
-          "name": "self"
-        },
-        {
-          "duration": 52,
-          "startTime": 10542.3,
-          "name": "self"
-        },
-        {
-          "duration": 54,
-          "startTime": 10677.3,
-          "name": "self"
-        },
-        {
-          "duration": 52,
-          "startTime": 10907,
-          "name": "self"
-        },
-        {
-          "duration": 56,
-          "startTime": 11026.7,
-          "name": "self"
-        },
-        {
-          "duration": 54,
-          "startTime": 11160.1,
-          "name": "self"
-        },
-        {
-          "duration": 82,
-          "startTime": 11280.1,
+          "duration": 71,
+          "startTime": 6499.1,
           "name": "self"
         },
         {
           "duration": 50,
-          "startTime": 11430,
+          "startTime": 8978.2,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 9093.1,
+          "name": "self"
+        },
+        {
+          "duration": 54,
+          "startTime": 9460.7,
+          "name": "self"
+        },
+        {
+          "duration": 54,
+          "startTime": 10906.1,
+          "name": "self"
+        },
+        {
+          "duration": 55,
+          "startTime": 11011.9,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 11068,
+          "name": "self"
+        },
+        {
+          "duration": 57,
+          "startTime": 11294.5,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 11537.3,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 11973,
+          "name": "self"
+        },
+        {
+          "duration": 59,
+          "startTime": 12691.5,
           "name": "self"
         },
         {
           "duration": 51,
-          "startTime": 11546.1,
-          "name": "self"
-        },
-        {
-          "duration": 52,
-          "startTime": 11662.1,
-          "name": "self"
-        },
-        {
-          "duration": 58,
-          "startTime": 11794.3,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 11926.3,
-          "name": "self"
-        },
-        {
-          "duration": 53,
-          "startTime": 12040.7,
-          "name": "self"
-        },
-        {
-          "duration": 53,
-          "startTime": 12160.4,
-          "name": "self"
-        },
-        {
-          "duration": 58,
-          "startTime": 12290.9,
+          "startTime": 12821.8,
           "name": "self"
         }
       ],
       "longtasksOver100": 0,
-      "longtasksOver50": 17,
+      "longtasksOver50": 7,
       "errors": []
     },
     {
       "round": 3,
       "warm": true,
       "scenario": "table-near",
-      "mockSetupMs": 15.3,
+      "mockSetupMs": 14.7,
       "firstWindow": {
         "domRows": 46,
-        "arrivalToDomCommitMs": 9,
-        "arrivalToPaintMs": 19.8,
-        "clickToPaintMs": 25.2,
+        "arrivalToDomCommitMs": 12.6,
+        "arrivalToPaintMs": 26,
+        "clickToPaintMs": 33.2,
         "arrivals": 1
       },
       "scroll": {
@@ -1078,144 +1122,150 @@
         "maxDomRows": 71,
         "twoFrameElapsed": {
           "n": 60,
-          "min": 14.7,
-          "mean": 33.01,
-          "max": 38.3,
-          "sd": 2.67
+          "min": 29.6,
+          "mean": 33.3,
+          "max": 37.8,
+          "sd": 1.03,
+          "cv": 3.08
         }
       },
       "append": {
         "iterations": 99,
         "arrivals": 100,
         "maxDomRows": 71,
-        "domCommitMaxMs": 11.8
+        "domCommitMaxMs": 36
       },
       "longtasks": [
         {
-          "duration": 71,
-          "startTime": 5644.9,
+          "duration": 66,
+          "startTime": 4457.7,
+          "name": "self"
+        },
+        {
+          "duration": 85,
+          "startTime": 9237.2,
           "name": "self"
         },
         {
           "duration": 50,
-          "startTime": 8643.4,
+          "startTime": 9396.7,
           "name": "self"
         },
         {
           "duration": 50,
-          "startTime": 9208.1,
+          "startTime": 9626.2,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 9989.3,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 10111.7,
           "name": "self"
         },
         {
           "duration": 52,
-          "startTime": 9543.2,
+          "startTime": 10243.2,
           "name": "self"
         },
         {
-          "duration": 73,
-          "startTime": 10024.8,
-          "name": "self"
-        },
-        {
-          "duration": 54,
-          "startTime": 10523.5,
-          "name": "self"
-        },
-        {
-          "duration": 77,
-          "startTime": 10631.6,
+          "duration": 51,
+          "startTime": 10476.7,
           "name": "self"
         },
         {
           "duration": 57,
-          "startTime": 10709.3,
+          "startTime": 10607.4,
           "name": "self"
         },
         {
-          "duration": 50,
-          "startTime": 10827.9,
+          "duration": 52,
+          "startTime": 10725.1,
           "name": "self"
         },
         {
           "duration": 58,
-          "startTime": 10941.3,
+          "startTime": 10842.4,
           "name": "self"
         },
         {
           "duration": 52,
-          "startTime": 11307.3,
-          "name": "self"
-        },
-        {
-          "duration": 52,
-          "startTime": 11442.2,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 11674.1,
-          "name": "self"
-        },
-        {
-          "duration": 55,
-          "startTime": 11792.9,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 11940.8,
-          "name": "self"
-        },
-        {
-          "duration": 55,
-          "startTime": 12057.6,
+          "startTime": 10979.9,
           "name": "self"
         },
         {
           "duration": 53,
-          "startTime": 12173.2,
+          "startTime": 11109,
           "name": "self"
         },
         {
-          "duration": 51,
-          "startTime": 12306,
+          "duration": 54,
+          "startTime": 11225,
           "name": "self"
         },
         {
-          "duration": 51,
-          "startTime": 12425.6,
+          "duration": 52,
+          "startTime": 11339.4,
+          "name": "self"
+        },
+        {
+          "duration": 54,
+          "startTime": 11458.8,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 11592.7,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 11705.2,
           "name": "self"
         },
         {
           "duration": 50,
-          "startTime": 12542.4,
+          "startTime": 11826.1,
           "name": "self"
         },
         {
-          "duration": 57,
-          "startTime": 12676,
+          "duration": 54,
+          "startTime": 11958.3,
           "name": "self"
         },
         {
-          "duration": 51,
-          "startTime": 12793.7,
+          "duration": 62,
+          "startTime": 12075.2,
+          "name": "self"
+        },
+        {
+          "duration": 55,
+          "startTime": 12208.1,
+          "name": "self"
+        },
+        {
+          "duration": 54,
+          "startTime": 12321.9,
           "name": "self"
         }
       ],
       "longtasksOver100": 0,
-      "longtasksOver50": 18,
+      "longtasksOver50": 20,
       "errors": []
     },
     {
       "round": 3,
       "warm": true,
       "scenario": "text-far",
-      "mockSetupMs": 72.4,
+      "mockSetupMs": 67.2,
       "firstWindow": {
         "domRows": 76,
-        "arrivalToDomCommitMs": 9.2,
-        "arrivalToPaintMs": 50.3,
-        "clickToPaintMs": 66.1,
+        "arrivalToDomCommitMs": 8.5,
+        "arrivalToPaintMs": 50.7,
+        "clickToPaintMs": 67.4,
         "arrivals": 1
       },
       "scroll": {
@@ -1224,27 +1274,28 @@
         "maxDomRows": 76,
         "twoFrameElapsed": {
           "n": 60,
-          "min": 25.8,
-          "mean": 33.55,
-          "max": 57.6,
-          "sd": 3.8
+          "min": 26.9,
+          "mean": 33.56,
+          "max": 56.9,
+          "sd": 3.85,
+          "cv": 11.48
         }
       },
       "append": {
         "iterations": 13,
         "arrivals": 14,
         "maxDomRows": 76,
-        "domCommitMaxMs": 7
+        "domCommitMaxMs": 8
       },
       "longtasks": [
         {
-          "duration": 51,
-          "startTime": 3442.8,
+          "duration": 70,
+          "startTime": 2629.9,
           "name": "self"
         },
         {
-          "duration": 88,
-          "startTime": 3556,
+          "duration": 55,
+          "startTime": 3190.3,
           "name": "self"
         }
       ],
@@ -1256,12 +1307,12 @@
       "round": 3,
       "warm": true,
       "scenario": "text-near",
-      "mockSetupMs": 73.3,
+      "mockSetupMs": 61.3,
       "firstWindow": {
         "domRows": 52,
-        "arrivalToDomCommitMs": 7.6,
-        "arrivalToPaintMs": 27.9,
-        "clickToPaintMs": 42.5,
+        "arrivalToDomCommitMs": 7.8,
+        "arrivalToPaintMs": 29.1,
+        "clickToPaintMs": 45.4,
         "arrivals": 1
       },
       "scroll": {
@@ -1270,17 +1321,18 @@
         "maxDomRows": 76,
         "twoFrameElapsed": {
           "n": 60,
-          "min": 24.8,
-          "mean": 33.35,
-          "max": 57.6,
-          "sd": 4.09
+          "min": 23.3,
+          "mean": 33.49,
+          "max": 59.1,
+          "sd": 4.37,
+          "cv": 13.04
         }
       },
       "append": {
         "iterations": 13,
         "arrivals": 14,
         "maxDomRows": 76,
-        "domCommitMaxMs": 7.1
+        "domCommitMaxMs": 7.2
       },
       "longtasks": [],
       "longtasksOver100": 0,
@@ -1291,13 +1343,13 @@
       "round": 4,
       "warm": true,
       "scenario": "table-far",
-      "mockSetupMs": 15.9,
+      "mockSetupMs": 14.3,
       "firstWindow": {
         "domRows": 46,
-        "arrivalToDomCommitMs": 8.9,
-        "arrivalToPaintMs": 19.8,
-        "clickToPaintMs": 25.7,
-        "arrivals": 4
+        "arrivalToDomCommitMs": 9.7,
+        "arrivalToPaintMs": 20.7,
+        "clickToPaintMs": 27.5,
+        "arrivals": 3
       },
       "scroll": {
         "clientHeight": 555,
@@ -1305,107 +1357,183 @@
         "maxDomRows": 71,
         "twoFrameElapsed": {
           "n": 60,
-          "min": 26.4,
-          "mean": 33.7,
-          "max": 48.9,
-          "sd": 2.99
+          "min": 27.5,
+          "mean": 34.85,
+          "max": 77.1,
+          "sd": 6.66,
+          "cv": 19.1
         }
       },
       "append": {
         "iterations": 92,
         "arrivals": 100,
         "maxDomRows": 71,
-        "domCommitMaxMs": 35.4
+        "domCommitMaxMs": 36.9
       },
       "longtasks": [
         {
-          "duration": 62,
-          "startTime": 3041.4,
+          "duration": 57,
+          "startTime": 1626.2,
           "name": "self"
         },
         {
-          "duration": 70,
-          "startTime": 7878.2,
+          "duration": 50,
+          "startTime": 7310.3,
+          "name": "self"
+        },
+        {
+          "duration": 75,
+          "startTime": 7449,
+          "name": "self"
+        },
+        {
+          "duration": 52,
+          "startTime": 7925.6,
           "name": "self"
         },
         {
           "duration": 53,
-          "startTime": 8475,
+          "startTime": 8059.3,
           "name": "self"
         },
         {
           "duration": 51,
-          "startTime": 9358.1,
+          "startTime": 8175.5,
+          "name": "self"
+        },
+        {
+          "duration": 63,
+          "startTime": 8298.6,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 9155.4,
           "name": "self"
         },
         {
           "duration": 55,
-          "startTime": 10275.3,
+          "startTime": 9391.1,
           "name": "self"
         },
         {
-          "duration": 54,
-          "startTime": 10624.4,
-          "name": "self"
-        },
-        {
-          "duration": 54,
-          "startTime": 10742.3,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 10876.5,
+          "duration": 53,
+          "startTime": 9510,
           "name": "self"
         },
         {
           "duration": 52,
-          "startTime": 10990.5,
+          "startTime": 9640.8,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 9758.2,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 9993.7,
+          "name": "self"
+        },
+        {
+          "duration": 54,
+          "startTime": 10358.9,
+          "name": "self"
+        },
+        {
+          "duration": 52,
+          "startTime": 10492.1,
+          "name": "self"
+        },
+        {
+          "duration": 56,
+          "startTime": 10609.5,
+          "name": "self"
+        },
+        {
+          "duration": 51,
+          "startTime": 10742.5,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 10858.7,
           "name": "self"
         },
         {
           "duration": 60,
-          "startTime": 11227.6,
+          "startTime": 10975.6,
           "name": "self"
         },
         {
-          "duration": 50,
-          "startTime": 11373.7,
+          "duration": 57,
+          "startTime": 11111.1,
           "name": "self"
         },
         {
           "duration": 55,
-          "startTime": 11490.3,
+          "startTime": 11243.9,
           "name": "self"
         },
         {
-          "duration": 51,
-          "startTime": 11608.7,
+          "duration": 54,
+          "startTime": 11378.5,
+          "name": "self"
+        },
+        {
+          "duration": 59,
+          "startTime": 11492.8,
           "name": "self"
         },
         {
           "duration": 52,
-          "startTime": 11741.2,
+          "startTime": 11625,
           "name": "self"
         },
         {
           "duration": 50,
-          "startTime": 11856.4,
+          "startTime": 11742.4,
           "name": "self"
         },
         {
-          "duration": 50,
-          "startTime": 11974.9,
+          "duration": 53,
+          "startTime": 11859.4,
           "name": "self"
         },
         {
-          "duration": 92,
-          "startTime": 12101.5,
+          "duration": 67,
+          "startTime": 11963.1,
+          "name": "self"
+        },
+        {
+          "duration": 60,
+          "startTime": 12030.4,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 12158.4,
+          "name": "self"
+        },
+        {
+          "duration": 61,
+          "startTime": 12280.1,
+          "name": "self"
+        },
+        {
+          "duration": 53,
+          "startTime": 12427.4,
+          "name": "self"
+        },
+        {
+          "duration": 52,
+          "startTime": 12544.3,
           "name": "self"
         }
       ],
       "longtasksOver100": 0,
-      "longtasksOver50": 14,
+      "longtasksOver50": 28,
       "errors": []
     },
     {
@@ -1415,9 +1543,9 @@
       "mockSetupMs": 15,
       "firstWindow": {
         "domRows": 46,
-        "arrivalToDomCommitMs": 8.8,
-        "arrivalToPaintMs": 19.9,
-        "clickToPaintMs": 25.6,
+        "arrivalToDomCommitMs": 9.2,
+        "arrivalToPaintMs": 21.5,
+        "clickToPaintMs": 27.9,
         "arrivals": 1
       },
       "scroll": {
@@ -1426,124 +1554,80 @@
         "maxDomRows": 71,
         "twoFrameElapsed": {
           "n": 60,
-          "min": 7.3,
-          "mean": 32.82,
-          "max": 41.8,
-          "sd": 3.81
+          "min": 7.1,
+          "mean": 32.88,
+          "max": 39.8,
+          "sd": 3.81,
+          "cv": 11.58
         }
       },
       "append": {
         "iterations": 99,
         "arrivals": 100,
         "maxDomRows": 71,
-        "domCommitMaxMs": 12.7
+        "domCommitMaxMs": 14.7
       },
       "longtasks": [
         {
-          "duration": 83,
-          "startTime": 6997.3,
+          "duration": 78,
+          "startTime": 6408.6,
           "name": "self"
         },
         {
-          "duration": 60,
-          "startTime": 9190.4,
+          "duration": 80,
+          "startTime": 11023.7,
           "name": "self"
         },
         {
           "duration": 52,
-          "startTime": 9439.5,
+          "startTime": 11176.2,
           "name": "self"
         },
         {
-          "duration": 53,
-          "startTime": 9674.3,
+          "duration": 58,
+          "startTime": 11521.1,
           "name": "self"
         },
         {
           "duration": 51,
-          "startTime": 10392.8,
+          "startTime": 11773,
+          "name": "self"
+        },
+        {
+          "duration": 58,
+          "startTime": 12008.6,
+          "name": "self"
+        },
+        {
+          "duration": 50,
+          "startTime": 12255.9,
           "name": "self"
         },
         {
           "duration": 54,
-          "startTime": 10627.8,
-          "name": "self"
-        },
-        {
-          "duration": 54,
-          "startTime": 11110.2,
-          "name": "self"
-        },
-        {
-          "duration": 51,
-          "startTime": 11241.4,
-          "name": "self"
-        },
-        {
-          "duration": 55,
-          "startTime": 11593.7,
-          "name": "self"
-        },
-        {
-          "duration": 87,
-          "startTime": 11750.3,
-          "name": "self"
-        },
-        {
-          "duration": 54,
-          "startTime": 11908.3,
-          "name": "self"
-        },
-        {
-          "duration": 59,
-          "startTime": 12028.3,
+          "startTime": 12490.3,
           "name": "self"
         },
         {
           "duration": 52,
-          "startTime": 12158.4,
-          "name": "self"
-        },
-        {
-          "duration": 52,
-          "startTime": 12274.6,
-          "name": "self"
-        },
-        {
-          "duration": 52,
-          "startTime": 12390.8,
-          "name": "self"
-        },
-        {
-          "duration": 57,
-          "startTime": 12509.2,
-          "name": "self"
-        },
-        {
-          "duration": 52,
-          "startTime": 12659.2,
-          "name": "self"
-        },
-        {
-          "duration": 56,
-          "startTime": 12776.8,
+          "startTime": 12621.8,
           "name": "self"
         }
       ],
       "longtasksOver100": 0,
-      "longtasksOver50": 18,
+      "longtasksOver50": 8,
       "errors": []
     },
     {
       "round": 4,
       "warm": true,
       "scenario": "text-far",
-      "mockSetupMs": 63.2,
+      "mockSetupMs": 63.8,
       "firstWindow": {
         "domRows": 76,
-        "arrivalToDomCommitMs": 8.5,
-        "arrivalToPaintMs": 50.9,
-        "clickToPaintMs": 67.5,
+        "arrivalToDomCommitMs": 7.5,
+        "arrivalToPaintMs": 45,
+        "clickToPaintMs": 60.9,
         "arrivals": 1
       },
       "scroll": {
@@ -1552,22 +1636,23 @@
         "maxDomRows": 76,
         "twoFrameElapsed": {
           "n": 60,
-          "min": 22.8,
-          "mean": 33.43,
-          "max": 45,
-          "sd": 3.1
+          "min": 27.5,
+          "mean": 33.51,
+          "max": 55.5,
+          "sd": 3.64,
+          "cv": 10.85
         }
       },
       "append": {
         "iterations": 13,
         "arrivals": 14,
         "maxDomRows": 76,
-        "domCommitMaxMs": 8.5
+        "domCommitMaxMs": 7.2
       },
       "longtasks": [
         {
-          "duration": 56,
-          "startTime": 3361.8,
+          "duration": 54,
+          "startTime": 3392.8,
           "name": "self"
         }
       ],
@@ -1579,12 +1664,12 @@
       "round": 4,
       "warm": true,
       "scenario": "text-near",
-      "mockSetupMs": 76.2,
+      "mockSetupMs": 82.2,
       "firstWindow": {
         "domRows": 52,
-        "arrivalToDomCommitMs": 7.7,
-        "arrivalToPaintMs": 28.3,
-        "clickToPaintMs": 45.9,
+        "arrivalToDomCommitMs": 8,
+        "arrivalToPaintMs": 28.5,
+        "clickToPaintMs": 44.7,
         "arrivals": 1
       },
       "scroll": {
@@ -1594,24 +1679,19 @@
         "twoFrameElapsed": {
           "n": 60,
           "min": 24.8,
-          "mean": 34.47,
-          "max": 109,
-          "sd": 10.14
+          "mean": 34.32,
+          "max": 66.1,
+          "sd": 5.85,
+          "cv": 17.06
         }
       },
       "append": {
         "iterations": 13,
         "arrivals": 14,
         "maxDomRows": 76,
-        "domCommitMaxMs": 8.2
+        "domCommitMaxMs": 7.9
       },
-      "longtasks": [
-        {
-          "duration": 50,
-          "startTime": 2309.9,
-          "name": "self"
-        }
-      ],
+      "longtasks": [],
       "longtasksOver100": 0,
       "longtasksOver50": 0,
       "errors": []

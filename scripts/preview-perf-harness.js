@@ -3,7 +3,7 @@
 window.__perf = {
   arrivalTimes: [], lastArrivalAt: null, firstArrivalAt: null,
   domCommitAt: null, paintAt: null,
-  appendDurations: [], longtasks: [], events: [], errors: [],
+  appendDurations: [], longtasks: [], errors: [],
   seenArrival: -1,
   measureStart: 0,
 };
@@ -17,14 +17,6 @@ try {
     }
   }).observe({ entryTypes: ["longtask"] });
 } catch (e) { window.__perf.errors.push("longtask observer: " + e); }
-try {
-  new PerformanceObserver((list) => {
-    for (const e of list.getEntries()) {
-      if (e.startTime < window.__perf.measureStart) return;
-      if (e.duration >= 16) window.__perf.events.push({ name: e.name, duration: +e.duration.toFixed(2), startTime: +e.startTime.toFixed(2) });
-    }
-  }).observe({ type: "event", durationThreshold: 16 });
-} catch (e) { window.__perf.errors.push("event observer: " + e); }
 
 window.__perf.markArrival = function () {
   const now = performance.now();
@@ -32,10 +24,10 @@ window.__perf.markArrival = function () {
   window.__perf.arrivalTimes.push(now);
   if (window.__perf.firstArrivalAt === null) window.__perf.firstArrivalAt = now;
 };
-window.__perf.take = function () {
+window.__perf.drain = function () {
   const p = window.__perf;
   return {
-    longtasks: p.longtasks.splice(0), events: p.events.splice(0),
+    longtasks: p.longtasks.splice(0),
     appendDurations: p.appendDurations.splice(0), errors: p.errors.splice(0),
     arrivalCount: p.arrivalTimes.length, lastArrivalAt: p.lastArrivalAt,
     firstArrivalAt: p.firstArrivalAt, domCommitAt: p.domCommitAt, paintAt: p.paintAt,
@@ -61,7 +53,8 @@ new MutationObserver((mutations) => {
 // Pre-generated once at page boot, before any measured phase, so mock data
 // generation never contaminates the frontend hot-path / long-task numbers.
 const QS = new URLSearchParams(location.search);
-const KIND = QS.get("kind") || "table";
+const IS_TABLE = (QS.get("kind") || "table") === "table";
+const KIND = IS_TABLE ? "table" : "text";
 const HIT = QS.get("hit") || "near";
 const IPC_DELAY_MS = Number(QS.get("ipc") || "__IPC_DELAY__");
 
@@ -80,7 +73,7 @@ const textLines = [];
 const textOffsets = [];
 let textBytes = 0;
 let textCache = null;
-if (KIND === "table") {
+if (IS_TABLE) {
   for (let r = 0; r < TABLE_ROWS; r++) {
     const id = String(r).padStart(6, "0");
     const hit = HIT === "far" ? (r === 49800 || (r > 100 && r % 4000 === 7)) : (r === 7 || r % 4000 === 7);
@@ -109,7 +102,6 @@ if (KIND === "table") {
 window.__perf.setupMs = +(performance.now() - setupT0).toFixed(2);
 window.__perf.measureStart = performance.now();
 window.__perf.longtasks.length = 0;
-window.__perf.events.length = 0;
 window.__perf.errors.length = 0;
 window.__perf.ready = true;
 
@@ -138,11 +130,11 @@ const DEFAULT_CONFIG = {
   skip_hidden: true, scan_interval: "300", watch_enabled: true, theme: "light", language: "zh",
   hotkey: "", preview_wrap: false, preview_panel_default_open: false, context_menu: false,
 };
-const HIT_PATH = KIND === "table" ? "/benchmark/50k-rows.xlsx" : "/benchmark/large-text.txt";
-const HIT_EXT = KIND === "table" ? "xlsx" : "txt";
+const HIT_PATH = IS_TABLE ? "/benchmark/50k-rows.xlsx" : "/benchmark/large-text.txt";
+const HIT_EXT = IS_TABLE ? "xlsx" : "txt";
 const SEARCH_HIT = {
-  path: HIT_PATH, name: HIT_PATH.split("/").pop(), ext: HIT_EXT, category: KIND === "table" ? "sheet" : "text",
-  mtime: 1760000000, size: KIND === "table" ? 12 * 1024 * 1024 : 5 * 1024 * 1024, ext_group: KIND === "table" ? "sheet" : "document",
+  path: HIT_PATH, name: HIT_PATH.split("/").pop(), ext: HIT_EXT, category: IS_TABLE ? "sheet" : "text",
+  mtime: 1760000000, size: IS_TABLE ? 12 * 1024 * 1024 : 5 * 1024 * 1024, ext_group: IS_TABLE ? "sheet" : "document",
 };
 
 let cbSeq = 0;

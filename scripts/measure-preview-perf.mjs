@@ -104,13 +104,14 @@ async function launchChrome(port, userDataDir) {
 }
 
 function stats(xs) {
-  if (!xs.length) return { n: 0, min: null, mean: null, max: null, sd: null };
+  if (!xs.length) return { n: 0, min: null, mean: null, max: null, sd: null, cv: null };
   const mean = xs.reduce((a, b) => a + b, 0) / xs.length;
   const sd = xs.length > 1 ? Math.sqrt(xs.reduce((a, b) => a + (b - mean) ** 2, 0) / (xs.length - 1)) : 0;
-  return { n: xs.length, min: +Math.min(...xs).toFixed(2), mean: +mean.toFixed(2), max: +Math.max(...xs).toFixed(2), sd: +sd.toFixed(2) };
+  const cv = mean ? (sd / mean) * 100 : 0;
+  return { n: xs.length, min: +Math.min(...xs).toFixed(2), mean: +mean.toFixed(2), max: +Math.max(...xs).toFixed(2), sd: +sd.toFixed(2), cv: +cv.toFixed(2) };
 }
 
-async function runScenario(cdp, httpPort, kind, hit) {
+async function runScenario(cdp, httpPort, round, warm, kind, hit) {
   const url = "http://127.0.0.1:" + httpPort + "/mock.html?kind=" + kind + "&hit=" + hit + "&ipc=" + IPC_DELAY_MS;
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
@@ -145,36 +146,33 @@ async function runScenario(cdp, httpPort, kind, hit) {
     await sleep(20);
   }
   if (!first || first.n === 0 || first.paint === null) throw new Error("first window did not paint");
-  const firstPhase = await cdp.evalJs("window.__perf.take()");
+  const firstPhase = await cdp.evalJs("window.__perf.drain()");
   const firstWindow = {
     domRows: first.n,
     arrivalToDomCommitMs: +(first.domCommit - first.arrived).toFixed(2),
     arrivalToPaintMs: +(first.paint - first.arrived).toFixed(2),
     clickToPaintMs: +(first.paint - first.clickAt).toFixed(2),
     arrivals: firstPhase.arrivalCount,
-    appendDurations: firstPhase.appendDurations,
-    longtasks: firstPhase.longtasks,
-    eventDurations: firstPhase.events.filter((e) => e.name === "scroll").map((e) => e.duration),
-    errors: firstPhase.errors,
   };
 
   // Scroll phase: step through the body, measuring 2-frame cadence and long tasks.
   const steps = 60;
   const scrollExpr = "(async () => { const b = document.getElementById('preview-body'); const out = []; const maxTop = Math.max(0, b.scrollHeight - b.clientHeight); for (let i = 1; i <= " + steps + "; i++) { const target = Math.round((maxTop * i) / " + steps + "); const t0 = performance.now(); b.scrollTop = target; await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); out.push({ step: i, target, scrollTop: b.scrollTop, elapsed: +(performance.now() - t0).toFixed(2), domRows: b.querySelectorAll('.pl, .pv-table tbody tr:not(.pv-vspacer)').length }); } return { clientHeight: b.clientHeight, scrollHeight: b.scrollHeight, steps: out }; })()";
   const scrollSeries = await cdp.evalJs(scrollExpr);
-  const scrollPhase = await cdp.evalJs("window.__perf.take()");
+  const scrollPhase = await cdp.evalJs("window.__perf.drain()");
 
   // Append phase: jump to the loaded end repeatedly to force every window/chunk load.
   const appendCap = kind === "table" ? 105 : 30;
   const appendExpr = "(async () => { const b = document.getElementById('preview-body'); const out = []; for (let i = 0; i < " + appendCap + "; i++) { const before = window.__perf.arrivalTimes.length; b.scrollTop = Math.max(0, b.scrollHeight - b.clientHeight); const deadline = performance.now() + 800; while (window.__perf.arrivalTimes.length === before && performance.now() < deadline) { await new Promise((r) => requestAnimationFrame(r)); } await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); out.push({ iter: i, arrivals: window.__perf.arrivalTimes.length, scrollHeight: b.scrollHeight, domRows: b.querySelectorAll('.pl, .pv-table tbody tr:not(.pv-vspacer)').length }); if (window.__perf.arrivalTimes.length === before) break; } return out; })()";
   const appendSeries = await cdp.evalJs(appendExpr);
-  const appendPhase = await cdp.evalJs("window.__perf.take()");
-  const allLong = [...firstPhase.longtasks, ...scrollPhase.longtasks, ...appendPhase.longtasks];
-  const allEvents = [...firstPhase.events, ...scrollPhase.events, ...appendPhase.events];
+  const appendPhase = await cdp.evalJs("window.__perf.drain()");
+  const longtasks = [...firstPhase.longtasks, ...scrollPhase.longtasks, ...appendPhase.longtasks];
+  const errors = [...firstPhase.errors, ...scrollPhase.errors, ...appendPhase.errors];
 
   return {
+    round,
+    warm,
     scenario: kind + "-" + hit,
-    mockSetupMs: boot.setupMs,
     mockSetupMs: boot.setupMs,
     firstWindow,
     scroll: {
@@ -182,27 +180,17 @@ async function runScenario(cdp, httpPort, kind, hit) {
       scrollHeight: scrollSeries.scrollHeight,
       maxDomRows: Math.max(...scrollSeries.steps.map((s) => s.domRows)),
       twoFrameElapsed: stats(scrollSeries.steps.map((s) => s.elapsed)),
-      longtasks: scrollPhase.longtasks,
-      eventDurations: scrollPhase.events.filter((e) => e.name === "scroll").map((e) => e.duration),
-      errors: scrollPhase.errors,
     },
     append: {
       iterations: appendSeries.length,
       arrivals: appendSeries.length ? appendSeries[appendSeries.length - 1].arrivals : 0,
       maxDomRows: Math.max(0, ...appendSeries.map((s) => s.domRows)),
-      finalScrollHeight: appendSeries.length ? appendSeries[appendSeries.length - 1].scrollHeight : 0,
-      domCommitDurations: appendPhase.appendDurations,
-      longtasks: appendPhase.longtasks,
-      errors: appendPhase.errors,
+      domCommitMaxMs: appendPhase.appendDurations.length ? Math.max(...appendPhase.appendDurations) : 0,
     },
-    totals: {
-      arrivals: firstPhase.arrivalCount + scrollPhase.arrivalCount + appendPhase.arrivalCount,
-      longtasksAll: allLong,
-      longtasksOver100: allLong.filter((e) => e.duration > 100),
-      longtasksOver50: allLong.filter((e) => e.duration > 50),
-      eventDurationsAll: allEvents.filter((e) => e.name === "scroll").map((e) => e.duration),
-      errors: [...firstPhase.errors, ...scrollPhase.errors, ...appendPhase.errors],
-    },
+    longtasks,
+    longtasksOver100: longtasks.filter((e) => e.duration > 100).length,
+    longtasksOver50: longtasks.filter((e) => e.duration > 50).length,
+    errors,
   };
 }
 
@@ -227,15 +215,13 @@ async function main() {
   try {
     for (let r = 0; r < COLD_ROUNDS + WARM_ROUNDS; r++) {
       for (const [kind, hit] of scenarios) {
-        const rec = await runScenario(cdp, httpPort, kind, hit);
-        rec.round = r + 1;
-        rec.warm = r >= COLD_ROUNDS;
+        const rec = await runScenario(cdp, httpPort, r + 1, r >= COLD_ROUNDS, kind, hit);
         raw.rounds.push(rec);
         console.error("round " + rec.round + " " + rec.scenario +
           " hot=" + rec.firstWindow.arrivalToPaintMs + "ms" +
-          " maxTask=" + (rec.totals.longtasksAll.length ? Math.max(...rec.totals.longtasksAll.map((e) => e.duration)) : 0) + "ms" +
-          " >100ms=" + rec.totals.longtasksOver100.length +
-          " arrivals=" + rec.totals.arrivals);
+          " maxTask=" + (rec.longtasks.length ? Math.max(...rec.longtasks.map((e) => e.duration)) : 0) + "ms" +
+          " >100ms=" + rec.longtasksOver100 +
+          " arrivals=" + rec.append.arrivals);
       }
     }
     const warm = raw.rounds.filter((r) => r.warm);
@@ -245,9 +231,9 @@ async function main() {
       const hot = rs.map((r) => r.firstWindow.arrivalToPaintMs);
       const commit = rs.map((r) => r.firstWindow.arrivalToDomCommitMs);
       const click = rs.map((r) => r.firstWindow.clickToPaintMs);
-      const appendMax = rs.map((r) => r.append.domCommitDurations.length ? Math.max(...r.append.domCommitDurations) : 0);
+      const appendMax = rs.map((r) => r.append.domCommitMaxMs);
       const stepMax = rs.map((r) => r.scroll.twoFrameElapsed.max);
-      const taskMax = rs.map((r) => r.totals.longtasksAll.length ? Math.max(...r.totals.longtasksAll.map((e) => e.duration)) : 0);
+      const taskMax = rs.map((r) => r.longtasks.length ? Math.max(...r.longtasks.map((e) => e.duration)) : 0);
       summary[kind + "-" + hit] = {
         rounds: rs.length,
         firstWindowArrivalToPaintMs: stats(hot),
@@ -256,18 +242,19 @@ async function main() {
         maxWindowDomCommitMs: stats(appendMax),
         maxTwoFrameScrollStepMs: stats(stepMax),
         maxLongTaskMs: stats(taskMax),
-        longTasksOver100: rs.reduce((a, r) => a + r.totals.longtasksOver100.length, 0),
-        longTasksOver50: rs.reduce((a, r) => a + r.totals.longtasksOver50.length, 0),
+        longTasksOver100: rs.reduce((a, r) => a + r.longtasksOver100, 0),
+        longTasksOver50: rs.reduce((a, r) => a + r.longtasksOver50, 0),
         maxDomRows: Math.max(...rs.map((r) => Math.max(r.scroll.maxDomRows, r.append.maxDomRows))),
         mockSetupMs: stats(rs.map((r) => r.mockSetupMs)),
-        totalArrivals: stats(rs.map((r) => r.totals.arrivals)),
-        errors: rs.flatMap((r) => r.totals.errors),
+        totalArrivals: stats(rs.map((r) => r.append.arrivals)),
+        errors: rs.flatMap((r) => r.errors),
       };
     }
     raw.loadAvgEnd = os.loadavg();
     raw.summary = summary;
+    const ordered = { env: raw.env, loadAvgEnd: raw.loadAvgEnd, summary: raw.summary, rounds: raw.rounds };
     const out = process.env.PREVIEW_OUT || "/tmp/rstxt-preview-perf-results.json";
-    fs.writeFileSync(out, JSON.stringify(raw, null, 2));
+    fs.writeFileSync(out, JSON.stringify(ordered, null, 2));
     console.log(JSON.stringify(summary, null, 2));
     console.log("RAW_RESULTS " + out);
   } finally {
