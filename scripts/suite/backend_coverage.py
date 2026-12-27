@@ -73,6 +73,10 @@ import re
 import shutil
 import subprocess
 import sys
+
+# Windows defaults to cp1252 for stdio; scenario evidence carries Chinese text.
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
