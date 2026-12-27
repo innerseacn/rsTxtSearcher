@@ -468,7 +468,8 @@ impl TableFileVersion {
 /// grow past these bounds; exceeding them switches to the bounded fallback.
 #[derive(Debug, Clone, Copy)]
 pub struct TableCacheLimits {
-    /// Active versioned sessions kept in LRU order (at least the current one).
+    /// Maximum active versioned sessions kept in LRU order. Setting this to 0
+    /// keeps no session resident (reads fall back to disk).
     pub max_sessions: usize,
     /// Rows in a fully materialized workbook grid.
     pub max_grid_rows: usize,
