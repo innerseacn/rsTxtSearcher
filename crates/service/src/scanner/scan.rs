@@ -163,6 +163,7 @@ impl Scanner {
             let committed = self.commit_timed();
             self.batching = false;
             committed?;
+            progress.cancelled = true;
             progress.elapsed = start.elapsed();
             absorb_candidate_total(&total_rx, &mut progress);
             progress.refresh_eta(total_hint);

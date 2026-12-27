@@ -71,6 +71,7 @@ impl World {
             elapsed: std::time::Duration::ZERO,
             eta: None,
             done: false,
+            cancelled: false,
         };
         self.scanner
             .scan(roots, |p| last = p.clone())

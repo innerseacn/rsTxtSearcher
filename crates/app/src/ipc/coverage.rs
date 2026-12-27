@@ -140,6 +140,14 @@ pub fn scan_now(state: State<'_, AppState>) -> Result<bool, String> {
     Ok(slot.as_ref().map(|s| s.scan_now()).unwrap_or(false))
 }
 
+/// #345: cancel the current scan round without shutting down watcher/scheduler.
+/// Returns whether a scan was in progress.
+#[tauri::command]
+pub fn cancel_scan(state: State<'_, AppState>) -> Result<bool, String> {
+    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+    Ok(slot.as_ref().map(|s| s.cancel_scan()).unwrap_or(false))
+}
+
 /// One unlock attempt's result. `indexed` is what the UI keys on (refresh the
 /// panel, the file is searchable now); `outcome` carries the scanner's raw
 /// verdict for the other cases.

@@ -18,6 +18,18 @@ impl Service {
         self.spawn_scan()
     }
 
+    /// #345: cancel only the current scan round (global + in-place libraries),
+    /// keeping whatever was already committed. Never takes the scanner mutex
+    /// (held for the whole round by the scan thread), so it returns at once;
+    /// returns false when no scan is running. Watcher/scheduler are untouched.
+    pub fn cancel_scan(&self) -> bool {
+        if !self.scanning.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.scan_cancel.store(true, Ordering::SeqCst);
+        true
+    }
+
     /// #201 阶段 1：启动时建好的就地索引库（`local_index_roots` 的顺序）。
     /// 阶段 1 不路由查询；暴露出来是为了让单测与阶段 2 能核验落盘布局与句柄。
     pub fn local_indexes(&self) -> &[LocalIndex] {
@@ -105,6 +117,9 @@ impl Service {
         if self.scanning.swap(true, Ordering::SeqCst) {
             return false; // coalesce with the running scan
         }
+        // #345: this round owns `scan_cancel`; clear any latch left by a
+        // previous cancel/shutdown before the scan thread starts.
+        self.scan_cancel.store(false, Ordering::SeqCst);
         let scanner = self.scanner.clone();
         let roots = self.global_roots.clone();
         let locals: Vec<(PathBuf, Arc<Mutex<Scanner>>)> = self
@@ -119,7 +134,19 @@ impl Service {
             .name("rstxt-scan".into())
             .spawn({
                 let stop = self.stop.clone();
-                move || run_scan(&scanner, &roots, &locals, &scanning, &progress, &cb, &stop)
+                let scan_cancel = self.scan_cancel.clone();
+                move || {
+                    run_scan(
+                        &scanner,
+                        &roots,
+                        &locals,
+                        &scanning,
+                        &progress,
+                        &cb,
+                        &stop,
+                        &scan_cancel,
+                    )
+                }
             })
             .expect("spawn scan thread");
         let mut slot = self.scan_thread.lock().unwrap_or_else(PoisonError::into_inner);
@@ -138,6 +165,10 @@ impl Service {
     /// build the replacement service.
     pub(super) fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // #345: a running scan polls `stop || scan_cancel` through one fused
+        // flag, so latching here guarantees shutdown wins even if a scheduler
+        // job races the stop flag.
+        self.scan_cancel.store(true, Ordering::SeqCst);
         if let Some(w) = self.watcher.take() {
             w.stop();
         }

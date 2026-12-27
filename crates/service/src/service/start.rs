@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use rstxt_core::indexer::Indexer;
 use rstxt_core::registry::Registry;
 use rstxt_core::rootset;
@@ -124,6 +125,7 @@ impl Service {
         let scanning = Arc::new(AtomicBool::new(false));
         let last_progress = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
+        let scan_cancel = Arc::new(AtomicBool::new(false));
         let on_progress: ProgressFn = Arc::new(on_progress);
 
         // #201 阶段 1：主库照旧（上面那套 index/ + meta.db 逐字节不变）；
@@ -186,6 +188,7 @@ impl Service {
             let sched_roots = global_roots.clone();
             let sched_cb = on_progress.clone();
             let sched_stop = stop.clone();
+            let sched_cancel = scan_cancel.clone();
             let sched_locals = local_scan_targets.clone();
             move || {
                 if sched_stop.load(Ordering::SeqCst) {
@@ -194,6 +197,13 @@ impl Service {
                 if sched_scanning.swap(true, Ordering::SeqCst) {
                     return; // coalesce with a running scan
                 }
+                // #345: reset the per-round cancel flag only after winning
+                // `scanning` and confirming shutdown is not in progress.
+                if sched_stop.load(Ordering::SeqCst) {
+                    sched_scanning.store(false, Ordering::SeqCst);
+                    return;
+                }
+                sched_cancel.store(false, Ordering::SeqCst);
                 run_scan(
                     &sched_scanner,
                     &sched_roots,
@@ -202,6 +212,7 @@ impl Service {
                     &sched_progress,
                     &sched_cb,
                     &sched_stop,
+                    &sched_cancel,
                 );
             }
         });
@@ -217,6 +228,7 @@ impl Service {
             watch_log,
             scheduler: Some(scheduler),
             stop,
+            scan_cancel,
             failed_cache: Mutex::new(FailedSnapshot::default()),
             local_indexes,
             local_roots,
@@ -232,14 +244,17 @@ impl Service {
 }
 
 /// Assumes `scanning` is already true (set by the caller); always clears it.
-/// `stop` is the service-wide cancel flag: a shutdown ends the scan within
-/// one file (票 #55) instead of waiting for every remaining file.
+/// `stop` is the service-wide shutdown flag (票 #55); `scan_cancel` is the
+/// #345 per-round user cancel flag. Both cancel the entire round (global +
+/// in-place libraries) via one fused flag polled at every walk entry; neither
+/// is set by a takeover of `scanning` so they stay distinct.
 ///
 /// #201 stage 4: the global library is scanned first (with every configured
 /// in-place root excluded by the scanner's `local_roots` backstop), then each
 /// built in-place library scans its own root into its own index/meta.db. The
 /// `scanning` flag spans the whole sequence, so status/progress callers never
 /// see a half-finished middle state.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_scan(
     scanner: &Arc<Mutex<Scanner>>,
     roots: &[PathBuf],
@@ -247,8 +262,29 @@ pub(super) fn run_scan(
     scanning: &AtomicBool,
     store: &Mutex<Option<ScanProgress>>,
     cb: &ProgressFn,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
+    scan_cancel: &Arc<AtomicBool>,
 ) {
+    // `scan_cancellable` and its parallel candidate pre-scan poll a single
+    // AtomicBool. Fuse `stop || scan_cancel` into `cancel` through a short
+    // relay thread; it stops as soon as the round ends or either flag latches.
+    let cancel = Arc::new(AtomicBool::new(
+        stop.load(Ordering::SeqCst) || scan_cancel.load(Ordering::SeqCst),
+    ));
+    let relay = {
+        let c = Arc::clone(&cancel);
+        let stop = Arc::clone(stop);
+        let scan_cancel = Arc::clone(scan_cancel);
+        std::thread::spawn(move || {
+            while !c.load(Ordering::Relaxed) {
+                if stop.load(Ordering::SeqCst) || scan_cancel.load(Ordering::SeqCst) {
+                    c.store(true, Ordering::SeqCst);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
     let emit = |p: &ScanProgress| {
         *store.lock().unwrap_or_else(PoisonError::into_inner) = Some(p.clone());
         cb(p);
@@ -258,14 +294,14 @@ pub(super) fn run_scan(
         // #319/#324: the real batch boundary is here, not at commit() — the
         // watcher and the 200-op gate also commit and would kill a plugin.
         guard.begin_plugin_batch();
-        let result = guard.scan_cancellable(roots, stop, &emit);
+        let result = guard.scan_cancellable(roots, &cancel, &emit);
         guard.end_plugin_batch();
         if let Ok(final_progress) = result {
             emit(&final_progress);
         }
     }
     for (root, local) in locals {
-        if stop.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::SeqCst) {
             break;
         }
         let mut guard = local.lock().unwrap_or_else(PoisonError::into_inner);
@@ -273,12 +309,27 @@ pub(super) fn run_scan(
         // host starts lazily on the first claimed file and stops when this
         // scan returns.
         guard.begin_plugin_batch();
-        let result = guard.scan_cancellable(std::slice::from_ref(root), stop, &emit);
+        let result = guard.scan_cancellable(std::slice::from_ref(root), &cancel, &emit);
         guard.end_plugin_batch();
         if let Ok(final_progress) = result {
             emit(&final_progress);
         }
     }
+    // A cancel arriving between two library passes has no `scan_cancellable`
+    // branch to emit the terminal progress; synthesize it so the UI still
+    // hides the bar and shows the cancelled hint.
+    if cancel.load(Ordering::SeqCst) {
+        let slot = store.lock().unwrap_or_else(PoisonError::into_inner);
+        let needs_emit = slot.as_ref().is_none_or(|p| !p.cancelled && !p.done);
+        if needs_emit {
+            let mut p = slot.clone().unwrap_or_default();
+            p.cancelled = true;
+            drop(slot);
+            emit(&p);
+        }
+    }
+    cancel.store(true, Ordering::SeqCst);
+    let _ = relay.join();
     scanning.store(false, Ordering::SeqCst);
 }
 

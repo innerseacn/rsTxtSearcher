@@ -39,6 +39,11 @@ pub struct ScanProgress {
     /// count. `None` when the denominator is 0 or all work is done (票 #209).
     pub eta: Option<Duration>,
     pub done: bool,
+    /// #345: true when this pass ended through a cancel point (user cancel or
+    /// shutdown) rather than a complete walk. `done` stays false; the UI hides
+    /// the progress bar on either terminal flag but only shows the cancelled
+    /// status hint when this is true.
+    pub cancelled: bool,
 }
 
 impl ScanProgress {
@@ -57,6 +62,7 @@ impl ScanProgress {
             elapsed: Duration::ZERO,
             eta: None,
             done: false,
+            cancelled: false,
         }
     }
 

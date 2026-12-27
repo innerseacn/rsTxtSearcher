@@ -93,6 +93,7 @@ pub fn run() {
             ipc::coverage::unindexed_summary,
             ipc::coverage::unindexed_files,
             ipc::coverage::scan_now,
+            ipc::coverage::cancel_scan,
             ipc::coverage::unlock_file,
             ipc::coverage::reparse_group,
             ipc::storage::data_dir,

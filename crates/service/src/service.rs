@@ -88,6 +88,10 @@ pub struct Service {
     watch_log: PathBuf,
     scheduler: Option<Scheduler>,
     stop: Arc<AtomicBool>,
+    /// #345: per-round user cancel flag, distinct from `stop` (shutdown also
+    /// stops watcher/scheduler). Reset when each round wins `scanning`, so a
+    /// cancelled round never poisons the next one.
+    scan_cancel: Arc<AtomicBool>,
     /// Cached failure snapshot; see [`FailedSnapshot`].
     failed_cache: Mutex<FailedSnapshot>,
     /// #201 阶段 1：建好的就地索引库，空 vec 表示 config 没有标记任何 root。

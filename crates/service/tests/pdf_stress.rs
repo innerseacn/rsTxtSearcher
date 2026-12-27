@@ -87,6 +87,7 @@ impl World {
             elapsed: Duration::ZERO,
             eta: None,
             done: false,
+            cancelled: false,
         };
         self.scanner.scan(&roots, |p| last = p.clone()).expect("scan runs");
         self.reader.reload().unwrap();

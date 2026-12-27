@@ -55,6 +55,9 @@ fn cancelled_scan_stops_early_and_keeps_registry_rows() {
     assert!(full.done, "the first scan is a normal, complete one");
     let registered = scanner.registry().list().unwrap().len();
     assert_eq!(registered, 50);
+    // A deleted file must survive a cancelled pass: `seen` is incomplete, so
+    // the deletion sweep is skipped until the next complete scan (#345).
+    fs::remove_file(root.join("f49.txt")).unwrap();
 
     // Cancel on the first progress tick, i.e. right after the walk starts.
     let stop = AtomicBool::new(false);
@@ -72,6 +75,10 @@ fn cancelled_scan_stops_early_and_keeps_registry_rows() {
         "a cancelled scan must not report done: the UI hides the progress bar on done"
     );
     assert!(
+        partial.cancelled,
+        "#345: a cancelled pass reports cancelled so the UI shows the cancelled hint"
+    );
+    assert!(
         partial.files_seen < 50,
         "the cancel point must cut the walk short, saw {} of 50 files",
         partial.files_seen
@@ -80,6 +87,10 @@ fn cancelled_scan_stops_early_and_keeps_registry_rows() {
         scanner.registry().list().unwrap().len(),
         registered,
         "a cancelled scan must not sweep deletions from an incomplete walk"
+    );
+    assert!(
+        scanner.registry().list().unwrap().iter().any(|r| r.path.ends_with("f49.txt")),
+        "the deleted file's row stays until a complete scan cleans it"
     );
     assert!(
         !ticks.lock().unwrap().is_empty(),
@@ -198,6 +209,86 @@ fn progress_reports_done_and_counts_across_a_rescan() {
             .any(|p| p.done && p.files_indexed == 2),
         "the rescan must report done with 2 newly indexed files: {:?}",
         ticks.lock().unwrap()
+    );
+
+    drop(service);
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// #345: `cancel_scan` stops only the current round, never the watcher or
+/// scheduler, and resets its flag for the next round. It also never takes the
+/// scanner mutex, so it returns while the scan thread owns it.
+#[test]
+fn cancel_scan_ends_only_the_current_round_and_next_scan_completes() {
+    let base = world("cancel-round");
+    let root = base.join("root");
+    write_files(&root, 2000);
+
+    let cfg = Config {
+        include_roots: vec![root.clone()],
+        ..Default::default()
+    };
+    let ticks: Arc<Mutex<Vec<ScanProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = ticks.clone();
+    let service = Service::start_in(cfg, vec![root.clone()], &base, move |p| {
+        log.lock().unwrap().push(p.clone());
+    })
+    .expect("start");
+
+    assert!(
+        matches!(service.status(), ServiceStatus::Scanning(_)),
+        "initial scan is in flight"
+    );
+    let started = Instant::now();
+    assert!(service.cancel_scan(), "a running scan must be cancellable");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancel_scan must not wait for the scanner mutex"
+    );
+    assert!(
+        service.wait_idle(Duration::from_secs(15)),
+        "cancelled scan ends promptly"
+    );
+    let seen = ticks
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p.files_seen)
+        .max()
+        .unwrap_or(0);
+    assert!(seen < 2000, "cancel cut the walk short, saw {seen} of 2000");
+    assert!(
+        ticks.lock().unwrap().iter().any(|p| p.cancelled && !p.done),
+        "terminal progress reports cancelled: {:?}",
+        ticks.lock().unwrap()
+    );
+    assert!(!service.cancel_scan(), "no scan in flight now");
+    assert!(
+        matches!(service.status(), ServiceStatus::Watching),
+        "watcher survives a cancelled round"
+    );
+
+    // Next round must be unaffected by the per-round cancel flag: it finishes
+    // the remaining files and reports done.
+    ticks.lock().unwrap().clear();
+    assert!(service.scan_now(), "next scan starts");
+    assert!(service.wait_idle(Duration::from_secs(30)), "next scan completes");
+    assert!(
+        ticks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.done && !p.cancelled),
+        "the next round is a complete scan, not cancelled"
+    );
+    assert_eq!(
+        rstxt_core::registry::Registry::open(&base.join("meta.db"))
+            .unwrap()
+            .list()
+            .unwrap()
+            .len(),
+        2000,
+        "all files are indexed after the continued round"
     );
 
     drop(service);

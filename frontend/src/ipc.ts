@@ -55,6 +55,8 @@ export interface Progress {
   elapsed_secs: number;
   eta_secs: number | null;
   done: boolean;
+  /** #345: pass ended through a cancel point; hides the bar and shows the status hint. */
+  cancelled: boolean;
 }
 
 export interface Status {
@@ -330,6 +332,9 @@ export const platform = (): Promise<string> => invoke("platform");
 export const serviceStatus = (): Promise<Status> => invoke("service_status");
 
 export const scanNow = (): Promise<boolean> => invoke("scan_now");
+
+/** #345: cancel only the current scan round; returns whether a scan was running. */
+export const cancelScan = (): Promise<boolean> => invoke("cancel_scan");
 
 /** One unlock attempt's result (#130): `indexed` is what the UI keys on
  *  (the file is searchable now); `outcome` is the scanner's raw verdict. */

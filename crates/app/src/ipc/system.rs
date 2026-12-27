@@ -24,6 +24,8 @@ pub struct ProgressOut {
     pub elapsed_secs: f64,
     pub eta_secs: Option<f64>,
     pub done: bool,
+    /// #345: pass ended through a cancel point (user cancel or shutdown).
+    pub cancelled: bool,
 }
 
 impl From<&ScanProgress> for ProgressOut {
@@ -41,6 +43,7 @@ impl From<&ScanProgress> for ProgressOut {
             elapsed_secs: p.elapsed.as_secs_f64(),
             eta_secs: p.eta.map(|d| d.as_secs_f64()),
             done: p.done,
+            cancelled: p.cancelled,
         }
     }
 }
@@ -185,6 +188,12 @@ mod tests {
         assert_eq!(out.elapsed_secs, 3.0);
         assert_eq!(out.eta_secs, Some(9.0));
         assert!(out.done);
+        assert!(!out.cancelled);
+        let cancelled = ProgressOut::from(&ScanProgress {
+            cancelled: true,
+            ..Default::default()
+        });
+        assert!(cancelled.cancelled);
         let st = StatusOut::new(&ServiceStatus::Scanning(p), 3, (5, 2));
         assert_eq!(st.state, "scanning");
         assert!(st.progress.is_some());

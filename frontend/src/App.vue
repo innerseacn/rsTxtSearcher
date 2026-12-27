@@ -48,6 +48,7 @@
   <div id="progress-bar" :hidden="!progress">
     <div id="progress-fill" :class="progressFillClass" :style="{ width: progressWidth }"></div>
     <span id="progress-text">{{ progressText }}</span>
+    <button id="progress-cancel" type="button" :disabled="cancellingScan" :title="tr('cancelScan')" :aria-label="tr('cancelScan')" @click="onCancelScan">{{ tr("cancelScan") }}</button>
   </div>
 
   <div id="content" ref="contentEl">
@@ -142,6 +143,7 @@
             <span id="search-overlay-text" role="status" aria-live="polite">{{ tr("searching") }}</span>
           </div>
         </div>
+        <div id="result-action-err" role="alert" :hidden="!resultActionError">{{ resultActionError }}</div>
       </div>
       <div id="result-meta">{{ metaText }}</div>
     </section>
@@ -163,17 +165,22 @@
   <footer id="status-bar">
     <span id="status-state">{{ statusText }}</span>
     <button id="failed-badge" ref="failedBadgeEl" type="button" :hidden="!badgeVisible" :class="{ active: failuresOpen }" :aria-expanded="failuresOpen ? 'true' : 'false'" @click="toggleFailures">{{ badgeText }}</button>
+    <button id="resume-scan" type="button" :hidden="cancelledCount === null" @click="onResumeScan">{{ tr("resumeScan") }}</button>
   </footer>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import {
+  cancelScan,
   configGet,
   explain,
   onLaunchRequest,
   onProgress,
+  openFile,
   pendingLaunch,
+  revealDir,
+  scanNow,
   serviceStatus,
   type LaunchMessage,
   type Progress,
@@ -210,6 +217,8 @@ import FailuresPanel from "./components/FailuresPanel.vue";
 import PreviewPane from "./components/PreviewPane.vue";
 import { previewPanelDefaultOpenPref, previewWrapPref } from "./ui-prefs";
 import { traced } from "./search-profile";
+import { CANCEL_NOTICE_MS, cancelNoticeText, cancellingText, resolveProgressEvent } from "./scan-cancel";
+import { resultActionErrorText, type ResultAction } from "./result-actions";
 
 type FilterTab = "name" | "kind" | "time";
 const tabs: { id: FilterTab; key: TKey }[] = [
@@ -286,6 +295,9 @@ const failuresOpen = ref(false);
 const failuresClosing = ref(false);
 
 const progress = ref<Progress | null>(null);
+const cancellingScan = ref(false);
+const cancelledCount = ref<number | null>(null);
+let cancelNoticeTimer: number | undefined;
 const statusState = ref<Status["state"] | "">("");
 const statusFailed = ref(0);
 const statusUnsupported = ref(0);
@@ -297,6 +309,17 @@ let explainSeq = 0;
 
 const overlayShown = ref(false);
 let overlayTimer: number | undefined;
+
+const resultActionError = ref("");
+async function onResultAction(action: ResultAction, path: string): Promise<void> {
+  resultActionError.value = "";
+  try {
+    if (action === "openFile") await openFile(path);
+    else await revealDir(path);
+  } catch (e) {
+    resultActionError.value = resultActionErrorText(action, e);
+  }
+}
 
 let table: VirtualTable | null = null;
 const previewRef = ref<{ open: (path: string, ext: string, mode?: "text" | "table") => Promise<void> } | null>(null);
@@ -404,6 +427,7 @@ const metaText = computed(() => {
 
 watch(() => state.query, (v) => {
   if (v !== draft.value) draft.value = v;
+  resultActionError.value = "";
 });
 watch(() => state.filters.name, (v) => {
   if (v !== nameDraft.value) nameDraft.value = v;
@@ -467,6 +491,7 @@ const feedbackVisible = computed(() => {
 
 const statusText = computed(() => {
   langTick.value;
+  if (cancelledCount.value !== null) return cancelNoticeText(cancelledCount.value);
   if (statusState.value === "") return "";
   if (statusState.value === "scanning") return t("stateScanning");
   if (statusState.value === "watching") return t("stateWatching");
@@ -490,6 +515,7 @@ const progressWidth = computed(() => {
 });
 const progressText = computed(() => {
   langTick.value;
+  if (cancellingScan.value) return cancellingText();
   const p = progress.value;
   if (!p) return "";
   const eta = p.eta_secs != null ? t("etaSuffix", { s: Math.ceil(p.eta_secs) }) : "—";
@@ -694,8 +720,43 @@ async function renderStatus(): Promise<void> {
     console.error("status failed", e);
   }
 }
+function showCancelNotice(indexed: number): void {
+  cancelledCount.value = indexed;
+  window.clearTimeout(cancelNoticeTimer);
+  cancelNoticeTimer = window.setTimeout(() => {
+    cancelNoticeTimer = undefined;
+    cancelledCount.value = null;
+  }, CANCEL_NOTICE_MS);
+}
 function onProgressEvent(p: Progress): void {
-  progress.value = p.done ? null : p;
+  const outcome = resolveProgressEvent(p);
+  if (outcome.kind === "running") {
+    progress.value = outcome.progress;
+    return;
+  }
+  progress.value = null;
+  cancellingScan.value = false;
+  if (outcome.kind === "cancelled") showCancelNotice(outcome.indexed);
+}
+async function onCancelScan(): Promise<void> {
+  if (cancellingScan.value || !progress.value) return;
+  cancellingScan.value = true;
+  try {
+    if (!await cancelScan()) cancellingScan.value = false;
+  } catch (e) {
+    cancellingScan.value = false;
+    console.error("cancel scan failed", e);
+  }
+}
+async function onResumeScan(): Promise<void> {
+  cancelledCount.value = null;
+  window.clearTimeout(cancelNoticeTimer);
+  cancelNoticeTimer = undefined;
+  try {
+    await scanNow();
+  } catch (e) {
+    console.error("resume scan failed", e);
+  }
 }
 function applyLaunchMessage(message: LaunchMessage): void {
   if (message.kind === "search") {
@@ -906,13 +967,18 @@ onMounted(async () => {
     console.error("config load failed", e);
   }
   applyStaticText();
-  table = new VirtualTable((idx) => {
-    patch({ selectedIndex: idx });
-    table?.render();
-    updateEmpty();
-    const hit = state.rows[idx];
-    void previewRef.value?.open(hit?.path ?? "", hit?.ext ?? "");
-  });
+  table = new VirtualTable(
+    (idx) => {
+      patch({ selectedIndex: idx });
+      table?.render();
+      updateEmpty();
+      const hit = state.rows[idx];
+      void previewRef.value?.open(hit?.path ?? "", hit?.ext ?? "");
+    },
+    (action, path) => {
+      void onResultAction(action, path);
+    },
+  );
   table.render();
   updateEmpty();
   wireSplitter();
