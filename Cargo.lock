@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "rstxt-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "rstxt-core",
@@ -3780,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "rstxt-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rstxt-core",
  "rstxt-parsers",
@@ -3801,7 +3801,7 @@ dependencies = [
 
 [[package]]
 name = "rstxt-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jieba-rs",
  "jiff",
@@ -3816,7 +3816,7 @@ dependencies = [
 
 [[package]]
 name = "rstxt-parsers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -3839,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "rstxt-plugins"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rstxt-core",
  "rstxt-parsers",
@@ -3850,7 +3850,7 @@ dependencies = [
 
 [[package]]
 name = "rstxt-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cfb",
  "notify",

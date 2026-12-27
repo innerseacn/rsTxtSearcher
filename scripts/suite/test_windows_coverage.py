@@ -57,7 +57,7 @@ GOOD_CONTEXT = {
     wc.CTX_BG_KEY + r"\command": {"": '"' + EXE + r'" --path "%V"'},
 }
 GOOD_UNINSTALL_ENTRY = {
-    wc.UNINSTALL_KEY: {"DisplayName": "rsTxtSearcher", "DisplayVersion": "0.1.0"},
+    wc.UNINSTALL_KEY: {"DisplayName": "rsTxtSearcher", "DisplayVersion": "0.2.0"},
 }
 GOOD_AUTOSTART = {wc.AUTOSTART_RUN_KEY: {"rsTxtSearcher": '"' + EXE + '" --autostart'}}
 
