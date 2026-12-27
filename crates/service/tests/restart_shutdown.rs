@@ -96,6 +96,7 @@ fn cancelled_scan_stops_early_and_keeps_registry_rows() {
         !ticks.lock().unwrap().is_empty(),
         "the cancelled scan still reports progress"
     );
+    assert!(partial.cancellable, "#348: scan_cancellable reports cancellable");
 
     drop(scanner);
     let _ = fs::remove_dir_all(&base);
@@ -261,6 +262,10 @@ fn cancel_scan_ends_only_the_current_round_and_next_scan_completes() {
         ticks.lock().unwrap().iter().any(|p| p.cancelled && !p.done),
         "terminal progress reports cancelled: {:?}",
         ticks.lock().unwrap()
+    );
+    assert!(
+        ticks.lock().unwrap().iter().all(|p| p.cancellable),
+        "#348: every scan progress tick is cancellable, so the UI can show the button"
     );
     assert!(!service.cancel_scan(), "no scan in flight now");
     assert!(

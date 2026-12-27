@@ -5,6 +5,7 @@ import { setLang } from "../src/i18n.ts";
 import type { Progress } from "../src/ipc.ts";
 import {
   CANCEL_NOTICE_MS,
+  canCancelProgress,
   cancelNoticeText,
   cancellingText,
   resolveProgressEvent,
@@ -24,6 +25,7 @@ const base: Progress = {
   eta_secs: 12,
   done: false,
   cancelled: false,
+  cancellable: true,
 };
 
 test("cancelled and done are terminal: neither keeps the progress bar visible", () => {
@@ -38,6 +40,22 @@ test("cancelled and done are terminal: neither keeps the progress bar visible", 
     resolveProgressEvent({ ...base, done: true, cancelled: true, files_indexed: 5 }).kind,
     "cancelled"
   );
+});
+
+test("#348: cancel button visibility follows the progress source, not status polling", () => {
+  // A normal scan round is cancellable while running.
+  assert.equal(canCancelProgress(base), true);
+  // Plugin old-file re-extraction reuses scan_progress but has no cancel point.
+  const reextract: Progress = { ...base, cancellable: false, files_total: 12 };
+  assert.equal(canCancelProgress(reextract), false);
+  assert.deepEqual(resolveProgressEvent(reextract), { kind: "running", progress: reextract });
+  assert.deepEqual(resolveProgressEvent({ ...reextract, done: true }), { kind: "done" });
+  // Terminal events never leave the button visible, whatever the source.
+  assert.equal(canCancelProgress(null), false);
+  assert.equal(canCancelProgress({ ...base, done: true }), false);
+  assert.equal(canCancelProgress({ ...base, cancelled: true }), false);
+  assert.equal(canCancelProgress({ ...reextract, done: true }), false);
+  assert.equal(canCancelProgress({ ...reextract, cancelled: true }), false);
 });
 
 test("cancelled status hint and cancelling label render in zh and en", () => {

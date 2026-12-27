@@ -18,6 +18,13 @@ export function resolveProgressEvent(p: Progress): ProgressEventOutcome {
   return { kind: "running", progress: p };
 }
 
+/** #348: only a running full scan round has a cancel point. Plugin
+ *  re-extraction emits progress with `cancellable: false`; checking the event
+ *  itself avoids the 3-second status-poll race. */
+export function canCancelProgress(p: Progress | null): boolean {
+  return p !== null && p.cancellable && !p.done && !p.cancelled;
+}
+
 export function cancellingText(): string {
   return t("cancellingScan");
 }

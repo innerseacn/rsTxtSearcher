@@ -150,14 +150,6 @@ impl Service {
                 ),
             }
         }
-        // Scan targets = only the libraries that actually built; every
-        // configured root (incl. skipped ones) is already refused by the
-        // global scanner's `local_roots` backstop above.
-        let local_scan_targets: Vec<(PathBuf, Arc<Mutex<Scanner>>)> = local_indexes
-            .iter()
-            .map(|l| (l.root.clone(), Arc::clone(&l.scanner)))
-            .collect();
-
         // 票 #99: `watch_enabled = false` starts the service without a watcher;
         // the scheduler and the initial scan are untouched, so the index still
         // gets built — changes just wait for a scan instead of an event.
@@ -181,43 +173,7 @@ impl Service {
             None
         };
 
-        let scheduler = Scheduler::start(cfg.scan_interval.duration(), {
-            let sched_scanner = scanner.clone();
-            let sched_scanning = scanning.clone();
-            let sched_progress = last_progress.clone();
-            let sched_roots = global_roots.clone();
-            let sched_cb = on_progress.clone();
-            let sched_stop = stop.clone();
-            let sched_cancel = scan_cancel.clone();
-            let sched_locals = local_scan_targets.clone();
-            move || {
-                if sched_stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                if sched_scanning.swap(true, Ordering::SeqCst) {
-                    return; // coalesce with a running scan
-                }
-                // #345: reset the per-round cancel flag only after winning
-                // `scanning` and confirming shutdown is not in progress.
-                if sched_stop.load(Ordering::SeqCst) {
-                    sched_scanning.store(false, Ordering::SeqCst);
-                    return;
-                }
-                sched_cancel.store(false, Ordering::SeqCst);
-                run_scan(
-                    &sched_scanner,
-                    &sched_roots,
-                    &sched_locals,
-                    &sched_scanning,
-                    &sched_progress,
-                    &sched_cb,
-                    &sched_stop,
-                    &sched_cancel,
-                );
-            }
-        });
-
-        let service = Service {
+        let mut service = Service {
             scanner,
             roots,
             scanning,
@@ -226,7 +182,7 @@ impl Service {
             scan_thread: Mutex::new(None),
             watcher,
             watch_log,
-            scheduler: Some(scheduler),
+            scheduler: None,
             stop,
             scan_cancel,
             failed_cache: Mutex::new(FailedSnapshot::default()),
@@ -236,10 +192,60 @@ impl Service {
             plugin_host,
         };
 
+        service.scheduler = Some(Scheduler::start(
+            cfg.scan_interval.duration(),
+            service.scheduler_job(),
+        ));
+
         // initial full scan: flag flips synchronously, so status() never
         // reports Watching before the first scan has been scheduled
         service.spawn_scan();
         Ok(service)
+    }
+
+    /// #348: the periodic scheduler's job, shared with unit tests so they can
+    /// drive a short-interval scheduler through the exact production path.
+    pub(super) fn scheduler_job(&self) -> impl Fn() + Send + 'static {
+        let sched_scanner = Arc::clone(&self.scanner);
+        let sched_scanning = Arc::clone(&self.scanning);
+        let sched_progress = Arc::clone(&self.last_progress);
+        let sched_roots = self.global_roots.clone();
+        let sched_cb = Arc::clone(&self.on_progress);
+        let sched_stop = Arc::clone(&self.stop);
+        let sched_cancel = Arc::clone(&self.scan_cancel);
+        let sched_locals = self
+            .local_indexes
+            .iter()
+            .map(|l| (l.root.clone(), Arc::clone(&l.scanner)))
+            .collect::<Vec<_>>();
+        move || {
+            if sched_stop.load(Ordering::SeqCst) {
+                return;
+            }
+            if sched_scanning.swap(true, Ordering::SeqCst) {
+                return; // coalesce with a running scan
+            }
+            // #345: reset the per-round cancel flag only after winning
+            // `scanning` and confirming shutdown is not in progress.
+            if sched_stop.load(Ordering::SeqCst) {
+                sched_scanning.store(false, Ordering::SeqCst);
+                return;
+            }
+            sched_cancel.store(false, Ordering::SeqCst);
+            // #348: never expose a stale non-cancellable progress snapshot from
+            // a plugin re-extract as the opening state of a scan round.
+            Service::reset_progress(&sched_progress);
+            run_scan(
+                &sched_scanner,
+                &sched_roots,
+                &sched_locals,
+                &sched_scanning,
+                &sched_progress,
+                &sched_cb,
+                &sched_stop,
+                &sched_cancel,
+            );
+        }
     }
 }
 

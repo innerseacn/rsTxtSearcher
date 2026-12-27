@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::scheduler::Scheduler;
 use rstxt_core::registry::{FileRecord, FileStatus, Registry, UnsupportedFile};
 use rstxt_core::rootset;
 use rstxt_core::unindexed::UnindexedGroup;
@@ -767,6 +769,229 @@ extensions = ["png"]
     let res = rx.recv_timeout(Duration::from_secs(2)).expect("must answer promptly");
     assert!(matches!(res, Err(ReparseError::Busy)));
     held.join().unwrap();
+    drop(service);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #345 / #348: shared setup for cancel-recovery tests — 2000 files so the
+/// initial scan is still in flight when cancelled, then wait for it to end.
+fn start_with_files_and_cancel(tag: &str) -> (Service, PathBuf, PathBuf, Arc<Mutex<Vec<ScanProgress>>>) {
+    let base = std::env::temp_dir().join(format!("rstxt-svc-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    for i in 0..2000 {
+        std::fs::write(root.join(format!("f{i}.txt")), format!("测试正文 第{i}段 内容")).unwrap();
+    }
+    let cfg = Config {
+        include_roots: vec![root.clone()],
+        ..Default::default()
+    };
+    let ticks: Arc<Mutex<Vec<ScanProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&ticks);
+    let service = Service::start_in(cfg, vec![root.clone()], &base, move |p| {
+        log.lock().unwrap().push(p.clone());
+    })
+    .expect("start");
+
+    assert!(
+        matches!(service.status(), ServiceStatus::Scanning(_)),
+        "initial scan is in flight"
+    );
+    assert!(service.cancel_scan(), "running scan is cancellable");
+    assert!(service.wait_idle(Duration::from_secs(20)), "cancelled scan ends");
+    (service, root, base, ticks)
+}
+
+/// #345 / #348: after cancelling the current round, the periodic scheduler
+/// must fire the production job at its next due tick and finish a complete
+/// round — status Watching alone never proved the scheduler survived.
+#[test]
+fn cancel_then_scheduler_starts_and_completes_next_round() {
+    let (service, _root, base, ticks) = start_with_files_and_cancel("sched-cancel");
+    assert!(
+        ticks.lock().unwrap().iter().any(|p| p.cancelled && !p.done),
+        "cancelled round reports cancelled"
+    );
+    assert!(
+        ticks.lock().unwrap().iter().all(|p| p.cancellable),
+        "scan rounds report cancellable progress"
+    );
+    assert!(
+        !ticks.lock().unwrap().iter().any(|p| p.done),
+        "initial round did not complete"
+    );
+    ticks.lock().unwrap().clear();
+
+    // Config's minimum interval is 30 minutes; drive the exact production
+    // scheduler job at a short interval so the next due tick is observable.
+    let scheduler = Scheduler::start(Duration::from_millis(400), service.scheduler_job());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut completed = false;
+    while Instant::now() < deadline {
+        if ticks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.done && !p.cancelled && p.files_seen == 2000)
+        {
+            completed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    scheduler.stop();
+    assert!(
+        completed,
+        "scheduler started and finished a full next round: {:?}",
+        ticks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| (p.files_seen, p.done, p.cancelled, p.cancellable))
+            .collect::<Vec<_>>()
+    );
+    assert!(ticks.lock().unwrap().iter().all(|p| p.cancellable));
+    assert_eq!(
+        Registry::open(&base.join("meta.db")).unwrap().list().unwrap().len(),
+        2000,
+        "all files are indexed by the scheduler round"
+    );
+
+    drop(service);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #345 / #348: after cancelling the current round, the still-running watcher
+/// must actually ingest a new file and a modified file into registry + index.
+#[test]
+fn cancel_then_watcher_indexes_new_and_changed_files() {
+    let (service, root, base, ticks) = start_with_files_and_cancel("watch-cancel");
+    assert_eq!(
+        service.status(),
+        ServiceStatus::Watching,
+        "watcher survives the cancelled round"
+    );
+    ticks.lock().unwrap().clear();
+
+    // No manual scan_now: both changes must land via the watcher event path.
+    std::fs::write(root.join("watched-new.txt"), "watcheruniquealpha 新文件").unwrap();
+    std::fs::write(root.join("f0.txt"), "watcheruniquebeta 修改内容").unwrap();
+
+    let index = rstxt_core::schema::open_index_or_create(&base.join("index")).unwrap();
+    let registry = Registry::open(&base.join("meta.db")).unwrap();
+    let opts = rstxt_core::search::SearchOptions {
+        mode: rstxt_core::search::Mode::Precise,
+        limit: 100,
+        offset: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut ingested = false;
+    while Instant::now() < deadline {
+        let rows = registry.list().unwrap();
+        let reader = index.reader().unwrap();
+        let new_hit = rstxt_core::search::search_with_total(&reader, "watcheruniquealpha", &opts)
+            .unwrap()
+            .0
+            .iter()
+            .any(|h| h.path.ends_with("watched-new.txt"));
+        let mod_hit = rstxt_core::search::search_with_total(&reader, "watcheruniquebeta", &opts)
+            .unwrap()
+            .0
+            .iter()
+            .any(|h| h.path.ends_with("f0.txt"));
+        if new_hit
+            && mod_hit
+            && rows.iter().any(|r| r.path.ends_with("watched-new.txt"))
+            && rows.iter().any(|r| r.path.ends_with("f0.txt"))
+        {
+            ingested = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        ingested,
+        "watcher ingested new and modified files after cancel: {:?}",
+        ticks.lock().unwrap()
+    );
+    assert!(
+        ticks.lock().unwrap().iter().all(|p| p.cancellable),
+        "watcher progress is cancellable scan progress"
+    );
+
+    drop(service);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #348: plugin re-extraction reuses the scan_progress event but has no
+/// scanning flag and no cancel point, so its ticks are non-cancellable and
+/// cancel_scan must answer false rather than silently pretending to cancel.
+#[test]
+fn reextract_progress_is_not_cancellable_and_cancel_scan_answers_false() {
+    use rstxt_plugins::manifest::PluginManifest;
+
+    let base = std::env::temp_dir().join(format!("rstxt-svc-reextract-src-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("image.png"), b"not a real png").unwrap();
+    let cfg = Config {
+        include_roots: vec![root.clone()],
+        ..Default::default()
+    };
+    let ticks: Arc<Mutex<Vec<ScanProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&ticks);
+    let service = Service::start_in(cfg, vec![root.clone()], &base, move |p| {
+        log.lock().unwrap().push(p.clone());
+    })
+    .expect("start");
+    assert!(service.wait_idle(Duration::from_secs(10)), "initial scan ends");
+    ticks.lock().unwrap().clear();
+
+    let manifest: PluginManifest = toml::from_str(
+        r#"id = "ocr"
+version = "0.1.0"
+protocol_version = 1
+executable = "sidecar"
+[claims]
+extensions = ["png"]
+"#,
+    )
+    .unwrap();
+    let counts = service
+        .reextract_plugin(&manifest, |p| {
+            assert!(
+                !service.cancel_scan(),
+                "cancel_scan must answer false during a plugin re-extract"
+            );
+            ticks.lock().unwrap().push(p.clone());
+        })
+        .expect("reextract");
+    assert_eq!(counts.still_failed, 1);
+    let seen = ticks.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "re-extract emitted progress");
+    assert!(
+        seen.iter().all(|p| !p.cancellable),
+        "re-extract ticks must be non-cancellable: {:?}",
+        seen
+    );
+    assert!(seen.last().unwrap().done, "re-extract ends with done");
+    assert_eq!(
+        service.status(),
+        ServiceStatus::Watching,
+        "re-extract never claims the scanning state"
+    );
+
+    // A fresh scan round right after re-extract is cancellable again.
+    ticks.lock().unwrap().clear();
+    assert!(service.scan_now(), "next scan starts");
+    assert!(service.wait_idle(Duration::from_secs(10)), "next scan completes");
+    assert!(
+        ticks.lock().unwrap().iter().all(|p| p.cancellable),
+        "scan after re-extract restores cancellable progress"
+    );
+
     drop(service);
     let _ = std::fs::remove_dir_all(&base);
 }

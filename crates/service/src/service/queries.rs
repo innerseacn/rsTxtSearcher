@@ -337,10 +337,19 @@ impl Service {
                 locals.push((std::sync::Arc::clone(&local.scanner), paths));
             }
         }
+        // #348: a plugin re-extract batch is not a cancellable scan round; the
+        // control layer's `scanning` flag is never set for it. Mark every
+        // progress tick here at the emit boundary so scanner/extract.rs stays
+        // unaware of the UI cancel semantics.
+        let reextract_emit = |p: &ScanProgress| {
+            let mut p = p.clone();
+            p.cancellable = false;
+            emit(&p);
+        };
         let mut total = ReparseCounts::default();
         let mut run = |mut guard: std::sync::MutexGuard<'_, Scanner>, paths: Vec<PathBuf>| -> Result<(), ReparseError> {
             guard.begin_plugin_batch();
-            let res = guard.reextract_many_with_progress(&paths, &emit);
+            let res = guard.reextract_many_with_progress(&paths, reextract_emit);
             guard.end_plugin_batch();
             let c = res?;
             total.indexed += c.indexed;

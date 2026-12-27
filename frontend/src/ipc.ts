@@ -57,6 +57,9 @@ export interface Progress {
   done: boolean;
   /** #345: pass ended through a cancel point; hides the bar and shows the status hint. */
   cancelled: boolean;
+  /** #348: true for a cancellable full scan round, false for plugin old-file
+   *  re-extraction progress that reuses the same scan_progress event. */
+  cancellable: boolean;
 }
 
 export interface Status {

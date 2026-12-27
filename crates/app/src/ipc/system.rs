@@ -26,6 +26,9 @@ pub struct ProgressOut {
     pub done: bool,
     /// #345: pass ended through a cancel point (user cancel or shutdown).
     pub cancelled: bool,
+    /// #348: true for a cancellable full scan round, false for plugin
+    /// old-file re-extraction progress reusing the same event.
+    pub cancellable: bool,
 }
 
 impl From<&ScanProgress> for ProgressOut {
@@ -44,6 +47,7 @@ impl From<&ScanProgress> for ProgressOut {
             eta_secs: p.eta.map(|d| d.as_secs_f64()),
             done: p.done,
             cancelled: p.cancelled,
+            cancellable: p.cancellable,
         }
     }
 }
@@ -189,11 +193,22 @@ mod tests {
         assert_eq!(out.eta_secs, Some(9.0));
         assert!(out.done);
         assert!(!out.cancelled);
+        assert!(out.cancellable, "full scan progress is cancellable");
         let cancelled = ProgressOut::from(&ScanProgress {
             cancelled: true,
             ..Default::default()
         });
         assert!(cancelled.cancelled);
+        assert!(cancelled.cancellable);
+        // #348: plugin re-extract progress carries the same DTO shape but
+        // marks itself non-cancellable on every tick.
+        let reextract = ProgressOut::from(&ScanProgress {
+            cancellable: false,
+            files_total: Some(3),
+            ..Default::default()
+        });
+        assert!(!reextract.cancellable);
+        assert_eq!(reextract.files_total, Some(3));
         let st = StatusOut::new(&ServiceStatus::Scanning(p), 3, (5, 2));
         assert_eq!(st.state, "scanning");
         assert!(st.progress.is_some());
