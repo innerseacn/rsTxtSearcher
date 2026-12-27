@@ -81,22 +81,20 @@ fn system_pdf_renderer_available() -> bool {
 
 fn executable_in_dirs(name: &str, dirs: &[std::path::PathBuf]) -> bool {
     dirs.iter().any(|dir| {
-        let Ok(meta) = std::fs::metadata(dir.join(name)) else {
-            return false;
-        };
-        if !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
+        std::fs::metadata(dir.join(name))
+            .is_ok_and(|meta| meta.is_file() && executable_permission(&meta))
     })
+}
+
+#[cfg(unix)]
+fn executable_permission(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable_permission(_meta: &std::fs::Metadata) -> bool {
+    true
 }
 
 #[tauri::command]
