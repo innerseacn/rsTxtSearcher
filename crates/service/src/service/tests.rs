@@ -773,12 +773,10 @@ extensions = ["png"]
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// #345 / #348: after cancelling the current round, the periodic scheduler
-/// must fire the production job at its next due tick and finish a complete
-/// round — status Watching alone never proved the scheduler survived.
-#[test]
-fn cancel_then_scheduler_starts_and_completes_next_round() {
-    let base = std::env::temp_dir().join(format!("rstxt-svc-sched-cancel-{}", std::process::id()));
+/// #345 / #348: shared setup for cancel-recovery tests — 2000 files so the
+/// initial scan is still in flight when cancelled, then wait for it to end.
+fn start_with_files_and_cancel(tag: &str) -> (Service, PathBuf, PathBuf, Arc<Mutex<Vec<ScanProgress>>>) {
+    let base = std::env::temp_dir().join(format!("rstxt-svc-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let root = base.join("root");
     std::fs::create_dir_all(&root).unwrap();
@@ -802,6 +800,15 @@ fn cancel_then_scheduler_starts_and_completes_next_round() {
     );
     assert!(service.cancel_scan(), "running scan is cancellable");
     assert!(service.wait_idle(Duration::from_secs(20)), "cancelled scan ends");
+    (service, root, base, ticks)
+}
+
+/// #345 / #348: after cancelling the current round, the periodic scheduler
+/// must fire the production job at its next due tick and finish a complete
+/// round — status Watching alone never proved the scheduler survived.
+#[test]
+fn cancel_then_scheduler_starts_and_completes_next_round() {
+    let (service, _root, base, ticks) = start_with_files_and_cancel("sched-cancel");
     assert!(
         ticks.lock().unwrap().iter().any(|p| p.cancelled && !p.done),
         "cancelled round reports cancelled"
@@ -859,30 +866,7 @@ fn cancel_then_scheduler_starts_and_completes_next_round() {
 /// must actually ingest a new file and a modified file into registry + index.
 #[test]
 fn cancel_then_watcher_indexes_new_and_changed_files() {
-    let base = std::env::temp_dir().join(format!("rstxt-svc-watch-cancel-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let root = base.join("root");
-    std::fs::create_dir_all(&root).unwrap();
-    for i in 0..2000 {
-        std::fs::write(root.join(format!("f{i}.txt")), format!("测试正文 第{i}段 内容")).unwrap();
-    }
-    let cfg = Config {
-        include_roots: vec![root.clone()],
-        ..Default::default()
-    };
-    let ticks: Arc<Mutex<Vec<ScanProgress>>> = Arc::new(Mutex::new(Vec::new()));
-    let log = Arc::clone(&ticks);
-    let service = Service::start_in(cfg, vec![root.clone()], &base, move |p| {
-        log.lock().unwrap().push(p.clone());
-    })
-    .expect("start");
-
-    assert!(
-        matches!(service.status(), ServiceStatus::Scanning(_)),
-        "initial scan is in flight"
-    );
-    assert!(service.cancel_scan(), "running scan is cancellable");
-    assert!(service.wait_idle(Duration::from_secs(20)), "cancelled scan ends");
+    let (service, root, base, ticks) = start_with_files_and_cancel("watch-cancel");
     assert_eq!(
         service.status(),
         ServiceStatus::Watching,

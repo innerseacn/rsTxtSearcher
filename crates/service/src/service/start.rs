@@ -234,8 +234,7 @@ impl Service {
             sched_cancel.store(false, Ordering::SeqCst);
             // #348: never expose a stale non-cancellable progress snapshot from
             // a plugin re-extract as the opening state of a scan round.
-            *sched_progress.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(ScanProgress::default());
+            Service::reset_progress(&sched_progress);
             run_scan(
                 &sched_scanner,
                 &sched_roots,

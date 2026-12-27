@@ -109,9 +109,6 @@ impl Scanner {
     ) -> Result<ReparseCounts, ScanError> {
         let mut counts = ReparseCounts::default();
         let mut progress = ScanProgress::zero();
-        // #348: a plugin re-extract batch is not a cancellable scan round; the
-        // control layer's `scanning` flag is never set for it.
-        progress.cancellable = false;
         progress.files_total = Some(paths.len() as u64);
         let started = Instant::now();
         let mut last_emit = None;

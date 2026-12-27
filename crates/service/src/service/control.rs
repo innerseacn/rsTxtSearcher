@@ -113,6 +113,12 @@ impl Service {
         self.shutdown();
     }
 
+    /// #348: clear the status slot before a cancellable scan round starts, so
+    /// stale non-cancellable progress from a plugin re-extract is never exposed.
+    pub(super) fn reset_progress(slot: &Mutex<Option<ScanProgress>>) {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(ScanProgress::default());
+    }
+
     pub(super) fn spawn_scan(&self) -> bool {
         if self.scanning.swap(true, Ordering::SeqCst) {
             return false; // coalesce with the running scan
@@ -122,10 +128,7 @@ impl Service {
         self.scan_cancel.store(false, Ordering::SeqCst);
         // #348: a plugin re-extract may have left non-cancellable progress in
         // the status slot; a fresh scan round is always cancellable.
-        *self
-            .last_progress
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(ScanProgress::default());
+        Self::reset_progress(&self.last_progress);
         let scanner = self.scanner.clone();
         let roots = self.global_roots.clone();
         let locals: Vec<(PathBuf, Arc<Mutex<Scanner>>)> = self
