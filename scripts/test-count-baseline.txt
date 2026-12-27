@@ -1,4 +1,5 @@
-755
+756
+# 2026-12-27: #345 adds 1 cross-platform cancel_scan round test; measured WSL 756 (755 + 1)
 # 2026-12-27: #343 adds 1 cross-platform config test (preview_panel_default_open
 # round-trip / missing-field default); measured WSL 755 on the merged #342/#343
 # tree (754 + 1).

@@ -1,4 +1,5 @@
-754
+755
+# 2026-12-27: #345 adds 1 cross-platform cancel_scan round test; Windows 754 + 1 = 755
 # 2026-12-27: #343 adds 1 cross-platform config test; Windows 753 + 1 = 754
 # (no #[cfg(windows)] or #[cfg(unix)] branch in the new test).
 # 2026-12-26: #338 + #339 add 21 cross-platform tests; Windows 732 + 21 = 753
