@@ -212,9 +212,9 @@ const session = ref<PreviewSession | null>(null);
 const version = ref(0);
 const currentPath = ref("");
 const ext = ref("");
-/** Backend category_for_path name on the selected search Hit. */
-const category = ref("");
 const canTable = ref(false);
+/** PDF text-layer note from the backend hint (core preview_hint). */
+const isPdf = ref(false);
 const bodyEl = ref<HTMLElement | null>(null);
 const actionsError = ref("");
 const findDraft = ref("");
@@ -256,9 +256,6 @@ function syncDeriver(): void {
 
 const pathParts = computed(() => splitPreviewPath(currentPath.value));
 const dirParts = computed(() => splitPreviewDir(pathParts.value.dir));
-/** Backend hint category from preview_hint (core category_for_path), so the
- *  PDF text-layer note still appears when the search Hit carries no category. */
-const isPdf = computed(() => category.value === "pdf");
 
 const textLines = computed(() => {
   syncDeriver();
@@ -863,8 +860,8 @@ async function open(path: string, extName: string, mode?: "text" | "table"): Pro
   const view = mode ?? classification.defaultMode;
   currentPath.value = path;
   ext.value = extName;
-  category.value = hint.category;
   canTable.value = hint.canTable;
+  isPdf.value = hint.is_pdf;
   actionsError.value = "";
   findDraft.value = "";
   innerTerm.value = "";

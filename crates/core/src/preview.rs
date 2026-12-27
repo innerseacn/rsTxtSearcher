@@ -74,6 +74,10 @@ pub struct Preview {
     /// Total bytes of the file on disk, only for `source: disk`. `None` for
     /// `extract`/`snapshot` whose text is not a byte-chunked disk stream (#331).
     pub total_bytes: Option<u64>,
+    /// #349 additive hint: whether the path's bytes are the preview text
+    /// (`serves_disk_text`), independent of `source` (which may still be
+    /// `snapshot` for a disk-text path). Set by `preview_of`.
+    pub disk_text: bool,
 }
 
 /// Disk-first preview of `path`.
@@ -97,6 +101,7 @@ pub fn preview_of(reader: &tantivy::IndexReader, path: &str, offset: Option<u64>
             source: PreviewSource::Disk,
             reason: None,
             total_bytes: Some(chunk.total_bytes),
+            disk_text: serves_disk_text(path),
         },
         Err(ChunkError::NonUtf8) => {
             one_shot(reader, path, PreviewSource::Snapshot, Some(PreviewReason::NonUtf8))
@@ -164,6 +169,7 @@ fn one_shot(
         source,
         reason,
         total_bytes: None,
+        disk_text: serves_disk_text(path),
     }
 }
 
@@ -329,6 +335,11 @@ pub struct TablePreview {
     /// Total row count when known (cached session / row index); `None` on
     /// budget fallback or when the source row count is unknown (#331).
     pub total_rows: Option<usize>,
+    /// #349 additive hint: whether the path's bytes are the preview text
+    /// (`serves_disk_text`), independent of `source` (a workbook snapshot is
+    /// still `false`, a delimited-text snapshot is `true`). Set by the public
+    /// `preview_table_of` / `preview_table_cached` entry points.
+    pub disk_text: bool,
 }
 
 /// Table-window preview of `path` on one reader (the caller routes ownership).
@@ -340,6 +351,17 @@ pub struct TablePreview {
 /// [`PreviewReason`]. Every source windows — no one-shot — so scrolling past
 /// a fallback keeps working.
 pub fn preview_table_of<P: TableWindowParser>(
+    parser: &P,
+    reader: &tantivy::IndexReader,
+    path: &str,
+    offset: Option<u64>,
+) -> TablePreview {
+    let mut out = preview_table_of_inner(parser, reader, path, offset);
+    out.disk_text = serves_disk_text(path);
+    out
+}
+
+fn preview_table_of_inner<P: TableWindowParser>(
     parser: &P,
     reader: &tantivy::IndexReader,
     path: &str,
@@ -430,6 +452,7 @@ fn snapshot_window<P: TableWindowParser>(
             source: PreviewSource::Snapshot,
             reason: Some(reason),
             total_rows: None,
+            disk_text: false,
         },
     }
 }
@@ -447,6 +470,7 @@ fn from_window(
         source,
         reason,
         total_rows,
+        disk_text: false,
     }
 }
 
@@ -876,6 +900,18 @@ fn workbook_fallback<P: TableWindowParser>(
 /// source once and keep it under `TableCacheLimits`; over-budget sources use
 /// the bounded window LRU with `total_rows: None`.
 pub fn preview_table_cached<P: TableWindowParser>(
+    parser: &P,
+    reader: &tantivy::IndexReader,
+    path: &str,
+    offset: Option<u64>,
+    cache: &TablePreviewCache,
+) -> TablePreview {
+    let mut out = preview_table_cached_inner(parser, reader, path, offset, cache);
+    out.disk_text = serves_disk_text(path);
+    out
+}
+
+fn preview_table_cached_inner<P: TableWindowParser>(
     parser: &P,
     reader: &tantivy::IndexReader,
     path: &str,
@@ -1507,7 +1543,27 @@ mod tests {
                 if *disk_text { PreviewSource::Disk } else { PreviewSource::Extract },
                 "{name}: preview_of must follow serves_disk_text"
             );
+            assert_eq!(out.disk_text, *disk_text, "{name}: core Preview carries the hint");
         }
+        // Snapshots keep the path's disk_text classification: delimited text
+        // stays disk-backed, a binary workbook snapshot does not (#349).
+        let table_reader = preview_reader("hint-table-index", &[]);
+        let csv = preview_table_of(
+            &TestTableParser,
+            &table_reader,
+            &dir.join("a.csv").to_string_lossy(),
+            None,
+        );
+        assert_eq!(csv.source, PreviewSource::Disk);
+        assert!(csv.disk_text);
+        let et = preview_table_of(
+            &TestTableParser,
+            &table_reader,
+            &dir.join("a.et").to_string_lossy(),
+            None,
+        );
+        assert_eq!(et.source, PreviewSource::Snapshot);
+        assert!(!et.disk_text);
     }
 
     // ---- table preview seam (票 #305/#311): same taxonomy, one pipeline ----
@@ -1658,6 +1714,7 @@ mod tests {
         let out = preview_table_of(&TestTableParser, &reader, &p, None);
         assert_eq!(out.source, PreviewSource::Snapshot);
         assert_eq!(out.reason, Some(PreviewReason::Unreadable));
+        assert!(out.disk_text, "a delimited snapshot stays disk-text classified");
         assert_eq!(out.rows, table_grid(&[&["a", "b"]]));
     }
 

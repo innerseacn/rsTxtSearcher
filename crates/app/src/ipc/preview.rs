@@ -1,7 +1,7 @@
 #[cfg(test)]
 use rstxt_core::library_set::LibrarySet;
 use rstxt_core::preview::{
-    preview_table_cached, serves_disk_text, Preview as CorePreview,
+    preview_table_cached, Preview as CorePreview,
     PreviewHint as CorePreviewHint, PreviewReason as CorePreviewReason,
     PreviewSource as CorePreviewSource, TablePreview as CoreTablePreview,
     TableRows, TableWindowParser, WorkbookGrid,
@@ -209,12 +209,11 @@ where
     let generation = next_preview_generation(state, &path, PreviewKind::Text)?;
     let reader = acquire_preview_reader(state, &path)?;
     let session = path.clone();
-    let disk_text = serves_disk_text(&path);
     let core = gated_preview(state, &session, PreviewKind::Text, generation, move || {
         work(&reader, &path, offset)
     })
     .await?;
-    Ok(PreviewOut::from_core(core, disk_text))
+    Ok(core.into())
 }
 
 /// #232/#338: path→library ownership is decided in core; the owning library is
@@ -278,8 +277,8 @@ where
     Ok(core)
 }
 
-impl PreviewOut {
-    fn from_core(core: CorePreview, disk_text: bool) -> Self {
+impl From<CorePreview> for PreviewOut {
+    fn from(core: CorePreview) -> Self {
         PreviewOut {
             text: core.text,
             next_offset: core.next_offset,
@@ -287,7 +286,7 @@ impl PreviewOut {
             source: core.source.into(),
             reason: core.reason.map(Into::into),
             total_bytes: core.total_bytes,
-            disk_text,
+            disk_text: core.disk_text,
         }
     }
 }
@@ -298,7 +297,7 @@ impl PreviewOut {
 /// only: the UI DTO has no `path` field.
 #[cfg(test)]
 fn preview_of(reader: &tantivy::IndexReader, path: &str, offset: Option<u64>) -> PreviewOut {
-    PreviewOut::from_core(rstxt_core::preview::preview_of(reader, path, offset), serves_disk_text(path))
+    rstxt_core::preview::preview_of(reader, path, offset).into()
 }
 
 /// One window of the preview table view: `rows` is the grid
@@ -324,8 +323,8 @@ pub struct TablePreviewOut {
     pub disk_text: bool,
 }
 
-impl TablePreviewOut {
-    fn from_core(core: CoreTablePreview, disk_text: bool) -> Self {
+impl From<CoreTablePreview> for TablePreviewOut {
+    fn from(core: CoreTablePreview) -> Self {
         TablePreviewOut {
             rows: core.rows,
             next_offset: core.next_offset,
@@ -333,7 +332,7 @@ impl TablePreviewOut {
             source: core.source.into(),
             reason: core.reason.map(Into::into),
             total_rows: core.total_rows,
-            disk_text,
+            disk_text: core.disk_text,
         }
     }
 }
@@ -438,12 +437,11 @@ where
     let reader = acquire_preview_reader(state, &path)?;
     let cache = state.preview_cache.clone();
     let session = path.clone();
-    let disk_text = serves_disk_text(&path);
     let core = gated_preview(state, &session, PreviewKind::Table, generation, move || {
         work(&ParserTableWindow, &reader, &path, offset, &cache)
     })
     .await?;
-    Ok(TablePreviewOut::from_core(core, disk_text))
+    Ok(core.into())
 }
 
 /// Body of [`preview_table`] for one library set, split out like
@@ -458,10 +456,7 @@ fn table_preview_of(
 ) -> TablePreviewOut {
     let reader = readers.reader_for(path);
     let _ = reader.reload();
-    TablePreviewOut::from_core(
-        preview_table_cached(&ParserTableWindow, reader, path, offset, cache),
-        serves_disk_text(path),
-    )
+    preview_table_cached(&ParserTableWindow, reader, path, offset, cache).into()
 }
 
 #[cfg(test)]
@@ -543,7 +538,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         let main = preview_reader("owner-main", &[(shared, "MAIN 不应出现")]);
         let local = preview_reader("owner-local", &[]);
         let set = reader_set(main, vec![("/private", local)]);
-        let out = PreviewOut::from_core(set.preview_of(shared, None), serves_disk_text(shared));
+        let out: PreviewOut = set.preview_of(shared, None).into();
         assert_eq!(out.source, PreviewSource::Extract);
         assert!(out.text.is_none(), "no body in the owning library stays empty");
         assert!(out.eof && out.next_offset.is_none());
@@ -561,10 +556,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
         let local = preview_reader("table-owner-local", &[(shared, "本地\t正文\n")]);
         let set = reader_set(main, vec![("/private", local)]);
 
-        let out = TablePreviewOut::from_core(
-            set.preview_table_of(&ParserTableWindow, shared, None),
-            serves_disk_text(shared),
-        );
+        let out: TablePreviewOut = set.preview_table_of(&ParserTableWindow, shared, None).into();
         assert_eq!(out.source, PreviewSource::Snapshot);
         assert_eq!(out.reason, Some(PreviewReason::Unreadable));
         assert_eq!(out.rows, table_grid(&[&["本地", "正文"]]));
@@ -775,6 +767,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_bytes: Some(10),
                 }
@@ -792,6 +785,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                 next_offset: None,
                 eof: true,
                 source: CorePreviewSource::Disk,
+                disk_text: true,
                 reason: None,
                 total_bytes: Some(12),
             })
@@ -832,6 +826,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_rows: Some(1),
                 }
@@ -850,6 +845,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_rows: Some(1),
                 }
@@ -894,6 +890,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_bytes: Some(6),
                 }
@@ -912,6 +909,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_bytes: Some(6),
                 }
@@ -930,6 +928,7 @@ use crate::ipc::test_support::{preview_reader, reader_set, scratch, table_grid};
                     next_offset: None,
                     eof: true,
                     source: CorePreviewSource::Disk,
+                    disk_text: true,
                     reason: None,
                     total_rows: Some(1),
                 }
