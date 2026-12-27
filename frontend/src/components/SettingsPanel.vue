@@ -484,21 +484,30 @@ async function onImportOfflineClick(p: PluginForm): Promise<void> {
 function pluginTitle(p: PluginForm): string {
   return p.id === "ocr-rapidocr" ? tr("pluginTitleOcr") : p.id;
 }
-// #347: priority — missing runtime > recent errors > pending recognition > ready.
-// One color tag per state, no decorative icons.
-function pluginStateClass(p: PluginForm): string {
-  if (p.runtime.total > 0 && !p.runtime.ready) return "warn";
-  if (p.recentErrors.length > 0) return "danger";
+// #347: one priority ladder — missing runtime > recent errors > pending
+// recognition > ready/idle; class and text both derive from this single state.
+type PluginCardState = "missing" | "error" | "pending" | "ok" | "idle";
+const PLUGIN_STATE_CLASS: Record<PluginCardState, string> = {
+  missing: "warn", error: "danger", pending: "pending", ok: "ok", idle: "idle",
+};
+const PLUGIN_STATE_KEY: Record<Exclude<PluginCardState, "missing">, string> = {
+  error: "pluginStateError", pending: "pluginStatePending",
+  ok: "pluginStateOk", idle: "pluginStateIdle",
+};
+function pluginCardState(p: PluginForm): PluginCardState {
+  if (p.runtime.total > 0 && !p.runtime.ready) return "missing";
+  if (p.recentErrors.length > 0) return "error";
   if (p.enabled && p.pendingReextract) return "pending";
   return p.enabled ? "ok" : "idle";
 }
+function pluginStateClass(p: PluginForm): string {
+  return PLUGIN_STATE_CLASS[pluginCardState(p)];
+}
 function pluginStateText(p: PluginForm): string {
-  if (p.runtime.total > 0 && !p.runtime.ready) {
-    return tr("pluginStateMissing", { installed: p.runtime.installed, total: p.runtime.total });
-  }
-  if (p.recentErrors.length > 0) return tr("pluginStateError");
-  if (p.enabled && p.pendingReextract) return tr("pluginStatePending");
-  return tr(p.enabled ? "pluginStateOk" : "pluginStateIdle");
+  const state = pluginCardState(p);
+  return state === "missing"
+    ? tr("pluginStateMissing", { installed: p.runtime.installed, total: p.runtime.total })
+    : tr(PLUGIN_STATE_KEY[state]);
 }
 function pluginScopeText(p: PluginForm): string {
   const parts: string[] = [];
@@ -784,7 +793,7 @@ async function onSaveClick(): Promise<void> {
     const plan = await saveForm();
     // #347: the backend decides which plugins are pending from the on-disk
     // baseline and persists it; load() reads the flags back from plugin_list.
-    await load({ saved: true, plan });
+    await load({ saved: true, plan, focusPlugins: true });
   } catch (e) {
     saveErr.value = tr("saveFailed") + String(e);
   }
@@ -828,7 +837,7 @@ async function changeStoragePath(): Promise<void> {
   }
 }
 
-async function load(opts?: { saved?: boolean; plan?: ConsequencePlan }): Promise<void> {
+async function load(opts?: { saved?: boolean; plan?: ConsequencePlan; focusPlugins?: boolean }): Promise<void> {
   loading.value = true;
   errorText.value = "";
   savedMsg.value = "";
@@ -891,10 +900,10 @@ async function load(opts?: { saved?: boolean; plan?: ConsequencePlan }): Promise
     }));
     sectionIds.forEach((id) => { openSections[id] = false; });
     activeToc.value = "sec-roots";
-    // #347: surface the persisted pending banner whenever any plugin still
-    // needs recognition — including after reopening settings or restarting
-    // the app, not just on the save that produced it.
-    if (pluginForms.value.some((p) => p.enabled && p.pendingReextract)) {
+    // #347: the persisted flag keeps the banner + button visible on every
+    // open, but the section focus jump is reserved for the save that produced
+    // the pending state — reopening settings keeps the default section.
+    if (opts?.focusPlugins && pluginForms.value.some((p) => p.enabled && p.pendingReextract)) {
       openSections["sec-plugins"] = true;
       activeToc.value = "sec-plugins";
       void nextTick(() => jumpToSection("sec-plugins"));
