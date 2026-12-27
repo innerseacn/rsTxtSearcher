@@ -675,9 +675,10 @@ impl TablePreviewCache {
         inner.sessions.retain(|s| !rootset::same(&s.version.path, &session.version.path));
         let version = session.version.clone();
         inner.sessions.push_front(session);
-        while inner.sessions.len() > self.limits.max_sessions.max(1)
-            || inner.sessions.iter().map(|s| s.estimated_bytes).sum::<usize>()
+        while inner.sessions.len() > self.limits.max_sessions
+            || (inner.sessions.iter().map(|s| s.estimated_bytes).sum::<usize>()
                 > self.limits.max_session_bytes
+                && inner.sessions.len() > 1)
         {
             if let Some(old) = inner.sessions.pop_back() {
                 let evicted = old.version;
@@ -1982,12 +1983,11 @@ mod tests {
         // session budget: the DelimitedIndex path must refuse residency and
         // serve windows from the bounded fallback with unknown total_rows.
         let limits = TableCacheLimits {
-            max_sessions: 2,
-            max_grid_rows: 4,
             max_session_bytes: 256,
             max_index_rows: 1000,
             max_index_bytes: 4096,
             max_fallback_windows: 2,
+            ..Default::default()
         };
         let dir = scratch("cache-index-budget");
         let path = dir.join("many.csv");
@@ -2052,12 +2052,10 @@ mod tests {
     #[test]
     fn table_cache_over_budget_delimited_text_and_workbook_bytes_fall_back() {
         let limits = TableCacheLimits {
-            max_sessions: 2,
-            max_grid_rows: 4,
             max_session_bytes: 128,
-            max_index_rows: 1000,
             max_index_bytes: 16, // forces the DelimitedText path
             max_fallback_windows: 2,
+            ..Default::default()
         };
         let dir = scratch("cache-text-budget");
         let csv = dir.join("many.csv");
@@ -2088,12 +2086,9 @@ mod tests {
     #[test]
     fn table_cache_within_budget_delimited_index_hits_session_without_reread() {
         let limits = TableCacheLimits {
-            max_sessions: 2,
-            max_grid_rows: 4,
             max_session_bytes: 4096,
-            max_index_rows: 1000,
-            max_index_bytes: 4096,
             max_fallback_windows: 2,
+            ..Default::default()
         };
         let dir = scratch("cache-index-within");
         let path = dir.join("small.csv");
@@ -2119,11 +2114,9 @@ mod tests {
     fn table_cache_evicts_lru_to_keep_total_session_bytes_within_budget() {
         let limits = TableCacheLimits {
             max_sessions: 3,
-            max_grid_rows: 4,
             max_session_bytes: 600,
-            max_index_rows: 1000,
-            max_index_bytes: 4096,
             max_fallback_windows: 2,
+            ..Default::default()
         };
         let dir = scratch("cache-total-budget");
         let reader = preview_reader("cache-total-budget-index", &[]);
@@ -2141,5 +2134,132 @@ mod tests {
         assert!(total <= limits.max_session_bytes, "total {total} exceeds budget");
         assert!(!inner.sessions.is_empty(), "current session stays resident");
         assert!(inner.sessions.len() <= limits.max_sessions);
+    }
+
+    /// Forces the `WorkbookGrid::Ready` branch with a grid whose estimated
+    /// bytes exceed `max_session_bytes`, which the real parser's own budget
+    /// check normally prevents. Used to pin the cache's own guard.
+    struct OverBudgetGridParser;
+
+    impl TableWindowParser for OverBudgetGridParser {
+        fn delimiter_for_ext(&self, ext: &str) -> Option<char> {
+            TestTableParser.delimiter_for_ext(ext)
+        }
+
+        fn delimited_rows_window(
+            &self,
+            text: &str,
+            delim: char,
+            start: usize,
+            max_rows: usize,
+        ) -> TableRows {
+            TestTableParser.delimited_rows_window(text, delim, start, max_rows)
+        }
+
+        fn workbook_rows_window(
+            &self,
+            bytes: &[u8],
+            ext: &str,
+            start: usize,
+            max_rows: usize,
+            timeout: Duration,
+        ) -> Option<TableRows> {
+            // Small windows so a single fallback window fits max_session_bytes / 4.
+            TestTableParser.workbook_rows_window(bytes, ext, start, max_rows.min(4), timeout)
+        }
+
+        fn delimited_row_offsets(
+            &self,
+            text: &str,
+            delim: char,
+            max_rows: usize,
+            max_bytes: usize,
+        ) -> Option<Vec<(usize, usize)>> {
+            TestTableParser.delimited_row_offsets(text, delim, max_rows, max_bytes)
+        }
+
+        fn workbook_rows_all(
+            &self,
+            bytes: &[u8],
+            ext: &str,
+            timeout: Duration,
+            max_rows: usize,
+            _max_bytes: usize,
+        ) -> WorkbookGrid {
+            TestTableParser.workbook_rows_all(bytes, ext, timeout, max_rows, usize::MAX)
+        }
+    }
+
+    #[test]
+    fn table_cache_over_budget_ready_grid_falls_back_without_residency() {
+        let limits = TableCacheLimits {
+            max_session_bytes: 2048,
+            max_fallback_windows: 2,
+            ..Default::default()
+        };
+        let dir = scratch("cache-ready-grid-budget");
+        let xlsx = dir.join("book.xlsx");
+        let bytes = "TESTXLSX\n".to_string()
+            + &(0..20).map(|i| format!("r{i}\tv{i}\n")).collect::<String>();
+        std::fs::write(&xlsx, &bytes).unwrap();
+        let px = xlsx.to_string_lossy().to_string();
+        let reader = preview_reader("cache-ready-grid-budget-index", &[]);
+        let cache = TablePreviewCache::new(limits);
+
+        let WorkbookGrid::Ready(rows) =
+            OverBudgetGridParser.workbook_rows_all(
+                bytes.as_bytes(),
+                "xlsx",
+                Duration::from_secs(1),
+                100,
+                limits.max_session_bytes,
+            )
+        else {
+            panic!("expected WorkbookGrid::Ready fixture");
+        };
+        let grid_bytes: usize = rows.iter().map(|r| estimated_row_bytes(r)).sum();
+        assert!(grid_bytes > limits.max_session_bytes, "{grid_bytes} must exceed session budget");
+
+        let first = preview_table_cached(&OverBudgetGridParser, &reader, &px, None, &cache);
+        assert_eq!(first.source, PreviewSource::Extract);
+        assert_eq!(first.rows.len(), 4);
+        assert_eq!(first.rows[0], ["r0", "v0"]);
+        assert_eq!(first.next_offset, Some(4));
+        assert_eq!(first.total_rows, None, "workbook_fallback does not know total_rows");
+        assert_eq!(cache.stats().sessions, 0, "over-budget Ready grid must not reside");
+        assert_eq!(cache.stats().fallback_windows, 1);
+
+        let again = preview_table_cached(&OverBudgetGridParser, &reader, &px, None, &cache);
+        assert_eq!(again.rows, first.rows);
+        assert_eq!(again.source, PreviewSource::Extract);
+        assert_eq!(again.total_rows, None);
+        assert_eq!(cache.stats().fallback_hits, 1, "bounded fallback window hit");
+        assert_eq!(cache.stats().sessions, 0);
+
+        let later = preview_table_cached(&OverBudgetGridParser, &reader, &px, Some(4), &cache);
+        assert_eq!(later.rows[0], ["r4", "v4"]);
+        assert_eq!(later.total_rows, None);
+        assert_eq!(cache.stats().sessions, 0);
+    }
+
+    #[test]
+    fn table_cache_zero_max_sessions_keeps_no_session_resident() {
+        let limits = TableCacheLimits {
+            max_sessions: 0,
+            max_session_bytes: 4096,
+            max_fallback_windows: 2,
+            ..Default::default()
+        };
+        let dir = scratch("cache-zero-sessions");
+        let path = dir.join("small.csv");
+        std::fs::write(&path, (0..20).map(|i| format!("r{i},v{i}\n")).collect::<String>()).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("cache-zero-sessions-index", &[]);
+        let cache = TablePreviewCache::new(limits);
+
+        let out = preview_table_cached(&TestTableParser, &reader, &p, None, &cache);
+        assert_eq!(out.source, PreviewSource::Disk);
+        assert_eq!(out.rows.len(), 20);
+        assert_eq!(cache.stats().sessions, 0, "max_sessions=0 evicts every session");
     }
 }
