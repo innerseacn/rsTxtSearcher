@@ -468,11 +468,13 @@ impl TableFileVersion {
 /// grow past these bounds; exceeding them switches to the bounded fallback.
 #[derive(Debug, Clone, Copy)]
 pub struct TableCacheLimits {
-    /// Active versioned sessions kept in LRU order (at least the current one).
+    /// Maximum active versioned sessions kept in LRU order. Setting this to 0
+    /// keeps no session resident (reads fall back to disk).
     pub max_sessions: usize,
     /// Rows in a fully materialized workbook grid.
     pub max_grid_rows: usize,
-    /// Estimated bytes of one cached session / whole-session total.
+    /// Estimated bytes of one cached session / whole-session total. A session
+    /// whose own estimate exceeds this is never inserted.
     pub max_session_bytes: usize,
     /// Rows in a delimited row-offset index.
     pub max_index_rows: usize,
@@ -591,7 +593,9 @@ struct CacheInner {
 }
 
 /// Versioned LRU session cache for the table preview seam (#338). Shared by
-/// the async Tauri preview command; version = (path, mtime, size).
+/// the async Tauri preview command; version = (path, mtime, size). No session
+/// whose estimated bytes exceed max_session_bytes is ever resident;
+/// over-budget sources go to the bounded window LRU.
 #[derive(Debug)]
 pub struct TablePreviewCache {
     limits: TableCacheLimits,
@@ -647,7 +651,19 @@ impl TablePreviewCache {
         Some(view)
     }
 
+    /// Whether one session of this estimated size may reside at all. Callers
+    /// use it to decide between session indexing and the bounded window
+    /// fallback; insert_session enforces the same ceiling.
+    fn session_fits(&self, estimated_bytes: usize) -> bool {
+        estimated_bytes <= self.limits.max_session_bytes
+    }
+
+    /// Insert one versioned session under the single-session and total byte
+    /// ceilings, so no oversized session can pin the cache past its budget.
     fn insert_session(&self, session: Session) {
+        if !self.session_fits(session.estimated_bytes) {
+            return;
+        }
         let mut inner = self.lock();
         // A parse that started before a newer load for the same path must not
         // overwrite the current session when it finishes late.
@@ -690,9 +706,10 @@ impl TablePreviewCache {
             .iter()
             .position(|w| &w.version == version && w.start == start)?;
         let entry = inner.fallback_windows.remove(pos).unwrap();
+        let rows = entry.rows.clone();
         inner.fallback_windows.push_front(entry);
         inner.stats.fallback_hits += 1;
-        Some(inner.fallback_windows.front().unwrap().rows.clone())
+        Some(rows)
     }
 
     fn insert_window(&self, entry: FallbackWindow) {
@@ -897,22 +914,33 @@ pub fn preview_table_cached<P: TableWindowParser>(
                                 text: text.clone(),
                                 offsets: offsets.clone(),
                             };
-                            cache.insert_session(Session::new(v, Some(delim), data, total_rows, ticket));
-                            index_window(parser, &text, &offsets, delim, start, total_rows)
+                            let fits = cache.session_fits(data.estimated_bytes());
+                            cache.insert_session(Session::new(
+                                v.clone(),
+                                Some(delim),
+                                data,
+                                total_rows,
+                                ticket,
+                            ));
+                            if fits {
+                                index_window(parser, &text, &offsets, delim, start, total_rows)
+                            } else {
+                                // text + offsets * 16 exceeded max_session_bytes:
+                                // serve windows from the bounded LRU instead.
+                                delimited_fallback(parser, &v, &text, delim, start, cache)
+                            }
                         }
                         None => {
                             // Index over budget: keep the single disk read if it
                             // fits, then serve windows through the bounded LRU.
                             let text = Arc::new(text);
-                            if text.len() <= limits.max_session_bytes {
-                                cache.insert_session(Session::new(
-                                    v.clone(),
-                                    Some(delim),
-                                    CachedTable::DelimitedText(text.clone()),
-                                    None,
-                                    ticket,
-                                ));
-                            }
+                            cache.insert_session(Session::new(
+                                v.clone(),
+                                Some(delim),
+                                CachedTable::DelimitedText(text.clone()),
+                                None,
+                                ticket,
+                            ));
                             delimited_fallback(parser, &v, &text, delim, start, cache)
                         }
                     }
@@ -936,29 +964,41 @@ pub fn preview_table_cached<P: TableWindowParser>(
                 WorkbookGrid::Ready(rows) => {
                     let total_rows = Some(rows.len());
                     let rows = Arc::new(rows);
-                    if let Some(v) = &version {
-                        cache.insert_session(Session::new(
-                            v.clone(),
-                            None,
-                            CachedTable::Grid(rows.clone()),
-                            total_rows,
-                            ticket,
-                        ));
+                    let data = CachedTable::Grid(rows.clone());
+                    let fits = cache.session_fits(data.estimated_bytes());
+                    if fits {
+                        if let Some(v) = &version {
+                            cache.insert_session(Session::new(
+                                v.clone(),
+                                None,
+                                data,
+                                total_rows,
+                                ticket,
+                            ));
+                        }
+                        grid_window(&rows, start, total_rows, PreviewSource::Extract)
+                    } else {
+                        workbook_fallback(
+                            parser,
+                            reader,
+                            path,
+                            version.as_ref(),
+                            &bytes,
+                            start,
+                            cache,
+                        )
                     }
-                    grid_window(&rows, start, total_rows, PreviewSource::Extract)
                 }
                 WorkbookGrid::Budget => {
                     let bytes = Arc::new(bytes);
                     if let Some(v) = &version {
-                        if bytes.len() <= limits.max_session_bytes {
-                            cache.insert_session(Session::new(
-                                v.clone(),
-                                None,
-                                CachedTable::WorkbookBytes(bytes.clone()),
-                                None,
-                                ticket,
-                            ));
-                        }
+                        cache.insert_session(Session::new(
+                            v.clone(),
+                            None,
+                            CachedTable::WorkbookBytes(bytes.clone()),
+                            None,
+                            ticket,
+                        ));
                     }
                     workbook_fallback(
                         parser,
@@ -1936,5 +1976,291 @@ mod tests {
             cache.stats().full_loads, loads_before,
             "current session survives the late stale parse"
         );
+    }
+
+    #[test]
+    fn table_cache_delimited_index_over_session_budget_uses_bounded_fallback() {
+        // Offsets fit max_index_bytes, but text + offsets * 16 exceeds the
+        // session budget: the DelimitedIndex path must refuse residency and
+        // serve windows from the bounded fallback with unknown total_rows.
+        let limits = TableCacheLimits {
+            max_session_bytes: 256,
+            max_index_rows: 1000,
+            max_index_bytes: 4096,
+            max_fallback_windows: 2,
+            ..Default::default()
+        };
+        let dir = scratch("cache-index-budget");
+        let path = dir.join("many.csv");
+        let body: String = (0..40).map(|i| format!("r{i:02},v{i:02}\n")).collect();
+        std::fs::write(&path, &body).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("cache-index-budget-index", &[]);
+        let cache = TablePreviewCache::new(limits);
+
+        let first = preview_table_cached(&TestTableParser, &reader, &p, None, &cache);
+        assert_eq!(first.source, PreviewSource::Disk);
+        assert_eq!(first.rows.len(), 40);
+        assert_eq!(first.rows[0], ["r00", "v00"]);
+        assert_eq!(first.total_rows, None, "over-budget index → total_rows unknown");
+        assert_eq!(cache.stats().sessions, 0, "oversized DelimitedIndex must not reside");
+        assert!(cache.stats().fallback_windows <= limits.max_fallback_windows);
+
+        let again = preview_table_cached(&TestTableParser, &reader, &p, Some(0), &cache);
+        assert_eq!(again.rows, first.rows);
+        assert_eq!(again.total_rows, None);
+        assert_eq!(cache.stats().sessions, 0);
+        let later = preview_table_cached(&TestTableParser, &reader, &p, Some(10), &cache);
+        assert_eq!(later.rows[0], ["r10", "v10"]);
+        assert_eq!(later.total_rows, None);
+    }
+
+    #[test]
+    fn table_cache_insert_session_rejects_any_over_budget_variant() {
+        let cache = TablePreviewCache::new(TableCacheLimits {
+            max_session_bytes: 64,
+            ..Default::default()
+        });
+        let version = TableFileVersion {
+            path: PathBuf::from("over.csv"),
+            mtime_nanos: 1,
+            size: 1,
+        };
+        let big = "x".repeat(65);
+        let over = [
+            (CachedTable::Grid(Arc::new(vec![vec![big.clone()]])), "Grid"),
+            (
+                CachedTable::DelimitedIndex {
+                    text: Arc::new("x".repeat(16)),
+                    offsets: Arc::new(vec![(0, 4), (4, 8), (8, 12), (12, 16)]),
+                },
+                "DelimitedIndex",
+            ),
+            (CachedTable::DelimitedText(Arc::new(big)), "DelimitedText"),
+            (CachedTable::WorkbookBytes(Arc::new(vec![b'x'; 65])), "WorkbookBytes"),
+        ];
+        for (data, label) in over {
+            assert!(data.estimated_bytes() > cache.limits().max_session_bytes, "{label} fixture");
+            cache.insert_session(Session::new(version.clone(), None, data, None, 1));
+            assert_eq!(cache.stats().sessions, 0, "{label} must not reside");
+        }
+
+        let fits = CachedTable::DelimitedText(Arc::new("a,b\n".to_string()));
+        cache.insert_session(Session::new(version, Some(','), fits, None, 2));
+        assert_eq!(cache.stats().sessions, 1, "within-budget session still resides");
+    }
+
+    #[test]
+    fn table_cache_over_budget_delimited_text_and_workbook_bytes_fall_back() {
+        let limits = TableCacheLimits {
+            max_session_bytes: 128,
+            max_index_bytes: 16, // forces the DelimitedText path
+            max_fallback_windows: 2,
+            ..Default::default()
+        };
+        let dir = scratch("cache-text-budget");
+        let csv = dir.join("many.csv");
+        let body: String = (0..20).map(|i| format!("r{i},v{i}\n")).collect();
+        std::fs::write(&csv, &body).unwrap();
+        let pc = csv.to_string_lossy().to_string();
+        let reader = preview_reader("cache-text-budget-index", &[]);
+        let cache = TablePreviewCache::new(limits);
+
+        let out = preview_table_cached(&TestTableParser, &reader, &pc, None, &cache);
+        assert_eq!(out.source, PreviewSource::Disk);
+        assert_eq!(out.rows.len(), 20);
+        assert_eq!(out.total_rows, None);
+        assert_eq!(cache.stats().sessions, 0, "oversized DelimitedText must not reside");
+
+        let xlsx = dir.join("book.xlsx");
+        let bytes = "TESTXLSX\n".to_string()
+            + &(0..20).map(|i| format!("r{i}\tv{i}\n")).collect::<String>();
+        std::fs::write(&xlsx, &bytes).unwrap();
+        let px = xlsx.to_string_lossy().to_string();
+        let out = preview_table_cached(&TestTableParser, &reader, &px, None, &cache);
+        assert_eq!(out.source, PreviewSource::Extract);
+        assert_eq!(out.rows.len(), 20);
+        assert_eq!(out.total_rows, None);
+        assert_eq!(cache.stats().sessions, 0, "oversized WorkbookBytes must not reside");
+    }
+
+    #[test]
+    fn table_cache_within_budget_delimited_index_hits_session_without_reread() {
+        let limits = TableCacheLimits {
+            max_session_bytes: 4096,
+            max_fallback_windows: 2,
+            ..Default::default()
+        };
+        let dir = scratch("cache-index-within");
+        let path = dir.join("small.csv");
+        let body: String = (0..20).map(|i| format!("r{i},v{i}\n")).collect();
+        std::fs::write(&path, &body).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("cache-index-within-index", &[]);
+        let cache = TablePreviewCache::new(limits);
+
+        let first = preview_table_cached(&TestTableParser, &reader, &p, None, &cache);
+        assert_eq!(first.total_rows, Some(20));
+        assert_eq!(cache.stats().sessions, 1);
+        assert_eq!(cache.stats().full_loads, 1);
+
+        let second = preview_table_cached(&TestTableParser, &reader, &p, Some(5), &cache);
+        assert_eq!(second.rows[0], ["r5", "v5"]);
+        assert_eq!(second.total_rows, Some(20));
+        assert_eq!(cache.stats().full_loads, 1, "cached window needs no disk re-read");
+        assert_eq!(cache.stats().session_hits, 1);
+    }
+
+    #[test]
+    fn table_cache_evicts_lru_to_keep_total_session_bytes_within_budget() {
+        let limits = TableCacheLimits {
+            max_sessions: 3,
+            max_session_bytes: 600,
+            max_fallback_windows: 2,
+            ..Default::default()
+        };
+        let dir = scratch("cache-total-budget");
+        let reader = preview_reader("cache-total-budget-index", &[]);
+        let cache = TablePreviewCache::new(limits);
+        for k in 0..3 {
+            let path = dir.join(format!("f{k}.csv"));
+            let body: String = (0..20).map(|i| format!("r{i},v{i},pad{k}\n")).collect();
+            std::fs::write(&path, &body).unwrap();
+            let p = path.to_string_lossy().to_string();
+            let out = preview_table_cached(&TestTableParser, &reader, &p, None, &cache);
+            assert_eq!(out.total_rows, Some(20));
+        }
+        let inner = cache.lock();
+        let total: usize = inner.sessions.iter().map(|s| s.estimated_bytes).sum();
+        assert!(total <= limits.max_session_bytes, "total {total} exceeds budget");
+        assert!(!inner.sessions.is_empty(), "current session stays resident");
+        assert!(inner.sessions.len() <= limits.max_sessions);
+    }
+
+    /// Forces the `WorkbookGrid::Ready` branch with a grid whose estimated
+    /// bytes exceed `max_session_bytes`, which the real parser's own budget
+    /// check normally prevents. Used to pin the cache's own guard.
+    struct OverBudgetGridParser;
+
+    impl TableWindowParser for OverBudgetGridParser {
+        fn delimiter_for_ext(&self, ext: &str) -> Option<char> {
+            TestTableParser.delimiter_for_ext(ext)
+        }
+
+        fn delimited_rows_window(
+            &self,
+            text: &str,
+            delim: char,
+            start: usize,
+            max_rows: usize,
+        ) -> TableRows {
+            TestTableParser.delimited_rows_window(text, delim, start, max_rows)
+        }
+
+        fn workbook_rows_window(
+            &self,
+            bytes: &[u8],
+            ext: &str,
+            start: usize,
+            max_rows: usize,
+            timeout: Duration,
+        ) -> Option<TableRows> {
+            // Small windows so a single fallback window fits max_session_bytes / 4.
+            TestTableParser.workbook_rows_window(bytes, ext, start, max_rows.min(4), timeout)
+        }
+
+        fn delimited_row_offsets(
+            &self,
+            text: &str,
+            delim: char,
+            max_rows: usize,
+            max_bytes: usize,
+        ) -> Option<Vec<(usize, usize)>> {
+            TestTableParser.delimited_row_offsets(text, delim, max_rows, max_bytes)
+        }
+
+        fn workbook_rows_all(
+            &self,
+            bytes: &[u8],
+            ext: &str,
+            timeout: Duration,
+            max_rows: usize,
+            _max_bytes: usize,
+        ) -> WorkbookGrid {
+            TestTableParser.workbook_rows_all(bytes, ext, timeout, max_rows, usize::MAX)
+        }
+    }
+
+    #[test]
+    fn table_cache_over_budget_ready_grid_falls_back_without_residency() {
+        let limits = TableCacheLimits {
+            max_session_bytes: 2048,
+            max_fallback_windows: 2,
+            ..Default::default()
+        };
+        let dir = scratch("cache-ready-grid-budget");
+        let xlsx = dir.join("book.xlsx");
+        let bytes = "TESTXLSX\n".to_string()
+            + &(0..20).map(|i| format!("r{i}\tv{i}\n")).collect::<String>();
+        std::fs::write(&xlsx, &bytes).unwrap();
+        let px = xlsx.to_string_lossy().to_string();
+        let reader = preview_reader("cache-ready-grid-budget-index", &[]);
+        let cache = TablePreviewCache::new(limits);
+
+        let WorkbookGrid::Ready(rows) =
+            OverBudgetGridParser.workbook_rows_all(
+                bytes.as_bytes(),
+                "xlsx",
+                Duration::from_secs(1),
+                100,
+                limits.max_session_bytes,
+            )
+        else {
+            panic!("expected WorkbookGrid::Ready fixture");
+        };
+        let grid_bytes: usize = rows.iter().map(|r| estimated_row_bytes(r)).sum();
+        assert!(grid_bytes > limits.max_session_bytes, "{grid_bytes} must exceed session budget");
+
+        let first = preview_table_cached(&OverBudgetGridParser, &reader, &px, None, &cache);
+        assert_eq!(first.source, PreviewSource::Extract);
+        assert_eq!(first.rows.len(), 4);
+        assert_eq!(first.rows[0], ["r0", "v0"]);
+        assert_eq!(first.next_offset, Some(4));
+        assert_eq!(first.total_rows, None, "workbook_fallback does not know total_rows");
+        assert_eq!(cache.stats().sessions, 0, "over-budget Ready grid must not reside");
+        assert_eq!(cache.stats().fallback_windows, 1);
+
+        let again = preview_table_cached(&OverBudgetGridParser, &reader, &px, None, &cache);
+        assert_eq!(again.rows, first.rows);
+        assert_eq!(again.source, PreviewSource::Extract);
+        assert_eq!(again.total_rows, None);
+        assert_eq!(cache.stats().fallback_hits, 1, "bounded fallback window hit");
+        assert_eq!(cache.stats().sessions, 0);
+
+        let later = preview_table_cached(&OverBudgetGridParser, &reader, &px, Some(4), &cache);
+        assert_eq!(later.rows[0], ["r4", "v4"]);
+        assert_eq!(later.total_rows, None);
+        assert_eq!(cache.stats().sessions, 0);
+    }
+
+    #[test]
+    fn table_cache_zero_max_sessions_keeps_no_session_resident() {
+        let limits = TableCacheLimits {
+            max_sessions: 0,
+            max_session_bytes: 4096,
+            max_fallback_windows: 2,
+            ..Default::default()
+        };
+        let dir = scratch("cache-zero-sessions");
+        let path = dir.join("small.csv");
+        std::fs::write(&path, (0..20).map(|i| format!("r{i},v{i}\n")).collect::<String>()).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let reader = preview_reader("cache-zero-sessions-index", &[]);
+        let cache = TablePreviewCache::new(limits);
+
+        let out = preview_table_cached(&TestTableParser, &reader, &p, None, &cache);
+        assert_eq!(out.source, PreviewSource::Disk);
+        assert_eq!(out.rows.len(), 20);
+        assert_eq!(cache.stats().sessions, 0, "max_sessions=0 evicts every session");
     }
 }
