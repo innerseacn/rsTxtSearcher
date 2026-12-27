@@ -1,4 +1,6 @@
-777
+778
+# 2026-12-27: CI fixes add 1 cfg(unix) export reserved-parent test (Linux
+# 777 -> 778; Windows unchanged at 773 in test-count-baseline-windows.txt).
 # 2026-12-27: #346–#351 batch adds 21 cross-platform tests on final merged main
 # (8d153c3b): #346 +7 cache budget, #347 +7 pending reextract, #348 +3 cancel
 # semantics, #349 +2 core preview hint, #351 +2 parser dedup; measured WSL 777
