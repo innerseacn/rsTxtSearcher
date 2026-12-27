@@ -277,6 +277,15 @@ struct BootstrapReport {
     error: Option<String>,
 }
 
+/// #347: one validator for every plugin id used as a `<RSTXT_HOME>/plugins/`
+/// directory component. Rejects empty ids, separators and traversal names.
+fn validate_plugin_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+        return Err(format!("invalid plugin id: {id}"));
+    }
+    Ok(())
+}
+
 fn parse_bootstrap_report(stdout: &str) -> Option<BootstrapReport> {
     stdout
         .lines()
@@ -293,9 +302,7 @@ pub fn bootstrap_plugin(
     confirm: bool,
     windows: bool,
 ) -> Result<BootstrapOut, String> {
-    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
-        return Err(format!("invalid plugin id: {id}"));
-    }
+    validate_plugin_id(id)?;
     let plugin_dir = data_dir.join("plugins").join(id);
     let manifest = rstxt_plugins::manifest::load(&plugin_dir)
         .map_err(|e| format!("plugin {id} is not installed: {e}"))?;
@@ -407,9 +414,7 @@ pub fn import_offline_bundle(
     id: &str,
     src_str: &str,
 ) -> Result<BootstrapOut, String> {
-    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
-        return Err(format!("invalid plugin id: {id}"));
-    }
+    validate_plugin_id(id)?;
     let src = Path::new(src_str);
     if !src.is_dir() {
         return Err(format!("offline bundle is not a directory: {src_str}"));
@@ -503,9 +508,7 @@ pub async fn plugin_reextract_old(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<PluginReextractOut, String> {
-    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
-        return Err(format!("invalid plugin id: {id}"));
-    }
+    validate_plugin_id(&id)?;
     let data_dir = state
         .config_path
         .parent()
@@ -516,21 +519,39 @@ pub async fn plugin_reextract_old(
     let emit = |p: &rstxt_service::scanner::ScanProgress| {
         let _ = app.emit("scan_progress", super::system::ProgressOut::from(p));
     };
-    let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
-    let Some(s) = slot.as_ref() else {
-        return Err("service_unavailable".into());
+    let outcome = {
+        let slot = state.service.lock().map_err(|_| "service lock poisoned")?;
+        let Some(s) = slot.as_ref() else {
+            return Err("service_unavailable".into());
+        };
+        s.reextract_plugin(&manifest, emit)
     };
-    match s.reextract_plugin(&manifest, emit) {
-        Ok(c) => Ok(PluginReextractOut {
-            indexed: c.indexed,
-            still_failed: c.still_failed,
-            gone: c.gone,
-        }),
+    match outcome {
+        Ok(c) => {
+            // #347: only a completed recognition clears the persisted flag;
+            // a failure or Busy above leaves it intact for a later retry.
+            clear_pending_reextract(&state.config_path, &id)?;
+            Ok(PluginReextractOut {
+                indexed: c.indexed,
+                still_failed: c.still_failed,
+                gone: c.gone,
+            })
+        }
         Err(e) => Err(match e {
             rstxt_service::service::ReparseError::Busy => "scan_in_progress".into(),
             rstxt_service::service::ReparseError::Service(se) => se.to_string(),
         }),
     }
+}
+
+/// #347: clear one plugin's pending-reextract flag after a successful
+/// `reextract_plugin`; the other plugins' flags are left untouched.
+fn clear_pending_reextract(config_path: &Path, id: &str) -> Result<(), String> {
+    let mut cfg = rstxt_service::config::load(config_path).map_err(|e| e.to_string())?;
+    if !cfg.clear_pending_reextract(id) {
+        return Ok(());
+    }
+    rstxt_service::config::save(&cfg, config_path).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -673,6 +694,31 @@ mod tests {
         assert!(import_offline_bundle(&data_dir, "ocr-rapidocr", partial.to_str().unwrap()).is_err());
         // Directory traversal in the plugin id is rejected.
         assert!(import_offline_bundle(&data_dir, "../escape", bundle.to_str().unwrap()).is_err());
+    }
+
+    /// #347: the three id-taking commands share one validator and one error.
+    #[test]
+    fn validate_plugin_id_rejects_traversal_and_keeps_the_error_text() {
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b"] {
+            assert_eq!(validate_plugin_id(bad).unwrap_err(), format!("invalid plugin id: {bad}"));
+        }
+        assert!(validate_plugin_id("ocr-rapidocr").is_ok());
+    }
+
+    /// #347: clearing pending touches only the requested plugin and survives
+    /// a reload (failure / Busy never calls this helper).
+    #[test]
+    fn clear_pending_reextract_only_clears_the_requested_plugin() {
+        let path = scratch("plugin-pending-clear").join("config.toml");
+        let mut cfg = rstxt_service::config::Config::default();
+        cfg.plugins_pending_reextract.insert("ocr-rapidocr".into());
+        cfg.plugins_pending_reextract.insert("other".into());
+        rstxt_service::config::save(&cfg, &path).unwrap();
+
+        clear_pending_reextract(&path, "ocr-rapidocr").unwrap();
+        let back = rstxt_service::config::load(&path).unwrap();
+        assert!(!back.plugins_pending_reextract.contains("ocr-rapidocr"));
+        assert!(back.plugins_pending_reextract.contains("other"));
     }
 
     #[test]

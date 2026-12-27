@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use rstxt_core::category::{category_for_path, Category};
+use rstxt_core::rootset;
 use rstxt_core::registry::{FileRecord, FileStatus, Registry, UnsupportedExt, UnsupportedFile};
 use rstxt_plugins::manifest::PluginManifest;
 use rstxt_plugins::{PluginClaim, PluginStats};
@@ -437,6 +438,124 @@ pub(crate) fn claimed_old_files(
         }
     }
     paths.sort();
-    paths.dedup();
-    Ok(paths)
+    // #347: one identity layer only — `rootset::same` folds Windows case,
+    // verbatim prefixes and UNC spellings, and Path::components() normalises
+    // trailing separators / '.' on every host. Sorted first-seen spelling wins,
+    // so the reported spelling and stable order are preserved.
+    let mut out = Vec::new();
+    for path in paths {
+        if !out.iter().any(|kept: &PathBuf| rootset::same(kept, &path)) {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstxt_core::registry::{FailReason, FileStatus, UnsupportedFile};
+    use rstxt_plugins::manifest::PluginManifest;
+
+    fn png_claim() -> PluginClaim {
+        let manifest: PluginManifest = toml::from_str(
+            r#"
+id = "ocr"
+version = "0.1.0"
+protocol_version = 1
+executable = "ocr.py"
+[claims]
+extensions = ["png"]
+"#,
+        )
+        .unwrap();
+        PluginClaim::new(&manifest)
+    }
+
+    fn failed_png(path: &str) -> FileRecord {
+        FileRecord {
+            path: path.into(),
+            ext: "png".into(),
+            category: "other".into(),
+            mtime_i64: 1,
+            size: 10,
+            indexed_at: None,
+            status: FileStatus::Failed(FailReason::Parse),
+            fail_detail: Some("decode failed".into()),
+            failed_at: Some(1),
+            no_text_layer: false,
+        }
+    }
+
+    fn unsupported_png(path: &str) -> UnsupportedFile {
+        UnsupportedFile {
+            ext: "png".into(),
+            path: path.into(),
+            size: 10,
+            mtime: 1,
+            seen_at: 1,
+        }
+    }
+
+    /// #347: ledger union yields one path per identity in stable sorted order,
+    /// on Linux byte-exact and on Windows with rootset's component fold.
+    #[test]
+    fn claimed_old_files_dedups_across_ledgers() {
+        let dir = std::env::temp_dir().join(format!("rstxt-claimed-{}-posix", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::open(&dir.join("meta.db")).unwrap();
+        reg.record_unsupported(&unsupported_png("/data/a.png")).unwrap();
+        reg.upsert(&failed_png("/data/a.png")).unwrap();
+        reg.upsert(&failed_png("/data/b.png")).unwrap();
+        reg.upsert(&failed_png("/data/readme.txt")).unwrap();
+
+        let got = claimed_old_files(&reg, &png_claim()).unwrap();
+        assert_eq!(got, vec![PathBuf::from("/data/a.png"), PathBuf::from("/data/b.png")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #347: rootset::same folds trailing separators and '.' components via
+    /// Path::components(); identity dedup must collapse those spellings too
+    /// and keep the first-seen (sorted) spelling, not just case-folded buckets.
+    #[test]
+    fn claimed_old_files_dedups_dot_and_trailing_separator_spellings() {
+        let dir = std::env::temp_dir().join(format!("rstxt-claimed-{}-dots", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::open(&dir.join("meta.db")).unwrap();
+        reg.record_unsupported(&unsupported_png("/data/./a.png")).unwrap();
+        reg.upsert(&failed_png("/data/a.png")).unwrap();
+        reg.upsert(&failed_png("/data/a.png/")).unwrap();
+        reg.upsert(&failed_png("/data/b.png")).unwrap();
+
+        let got = claimed_old_files(&reg, &png_claim()).unwrap();
+        assert_eq!(got, vec![PathBuf::from("/data/./a.png"), PathBuf::from("/data/b.png")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #347: on Windows, rootset::same must fold drive case, verbatim prefixes,
+    /// UNC spellings, trailing separators and '.' components. All variants are
+    /// produced by the real rootset fold, with no duplicate folding layer here.
+    #[cfg(windows)]
+    #[test]
+    fn claimed_old_files_dedups_windows_case_and_verbatim_spellings() {
+        let dir = std::env::temp_dir().join(format!("rstxt-claimed-{}-win", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::open(&dir.join("meta.db")).unwrap();
+        reg.record_unsupported(&unsupported_png(r"D:\Docs\a.png")).unwrap();
+        reg.upsert(&failed_png(r"d:\docs\a.png")).unwrap();
+        reg.upsert(&failed_png(r"\\?\D:\Docs\a.png")).unwrap();
+        reg.upsert(&failed_png(r"D:\Docs\a.png\")).unwrap();
+        reg.upsert(&failed_png(r"d:\docs\.\a.png")).unwrap();
+        reg.upsert(&failed_png(r"\\srv\share\a.png")).unwrap();
+        reg.upsert(&failed_png(r"\\?\UNC\srv\share\a.png")).unwrap();
+
+        let got = claimed_old_files(&reg, &png_claim()).unwrap();
+        assert_eq!(got.len(), 2, "case / verbatim / UNC / dot / slash variants collapse to one entry each: {got:?}");
+        assert!(got.iter().any(|p| rootset::same(p, Path::new(r"D:\Docs\a.png"))));
+        assert!(got.iter().any(|p| rootset::same(p, Path::new(r"\\srv\share\a.png"))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

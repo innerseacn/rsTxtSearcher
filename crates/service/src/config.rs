@@ -1,7 +1,7 @@
 //! Minimal `config.toml` (Q2a): scan roots, exclusion rules, interval.
 //! Loaded by the service now; read/written by the settings page in Step 5.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -143,6 +143,15 @@ pub struct Config {
     /// service (scan_relevant_eq) so the injected format table is refreshed.
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginConfig>,
+    /// #347: built-in plugins whose enabled/options changed while enabled and
+    /// whose old files still need explicit recognition (`plugin_reextract_old`).
+    /// Persisted in config.toml so the banner survives closing settings and
+    /// restarting the app; server-owned, never sent by the settings form.
+    /// Container-level `#[serde(default)]` keeps pre-#347 configs compatible
+    /// (loaded as an empty set). Not scan-relevant: clearing a flag never
+    /// rebuilds the service.
+    #[serde(default)]
+    pub plugins_pending_reextract: BTreeSet<String>,
 }
 
 /// The ADR-0005 default global hotkey, in Tauri `global-shortcut` accelerator
@@ -202,6 +211,38 @@ impl Config {
             && self.scan_interval == other.scan_interval
             && self.plugins == other.plugins
     }
+
+    /// #347: apply the pending-reextract transition for one `config_set` save,
+    /// where `old` is the on-disk baseline and `self` is the candidate config.
+    ///
+    /// A plugin becomes pending only when it is enabled in the new config and
+    /// its `enabled` flag or any option changed relative to `old`. Disabling
+    /// (or removing) a plugin clears its flag; an unchanged enabled plugin
+    /// keeps whatever flag it already had, so unrelated saves do not wipe a
+    /// pending recognition and other plugins' flags are never touched.
+    pub fn with_pending_reextract(mut self, old: &Self) -> Self {
+        let ids: BTreeSet<&String> = old
+            .plugins
+            .keys()
+            .chain(self.plugins.keys())
+            .collect();
+        for id in ids {
+            let next = self.plugins.get(id);
+            let changed = old.plugins.get(id) != next;
+            if next.is_some_and(|p| p.enabled) && changed {
+                self.plugins_pending_reextract.insert(id.clone());
+            } else if !next.is_some_and(|p| p.enabled) {
+                self.plugins_pending_reextract.remove(id);
+            }
+        }
+        self
+    }
+
+    /// #347: clear one plugin's pending-reextract flag after a successful
+    /// `plugin_reextract_old`; returns whether the flag was present.
+    pub fn clear_pending_reextract(&mut self, id: &str) -> bool {
+        self.plugins_pending_reextract.remove(id)
+    }
 }
 
 impl Default for Config {
@@ -254,6 +295,7 @@ impl Default for Config {
             language: Language::default(),
             hotkey: DEFAULT_HOTKEY.to_string(),
             plugins: BTreeMap::new(),
+            plugins_pending_reextract: BTreeSet::new(),
         }
     }
 }
@@ -727,6 +769,76 @@ dpi = "200"
         assert!(a.scan_relevant_eq(&b));
         b.plugins.get_mut("ocr").unwrap().options.insert("lang".into(), "eng".into());
         assert!(!a.scan_relevant_eq(&b), "option edits rebuild the service too");
+    }
+
+    /// #347: the pending flag is server-owned, defaults to empty for old
+    /// configs and round-trips through config.toml without affecting scans.
+    #[test]
+    fn pending_reextract_defaults_empty_and_round_trips() {
+        let path = tmp_path("pending-compat");
+        std::fs::write(&path, "[plugins.ocr]\nenabled = true\n").unwrap();
+        let old = load(&path).unwrap();
+        assert!(old.plugins_pending_reextract.is_empty(), "old config stays compatible");
+
+        let mut next = old.clone();
+        next.plugins_pending_reextract.insert("ocr".into());
+        save(&next, &path).unwrap();
+        let mut back = load(&path).unwrap();
+        assert_eq!(back.plugins_pending_reextract, next.plugins_pending_reextract);
+        assert!(back.scan_relevant_eq(&old), "pending flag never rebuilds the service");
+        assert!(back.clear_pending_reextract("ocr"));
+        assert!(!back.clear_pending_reextract("ocr"));
+    }
+
+    /// #347: enabling or changing a parameter of an enabled plugin sets the
+    /// flag; disabling clears it; unchanged plugins keep their prior flag.
+    #[test]
+    fn pending_reextract_transition_on_save() {
+        let mut old = Config::default();
+        old.plugins.insert("ocr".into(), PluginConfig {
+            enabled: true,
+            options: BTreeMap::from([("lang".into(), "chi_sim".into())]),
+        });
+        old.plugins.insert("other".into(), PluginConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        old.plugins_pending_reextract.insert("other".into());
+
+        // Enabling a previously disabled plugin sets pending.
+        let mut next = old.clone();
+        next.plugins.insert("new".into(), PluginConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let next = next.with_pending_reextract(&old);
+        assert!(next.plugins_pending_reextract.contains("new"));
+        assert!(next.plugins_pending_reextract.contains("other"), "untouched flag survives");
+        assert!(!next.plugins_pending_reextract.contains("ocr"), "unchanged plugin stays clean");
+
+        // Changing an option of an enabled plugin sets pending.
+        let before = next.clone();
+        let mut edited = before.clone();
+        edited.plugins.get_mut("ocr").unwrap().options.insert("lang".into(), "eng".into());
+        let edited = edited.with_pending_reextract(&before);
+        assert!(edited.plugins_pending_reextract.contains("ocr"));
+        assert!(edited.plugins_pending_reextract.contains("new"));
+        assert!(edited.plugins_pending_reextract.contains("other"));
+
+        // Disabling clears pending even if an option also changed.
+        let mut disabled = edited.clone();
+        disabled.plugins.get_mut("ocr").unwrap().enabled = false;
+        disabled.plugins.get_mut("ocr").unwrap().options.insert("lang".into(), "chi_tra".into());
+        let disabled = disabled.with_pending_reextract(&edited);
+        assert!(!disabled.plugins_pending_reextract.contains("ocr"));
+        assert!(disabled.plugins_pending_reextract.contains("new"));
+        assert!(disabled.plugins_pending_reextract.contains("other"));
+
+        // Removing a plugin entry clears its flag too.
+        let mut removed = disabled.clone();
+        removed.plugins.remove("new");
+        let removed = removed.with_pending_reextract(&disabled);
+        assert!(!removed.plugins_pending_reextract.contains("new"));
     }
 
     #[test]
@@ -1219,6 +1331,7 @@ dpi = "200"
             preview_panel_default_open: true,
             context_menu: !old.context_menu,
             plugins: BTreeMap::new(),
+            plugins_pending_reextract: BTreeSet::new(),
         };
         let plan = ConfigTransition::classify(&old, &new, SaveCommand::ConfigSet);
         assert_eq!(
