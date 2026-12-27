@@ -58,7 +58,7 @@ def main() -> int:
         [node, "--test", TEST_FILE],
         cwd=ROOT,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
     )
     output = proc.stdout + "\n" + proc.stderr
 

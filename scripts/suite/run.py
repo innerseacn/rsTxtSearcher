@@ -369,7 +369,7 @@ def main() -> int:
             cwd=ROOT,
             env=env,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=SCENARIO_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:

@@ -1356,7 +1356,7 @@ def run_cargo_group(group: CargoGroup, env: dict[str, str]) -> dict[str, Any]:
         argv = _cargo_test_argv(group, filter_)
         try:
             proc = subprocess.run(
-                argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=SECONDS
+                argv, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SECONDS
             )
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -1489,7 +1489,7 @@ def probe_bench() -> dict[str, Any]:
         "--",
     ]
     self_check = subprocess.run(
-        base + ["--self-check"], cwd=ROOT, capture_output=True, text=True, timeout=SECONDS
+        base + ["--self-check"], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SECONDS
     )
     assert self_check.returncode == 0, "bench --self-check failed: " + _tail(
         self_check.stderr or self_check.stdout
@@ -1506,7 +1506,7 @@ def probe_bench() -> dict[str, Any]:
         "--runs",
         str(BENCH_RUNS),
     ]
-    proc = subprocess.run(sweep, cwd=ROOT, capture_output=True, text=True, timeout=SECONDS)
+    proc = subprocess.run(sweep, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SECONDS)
     assert proc.returncode == 0, "bench sweep failed: " + _tail(proc.stderr or proc.stdout)
     rows = parse_bench_rows(proc.stdout)
     verdict = assert_bench_rows(rows)
@@ -1570,12 +1570,12 @@ def probe_agent_degraded(data_dir: Path, env: dict[str, str]) -> dict[str, Any]:
             "suite_datadir_isolation",
         ],
     ):
-        proc = subprocess.run(argv, cwd=ROOT, env=os.environ.copy(), capture_output=True, text=True, timeout=SECONDS)
+        proc = subprocess.run(argv, cwd=ROOT, env=os.environ.copy(), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SECONDS)
         assert proc.returncode == 0, "build failed (" + " ".join(argv) + "): " + _tail(proc.stderr)
 
     example = ROOT / "target" / "debug" / "examples" / ("suite_datadir_isolation" + (".exe" if os.name == "nt" else ""))
     seed = subprocess.run(
-        [str(example)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=SECONDS
+        [str(example)], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SECONDS
     )
     assert seed.returncode == 0, "seed example failed: " + _tail(seed.stderr or seed.stdout)
 
@@ -1592,7 +1592,7 @@ def probe_agent_degraded(data_dir: Path, env: dict[str, str]) -> dict[str, Any]:
         cwd=ROOT,
         env=env,
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
         timeout=SECONDS,
     )
     assert proc.returncode == 0, "agent search failed: " + _tail(proc.stderr or proc.stdout)
