@@ -61,7 +61,13 @@ def ensure_cnb_release(version, t):
     # Token only in the push URL, never written into git remote/config.
     push_url = f"https://cnb:{t}@cnb.cool/{SLUG}.git"
     run(["git", "push", push_url, "HEAD:main"])
-    run(["git", "push", push_url, f"HEAD:refs/tags/{tag}"])
+    # Re-running a release must not try to clobber an existing tag on cnb.
+    tags = run(["git", "ls-remote", "--tags", push_url, f"refs/tags/{tag}"],
+               capture_output=True, text=True).stdout.strip()
+    if tags:
+        print("cnb tag already exists:", tag)
+    else:
+        run(["git", "push", push_url, f"HEAD:refs/tags/{tag}"])
 
     rid = find_cnb_release(tag, t)
     if not rid:
