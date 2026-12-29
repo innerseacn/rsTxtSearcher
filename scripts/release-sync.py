@@ -18,7 +18,8 @@ API = f"https://api.cnb.cool/{SLUG}"
 
 
 def run(cmd, **kwargs):
-    return subprocess.run(cmd, check=True, **kwargs)
+    # Windows 默认 cp1252 无法解码 cnb 响应里的中文；强制 UTF-8。
+    return subprocess.run(cmd, check=True, encoding="utf-8", errors="replace", **kwargs)
 
 
 def token():
