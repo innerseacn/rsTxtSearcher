@@ -32,19 +32,22 @@ rsTxtSearcher 是一个**完全在本机运行**的全文搜索工具：先把�
 
 ## 下载安装
 
-目前提供 **Windows 64 位**安装包（NSIS，安装到当前用户，无需管理员权限）：
+打版本标记时会自动生成 Windows 与 macOS 安装包：
+
+- **Windows 64 位**：`*_x64-setup.exe`（NSIS，安装到当前用户，无需管理员权限）
+- **macOS**：`*.dmg`，分 Apple Silicon（M 系列芯片）与 Intel 两种
 
 - GitHub（主站）：[Releases](https://github.com/innerseacn/rsTxtSearcher/releases)
 - cnb.cool（国内镜像）：[仓库页面](https://cnb.cool/innerseacn/rsTxtSearcher) 的 Releases
 
-每个版本附带 `*_x64-setup.exe` 和同名的 `.sha256` 校验文件，下载后可核对摘要。安装包**尚未做代码签名**，Windows 首次运行时可能弹出 SmartScreen 提示，确认来源后选择「仍要运行」即可。
+每个安装包都附带同名的 `.sha256` 校验文件，下载后可核对摘要。安装包**尚未做代码签名**：Windows 首次运行时可能弹出 SmartScreen 提示，选「仍要运行」；macOS 若提示「已损坏」，在终端执行 `xattr -d com.apple.quarantine <dmg路径>` 后再打开。
 
 ## 平台说明
 
 | 平台 | 状态 |
 | --- | --- |
 | Windows | 正式发布，安装包与桌面集成均可用 |
-| macOS | 可从源码构建；当前未签名、未公证，不提供安装包 |
+| macOS | 自动发布未签名、未公证的 dmg 安装包（Apple Silicon / Intel） |
 | Linux | 可从源码构建，主要用于开发；不提供安装包 |
 
 ## 从源码构建

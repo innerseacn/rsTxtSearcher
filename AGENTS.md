@@ -48,7 +48,7 @@ CI: `.github/workflows/ci.yml` runs `ubuntu-latest` + `windows-latest` (apt Taur
 - Out of scope: rar (no pure-Rust reader) and paid licensing. OCR/derived text goes through the plugin seam, not ad-hoc extractors. Don't add new formats unprompted.
 - Cross-platform phase (2026-11-01, ADR-0006): **Windows native product** + WSL2 only as a dev shell; dual checkout (Windows native build, WSL tests); no Linux release.
 - Windows v1 scope: scan/search/preview + tray + global hotkey + single-instance, plus `rstxt://`, autostart, Explorer context menu and NSIS per-user packaging (landed via #121/#122/#123/#126). These are `#[cfg(windows)]` paths that WSL gates do not compile — Windows build/registry/installer acceptance remains manual; historical checklist items are in `docs/manual-test-checklist-archive.md` E/L sections. Keep macOS cfg branches intact.
-- macOS remains a final target but this phase does **not** build, sign, notarize, or CI macOS; keep macOS cfg branches intact for later verification on a Mac.
+- macOS release builds are automated on `v*` tags in `.github/workflows/release.yml` (unsigned/unnotarized dmg for Apple Silicon + Intel, mirrored to GitHub + cnb.cool). There is no macOS signing/notarization or macOS CI check job; keep macOS cfg branches intact for later verification on a Mac.
 - Windows path identity v1: configured spelling for display/keys + case-insensitive prefix matching; no file IDs; `skip_hidden` stays dot-prefix only.
 
 ## Repo conventions
