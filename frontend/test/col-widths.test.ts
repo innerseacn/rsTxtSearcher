@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 
 import {
   COL_DEFAULT,
+  COL_GAP,
   COL_MAX,
   COL_MIN,
+  COL_PAD_X,
+  colGridMin,
   colTemplate,
   clampColWidth,
   normalizeColWidths,
@@ -31,11 +34,16 @@ test("normalizeColWidths falls back for missing or invalid entries", () => {
   assert.deepEqual(normalizeColWidths("bad"), COL_DEFAULT);
 });
 
-test("colTemplate emits minmax(min, width) tracks in column order", () => {
+test("colTemplate emits fixed px tracks in column order", () => {
   const tpl = colTemplate({ name: 300, dir: 200, type: 70, mtime: 160, size: 100 });
-  assert.equal(
-    tpl,
-    `minmax(${COL_MIN.name}px, 300px) minmax(${COL_MIN.dir}px, 200px) minmax(${COL_MIN.type}px, 70px) minmax(${COL_MIN.mtime}px, 160px) minmax(${COL_MIN.size}px, 100px)`,
-  );
-  assert.ok(colTemplate({ ...COL_DEFAULT, name: 1 }).startsWith(`minmax(${COL_MIN.name}px, ${COL_MIN.name}px)`));
+  assert.equal(tpl, "300px 200px 70px 160px 100px");
+  assert.ok(colTemplate({ ...COL_DEFAULT, name: 1 }).startsWith(`${COL_MIN.name}px `));
+  assert.equal(colTemplate(COL_DEFAULT), "240px 260px 64px 140px 90px");
+});
+
+test("colGridMin covers fixed columns plus gap and horizontal padding", () => {
+  assert.equal(COL_GAP, 6);
+  assert.equal(COL_PAD_X, 12);
+  assert.equal(colGridMin(COL_DEFAULT), 794 + 6 * 4 + 12 * 2);
+  assert.equal(colGridMin({ ...COL_DEFAULT, name: 400 }), 954 + 6 * 4 + 12 * 2);
 });

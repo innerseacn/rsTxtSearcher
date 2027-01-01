@@ -946,6 +946,25 @@ export function feedbackText(f: Feedback): string {
   return f.code;
 }
 
+/** 表头文案的选择器只命中 .col-label 子元素，避免 textContent 赋值抹掉同单元格的 .col-resizer。 */
+export const COL_LABEL_SELECTORS: readonly { selector: string; key: TKey }[] = [
+  { selector: "#table-head .col-name .col-label", key: "colName" },
+  { selector: "#table-head .col-dir .col-label", key: "colDir" },
+  { selector: "#table-head .col-type .col-label", key: "colType" },
+  { selector: "#table-head .col-mtime .col-label", key: "colMtime" },
+  { selector: "#table-head .col-size .col-label", key: "colSize" },
+];
+
+export function updateColLabels(
+  root: Pick<Document, "querySelector">,
+  textOf: (key: TKey) => string,
+): void {
+  for (const { selector, key } of COL_LABEL_SELECTORS) {
+    const el = root.querySelector(selector);
+    if (el) el.textContent = textOf(key);
+  }
+}
+
 export function applyStaticText(): void {
   const q = document.getElementById("q") as HTMLInputElement | null;
   if (q) q.placeholder = t("searchPlaceholder");
@@ -1003,15 +1022,7 @@ export function applyStaticText(): void {
   fText("f-ext-none", "filterExtNone");
   fText("f-time-from-label", "timeFrom");
   fText("f-time-to-label", "timeTo");
-  const head = (sel: string, key: TKey): void => {
-    const el = document.querySelector(sel);
-    if (el) el.textContent = t(key);
-  };
-  head(".col-name", "colName");
-  head(".col-dir", "colDir");
-  head(".col-type", "colType");
-  head(".col-mtime", "colMtime");
-  head(".col-size", "colSize");
+  updateColLabels(document, t);
   // 查询中遮罩文案（票 #94）：语言切换即时生效，与 renderSearchOverlay 的每次刷新同源。
   const so = document.getElementById("search-overlay-text");
   if (so) so.textContent = t("searching");

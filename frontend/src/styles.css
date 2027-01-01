@@ -505,13 +505,19 @@ input:focus-visible,
 /* ---- results table ---- */
 #table-head, .row {
   display: grid;
-  grid-template-columns: var(--col-template, minmax(110px, 240px) minmax(90px, 260px) minmax(56px, 64px) minmax(124px, 140px) minmax(76px, 90px));
+  grid-template-columns: var(--col-template, 240px 260px 64px 140px 90px);
   gap: 6px; padding: 0 var(--sp-3); align-items: center;
 }
 #table-head {
+  position: sticky; top: 0; z-index: 3; flex: none;
   height: 34px; background: var(--panel); border-bottom: 1px solid var(--border);
   font-size: var(--fs-sm); color: var(--muted); font-weight: 600; user-select: none;
 }
+#table-head .col-label {
+  display: inline-block; max-width: 100%; vertical-align: middle;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#table-head [data-sort].sorted .col-label { max-width: calc(100% - 16px); }
 #table-head [data-sort] { cursor: pointer; position: relative; }
 /* 列宽拖动把手：贴在表头单元格右缘、跨过 6px 列间隙，hover/拖动时显示强调竖线。 */
 #table-head .col-resizer {
@@ -523,8 +529,19 @@ input:focus-visible,
   background: var(--accent); border-radius: 1px; opacity: 0; transition: opacity 0.12s;
 }
 #table-head .col-resizer:hover::after { opacity: 0.7; }
-body.col-resizing { cursor: col-resize; user-select: none; }
+body.col-resizing, body.col-resizing * {
+  cursor: col-resize !important; user-select: none !important;
+}
 body.col-resizing #table-head .col-resizer::after { opacity: 1; }
+#col-width-bubble {
+  position: fixed; z-index: 90;
+  padding: 4px 8px; border-radius: var(--r-sm);
+  background: var(--fg); color: var(--bg);
+  font-size: var(--fs-xs); font-family: var(--mono); font-weight: 600;
+  white-space: nowrap; pointer-events: none; user-select: none;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.25);
+}
+#col-width-bubble[hidden] { display: none; }
 #table-head [data-sort]:hover { color: var(--accent); }
 #table-head [data-sort].sorted { color: var(--accent); }
 #table-head [data-sort].sorted::after {
@@ -532,7 +549,9 @@ body.col-resizing #table-head .col-resizer::after { opacity: 1; }
 }
 #table-head [data-sort].sorted.asc::after { content: "↑"; }
 
+#table-viewport { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #table-scroll { position: relative; flex: 1; overflow: auto; background: var(--panel); }
+#table-grid { min-width: var(--grid-min, 866px); }
 #table-spacer { position: relative; width: 100%; }
 #table-rows { position: absolute; left: 0; right: 0; top: 0; }
 .row {

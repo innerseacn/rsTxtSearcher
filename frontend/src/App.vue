@@ -129,13 +129,17 @@
         <button id="f-clear-chips" type="button" @click="onClearChips">{{ tr("filterClearAll") }}</button>
       </div>
 
-      <div id="results-area" :style="{ '--col-template': colTemplate }">
-        <div id="table-head">
-          <span v-for="col in columns" :key="col.key" :data-sort="col.key" :class="[col.cls, { sorted: state.sort?.key === col.key, asc: state.sort?.key === col.key && state.sort.asc }]" @click="onSort(col.key)">{{ tr(col.key) }}<span class="col-resizer" role="separator" aria-orientation="vertical" @pointerdown.stop.prevent="onColResizeStart($event, col.key)" @click.stop></span></span>
-        </div>
-        <div id="table-scroll">
-          <div id="table-spacer">
-            <div id="table-rows"></div>
+      <div id="results-area" :style="{ '--col-template': colTemplate, '--grid-min': gridMin + 'px' }">
+        <div id="table-viewport">
+          <div id="table-scroll">
+            <div id="table-grid">
+              <div id="table-head">
+                <span v-for="col in columns" :key="col.key" :data-sort="col.key" :class="[col.cls, { sorted: state.sort?.key === col.key, asc: state.sort?.key === col.key && state.sort.asc }]" @click="onSort(col.key)"><span class="col-label">{{ tr(col.key) }}</span><span class="col-resizer" role="separator" aria-orientation="vertical" @pointerdown.stop.prevent="onColResizeStart($event, col.key)" @dblclick.stop.prevent="resetColWidth(col.key)" @click.stop></span></span>
+              </div>
+              <div id="table-spacer">
+                <div id="table-rows"></div>
+              </div>
+            </div>
           </div>
           <div id="table-empty" hidden></div>
           <div id="search-overlay" :hidden="!overlayShown">
@@ -143,6 +147,7 @@
             <span id="search-overlay-text" role="status" aria-live="polite">{{ tr("searching") }}</span>
           </div>
         </div>
+        <div id="col-width-bubble" ref="colBubbleEl" hidden aria-hidden="true"></div>
         <div id="result-action-err" role="alert" :hidden="!resultActionError">{{ resultActionError }}</div>
       </div>
       <div id="result-meta">{{ metaText }}</div>
@@ -219,7 +224,7 @@ import { previewPanelDefaultOpenPref, previewWrapPref } from "./ui-prefs";
 import { traced } from "./search-profile";
 import { CANCEL_NOTICE_MS, canCancelProgress, cancelNoticeText, cancellingText, resolveProgressEvent } from "./scan-cancel";
 import { resultActionErrorText, type ResultAction } from "./result-actions";
-import { COL_DEFAULT, clampColWidth, colTemplate as buildColTemplate, loadColWidths, saveColWidths, type ColKey, type ColWidths } from "./col-widths";
+import { COL_DEFAULT, clampColWidth, colGridMin, colTemplate as buildColTemplate, loadColWidths, saveColWidths, type ColKey, type ColWidths } from "./col-widths";
 
 type FilterTab = "name" | "kind" | "time";
 const tabs: { id: FilterTab; key: TKey }[] = [
@@ -569,29 +574,38 @@ function onModeClick(m: { id: "fuzzy" | "precise" | "regex"; disabled?: boolean 
 }
 const colWidths = ref<ColWidths>(loadColWidths());
 const colTemplate = computed(() => buildColTemplate(colWidths.value));
+const gridMin = computed(() => colGridMin(colWidths.value));
+const colBubbleEl = ref<HTMLDivElement | null>(null);
+const COL_TITLE_KEY: Record<ColKey, TKey> = {
+  name: "colName", dir: "colDir", type: "colType", mtime: "colMtime", size: "colSize",
+};
 
-let lastColDown: { key: string; t: number } = { key: "", t: 0 };
 function onColResizeStart(e: PointerEvent, key: ColKey): void {
   if (e.button !== 0) return;
-  const now = performance.now();
-  if (lastColDown.key === key && now - lastColDown.t < 400) {
-    lastColDown = { key: "", t: 0 };
-    resetColWidth(key);
-    return;
-  }
-  lastColDown = { key, t: now };
   const startX = e.clientX;
   const startW = colWidths.value[key];
   let moved = false;
+  const bubble = colBubbleEl.value;
+  const showBubble = (x: number, y: number, width: number): void => {
+    if (!bubble) return;
+    bubble.textContent = `${tr(COL_TITLE_KEY[key])} · ${width}px`;
+    bubble.style.left = `${Math.min(window.innerWidth - 150, x + 12)}px`;
+    bubble.style.top = `${Math.max(8, y - 34)}px`;
+    bubble.hidden = false;
+  };
+  showBubble(e.clientX, e.clientY, startW);
   const move = (ev: PointerEvent): void => {
     if (ev.clientX !== startX) moved = true;
-    colWidths.value = { ...colWidths.value, [key]: clampColWidth(key, startW + ev.clientX - startX) };
+    const width = clampColWidth(key, startW + ev.clientX - startX);
+    colWidths.value = { ...colWidths.value, [key]: width };
+    showBubble(ev.clientX, ev.clientY, width);
   };
   const end = (): void => {
     window.removeEventListener("pointermove", move);
     window.removeEventListener("pointerup", end);
     window.removeEventListener("pointercancel", end);
     document.body.classList.remove("col-resizing");
+    if (bubble) bubble.hidden = true;
     if (moved) saveColWidths(colWidths.value);
   };
   window.addEventListener("pointermove", move);

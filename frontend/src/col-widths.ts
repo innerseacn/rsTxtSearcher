@@ -1,5 +1,5 @@
 /** 搜索结果表头列宽模型：纯函数 + localStorage 持久化。
- *  列宽是每列的最大宽度，模板用 minmax(min, width) 保持原有可收缩行为。 */
+ *  列宽为固定像素值，模板直接输出 px 轨道，表头与行共享同一横向滚动容器。 */
 
 export type ColKey = "name" | "dir" | "type" | "mtime" | "size";
 export const COL_KEYS: readonly ColKey[] = ["name", "dir", "type", "mtime", "size"];
@@ -21,6 +21,9 @@ export const COL_DEFAULT: Record<ColKey, number> = {
 };
 export const COL_MAX = 1200;
 export const COL_STORAGE_KEY = "rstxt-col-widths";
+/** 与 styles.css #table-head/.row 的 gap: 6px、padding: 0 var(--sp-3)=12px 对齐。 */
+export const COL_GAP = 6;
+export const COL_PAD_X = 12;
 
 export function clampColWidth(key: ColKey, width: number): number {
   if (!Number.isFinite(width)) return COL_DEFAULT[key];
@@ -53,8 +56,11 @@ export function saveColWidths(widths: ColWidths): void {
 }
 
 export function colTemplate(widths: ColWidths): string {
-  return COL_KEYS.map((key) => {
-    const max = clampColWidth(key, widths[key]);
-    return `minmax(${COL_MIN[key]}px, ${max}px)`;
-  }).join(" ");
+  return COL_KEYS.map((key) => `${clampColWidth(key, widths[key])}px`).join(" ");
+}
+
+/** 共享横滚容器的最小内容宽度：列宽总和 + 列间隙 + 左右内边距。 */
+export function colGridMin(widths: ColWidths): number {
+  const sum = COL_KEYS.reduce((acc, key) => acc + clampColWidth(key, widths[key]), 0);
+  return sum + COL_GAP * (COL_KEYS.length - 1) + COL_PAD_X * 2;
 }
