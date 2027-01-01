@@ -8,13 +8,16 @@ files and SHA-256 markers) that can be copied idempotently to
 
 Inputs are pinned by plugins/ocr-rapidocr/components.json. With --cache-dir,
 already-downloaded archives are reused after SHA-256 verification; only
-missing archives are fetched from the manifest URLs. Hashing, download and
-extraction are shared with the plugin's bootstrap.py via ocr_bootstrap_common.
+missing archives are fetched from the manifest URLs. --zip additionally packs
+the plugin root into a zip whose entries start at manifest.toml. Hashing,
+download and extraction are shared with the plugin's bootstrap.py via
+ocr_bootstrap_common.
 """
 import argparse
 import json
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -74,6 +77,16 @@ def copy_sources(out: Path) -> None:
             pass
 
 
+def create_zip(out: Path, zip_path: Path) -> None:
+    """Archive the plugin root contents at zip root (extract -> one plugin dir)."""
+    zip_path = zip_path.resolve()
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for path in sorted(out.rglob("*")):
+            if path.is_file():
+                zf.write(path, path.relative_to(out).as_posix())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, help="output plugin directory")
@@ -83,6 +96,12 @@ def main() -> int:
         help="verified archive cache (reused without network)",
     )
     ap.add_argument("--force", action="store_true", help="replace an existing output dir")
+    ap.add_argument(
+        "--zip",
+        nargs="?",
+        const="",
+        help="also write a zip archive of <out> (default: <out>.zip)",
+    )
     args = ap.parse_args()
 
     out = Path(args.out).resolve()
@@ -102,6 +121,10 @@ def main() -> int:
         archive = get_component(comp, cache)
         extract_component(out, comp, archive)
         total += comp["size"]
+    zip_path = None
+    if args.zip is not None:
+        zip_path = Path(args.zip) if args.zip else Path(str(out) + ".zip")
+        create_zip(out, zip_path)
     print(
         json.dumps(
             {
@@ -109,6 +132,7 @@ def main() -> int:
                 "out": str(out),
                 "components": len(manifest["components"]),
                 "archive_bytes": total,
+                "zip": str(zip_path.resolve()) if zip_path else None,
             },
             ensure_ascii=False,
         )

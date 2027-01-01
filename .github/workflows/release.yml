@@ -64,8 +64,9 @@ jobs:
           安装包均未做代码签名，下载后请核对同目录的 .sha256 文件。
 
           - **Windows**：NSIS 安装包（当前用户安装，双击即可，不弹 UAC）；SmartScreen 提示时选「仍要运行」。
-          - **macOS**：dmg 安装包，分 Apple Silicon（aarch64）与 Intel（x64）；未签名/未公证，打开时若提示「已损坏」，在终端执行 `xattr -d com.apple.quarantine <dmg路径>` 后再打开。
-          - OCR 插件骨架已随包附带；模型首次启用时联网补齐，或导入离线包。
+          - **macOS**：dmg 安装包，分 Apple Silicon（aarch64）与 Intel（x64）；未签名/未公证，打开时若提示「已损坏」，在终端执行 \`xattr -d com.apple.quarantine <dmg路径>\` 后再打开。
+          - **Windows OCR 离线包**：另提供 ocr-rapidocr-${VERSION}-windows-x86_64-offline.zip 及 .sha256，供内网用户下载导入；解压后选择解压出的文件夹导入插件。
+          - **OCR 插件骨架**已随包附带；macOS 暂未提供离线包，模型首次启用时联网补齐。
           EOF
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -156,6 +157,28 @@ jobs:
           echo "sum=${EXE}.sha256" >> "$GITHUB_OUTPUT"
           ls -lh "$EXE"
 
+      # 22 项 / 约 122 MiB 组件按 components.json 的 SHA-256 校验后复用，仅缺项才联网补齐
+      - name: Cache OCR offline components
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rstxt-ocr-components
+          key: ocr-components-${{ hashFiles('plugins/ocr-rapidocr/components.json') }}
+
+      - name: Build OCR offline bundle
+        id: ocr_offline
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -e
+          CACHE="$RUNNER_TEMP/rstxt-ocr-components"
+          OUT="$RUNNER_TEMP/ocr-rapidocr-offline"
+          ZIP="$RUNNER_TEMP/ocr-rapidocr-${VERSION}-windows-x86_64-offline.zip"
+          python scripts/package-ocr-offline.py --out "$OUT" --cache-dir "$CACHE" --zip "$ZIP" --force
+          sha256sum "$ZIP" | awk '{print $1}' > "${ZIP}.sha256"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "sum=${ZIP}.sha256" >> "$GITHUB_OUTPUT"
+          ls -lh "$ZIP" "${ZIP}.sha256"
+
       - name: Publish installer to GitHub and cnb.cool
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -165,8 +188,10 @@ jobs:
           set -e
           EXE="${{ steps.artifact.outputs.exe }}"
           SUM="${{ steps.artifact.outputs.sum }}"
-          gh release upload "v${VERSION}" "$EXE" "$SUM" --clobber
-          python scripts/release-sync.py upload-cnb "$VERSION" "$EXE" "$SUM"
+          ZIP="${{ steps.ocr_offline.outputs.zip }}"
+          ZSUM="${{ steps.ocr_offline.outputs.sum }}"
+          gh release upload "v${VERSION}" "$EXE" "$SUM" "$ZIP" "$ZSUM" --clobber
+          python scripts/release-sync.py upload-cnb "$VERSION" "$EXE" "$SUM" "$ZIP" "$ZSUM"
 
   macos:
     needs: prepare
