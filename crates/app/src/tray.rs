@@ -25,6 +25,14 @@ use crate::ipc::AppState;
 /// （`AppState.service` 与 `TrayState.lang`），不读盘、不解析 TOML。
 const REFRESH: Duration = Duration::from_secs(1);
 
+/// macOS 菜单栏模板图的 2x 原始 RGBA 像素（36x36，纯黑前景 + 透明底），由
+/// `scripts/generate-tray-template.py` 从应用图标轮廓生成。直接嵌 RGBA 而非解码
+/// PNG，避免启用未 vendor 的 `image` crate（离线构建）。
+#[cfg(target_os = "macos")]
+const TRAY_TEMPLATE_2X: &[u8] = include_bytes!("../icons/tray-template@2x.rgba");
+#[cfg(target_os = "macos")]
+const TRAY_TEMPLATE_SIZE: u32 = 36;
+
 /// 悬停 tooltip 里表达的扫描状态短词（ADR-0005 决策 5：不用多套模板图）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -302,7 +310,19 @@ pub fn setup(app: &AppHandle) {
             "tray.quit" => app.exit(0),
             _ => {}
         });
-    // 复用应用图标（icon.png）；tray-icon 在 macOS 上按菜单栏高度缩放。
+    // macOS 菜单栏按 NSImage template 渲染：纯黑前景 + 透明底，由系统按浅色/深色/
+    // 透明菜单栏自动反色成黑/白单色，保证对比度；tray-icon 会按菜单栏高度缩放。
+    #[cfg(target_os = "macos")]
+    {
+        let icon = tauri::image::Image::new(
+            TRAY_TEMPLATE_2X,
+            TRAY_TEMPLATE_SIZE,
+            TRAY_TEMPLATE_SIZE,
+        );
+        builder = builder.icon(icon).icon_as_template(true);
+    }
+    // 其他平台保持彩色默认窗口图标不变。
+    #[cfg(not(target_os = "macos"))]
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
@@ -419,6 +439,20 @@ mod tests {
         assert_eq!(pause_label(Language::Zh, true), "恢复扫描");
         assert_eq!(pause_label(Language::En, false), "Pause Scanning");
         assert_eq!(pause_label(Language::En, true), "Resume Scanning");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn template_icon_is_monochrome_with_transparent_background() {
+        let stride = TRAY_TEMPLATE_SIZE as usize * 4;
+        assert_eq!(TRAY_TEMPLATE_2X.len(), stride * TRAY_TEMPLATE_SIZE as usize);
+        let pixels = TRAY_TEMPLATE_2X.as_chunks::<4>().0;
+        assert!(pixels.iter().all(|px| px[..3] == [0, 0, 0]));
+        // 四角透明、前景有实心像素，避免误用带白底/边框的彩色图标。
+        assert_eq!(TRAY_TEMPLATE_2X[3], 0);
+        assert_eq!(TRAY_TEMPLATE_2X[stride - 1], 0);
+        assert_eq!(TRAY_TEMPLATE_2X[TRAY_TEMPLATE_2X.len() - 1], 0);
+        assert!(pixels.iter().any(|px| px[3] == 255));
     }
 
     #[test]
