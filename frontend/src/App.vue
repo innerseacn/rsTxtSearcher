@@ -129,9 +129,9 @@
         <button id="f-clear-chips" type="button" @click="onClearChips">{{ tr("filterClearAll") }}</button>
       </div>
 
-      <div id="results-area">
+      <div id="results-area" :style="{ '--col-template': colTemplate }">
         <div id="table-head">
-          <span v-for="col in columns" :key="col.key" :data-sort="col.key" :class="[col.cls, { sorted: state.sort?.key === col.key, asc: state.sort?.key === col.key && state.sort.asc }]" @click="onSort(col.key)">{{ tr(col.key) }}</span>
+          <span v-for="col in columns" :key="col.key" :data-sort="col.key" :class="[col.cls, { sorted: state.sort?.key === col.key, asc: state.sort?.key === col.key && state.sort.asc }]" @click="onSort(col.key)">{{ tr(col.key) }}<span class="col-resizer" role="separator" aria-orientation="vertical" @pointerdown.stop.prevent="onColResizeStart($event, col.key)" @click.stop></span></span>
         </div>
         <div id="table-scroll">
           <div id="table-spacer">
@@ -219,6 +219,7 @@ import { previewPanelDefaultOpenPref, previewWrapPref } from "./ui-prefs";
 import { traced } from "./search-profile";
 import { CANCEL_NOTICE_MS, canCancelProgress, cancelNoticeText, cancellingText, resolveProgressEvent } from "./scan-cancel";
 import { resultActionErrorText, type ResultAction } from "./result-actions";
+import { COL_DEFAULT, clampColWidth, colTemplate as buildColTemplate, loadColWidths, saveColWidths, type ColKey, type ColWidths } from "./col-widths";
 
 type FilterTab = "name" | "kind" | "time";
 const tabs: { id: FilterTab; key: TKey }[] = [
@@ -231,7 +232,7 @@ const modes: { id: "fuzzy" | "precise" | "regex"; key: TKey; disabled?: boolean 
   { id: "precise", key: "modePrecise" },
   { id: "regex", key: "modeRegex", disabled: true },
 ];
-const columns: { key: "name" | "dir" | "type" | "mtime" | "size"; cls: string }[] = [
+const columns: { key: ColKey; cls: string }[] = [
   { key: "name", cls: "col-name" },
   { key: "dir", cls: "col-dir" },
   { key: "type", cls: "col-type" },
@@ -566,7 +567,44 @@ function onModeClick(m: { id: "fuzzy" | "precise" | "regex"; disabled?: boolean 
   patch({ mode: m.id as "fuzzy" | "precise" });
   commitSearch();
 }
-function onSort(key: "name" | "dir" | "type" | "mtime" | "size"): void {
+const colWidths = ref<ColWidths>(loadColWidths());
+const colTemplate = computed(() => buildColTemplate(colWidths.value));
+
+let lastColDown: { key: string; t: number } = { key: "", t: 0 };
+function onColResizeStart(e: PointerEvent, key: ColKey): void {
+  if (e.button !== 0) return;
+  const now = performance.now();
+  if (lastColDown.key === key && now - lastColDown.t < 400) {
+    lastColDown = { key: "", t: 0 };
+    resetColWidth(key);
+    return;
+  }
+  lastColDown = { key, t: now };
+  const startX = e.clientX;
+  const startW = colWidths.value[key];
+  let moved = false;
+  const move = (ev: PointerEvent): void => {
+    if (ev.clientX !== startX) moved = true;
+    colWidths.value = { ...colWidths.value, [key]: clampColWidth(key, startW + ev.clientX - startX) };
+  };
+  const end = (): void => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", end);
+    window.removeEventListener("pointercancel", end);
+    document.body.classList.remove("col-resizing");
+    if (moved) saveColWidths(colWidths.value);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", end);
+  window.addEventListener("pointercancel", end);
+  document.body.classList.add("col-resizing");
+}
+function resetColWidth(key: ColKey): void {
+  colWidths.value = { ...colWidths.value, [key]: COL_DEFAULT[key] };
+  saveColWidths(colWidths.value);
+}
+
+function onSort(key: ColKey): void {
   cycleSort(key);
   table?.scrollTopToTop();
 }

@@ -505,14 +505,26 @@ input:focus-visible,
 /* ---- results table ---- */
 #table-head, .row {
   display: grid;
-  grid-template-columns: minmax(110px, 2.2fr) minmax(90px, 2.4fr) 56px 124px 76px;
+  grid-template-columns: var(--col-template, minmax(110px, 240px) minmax(90px, 260px) minmax(56px, 64px) minmax(124px, 140px) minmax(76px, 90px));
   gap: 6px; padding: 0 var(--sp-3); align-items: center;
 }
 #table-head {
   height: 34px; background: var(--panel); border-bottom: 1px solid var(--border);
   font-size: var(--fs-sm); color: var(--muted); font-weight: 600; user-select: none;
 }
-#table-head [data-sort] { cursor: pointer; }
+#table-head [data-sort] { cursor: pointer; position: relative; }
+/* 列宽拖动把手：贴在表头单元格右缘、跨过 6px 列间隙，hover/拖动时显示强调竖线。 */
+#table-head .col-resizer {
+  position: absolute; top: -8px; bottom: -8px; right: -6px; width: 10px;
+  cursor: col-resize; z-index: 2; touch-action: none;
+}
+#table-head .col-resizer::after {
+  content: ""; position: absolute; left: 4px; top: 8px; bottom: 8px; width: 2px;
+  background: var(--accent); border-radius: 1px; opacity: 0; transition: opacity 0.12s;
+}
+#table-head .col-resizer:hover::after { opacity: 0.7; }
+body.col-resizing { cursor: col-resize; user-select: none; }
+body.col-resizing #table-head .col-resizer::after { opacity: 1; }
 #table-head [data-sort]:hover { color: var(--accent); }
 #table-head [data-sort].sorted { color: var(--accent); }
 #table-head [data-sort].sorted::after {
