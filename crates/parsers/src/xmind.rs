@@ -1,10 +1,12 @@
-//! XMind mind-map extractor (XMind Zen/2020+ `content.json`, XMind 8
-//! `content.xml` fallback).
+//! XMind mind-map extractor (XMind Zen/2020+ `content.json`, XMind 8 and
+//! earlier `content.xml` fallback).
 //!
 //! XMind Zen/2020+ packages carry a `content.xml` that is only a compatibility
 //! warning placeholder for XMind 8; the real topics live in `content.json`.
-//! Reading `content.json` first and only falling back to `content.xml` when it
-//! is absent avoids indexing that warning boilerplate.
+//! `content.json` is tried first and only when it is absent or has no valid
+//! sheet/rootTopic tree do we fall back to `content.xml`, whose root must be
+//! `xmap-content` with a `sheet`/`topic` structure (and not the warning
+//! placeholder).
 //!
 //! The same failure gates as the OOXML extractors apply: 64 MiB file/entry
 //! ceiling ([`ExtractError::TooLarge`]) and a 15 s wall-clock budget on a
@@ -62,28 +64,43 @@ fn extract_xmind_bytes_within(
 fn xmind_bytes_to_text(bytes: &[u8], max_entry_bytes: u64) -> Result<Extracted, ExtractError> {
     let mut zip =
         ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| ExtractError::Parse(e.to_string()))?;
-    let part = if zip.index_for_name("content.json").is_some() {
-        "content.json"
-    } else {
-        "content.xml"
-    };
+    // Zen/2020+ first: `content.json` carries the real sheet/rootTopic tree.
+    if zip.index_for_name("content.json").is_some() {
+        let entry = zip
+            .by_name("content.json")
+            .map_err(|e| ExtractError::Parse(format!("xmind content.json: {e}")))?;
+        let body = read_entry(entry, max_entry_bytes)?;
+        if let Some(lines) = parse_json_topics(&body) {
+            return Ok(Extracted {
+                text: lines.join("\n"),
+                truncated: false,
+                no_text_layer: false,
+            });
+        }
+    }
+    // XMind 8 and earlier: `content.xml` (some old packages omit
+    // `META-INF/manifest.xml`), only when it is a real xmap-content tree.
     let entry = zip
-        .by_name(part)
+        .by_name("content.xml")
         .map_err(|e| ExtractError::Parse(format!("xmind content: {e}")))?;
     let body = read_entry(entry, max_entry_bytes)?;
-    let mut lines = Vec::new();
-    if part == "content.json" {
-        let value: Value = serde_json::from_slice(&body)
-            .map_err(|e| ExtractError::Parse(format!("xmind content.json: {e}")))?;
-        collect_sheets(&value, &mut lines);
-    } else {
-        lines = extract_xml_titles(&body)?;
-    }
+    let lines = extract_xml_topics(&body)?;
     Ok(Extracted {
         text: lines.join("\n"),
         truncated: false,
         no_text_layer: false,
     })
+}
+
+/// Parse `content.json` into topic lines, or `None` when no valid
+/// sheet/rootTopic tree is present (so the caller can fall back to XML).
+fn parse_json_topics(body: &[u8]) -> Option<Vec<String>> {
+    let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let mut lines = Vec::new();
+    let mut has_root_topic = false;
+    collect_sheets(&value, &mut lines, &mut has_root_topic);
+    (has_root_topic && !lines.is_empty()).then_some(lines)
 }
 
 fn read_entry<R: Read + std::io::Seek>(
@@ -113,22 +130,25 @@ fn push_text(out: &mut Vec<String>, text: Option<&str>) {
 /// Walk `sheet` objects (both the top-level array and an optional `sheets`
 /// key) and their `rootTopic` trees. Only topic/sheet content fields are
 /// read, so `theme`/`properties` style data never enters the index.
-fn collect_sheets(value: &Value, out: &mut Vec<String>) {
+fn collect_sheets(value: &Value, out: &mut Vec<String>, has_root_topic: &mut bool) {
     match value {
         Value::Array(items) => {
             for item in items {
-                collect_sheets(item, out);
+                collect_sheets(item, out, has_root_topic);
             }
         }
         Value::Object(map) => {
             if let Some(sheets) = map.get("sheets") {
-                collect_sheets(sheets, out);
+                collect_sheets(sheets, out, has_root_topic);
             }
             if map.get("class").and_then(Value::as_str) == Some("sheet")
                 || map.contains_key("rootTopic")
             {
                 push_text(out, map.get("title").and_then(Value::as_str));
                 if let Some(root) = map.get("rootTopic") {
+                    if root.is_object() {
+                        *has_root_topic = true;
+                    }
                     collect_topic(root, out);
                 }
             }
@@ -170,37 +190,112 @@ fn collect_topic(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// XMind 8 fallback: collect every `<title>` text. Zen/2020+ files that lack
-/// `content.json` carry only XMind 8's warning placeholder, whose root title
-/// starts with "Warning\n警告…"; skip the entire placeholder tree.
-fn extract_xml_titles(xml: &[u8]) -> Result<Vec<String>, ExtractError> {
+/// Which content-bearing XMind 8 elements to collect. Everything else —
+/// including `<marker-refs><marker-ref marker-id="…">` and theme/style nodes —
+/// is ignored.
+fn should_capture(stack: &[String], name: &str) -> bool {
+    let parent = stack.last().map(String::as_str);
+    match name {
+        "title" => matches!(parent, Some("topic" | "sheet")),
+        "plain" => {
+            parent == Some("notes")
+                && stack.len() >= 2
+                && stack[stack.len() - 2] == "topic"
+        }
+        "label" => {
+            parent == Some("labels")
+                && stack.len() >= 2
+                && stack[stack.len() - 2] == "topic"
+        }
+        _ => false,
+    }
+}
+
+/// XMind 8 and earlier parser: validate the `xmap-content > sheet > topic`
+/// structure, then collect `<title>`, `<notes><plain>` and `<labels><label>`
+/// text in document order. Zen's compatibility warning placeholder also uses
+/// `xmap-content`; its root topic title carries the warning signature and the
+/// whole placeholder tree is skipped.
+fn extract_xml_topics(xml: &[u8]) -> Result<Vec<String>, ExtractError> {
+    let xml = xml.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(xml);
     let mut reader = Reader::from_reader(std::io::Cursor::new(xml));
     let mut buf = Vec::new();
-    let mut titles = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
-    let mut in_title = false;
+    let mut capturing = false;
+    let mut has_sheet = false;
+    let mut has_topic = false;
+    let mut root_title: Option<String> = None;
+    let mut root_title_pending = false;
+
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.local_name().as_ref() == b"title" => {
-                in_title = true;
-                current.clear();
-            }
-            Ok(Event::End(e)) if e.local_name().as_ref() == b"title" => {
-                in_title = false;
-                let title = current.trim().to_string();
-                if !title.is_empty() {
-                    titles.push(title);
+            Ok(Event::Start(e)) => {
+                let local = e.local_name();
+                let name = std::str::from_utf8(local.as_ref())
+                    .map_err(|e| ExtractError::Parse(format!("xmind xml: {e}")))?;
+                if stack.is_empty() && name != "xmap-content" {
+                    return Err(ExtractError::Parse(format!(
+                        "xmind xml: unexpected root <{name}>"
+                    )));
                 }
-                current.clear();
+                if name == "sheet" {
+                    has_sheet = true;
+                }
+                if name == "topic" {
+                    has_topic = true;
+                }
+                if should_capture(&stack, name) {
+                    capturing = true;
+                    current.clear();
+                    root_title_pending = name == "title"
+                        && stack.last().map(String::as_str) == Some("topic")
+                        && stack.len() >= 2
+                        && stack[stack.len() - 2] == "sheet";
+                }
+                stack.push(name.to_string());
             }
-            Ok(Event::Text(e)) if in_title => {
+            Ok(Event::Empty(e)) => {
+                let local = e.local_name();
+                let name = std::str::from_utf8(local.as_ref())
+                    .map_err(|e| ExtractError::Parse(format!("xmind xml: {e}")))?;
+                if stack.is_empty() && name != "xmap-content" {
+                    return Err(ExtractError::Parse(format!(
+                        "xmind xml: unexpected root <{name}>"
+                    )));
+                }
+                if name == "sheet" {
+                    has_sheet = true;
+                }
+                if name == "topic" {
+                    has_topic = true;
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = e.local_name();
+                if capturing && stack.last().is_some_and(|open| open.as_bytes() == name.as_ref()) {
+                    let text = current.trim().to_string();
+                    if !text.is_empty() {
+                        if root_title_pending {
+                            root_title = Some(text.clone());
+                        }
+                        lines.push(text);
+                    }
+                    current.clear();
+                    capturing = false;
+                    root_title_pending = false;
+                }
+                stack.pop();
+            }
+            Ok(Event::Text(e)) if capturing => {
                 let raw = e
                     .decode()
                     .map_err(|e| ExtractError::Parse(format!("xmind xml: {e}")))?;
                 current.push_str(&raw);
             }
             // quick-xml 0.41 emits entity references as their own events.
-            Ok(Event::GeneralRef(e)) if in_title => {
+            Ok(Event::GeneralRef(e)) if capturing => {
                 let raw = e
                     .decode()
                     .map_err(|e| ExtractError::Parse(format!("xmind xml: {e}")))?;
@@ -209,15 +304,15 @@ fn extract_xml_titles(xml: &[u8]) -> Result<Vec<String>, ExtractError> {
                     .map_err(|e| ExtractError::Parse(format!("xmind xml: {e}")))?;
                 current.push_str(&unescaped);
             }
-            Ok(Event::CData(e)) if in_title => {
+            Ok(Event::CData(e)) if capturing => {
                 let raw = e
                     .decode()
                     .map_err(|e| ExtractError::Parse(format!("xmind xml: {e}")))?;
                 current.push_str(&raw);
             }
             Ok(Event::Eof) => {
-                if in_title {
-                    return Err(ExtractError::Parse("xmind xml: unclosed <title>".into()));
+                if !stack.is_empty() || capturing {
+                    return Err(ExtractError::Parse("xmind xml: unclosed element".into()));
                 }
                 break;
             }
@@ -226,13 +321,18 @@ fn extract_xml_titles(xml: &[u8]) -> Result<Vec<String>, ExtractError> {
         }
         buf.clear();
     }
-    if titles
-        .first()
-        .is_some_and(|t| t.contains("Warning") && t.contains("警告"))
-    {
+    if !has_sheet || !has_topic {
+        return Err(ExtractError::Parse(
+            "xmind xml: missing sheet/topic structure".into(),
+        ));
+    }
+    if root_title.is_some_and(|t| {
+        t.contains("Warning")
+            && (t.contains("警告") || t.contains("Attention") || t.contains("该文件无法正常打开"))
+    }) {
         return Ok(Vec::new());
     }
-    Ok(titles)
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -411,6 +511,107 @@ Warnung
     fn malformed_content_xml_reports_parse() {
         let bytes = make_zip(&[("content.xml", b"<xmap-content><title>oops")]);
         let err = extract_bytes(&bytes, Path::new("/t/bad.xmind")).unwrap_err();
+        assert!(matches!(err, ExtractError::Parse(_)), "got {err:?}");
+    }
+
+    fn make_zip_with_options(
+        parts: &[(&str, &[u8], zip::CompressionMethod)],
+        with_dir: bool,
+    ) -> Vec<u8> {
+        let mut w = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        if with_dir {
+            w.add_directory("META-INF/", SimpleFileOptions::default())
+                .unwrap();
+        }
+        for (name, body, method) in parts {
+            let opts = SimpleFileOptions::default().compression_method(*method);
+            w.start_file(*name, opts).unwrap();
+            w.write_all(body).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn xmind_8_full_xml() -> Vec<u8> {
+        let mut xml = b"\xef\xbb\xbf".to_vec();
+        xml.extend_from_slice(
+            r#"<?xml version="1.0" encoding="UTF-8"?><xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" version="2.0"><sheet id="s1"><title>总览</title><topic id="t1"><title>中心主题 &amp; 说明</title><notes><plain>备注正文 &lt;保留&gt;</plain></notes><labels><label>标签一</label><label>标签二</label></labels><marker-refs><marker-ref marker-id="flag-red"/><marker-ref marker-id="priority-1"/></marker-refs><children><topics type="attached"><topic><title>附属分支</title></topic></topics><topics type="detached"><topic><title>游离分支</title></topic></topics><topics type="summary"><topic><title>摘要分支</title></topic></topics><topics type="callout"><topic><title>标注分支<![CDATA[ <原文> ]]></title></topic></topics></children></topic></sheet></xmap-content>"#.as_bytes(),
+        );
+        xml
+    }
+
+    #[test]
+    fn xmind_8_full_structure_extracts_notes_labels_and_all_branch_types() {
+        // Stored (uncompressed) entry + directory entry + optional manifest,
+        // and a deflate variant with no manifest at all (old packages).
+        let manifest = b"<?xml version=\"1.0\"?><manifest xmlns=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\"><file-entry full-path=\"content.xml\" media-type=\"text/xml\"/></manifest>";
+        for (method, with_manifest) in [
+            (zip::CompressionMethod::Stored, true),
+            (zip::CompressionMethod::Deflated, false),
+        ] {
+            let full_xml = xmind_8_full_xml();
+            let mut parts = vec![("content.xml", full_xml.as_slice(), method)];
+            if with_manifest {
+                parts.push(("META-INF/manifest.xml", manifest.as_slice(), method));
+            }
+            let bytes = make_zip_with_options(&parts, with_manifest);
+            let out = extract_bytes(&bytes, Path::new("/t/xmind8.xmind")).unwrap();
+            for want in [
+                "总览",
+                "中心主题 & 说明",
+                "备注正文 <保留>",
+                "标签一",
+                "标签二",
+                "附属分支",
+                "游离分支",
+                "摘要分支",
+                "标注分支 <原文>",
+            ] {
+                assert!(out.text.contains(want), "missing {want} in {:?}", out.text);
+            }
+            for unwanted in ["marker-id", "flag-red", "priority-1", "&amp;", "<![CDATA["] {
+                assert!(
+                    !out.text.contains(unwanted),
+                    "unexpected {unwanted} in {:?}",
+                    out.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zen_content_json_with_warning_content_xml_does_not_index_warning() {
+        let equivalent = equivalent_sample_bytes();
+        let out = extract_bytes(&equivalent, Path::new("/t/zen.xmind")).unwrap();
+        assert_sample_text(&out.text);
+    }
+
+    #[test]
+    fn content_json_without_topic_tree_falls_back_to_content_xml() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0"><sheet><topic><title>回退根主题</title><children><topics type="attached"><topic><title>回退子主题</title></topic></topics></children></topic></sheet></xmap-content>"#;
+        let theme_only = br##"{"theme":{"properties":{"color":"#fff"}}}"##;
+        for empty_json in [b"[]".as_slice(), theme_only.as_slice()] {
+            let bytes = make_zip(&[("content.json", empty_json), ("content.xml", xml.as_bytes())]);
+            let out = extract_bytes(&bytes, Path::new("/t/fallback.xmind")).unwrap();
+            assert!(out.text.contains("回退根主题"), "got {:?}", out.text);
+            assert!(out.text.contains("回退子主题"), "got {:?}", out.text);
+            assert!(!out.text.contains("#fff"), "got {:?}", out.text);
+        }
+    }
+
+    #[test]
+    fn content_json_with_empty_root_topic_falls_back_to_content_xml() {
+        let empty_root = br#"{"class":"sheet","title":"","rootTopic":{"class":"topic","title":"","children":{}}}"#;
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0"><sheet><topic><title>老版中心主题</title><children><topics type="attached"><topic><title>老版子主题</title></topic></topics></children></topic></sheet></xmap-content>"#;
+        let bytes = make_zip(&[("content.json", empty_root), ("content.xml", xml.as_bytes())]);
+        let out = extract_bytes(&bytes, Path::new("/t/empty-root.xmind")).unwrap();
+        assert!(out.text.contains("老版中心主题"), "got {:?}", out.text);
+        assert!(out.text.contains("老版子主题"), "got {:?}", out.text);
+    }
+
+    #[test]
+    fn content_xml_without_xmap_content_root_reports_parse() {
+        let bytes = make_zip(&[("content.xml", b"<not-xmind><title>foo</title></not-xmind>")]);
+        let err = extract_bytes(&bytes, Path::new("/t/bad-root.xmind")).unwrap_err();
         assert!(matches!(err, ExtractError::Parse(_)), "got {err:?}");
     }
 }
