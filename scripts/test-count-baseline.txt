@@ -1,4 +1,6 @@
-786
+798
+# 2027-01-01: 4883d1e1 (.xmind extractor) adds 12 cross-platform parser tests,
+# so Linux 786 + 12 = 798 (Windows 782 + 12 = 794 in the -windows baseline).
 # 2027-01-01: CI run 53134895467 measured Linux 785 / Windows 781 on main
 # (36af3125): +7 bootstrap progress tests in crates/app/src/ipc/plugins.rs
 # (3 of them #[cfg(not(windows))], so Windows +4), plus +1 in the conservative
