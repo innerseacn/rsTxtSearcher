@@ -83,6 +83,16 @@ impl PluginRuntimeOut {
     }
 }
 
+/// Platform-pinned component manifest. macOS/arm64 ships its own archive set;
+/// every other platform keeps the original Windows `components.json`.
+fn components_file(plugin_dir: &Path) -> PathBuf {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        plugin_dir.join("components-macos-arm64.json")
+    } else {
+        plugin_dir.join("components.json")
+    }
+}
+
 fn marker_path(plugin_dir: &Path, filename: &str) -> PathBuf {
     plugin_dir
         .join("runtime")
@@ -99,10 +109,20 @@ fn component_installed(plugin_dir: &Path, comp: &ComponentDecl) -> bool {
         return false;
     }
     let runtime = plugin_dir.join("runtime").join("python");
-    if comp.kind == ComponentKind::PythonEmbed {
-        runtime.join("python.exe").is_file()
+    if cfg!(windows) {
+        if comp.kind == ComponentKind::PythonEmbed {
+            runtime.join("python.exe").is_file()
+        } else {
+            runtime.join("Lib").join("site-packages").is_dir()
+        }
+    } else if comp.kind == ComponentKind::PythonEmbed {
+        runtime.join("bin").join("python3.12").is_file()
     } else {
-        runtime.join("Lib").join("site-packages").is_dir()
+        runtime
+            .join("lib")
+            .join("python3.12")
+            .join("site-packages")
+            .is_dir()
     }
 }
 
@@ -110,7 +130,7 @@ fn component_installed(plugin_dir: &Path, comp: &ComponentDecl) -> bool {
 /// plugin without `components.json` (e.g. a generic external sidecar) has no
 /// managed runtime and reports ready with zero components.
 pub fn plugin_runtime(plugin_dir: &Path) -> PluginRuntimeOut {
-    let manifest_path = plugin_dir.join("components.json");
+    let manifest_path = components_file(plugin_dir);
     let Ok(raw) = fs::read_to_string(&manifest_path) else {
         return PluginRuntimeOut::empty();
     };
@@ -685,9 +705,10 @@ pub async fn plugin_bootstrap(
 }
 
 fn read_components(dir: &Path) -> Result<ComponentsFile, String> {
-    let raw = fs::read_to_string(dir.join("components.json"))
-        .map_err(|e| format!("read components.json: {e}"))?;
-    serde_json::from_str(&raw).map_err(|e| format!("parse components.json: {e}"))
+    let path = components_file(dir);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read {name}: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("parse {name}: {e}"))
 }
 
 /// Copy a complete offline bundle (built by scripts/package-ocr-offline.py)
@@ -705,11 +726,12 @@ pub fn import_offline_bundle(
     if !src.is_dir() {
         return Err(format!("offline bundle is not a directory: {src_str}"));
     }
-    if !src.join("manifest.toml").is_file() || !src.join("components.json").is_file() {
-        return Err(
-            "selected folder is not a complete plugin bundle (missing manifest.toml or components.json)"
-                .to_string(),
-        );
+    let components_path = components_file(src);
+    if !src.join("manifest.toml").is_file() || !components_path.is_file() {
+        let name = components_path.file_name().unwrap_or_default().to_string_lossy();
+        return Err(format!(
+            "selected folder is not a complete plugin bundle (missing manifest.toml or {name})"
+        ));
     }
     let manifest = rstxt_plugins::manifest::load(src)
         .map_err(|e| format!("invalid offline bundle manifest: {e}"))?;
@@ -841,7 +863,7 @@ mod tests {
         fs::create_dir_all(dir.join("LICENSES")).unwrap();
         fs::write(dir.join("LICENSES/COMPONENTS.md"), "# components\n").unwrap();
         fs::write(
-            dir.join("components.json"),
+            components_file(dir),
             r#"{
               "schema": 1,
               "components": [
@@ -868,6 +890,21 @@ mod tests {
         fs::write(markers.join(format!("{filename}.sha256")), format!("{sha}\n")).unwrap();
     }
 
+    /// Platform-specific runtime files that `component_installed` checks.
+    fn core_runtime_files(dir: &Path) -> (PathBuf, PathBuf) {
+        if cfg!(windows) {
+            (
+                dir.join("runtime/python/python.exe"),
+                dir.join("runtime/python/Lib/site-packages"),
+            )
+        } else {
+            (
+                dir.join("runtime/python/bin/python3.12"),
+                dir.join("runtime/python/lib/python3.12/site-packages"),
+            )
+        }
+    }
+
     #[test]
     fn runtime_status_tracks_markers_and_core_files() {
         let dir = scratch("plugin-runtime");
@@ -881,12 +918,13 @@ mod tests {
         assert_eq!(missing.components[1].license, "Apache-2.0");
 
         mark(&dir, "python.zip", "aaa");
-        // Marker without python.exe is still missing.
+        // Marker without the platform python executable is still missing.
         assert!(!plugin_runtime(&dir).ready);
-        fs::create_dir_all(dir.join("runtime/python")).unwrap();
-        fs::write(dir.join("runtime/python/python.exe"), b"stub").unwrap();
+        let (python_exe, site_packages) = core_runtime_files(&dir);
+        fs::create_dir_all(python_exe.parent().unwrap()).unwrap();
+        fs::write(&python_exe, b"stub").unwrap();
         mark(&dir, "rapidocr.whl", "bbb");
-        fs::create_dir_all(dir.join("runtime/python/Lib/site-packages")).unwrap();
+        fs::create_dir_all(&site_packages).unwrap();
         let ready = plugin_runtime(&dir);
         assert!(ready.ready);
         assert_eq!(ready.installed, 2);
@@ -950,9 +988,11 @@ mod tests {
         let bundle = root.join("bundle");
         write_components(&bundle);
         mark(&bundle, "python.zip", "aaa");
-        fs::create_dir_all(bundle.join("runtime/python/Lib/site-packages")).unwrap();
-        fs::write(bundle.join("runtime/python/python.exe"), b"stub").unwrap();
-        fs::write(bundle.join("runtime/python/Lib/site-packages/engine.txt"), b"engine").unwrap();
+        let (python_exe, site_packages) = core_runtime_files(&bundle);
+        fs::create_dir_all(&site_packages).unwrap();
+        fs::create_dir_all(python_exe.parent().unwrap()).unwrap();
+        fs::write(&python_exe, b"stub").unwrap();
+        fs::write(site_packages.join("engine.txt"), b"engine").unwrap();
         mark(&bundle, "rapidocr.whl", "bbb");
 
         let data_dir = root.join("data");
@@ -960,9 +1000,10 @@ mod tests {
         assert!(out.ok);
         assert_eq!(out.runtime.installed, 2);
         let dest = data_dir.join("plugins/ocr-rapidocr");
-        assert!(dest.join("runtime/python/python.exe").is_file());
+        let (dest_python, dest_site) = core_runtime_files(&dest);
+        assert!(dest_python.is_file());
         assert!(dest.join("runtime/.installed/python.zip.sha256").is_file());
-        assert!(dest.join("runtime/python/Lib/site-packages/engine.txt").is_file());
+        assert!(dest_site.join("engine.txt").is_file());
 
         // The bundle's declared id must match the requested plugin.
         assert!(import_offline_bundle(&data_dir, "other", bundle.to_str().unwrap()).is_err());
