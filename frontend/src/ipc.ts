@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import type { BootstrapProgressEvent } from "./bootstrap-progress.ts";
 import type { ConsequencePlan } from "./config-transition";
 import type { Clause } from "./explain";
 import type { ResultInput } from "./result-view.ts";
@@ -436,6 +437,10 @@ export const restartApp = (): Promise<void> => invoke("restart_app");
 
 export const onProgress = (cb: (p: Progress) => void): Promise<UnlistenFn> =>
   listen<Progress>("scan_progress", (e) => cb(e.payload));
+
+/** Per-component online bootstrap progress emitted by `plugin_bootstrap`. */
+export const onBootstrapProgress = (cb: (p: BootstrapProgressEvent) => void): Promise<UnlistenFn> =>
+  listen<BootstrapProgressEvent>("plugin_bootstrap_progress", (e) => cb(e.payload));
 
 /** 一次外部唤起（票 #116）：命令行参数 `--search/--ext/--path` 与
  *  `rstxt://search?q=…&path=…&ext=…` 归一成同一个请求；认不出来的 URL 是

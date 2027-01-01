@@ -167,11 +167,25 @@
             </div>
             <div class="pc-actions">
               <button v-if="p.runtime.ready && p.recentErrors.length === 0 && p.logPath" type="button" class="set-btn small" @click="openPluginLog(p)">{{ tr("pluginOpenLogBtn") }}</button>
-              <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy || !p.runtime.bootstrap_available" @click="onBootstrapClick(p)">{{ p.busy ? tr("pluginBootstrapping") : tr("pluginBootstrapBtn") }}</button>
+              <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button"
+                class="set-btn small plugin-bootstrap-btn"
+                :class="{ progressing: p.busy && bootstrapViews[p.id]?.active, indeterminate: p.busy && bootstrapViews[p.id]?.indeterminate, stalled: p.busy && bootstrapViews[p.id]?.stalled }"
+                :disabled="p.busy || !p.runtime.bootstrap_available" @click="onBootstrapClick(p)">
+                <template v-if="p.busy && bootstrapViews[p.id]?.active">
+                  <span class="fill" :class="{ indeterminate: bootstrapViews[p.id].indeterminate }"
+                    :style="bootstrapViews[p.id].indeterminate ? undefined : { width: (bootstrapViews[p.id].percent ?? 0) + '%' }"></span>
+                  <span class="txt">{{ bootstrapButtonText(p) }}</span>
+                  <span class="meta">{{ bootstrapCount(p) }} · {{ formatBootstrapDuration(bootstrapViews[p.id].elapsedMs) }}</span>
+                </template>
+                <template v-else>{{ p.busy ? tr("pluginBootstrapping") : tr("pluginBootstrapBtn") }}</template>
+              </button>
               <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy" @click="onImportOfflineClick(p)">{{ tr("pluginImportOfflineBtn") }}</button>
               <button v-if="p.runtime.licenses_dir" type="button" class="set-btn small" @click="openPluginLicenses(p)">{{ tr("pluginLicensesBtn") }}</button>
             </div>
             <div v-if="p.error" class="set-hint plugin-error">{{ p.error }}</div>
+            <div v-if="p.bootstrapFailed && !p.busy" class="pc-retry">
+              <button type="button" class="set-btn small" @click="onBootstrapClick(p)">{{ tr("pluginBootstrapRetryBtn") }}</button>
+            </div>
             <details class="pc-details">
               <summary>{{ tr("pluginDetailsSummary") }}</summary>
               <dl class="pc-grid">
@@ -234,11 +248,49 @@
 }
 /* #347: fourth card state — a single accent-colored tag, no extra icons. */
 .pc-state.pending { background: var(--accent-soft); color: var(--accent); }
+/* A 变体：主按钮自身变进度条，卡片结构不变；未收到事件跑马灯，卡住冻结填充并转 warn。 */
+.plugin-card .plugin-bootstrap-btn.progressing {
+  position: relative; display: inline-flex; align-items: center; gap: var(--sp-2);
+  width: 320px; max-width: 100%; height: 30px; padding: 0 10px;
+  border: 1px solid var(--accent); border-radius: var(--r-sm);
+  background: var(--accent-soft); color: var(--accent);
+  font-size: var(--fs-xs); font-weight: 600; text-align: left; opacity: 1;
+}
+.plugin-card .plugin-bootstrap-btn .fill {
+  position: absolute; inset: 0 auto 0 0; width: 0;
+  background: var(--accent); opacity: 0.25; transition: width 180ms linear;
+}
+.plugin-card .plugin-bootstrap-btn .fill.indeterminate {
+  width: 30%; animation: indeterminate 1.4s ease-in-out infinite;
+}
+.plugin-card .plugin-bootstrap-btn.stalled {
+  border-color: var(--warn); background: var(--warn-soft); color: var(--warn);
+}
+.plugin-card .plugin-bootstrap-btn.stalled .fill {
+  background: var(--warn); opacity: 0.35; transition: none;
+}
+.plugin-card .plugin-bootstrap-btn .txt {
+  position: relative; z-index: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.plugin-card .plugin-bootstrap-btn .meta {
+  position: relative; z-index: 1; margin-left: auto;
+  font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.plugin-card .pc-retry { padding: 0 var(--sp-3) var(--sp-3); }
 </style>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { ask, open as pickDirectory } from "@tauri-apps/plugin-dialog";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import {
+  deriveBootstrapProgressView,
+  formatBootstrapCount,
+  formatBootstrapDuration,
+  mergeBootstrapProgress,
+  type BootstrapProgressState,
+  type BootstrapProgressView,
+} from "../bootstrap-progress";
 import {
   autostartGet,
   autostartSet,
@@ -248,6 +300,7 @@ import {
   dataDir,
   hotkeyCheck,
   openFile,
+  onBootstrapProgress,
   platform,
   pluginBootstrap,
   pluginImportOffline,
@@ -302,6 +355,8 @@ type PluginOptionForm = { key: string; kind: string; default: string | null; val
 type PluginForm = {
   id: string; version: string; enabled: boolean; options: PluginOptionForm[];
   runtime: PluginRuntimeInfo; busy: boolean; error: string;
+  bootstrapFailed: boolean;
+  progress: BootstrapProgressState | null; progressStartedAt: number;
   extensions: string[]; noTextLayer: boolean;
   limits: PluginLimits; stats: PluginStats; recentErrors: string[]; logPath: string;
   envOs: string | null; envArch: string | null;
@@ -332,6 +387,7 @@ const watchEnabled = ref(true);
 const scanInterval = ref<string>("1h");
 const contextMenu = ref(false);
 const pluginForms = ref<PluginForm[]>([]);
+const nowTick = ref(0);
 const scanning = ref(false);
 const statusText = ref("");
 const autostartChecked = ref(false);
@@ -358,6 +414,24 @@ const dirty = computed(() => {
   if (!cfg.value) return false;
   return JSON.stringify(buildNext()) !== initialJson.value;
 });
+const bootstrapViews = computed<Record<string, BootstrapProgressView>>(() => {
+  const out: Record<string, BootstrapProgressView> = {};
+  for (const p of pluginForms.value) {
+    out[p.id] = deriveBootstrapProgressView({
+      running: p.busy && p.progressStartedAt > 0,
+      state: p.progress,
+      startedAtMs: p.progressStartedAt,
+      nowMs: nowTick.value,
+    });
+  }
+  return out;
+});
+const BOOTSTRAP_STAGE_KEY: Record<string, TKey> = {
+  download: "pluginBootstrapStageDownload",
+  verify: "pluginBootstrapStageVerify",
+  extract: "pluginBootstrapStageExtract",
+  mark: "pluginBootstrapStageMark",
+};
 
 function setSectionEl(id: string, el: unknown): void {
   if (el instanceof HTMLElement) sectionEls[id] = el;
@@ -421,18 +495,36 @@ function isNumberOption(opt: PluginOptionForm): boolean {
   return opt.kind === "number" || opt.kind === "int" || opt.kind === "float";
 }
 
+function bootstrapButtonText(p: PluginForm): string {
+  const view = bootstrapViews.value[p.id];
+  if (!view || !view.active) return tr("pluginBootstrapBtn");
+  if (view.stalled) return tr("pluginBootstrapStalled", { secs: formatBootstrapDuration(view.waitedMs) });
+  const stageKey = BOOTSTRAP_STAGE_KEY[view.phase];
+  return stageKey ? tr("pluginBootstrapping") + " " + tr(stageKey) : tr("pluginBootstrapping");
+}
+function bootstrapCount(p: PluginForm): string {
+  const view = bootstrapViews.value[p.id];
+  return formatBootstrapCount(view?.index ?? 0, view?.total || p.runtime.total);
+}
 async function bootstrapPlugin(p: PluginForm): Promise<boolean> {
   p.busy = true;
   p.error = "";
+  p.bootstrapFailed = false;
+  p.progress = null;
+  p.progressStartedAt = performance.now();
+  nowTick.value = p.progressStartedAt;
   try {
     const res = await pluginBootstrap(p.id, true);
     p.runtime = res.runtime;
     return p.runtime.ready;
   } catch (e) {
     p.error = tr("pluginBootstrapFailed") + String(e);
+    p.bootstrapFailed = true;
     return false;
   } finally {
     p.busy = false;
+    p.progress = null;
+    p.progressStartedAt = 0;
   }
 }
 async function confirmAndBootstrap(p: PluginForm): Promise<boolean> {
@@ -472,6 +564,9 @@ async function onImportOfflineClick(p: PluginForm): Promise<void> {
   if (typeof picked !== "string") return;
   p.busy = true;
   p.error = "";
+  p.bootstrapFailed = false;
+  p.progress = null;
+  p.progressStartedAt = 0;
   try {
     const res = await pluginImportOffline(p.id, picked);
     p.runtime = res.runtime;
@@ -884,6 +979,9 @@ async function load(opts?: { saved?: boolean; plan?: ConsequencePlan; focusPlugi
       runtime: p.runtime,
       busy: false,
       error: "",
+      bootstrapFailed: false,
+      progress: null,
+      progressStartedAt: 0,
       extensions: p.extensions,
       noTextLayer: p.no_text_layer,
       limits: p.limits,
@@ -926,11 +1024,32 @@ async function load(opts?: { saved?: boolean; plan?: ConsequencePlan; focusPlugi
   }
 }
 
-onMounted(() => {
+let unlistenProgress: UnlistenFn | null = null;
+let disposed = false;
+let tickTimer: number | null = null;
+
+onMounted(async () => {
   window.addEventListener("keydown", onRecordKeydown, true);
+  tickTimer = window.setInterval(() => {
+    if (pluginForms.value.some((p) => p.busy && p.progressStartedAt > 0)) {
+      nowTick.value = performance.now();
+    }
+  }, 250);
+  const unlisten = await onBootstrapProgress((event) => {
+    const now = performance.now();
+    const p = pluginForms.value.find((x) => x.id === event.id && x.busy && x.progressStartedAt > 0);
+    if (!p) return;
+    p.progress = mergeBootstrapProgress(p.progress, event, now, p.id);
+    nowTick.value = now;
+  });
+  if (disposed) unlisten();
+  else unlistenProgress = unlisten;
 });
 onBeforeUnmount(() => {
+  disposed = true;
   window.removeEventListener("keydown", onRecordKeydown, true);
+  if (tickTimer !== null) window.clearInterval(tickTimer);
+  if (unlistenProgress) unlistenProgress();
 });
 
 defineExpose({ load, refreshStatus });
