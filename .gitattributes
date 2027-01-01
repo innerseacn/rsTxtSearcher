@@ -14,6 +14,7 @@ vendor/** -text
 *.ppt -text
 *.pptx -text
 *.png -text
+*.rgba -text
 *.ico -text
 *.icns -text
 *.zip -text
