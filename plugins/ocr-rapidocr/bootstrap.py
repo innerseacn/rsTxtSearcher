@@ -18,12 +18,14 @@ from ocr_bootstrap_common import (
     component_installed,
     extract,
     fetch,
+    progress_percent,
     sha256_file,
     write_marker,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = os.path.join(HERE, "runtime")
+PROGRESS_PREFIX = "RSTXT_PROGRESS "
 
 
 def load_manifest():
@@ -39,23 +41,73 @@ def missing_components():
     return [c for c in load_manifest()["components"] if not is_installed(c)]
 
 
+def emit_progress(phase, index, total, comp, bytes_, total_bytes, message):
+    """One machine-readable progress line, before the final JSON report."""
+    payload = {
+        "phase": phase,
+        "index": index,
+        "total": total,
+        "component": comp["filename"] if comp else "",
+        "bytes": int(bytes_),
+        "total_bytes": int(total_bytes),
+        "percent": progress_percent(index, total, phase, bytes_, total_bytes),
+        "message": message,
+    }
+    print(PROGRESS_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+
+
 def install(confirm):
     if not confirm:
         raise RuntimeError("download requires explicit confirmation (--confirm)")
     todo = missing_components()
-    for comp in todo:
-        fd, tmp = tempfile.mkstemp(prefix="ocr-rapidocr-")
-        os.close(fd)
-        try:
-            fetch(comp["url"], tmp)
-            got = sha256_file(tmp)
-            if got.lower() != comp["sha256"].lower():
-                raise RuntimeError("sha256 mismatch for %s: got %s" % (comp["filename"], got))
-            extract(comp, tmp, RUNTIME)
-            write_marker(RUNTIME, comp)
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+    total = len(todo)
+    index = 0
+    comp = None
+    try:
+        for index, comp in enumerate(todo, 1):
+            size = int(comp.get("size") or 0)
+            filename = comp["filename"]
+            emit_progress("download", index, total, comp, 0, size, "下载 " + filename)
+            fd, tmp = tempfile.mkstemp(prefix="ocr-rapidocr-")
+            os.close(fd)
+            try:
+                def on_download(done, remote_size, i=index, c=comp, s=size, name=filename):
+                    tb = remote_size or s
+                    emit_progress("download", i, total, c, min(done, tb) if tb else done, tb,
+                                  "下载 " + name)
+
+                fetch(comp["url"], tmp, on_progress=on_download)
+                emit_progress("verify", index, total, comp, 0, size, "SHA-256 校验 " + filename)
+
+                def on_verify(done, file_size, i=index, c=comp, s=size, name=filename):
+                    tb = file_size or s
+                    emit_progress("verify", i, total, c, done, tb, "SHA-256 校验 " + name)
+
+                got = sha256_file(tmp, on_progress=on_verify)
+                if got.lower() != comp["sha256"].lower():
+                    raise RuntimeError("sha256 mismatch for %s: got %s" % (filename, got))
+                emit_progress("verify", index, total, comp, size, size,
+                              "SHA-256 校验 " + filename)
+                emit_progress("extract", index, total, comp, 0, size, "解压 " + filename)
+
+                def on_extract(done, _uncompressed, i=index, c=comp, s=size, name=filename):
+                    emit_progress("extract", i, total, c, min(done, s) if s else done, s,
+                                  "解压 " + name)
+
+                extract(comp, tmp, RUNTIME, on_progress=on_extract)
+                emit_progress("extract", index, total, comp, size, size, "解压 " + filename)
+                emit_progress("mark", index, total, comp, size, size, "写安装标记 " + filename)
+                write_marker(RUNTIME, comp)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+        emit_progress("done", total, total, None, 0, 0,
+                      "已完成 %d/%d 项" % (total, total))
+    except Exception as exc:  # noqa: BLE001
+        emit_progress("error", index, total, comp, 0,
+                      int(comp.get("size") or 0) if comp else 0,
+                      "失败：" + str(exc))
+        raise
     still = missing_components()
     return {"ok": not still, "installed": len(todo), "missing": [c["filename"] for c in still]}
 

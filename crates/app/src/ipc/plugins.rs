@@ -8,9 +8,12 @@
 //! bootstrap runs the plugin-local script only after explicit user
 //! confirmation, offline bundles arrive with the same SHA-256 markers.
 
+use std::cell::Cell;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -294,13 +297,188 @@ fn parse_bootstrap_report(stdout: &str) -> Option<BootstrapReport> {
         .and_then(|line| serde_json::from_str(line.trim()).ok())
 }
 
+const PROGRESS_LINE_PREFIX: &str = "RSTXT_PROGRESS ";
+const PROGRESS_THROTTLE_MS: u64 = 200;
+
+/// One `RSTXT_PROGRESS <json>` line emitted by bootstrap.py / bootstrap.ps1.
+/// All fields default so a partial line still produces a usable event.
+#[derive(Debug, Deserialize)]
+struct RawProgressLine {
+    #[serde(default)]
+    phase: String,
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    total: usize,
+    #[serde(default)]
+    component: String,
+    #[serde(default)]
+    bytes: u64,
+    #[serde(default)]
+    total_bytes: u64,
+    #[serde(default)]
+    percent: Option<i64>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Payload of the `plugin_bootstrap_progress` Tauri event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootstrapProgress {
+    pub id: String,
+    pub phase: String,
+    pub index: usize,
+    pub total: usize,
+    pub component: String,
+    pub bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+fn clamp_percent(value: i64) -> u8 {
+    value.clamp(0, 100) as u8
+}
+
+/// Overall 0..=100 estimate from completed components plus the current
+/// component's byte fraction and phase weight. Mirrors `progress_percent` in
+/// `ocr_bootstrap_common.py` and `Percent-Progress` in `bootstrap.ps1`.
+fn estimate_percent(index: usize, total: usize, phase: &str, bytes: u64, total_bytes: u64) -> u8 {
+    if total == 0 {
+        return if phase == "done" { 100 } else { 0 };
+    }
+    if phase == "done" {
+        return 100;
+    }
+    let (base, span) = match phase {
+        "download" => (0.0, 0.60),
+        "verify" => (0.60, 0.15),
+        "extract" => (0.75, 0.20),
+        "mark" => (0.95, 0.05),
+        _ => (0.0, 0.0),
+    };
+    let ratio = if total_bytes > 0 {
+        (bytes.min(total_bytes) as f64 / total_bytes as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let done = index.saturating_sub(1).min(total) as f64;
+    let pct = ((done + base + span * ratio) / total as f64 * 100.0).floor();
+    clamp_percent(pct as i64)
+}
+
+fn parse_progress_line(line: &str) -> Option<BootstrapProgress> {
+    let body = line.strip_prefix(PROGRESS_LINE_PREFIX)?;
+    let raw: RawProgressLine = serde_json::from_str(body.trim()).ok()?;
+    if !matches!(
+        raw.phase.as_str(),
+        "download" | "verify" | "extract" | "mark" | "done" | "error"
+    ) {
+        return None;
+    }
+    let percent = if raw.total == 0 {
+        estimate_percent(raw.index, raw.total, &raw.phase, raw.bytes, raw.total_bytes)
+    } else {
+        raw.percent.map(clamp_percent).unwrap_or_else(|| {
+            estimate_percent(raw.index, raw.total, &raw.phase, raw.bytes, raw.total_bytes)
+        })
+    };
+    Some(BootstrapProgress {
+        id: String::new(),
+        phase: raw.phase,
+        index: raw.index,
+        total: raw.total,
+        component: raw.component,
+        bytes: raw.bytes,
+        total_bytes: raw.total_bytes,
+        percent,
+        elapsed_ms: 0,
+        message: raw.message,
+    })
+}
+
+/// ~200ms throttle; phase switches and terminal phases always pass through.
+#[derive(Default)]
+struct ProgressThrottle {
+    last_emit: Option<Instant>,
+    last_phase: Option<String>,
+}
+
+impl ProgressThrottle {
+    fn should_emit(&mut self, progress: &BootstrapProgress, now: Instant) -> bool {
+        let terminal = matches!(progress.phase.as_str(), "done" | "error");
+        let phase_changed = self.last_phase.as_deref() != Some(progress.phase.as_str());
+        let due = self.last_emit.is_none_or(|last| {
+            now.saturating_duration_since(last) >= Duration::from_millis(PROGRESS_THROTTLE_MS)
+        });
+        if terminal || phase_changed || due {
+            self.last_emit = Some(now);
+            self.last_phase = Some(progress.phase.clone());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Drain stdout line by line (emitting progress events) while stderr is read
+/// on a separate thread so neither pipe can deadlock a chatty script.
+fn stream_bootstrap_output(
+    mut child: Child,
+    id: &str,
+    emit: Option<&dyn Fn(BootstrapProgress)>,
+) -> Result<Output, String> {
+    let started = Instant::now();
+    let mut throttle = ProgressThrottle::default();
+    let stderr_thread = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = BufReader::new(stderr).read_to_string(&mut buf);
+            buf
+        })
+    });
+    let mut stdout_text = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.map_err(|e| format!("read bootstrap output: {e}"))?;
+            if let Some(mut progress) = parse_progress_line(&line) {
+                if let Some(emit) = emit {
+                    progress.id = id.to_string();
+                    progress.elapsed_ms = started.elapsed().as_millis() as u64;
+                    if throttle.should_emit(&progress, Instant::now()) {
+                        emit(progress);
+                    }
+                }
+                continue;
+            }
+            stdout_text.push_str(&line);
+            stdout_text.push('\n');
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait for bootstrap: {e}"))?;
+    let stderr = stderr_thread
+        .map(|t| t.join().unwrap_or_default())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout: stdout_text.into_bytes(),
+        stderr: stderr.into_bytes(),
+    })
+}
+
 /// Run the pinned online bootstrap for one plugin after explicit confirmation.
-/// `windows` is injectable so the command selection is unit-testable.
+/// `windows` is injectable so the command selection is unit-testable; `emit`
+/// receives throttled `plugin_bootstrap_progress` payloads when supplied.
 pub fn bootstrap_plugin(
     data_dir: &Path,
     id: &str,
     confirm: bool,
     windows: bool,
+    emit: Option<&dyn Fn(BootstrapProgress)>,
 ) -> Result<BootstrapOut, String> {
     validate_plugin_id(id)?;
     let plugin_dir = data_dir.join("plugins").join(id);
@@ -312,7 +490,22 @@ pub fn bootstrap_plugin(
     if !confirm {
         return Err("online component download requires explicit user confirmation".to_string());
     }
-    let output = if windows {
+    let saw_done = Cell::new(false);
+    let saw_error = Cell::new(false);
+    let done_ref = &saw_done;
+    let error_ref = &saw_error;
+    let wrapped = emit.map(|f| {
+        move |p: BootstrapProgress| {
+            match p.phase.as_str() {
+                "done" => done_ref.set(true),
+                "error" => error_ref.set(true),
+                _ => {}
+            }
+            f(p);
+        }
+    });
+    let cb = wrapped.as_ref().map(|f| f as &dyn Fn(BootstrapProgress));
+    let child = if windows {
         let script = plugin_dir.join("bootstrap.ps1");
         if !script.is_file() {
             return Err(format!("bootstrap script missing: {}", script.display()));
@@ -322,7 +515,9 @@ pub fn bootstrap_plugin(
             .arg(&script)
             .args(["-Install", "-Confirm"])
             .current_dir(&plugin_dir)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("run bootstrap.ps1: {e}"))?
     } else {
         let script = plugin_dir.join("bootstrap.py");
@@ -333,9 +528,12 @@ pub fn bootstrap_plugin(
             .arg(&script)
             .args(["--install", "--confirm"])
             .current_dir(&plugin_dir)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("run bootstrap.py: {e}"))?
     };
+    let output = stream_bootstrap_output(child, id, cb)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let report = parse_bootstrap_report(&stdout);
@@ -355,7 +553,39 @@ pub fn bootstrap_plugin(
                     tail.chars().take(500).collect()
                 }
             });
+        if !saw_error.get() {
+            if let Some(f) = cb {
+                f(BootstrapProgress {
+                    id: id.to_string(),
+                    phase: "error".into(),
+                    index: 0,
+                    total: 0,
+                    component: String::new(),
+                    bytes: 0,
+                    total_bytes: 0,
+                    percent: 0,
+                    elapsed_ms: 0,
+                    message: Some(detail.clone()),
+                });
+            }
+        }
         return Err(detail);
+    }
+    if !saw_done.get() {
+        if let Some(f) = cb {
+            f(BootstrapProgress {
+                id: id.to_string(),
+                phase: "done".into(),
+                index: 0,
+                total: 0,
+                component: String::new(),
+                bytes: 0,
+                total_bytes: 0,
+                percent: 100,
+                elapsed_ms: 0,
+                message: None,
+            });
+        }
     }
     let runtime = plugin_runtime(&plugin_dir);
     let Some(report) = report else {
@@ -383,15 +613,20 @@ pub fn bootstrap_plugin(
 /// #323: settings-page action after the user confirms temporary networking.
 #[tauri::command]
 pub async fn plugin_bootstrap(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     confirm: bool,
 ) -> Result<BootstrapOut, String> {
     let data_dir = state.data_dir()?;
     let windows = cfg!(windows);
-    tauri::async_runtime::spawn_blocking(move || bootstrap_plugin(&data_dir, &id, confirm, windows))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        bootstrap_plugin(&data_dir, &id, confirm, windows, Some(&|progress| {
+            let _ = app.emit("plugin_bootstrap_progress", progress);
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn read_components(dir: &Path) -> Result<ComponentsFile, String> {
@@ -648,10 +883,10 @@ mod tests {
         let root = scratch("plugin-bootstrap");
         let plugin = root.join("plugins/ocr-rapidocr");
         write_components(&plugin);
-        let err = bootstrap_plugin(&root, "ocr-rapidocr", false, cfg!(windows)).unwrap_err();
+        let err = bootstrap_plugin(&root, "ocr-rapidocr", false, cfg!(windows), None).unwrap_err();
         assert!(err.contains("explicit user confirmation"), "{err}");
         assert!(!plugin.join("runtime").exists());
-        assert!(bootstrap_plugin(&root, "../escape", false, cfg!(windows)).is_err());
+        assert!(bootstrap_plugin(&root, "../escape", false, cfg!(windows), None).is_err());
     }
 
     #[test]
@@ -717,5 +952,117 @@ mod tests {
         assert!(parse_bootstrap_report("plain text").is_none());
         let err = parse_bootstrap_report("{\"ok\":false,\"error\":\"sha256 mismatch\"}").unwrap();
         assert_eq!(err.error.as_deref(), Some("sha256 mismatch"));
+    }
+
+    #[test]
+    fn parse_progress_line_reads_valid_lines_and_rejects_noise() {
+        let line = r#"RSTXT_PROGRESS {"phase":"download","index":10,"total":22,"component":"opencv.whl","bytes":12345678,"total_bytes":47800000,"percent":42,"message":"下载中"}"#;
+        let p = parse_progress_line(line).unwrap();
+        assert_eq!(p.phase, "download");
+        assert_eq!(p.index, 10);
+        assert_eq!(p.total, 22);
+        assert_eq!(p.component, "opencv.whl");
+        assert_eq!(p.bytes, 12345678);
+        assert_eq!(p.total_bytes, 47800000);
+        assert_eq!(p.percent, 42);
+        assert_eq!(p.message.as_deref(), Some("下载中"));
+
+        assert!(parse_progress_line("{\"ok\":true,\"installed\":22}").is_none());
+        assert!(parse_progress_line("RSTXT_PROGRESS {not json").is_none());
+        assert!(parse_progress_line(r#"RSTXT_PROGRESS {"phase":"bogus","index":1,"total":2}"#).is_none());
+    }
+
+    #[test]
+    fn parse_progress_line_handles_zero_total_and_clamps_percent() {
+        let zero = parse_progress_line(r#"RSTXT_PROGRESS {"phase":"download","index":1,"total":0,"component":"a","percent":30}"#).unwrap();
+        assert_eq!(zero.percent, 0);
+        let zero_done = parse_progress_line(r#"RSTXT_PROGRESS {"phase":"done","index":0,"total":0,"percent":500}"#).unwrap();
+        assert_eq!(zero_done.percent, 100);
+
+        let low = parse_progress_line(r#"RSTXT_PROGRESS {"phase":"verify","index":1,"total":22,"percent":-5}"#).unwrap();
+        assert_eq!(low.percent, 0);
+        let high = parse_progress_line(r#"RSTXT_PROGRESS {"phase":"verify","index":1,"total":22,"percent":150}"#).unwrap();
+        assert_eq!(high.percent, 100);
+        let missing = parse_progress_line(r#"RSTXT_PROGRESS {"phase":"download","index":1,"total":22,"bytes":23900000,"total_bytes":47800000}"#).unwrap();
+        assert_eq!(missing.percent, estimate_percent(1, 22, "download", 23900000, 47800000));
+    }
+
+    #[test]
+    fn estimate_percent_grows_with_phase_and_bytes() {
+        assert_eq!(estimate_percent(1, 22, "download", 0, 47800000), 0);
+        assert_eq!(estimate_percent(1, 22, "download", 23900000, 47800000), 1);
+        assert!(estimate_percent(1, 22, "verify", 47800000, 47800000)
+            > estimate_percent(1, 22, "download", 47800000, 47800000));
+        assert!(estimate_percent(1, 22, "extract", 47800000, 47800000)
+            > estimate_percent(1, 22, "verify", 47800000, 47800000));
+        assert!(estimate_percent(1, 22, "mark", 47800000, 47800000)
+            >= estimate_percent(1, 22, "extract", 47800000, 47800000));
+        assert!(estimate_percent(1, 100, "mark", 100, 100)
+            > estimate_percent(1, 100, "extract", 100, 100));
+        assert_eq!(estimate_percent(22, 22, "mark", 100, 100), 100);
+        assert_eq!(estimate_percent(1, 22, "done", 0, 0), 100);
+        assert_eq!(estimate_percent(1, 0, "download", 10, 10), 0);
+    }
+
+    #[test]
+    fn progress_throttle_allows_phase_changes_and_terminals() {
+        let mut throttle = ProgressThrottle::default();
+        let base = std::time::Instant::now();
+        let mk = |phase: &str| BootstrapProgress {
+            id: "ocr-rapidocr".into(),
+            phase: phase.into(),
+            index: 1,
+            total: 22,
+            component: "a.whl".into(),
+            bytes: 0,
+            total_bytes: 100,
+            percent: 10,
+            elapsed_ms: 0,
+            message: None,
+        };
+        assert!(throttle.should_emit(&mk("download"), base));
+        assert!(!throttle.should_emit(&mk("download"), base + std::time::Duration::from_millis(50)));
+        assert!(throttle.should_emit(&mk("verify"), base + std::time::Duration::from_millis(60)));
+        assert!(throttle.should_emit(&mk("download"), base + std::time::Duration::from_millis(70)));
+        assert!(!throttle.should_emit(&mk("download"), base + std::time::Duration::from_millis(100)));
+        assert!(throttle.should_emit(&mk("download"), base + std::time::Duration::from_millis(300)));
+        assert!(throttle.should_emit(&mk("done"), base + std::time::Duration::from_millis(301)));
+        assert!(throttle.should_emit(&mk("error"), base + std::time::Duration::from_millis(302)));
+    }
+
+    /// Stub bootstrap script: exercises streaming stdout parsing without any
+    /// network access. Progress lines must not pollute the final JSON report.
+    #[cfg(not(windows))]
+    #[test]
+    fn bootstrap_streams_progress_events_and_keeps_final_report() {
+        let root = scratch("plugin-progress-stream");
+        let plugin = root.join("plugins/ocr-rapidocr");
+        write_components(&plugin);
+        fs::write(
+            plugin.join("bootstrap.py"),
+            r#"import json, sys
+for phase, pct in [("download", 10), ("verify", 20), ("extract", 30), ("mark", 40)]:
+    print("RSTXT_PROGRESS " + json.dumps({"phase": phase, "index": 1, "total": 2,
+        "component": "python.zip", "bytes": 50, "total_bytes": 100,
+        "percent": pct, "message": "进度 " + phase}), flush=True)
+print("RSTXT_PROGRESS " + json.dumps({"phase": "error", "index": 1, "total": 2,
+    "component": "python.zip", "percent": 150, "message": "sha256 mismatch"}), flush=True)
+print(json.dumps({"ok": False, "error": "sha256 mismatch for python.zip"}), flush=True)
+sys.exit(1)
+"#,
+        )
+        .unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
+        let err = bootstrap_plugin(&root, "ocr-rapidocr", true, false, Some(&|p| {
+            events.borrow_mut().push(p);
+        }))
+        .unwrap_err();
+        assert_eq!(err, "sha256 mismatch for python.zip");
+        let events = events.into_inner();
+        let phases: Vec<_> = events.iter().map(|e| e.phase.as_str()).collect();
+        assert_eq!(phases, vec!["download", "verify", "extract", "mark", "error"]);
+        assert!(events.iter().all(|e| e.id == "ocr-rapidocr" && e.elapsed_ms < 60_000));
+        assert_eq!(events[0].percent, 10);
+        assert_eq!(events[4].percent, 100, "out-of-range percent is clamped");
     }
 }
