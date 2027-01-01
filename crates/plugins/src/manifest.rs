@@ -120,21 +120,7 @@ pub fn discover(root: &Path, log_path: &Path) -> Vec<Discovered> {
 /// Best-effort diagnostic sink for plugin problems (#319 复核修正 9). Plugin
 /// diagnostics are never charged to a file or a coverage row.
 pub fn log_line(log_path: &Path, message: &str) {
-    use std::io::Write as _;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if let Some(parent) = log_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-    {
-        let _ = writeln!(file, "[{stamp}] {message}");
-    }
+    rstxt_core::paths::append_log_line(log_path, message);
 }
 
 /// Last `limit` error summaries for one plugin from `plugins.log` (#329).

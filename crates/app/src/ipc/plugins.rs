@@ -387,11 +387,7 @@ pub async fn plugin_bootstrap(
     id: String,
     confirm: bool,
 ) -> Result<BootstrapOut, String> {
-    let data_dir = state
-        .config_path
-        .parent()
-        .ok_or("config has no parent")?
-        .to_path_buf();
+    let data_dir = state.data_dir()?;
     let windows = cfg!(windows);
     tauri::async_runtime::spawn_blocking(move || bootstrap_plugin(&data_dir, &id, confirm, windows))
         .await
@@ -478,11 +474,7 @@ pub async fn plugin_import_offline(
     id: String,
     path: String,
 ) -> Result<BootstrapOut, String> {
-    let data_dir = state
-        .config_path
-        .parent()
-        .ok_or("config has no parent")?
-        .to_path_buf();
+    let data_dir = state.data_dir()?;
     tauri::async_runtime::spawn_blocking(move || import_offline_bundle(&data_dir, &id, &path))
         .await
         .map_err(|e| e.to_string())?
@@ -509,11 +501,7 @@ pub async fn plugin_reextract_old(
     id: String,
 ) -> Result<PluginReextractOut, String> {
     validate_plugin_id(&id)?;
-    let data_dir = state
-        .config_path
-        .parent()
-        .ok_or("config has no parent")?
-        .to_path_buf();
+    let data_dir = state.data_dir()?;
     let manifest = rstxt_plugins::manifest::load(&data_dir.join("plugins").join(&id))
         .map_err(|e| format!("plugin {id} is not installed: {e}"))?;
     let emit = |p: &rstxt_service::scanner::ScanProgress| {

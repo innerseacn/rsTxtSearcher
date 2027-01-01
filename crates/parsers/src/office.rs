@@ -35,6 +35,15 @@ use crate::{container, ole, run_with_timeout, ExtractError, Extracted};
 const OFFICE_TIMEOUT: Duration = Duration::from_secs(15);
 const OFFICE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Read an office file under the shared byte ceiling — the one gate every
+/// file-level word/slides entry point shares.
+fn read_office_file(path: &Path) -> Result<Vec<u8>, ExtractError> {
+    if std::fs::metadata(path)?.len() > OFFICE_MAX_FILE_BYTES {
+        return Err(ExtractError::TooLarge);
+    }
+    Ok(std::fs::read(path)?)
+}
+
 // ---- docx ----------------------------------------------------------------
 
 /// Public entry point used by `crate::extract`.
@@ -47,10 +56,7 @@ pub(crate) fn extract_word_file_with_password(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
-    if std::fs::metadata(path)?.len() > OFFICE_MAX_FILE_BYTES {
-        return Err(ExtractError::TooLarge);
-    }
-    let bytes = std::fs::read(path)?;
+    let bytes = read_office_file(path)?;
     extract_word_bytes_with_password(&bytes, password)
 }
 
@@ -114,7 +120,10 @@ pub(crate) fn docx_bytes_to_text(bytes: &[u8]) -> Result<Extracted, ExtractError
     walk_docx_xml(&xml)
 }
 
-fn walk_docx_xml(xml: &[u8]) -> Result<Extracted, ExtractError> {
+/// Collect the text of every `<t>` element. `split_paragraphs` turns each
+/// `</p>` into a paragraph boundary (docx); without it all runs join into one
+/// string (pptx, whose caller joins slides with its own newline).
+fn walk_xml_text(xml: &[u8], split_paragraphs: bool) -> Result<Vec<String>, ExtractError> {
     let mut reader = Reader::from_reader(std::io::Cursor::new(xml));
     let mut buf = Vec::new();
     let mut paragraphs: Vec<String> = Vec::new();
@@ -137,7 +146,7 @@ fn walk_docx_xml(xml: &[u8]) -> Result<Extracted, ExtractError> {
                     escape::unescape(&raw).map_err(|e| ExtractError::Parse(format!("xml: {e}")))?;
                 current.push_str(&unescaped);
             }
-            Ok(Event::End(e)) if e.local_name().as_ref() == b"p" => {
+            Ok(Event::End(e)) if split_paragraphs && e.local_name().as_ref() == b"p" => {
                 paragraphs.push(std::mem::take(&mut current));
             }
             Ok(Event::Eof) => break,
@@ -150,9 +159,12 @@ fn walk_docx_xml(xml: &[u8]) -> Result<Extracted, ExtractError> {
     if !current.is_empty() || paragraphs.is_empty() {
         paragraphs.push(current);
     }
+    Ok(paragraphs)
+}
 
+fn walk_docx_xml(xml: &[u8]) -> Result<Extracted, ExtractError> {
     Ok(Extracted {
-        text: paragraphs.join("\n"),
+        text: walk_xml_text(xml, true)?.join("\n"),
         truncated: false,
         no_text_layer: false,
     })
@@ -170,10 +182,7 @@ pub(crate) fn extract_slides_file_with_password(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Extracted, ExtractError> {
-    if std::fs::metadata(path)?.len() > OFFICE_MAX_FILE_BYTES {
-        return Err(ExtractError::TooLarge);
-    }
-    let bytes = std::fs::read(path)?;
+    let bytes = read_office_file(path)?;
     extract_slides_bytes_with_password(&bytes, password)
 }
 
@@ -259,35 +268,7 @@ fn slide_sort_key(name: &str) -> usize {
 }
 
 fn walk_pptx_slide(xml: &[u8]) -> Result<String, ExtractError> {
-    let mut reader = Reader::from_reader(std::io::Cursor::new(xml));
-    let mut buf = Vec::new();
-    let mut current = String::new();
-    let mut in_a_t = false;
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.local_name().as_ref() == b"t" => {
-                in_a_t = true;
-            }
-            Ok(Event::End(e)) if e.local_name().as_ref() == b"t" => {
-                in_a_t = false;
-            }
-            Ok(Event::Text(e)) if in_a_t => {
-                let raw = e
-                    .decode()
-                    .map_err(|e| ExtractError::Parse(format!("xml: {e}")))?;
-                let unescaped =
-                    escape::unescape(&raw).map_err(|e| ExtractError::Parse(format!("xml: {e}")))?;
-                current.push_str(&unescaped);
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(ExtractError::Parse(format!("xml: {e}"))),
-            _ => {}
-        }
-        buf.clear();
-    }
-
-    Ok(current)
+    Ok(walk_xml_text(xml, false)?.join(""))
 }
 
 // ---- tests ---------------------------------------------------------------

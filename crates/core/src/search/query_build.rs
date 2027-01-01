@@ -2,6 +2,7 @@
 
 use tantivy::query::{AllQuery, BooleanQuery, EmptyQuery, Occur, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::tokenizer::TextAnalyzer;
 use tantivy::Term;
 
 use crate::indexer::fields;
@@ -10,8 +11,8 @@ use crate::tokenizer;
 
 use super::{Mode, SearchError, SearchOptions};
 
-pub(super) fn cut_precise(text: &str) -> Vec<String> {
-    let mut analyzer = tokenizer::jieba_analyzer();
+/// Run one analyzer and collect its token texts.
+fn cut(mut analyzer: TextAnalyzer, text: &str) -> Vec<String> {
     let mut stream = analyzer.token_stream(text);
     let mut out = Vec::new();
     while stream.advance() {
@@ -20,14 +21,12 @@ pub(super) fn cut_precise(text: &str) -> Vec<String> {
     out
 }
 
+pub(super) fn cut_precise(text: &str) -> Vec<String> {
+    cut(tokenizer::jieba_analyzer(), text)
+}
+
 pub(super) fn cut_fuzzy(text: &str) -> Vec<String> {
-    let mut analyzer = tokenizer::fuzzy_analyzer();
-    let mut stream = analyzer.token_stream(text);
-    let mut out = Vec::new();
-    while stream.advance() {
-        out.push(stream.token().text.clone());
-    }
-    out
+    cut(tokenizer::fuzzy_analyzer(), text)
 }
 
 pub(super) fn term_q(field: Field, token: &str) -> TermQuery {
@@ -101,11 +100,6 @@ pub(super) fn build_node(node: &Node, mode: Mode) -> Box<dyn Query> {
             (Occur::MustNot, build_node(inner, mode)),
         ])),
     }
-}
-
-/// Build a tantivy query from a parsed node.
-pub fn build_query(node: &Node, mode: Mode) -> Box<dyn Query> {
-    build_top(Some(node), mode)
 }
 
 /// Parse `query_str` under `opts` and assemble the top-level tantivy query.

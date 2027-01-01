@@ -10,6 +10,19 @@ use super::{
     COLUMNS, SUPPORTED_SCHEMA_VERSION,
 };
 
+/// Collect a `query_map` iterator into a `Vec`, converting SQLite errors.
+fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> Result<Vec<T>> {
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// `?start, ?start+1, …` for a dynamic `IN (...)` placeholder list.
+fn placeholders(start: usize, count: usize) -> String {
+    (0..count)
+        .map(|i| format!("?{}", start + i))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// A read-only view over one `meta.db` connection — the query half of
 /// [`Registry`] (票 #147).
 ///
@@ -110,11 +123,7 @@ impl<'a> ReadHalf<'a> {
     fn collect(&self, sql: &str) -> Result<Vec<FileRecord>> {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], Self::row_to_record)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        collect_rows(rows)
     }
 
     /// Look up a single record by path.
@@ -152,11 +161,7 @@ impl<'a> ReadHalf<'a> {
         let limit_i = limit as i64;
         let offset_i = offset as i64;
         let rows = stmt.query_map(rusqlite::params![limit_i, offset_i], Self::row_to_record)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        collect_rows(rows)
     }
 
     /// How many rows the registry holds in total.
@@ -175,11 +180,7 @@ impl<'a> ReadHalf<'a> {
         let rows = stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        collect_rows(rows)
     }
 
     /// How many rows are currently in a failed state — the number the status
@@ -205,11 +206,7 @@ impl<'a> ReadHalf<'a> {
         let rows = stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        collect_rows(rows)
     }
 
     /// One path-ordered window of failed rows whose reason is any of `keys`
@@ -223,16 +220,11 @@ impl<'a> ReadHalf<'a> {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<FileRecord>> {
-        let placeholders = keys
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", i + 3))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let marks = placeholders(3, keys.len());
         let sql = format!(
             "SELECT {COLUMNS} FROM files
              WHERE status = 'failed'
-               AND COALESCE(fail_reason, 'parse') IN ({placeholders})
+               AND COALESCE(fail_reason, 'parse') IN ({marks})
              ORDER BY path ASC LIMIT ?1 OFFSET ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -243,11 +235,7 @@ impl<'a> ReadHalf<'a> {
             params.push(key);
         }
         let rows = stmt.query_map(params.as_slice(), Self::row_to_record)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        collect_rows(rows)
     }
 
     /// The per-extension rollup, biggest first, ties broken by extension so the
@@ -263,11 +251,7 @@ impl<'a> ReadHalf<'a> {
                 last_seen: r.get(2)?,
             })
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        collect_rows(rows)
     }
 
     /// One path-ordered window of the files behind `ext`, path-ordered — the drilldown
@@ -298,15 +282,10 @@ impl<'a> ReadHalf<'a> {
         if exts.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = exts
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", i + 3))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let marks = placeholders(3, exts.len());
         let sql = format!(
             "SELECT ext, path, size, mtime, seen_at FROM unsupported_file
-             WHERE ext IN ({placeholders}) ORDER BY path ASC LIMIT ?1 OFFSET ?2"
+             WHERE ext IN ({marks}) ORDER BY path ASC LIMIT ?1 OFFSET ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let limit_i = limit as i64;
@@ -324,11 +303,7 @@ impl<'a> ReadHalf<'a> {
                 seen_at: r.get(4)?,
             })
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        collect_rows(rows)
     }
 
     /// Every unsupported file, path-ordered. The CSV export uses this so its row
@@ -356,11 +331,7 @@ impl<'a> ReadHalf<'a> {
                 seen_at: r.get(4)?,
             })
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        collect_rows(rows)
     }
 
     /// #299: how many indexed rows carry the scanned-PDF signal. Used by the

@@ -45,6 +45,16 @@ pub(crate) struct AppState {
     pub config_path: PathBuf,
 }
 
+impl AppState {
+    /// Directory holding this session's `config.toml` (the active data dir).
+    pub(crate) fn data_dir(&self) -> Result<PathBuf, String> {
+        self.config_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .ok_or_else(|| "config has no parent".to_string())
+    }
+}
+
 /// #319/#324: registry assembly lives in `Service::start_in` (called here on
 /// every service start/restart) so service-restart tests and direct callers
 /// exercise the exact same injection; this wrapper only adapts progress+error.

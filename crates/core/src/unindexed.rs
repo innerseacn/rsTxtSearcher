@@ -38,7 +38,7 @@ use std::path::Path;
 
 use crate::category::{category_for_path, Category};
 use crate::ext_group::{ext_group_for_ext, ExtGroup};
-use crate::registry::{FailReason, FileStatus, ReadView};
+use crate::registry::{FailReason, FileStatus, ReadView, UnsupportedFile};
 
 /// One file behind a panel group, unified across the two ledgers: a failure
 /// row carries `reason`/`detail`/`failed_at`, a coverage row carries
@@ -221,6 +221,22 @@ pub fn summary<R: ReadView + ?Sized>(
     Ok(counts.into_iter().collect())
 }
 
+/// Map one coverage-ledger row onto the unified panel row.
+fn coverage_row(f: UnsupportedFile, group: UnindexedGroup) -> UnindexedFile {
+    UnindexedFile {
+        path: f.path,
+        ext: f.ext,
+        size: f.size,
+        mtime: f.mtime,
+        group,
+        reason: None,
+        detail: None,
+        failed_at: None,
+        seen_at: Some(f.seen_at),
+        source: UnindexedSource::Coverage,
+    }
+}
+
 /// One path-ordered window of the files behind `group` — the drilldown under a
 /// clicked group header. The window size is the caller's paging choice; the
 /// group's `summary` count is the exact total behind it.
@@ -272,18 +288,7 @@ pub fn files<R: ReadView + ?Sized>(
             .list_unsupported_files()?
             .into_iter()
             .filter(|f| UnindexedGroup::for_ext(&f.ext) == group)
-            .map(|f| UnindexedFile {
-                path: f.path,
-                ext: f.ext,
-                size: f.size,
-                mtime: f.mtime,
-                group,
-                reason: None,
-                detail: None,
-                failed_at: None,
-                seen_at: Some(f.seen_at),
-                source: UnindexedSource::Coverage,
-            })
+            .map(|f| coverage_row(f, group))
             .collect();
         rows.extend(registry.list_no_text_layer_files()?.into_iter().map(|f| UnindexedFile {
             path: f.path,
@@ -303,18 +308,7 @@ pub fn files<R: ReadView + ?Sized>(
     Ok(registry
         .unsupported_files_in_exts(&keys, offset, limit)?
         .into_iter()
-        .map(|f| UnindexedFile {
-            path: f.path,
-            ext: f.ext,
-            size: f.size,
-            mtime: f.mtime,
-            group,
-            reason: None,
-            detail: None,
-            failed_at: None,
-            seen_at: Some(f.seen_at),
-            source: UnindexedSource::Coverage,
-        })
+        .map(|f| coverage_row(f, group))
         .collect())
 }
 

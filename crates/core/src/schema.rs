@@ -292,22 +292,10 @@ fn wipe_derived(data_dir: &Path) -> tantivy::Result<()> {
 /// `paths::log_fallback`). Deliberately not `scan-failures.log` — a repair is
 /// not a declined file (#253).
 fn log_repair(data_dir: &Path, code: RepairCode, message: &str) {
-    use std::io::Write as _;
-    let logs = data_dir.join("logs");
-    if std::fs::create_dir_all(&logs).is_err() {
-        return;
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(logs.join("startup.log"))
-    {
-        let _ = file.write_all(format!("[{now}] {code}: {message}\n").as_bytes());
-    }
+    crate::paths::append_log_line(
+        &data_dir.join("logs").join("startup.log"),
+        &format!("{code}: {message}"),
+    );
 }
 
 #[cfg(test)]

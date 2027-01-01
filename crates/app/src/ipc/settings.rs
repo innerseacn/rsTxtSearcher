@@ -103,11 +103,7 @@ pub fn plugin_list(
     state: State<'_, AppState>,
 ) -> Result<Vec<PluginOut>, String> {
     let cfg = config::load(&state.config_path).unwrap_or_default();
-    let data_dir = state
-        .config_path
-        .parent()
-        .ok_or("config has no parent")?
-        .to_path_buf();
+    let data_dir = state.data_dir()?;
     super::plugins::ensure_bundled_plugins(&app, &data_dir);
     let plugins_log = data_dir.join("logs").join("plugins.log");
     let discovered = rstxt_plugins::discover(&data_dir.join("plugins"), &plugins_log);
@@ -269,11 +265,7 @@ pub async fn config_set(
             // （不重建托盘、不动刷新线程）。
             Effect::TrayRelabel => crate::tray::apply_language(&app, cfg.language),
             Effect::ServiceRestart => {
-                let data_dir = state
-                    .config_path
-                    .parent()
-                    .ok_or("config has no parent")?
-                    .to_path_buf();
+                let data_dir = state.data_dir()?;
                 let _restart = state.restart.lock().map_err(|_| "restart lock poisoned")?;
                 // Take the old service out of the slot and drop it *outside*
                 // that lock: shutdown joins the scan thread, and

@@ -93,6 +93,20 @@ async function invokeSearch(): Promise<ResultInput> {
   return search({ query: state.query, mode: state.mode });
 }
 
+/** The result fields an empty query and a failed search both clear. */
+function clearedResults(): Partial<AppState> {
+  return {
+    loading: false,
+    hits: [],
+    rows: [],
+    meta: null,
+    truncated: false,
+    totalIsLowerBound: false,
+    total: 0,
+    terms: [],
+  };
+}
+
 /** Fresh search (filters/mode/query change): replaces the whole result set. */
 export async function runSearch(): Promise<void> {
   const my = ++seq;
@@ -102,15 +116,8 @@ export async function runSearch(): Promise<void> {
   // drops any in-flight search for a query the user has since cleared.
   if (!state.query.trim()) {
     patch({
-      loading: false,
-      hits: [],
-      rows: [],
-      meta: null,
-      truncated: false,
-      totalIsLowerBound: false,
-      total: 0,
+      ...clearedResults(),
       elapsedMs: 0,
-      terms: [],
       selectedIndex: -1,
       feedback: null,
     });
@@ -149,14 +156,7 @@ export async function runSearch(): Promise<void> {
     if (my !== seq) return;
     console.error("search failed", e);
     patch({
-      loading: false,
-      hits: [],
-      rows: [],
-      meta: null,
-      truncated: false,
-      totalIsLowerBound: false,
-      total: 0,
-      terms: [],
+      ...clearedResults(),
       feedback: { kind: "error", code: String(e) },
     });
     renderEmpty(String(e));

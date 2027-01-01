@@ -12,7 +12,7 @@ mod ranking;
 #[cfg(test)]
 mod tests;
 
-pub use query_build::{build_query, export_terms};
+pub use query_build::export_terms;
 pub use ranking::{
     count, search, search_with_total, search_with_total_multi,
     search_with_total_multi_profiled,

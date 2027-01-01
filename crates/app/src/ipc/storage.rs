@@ -10,7 +10,7 @@ pub fn data_dir(state: State<'_, AppState>) -> Result<String, String> {
     // the session's active dir (set at setup), not a fresh chain resolution:
     // after a relocation the running app still works against the old dir
     // until the restart, and the UI must show what is actually in use.
-    let dir = state.config_path.parent().ok_or("config has no parent")?;
+    let dir = state.data_dir()?;
     Ok(dir.display().to_string())
 }
 
@@ -111,8 +111,8 @@ pub fn export_csv(
     path: String,
     content: String,
 ) -> Result<(), String> {
-    let data_dir = state.config_path.parent().ok_or("config has no parent")?;
-    export_csv_to(data_dir, &path, &content)
+    let data_dir = state.data_dir()?;
+    export_csv_to(&data_dir, &path, &content)
 }
 
 /// Pointer state for the settings page (票 #52, #50 decision a). Serialized in

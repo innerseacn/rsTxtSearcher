@@ -266,25 +266,31 @@ pub fn clear_previous(path: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Append one line to `<data dir>/logs/data-dir.log` recording why the chain
-/// fell back. Best-effort: a logging failure must not affect resolution.
-fn log_fallback(dir: &Path, message: &str) {
-    let logs = dir.join("logs");
-    if fs::create_dir_all(&logs).is_err() {
-        return;
+/// Append one `[unix] message` line to `log_path`, creating its parent
+/// directory. Best-effort: a logging failure must never affect the caller.
+pub fn append_log_line(log_path: &Path, message: &str) {
+    if let Some(dir) = log_path.parent() {
+        if fs::create_dir_all(dir).is_err() {
+            return;
+        }
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let line = format!("[{now}] {message}\n");
     if let Ok(mut file) = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(logs.join("data-dir.log"))
+        .open(log_path)
     {
-        let _ = file.write_all(line.as_bytes());
+        let _ = file.write_all(format!("[{now}] {message}\n").as_bytes());
     }
+}
+
+/// Append one line to `<data dir>/logs/data-dir.log` recording why the chain
+/// fell back. Best-effort: a logging failure must not affect resolution.
+fn log_fallback(dir: &Path, message: &str) {
+    append_log_line(&dir.join("logs").join("data-dir.log"), message);
 }
 
 fn invalid_utf8() -> std::io::Error {

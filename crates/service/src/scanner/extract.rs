@@ -11,7 +11,7 @@ use rstxt_core::shards::FileShard;
 
 use crate::profile::Stage;
 
-use super::admit::{Admit, AdmitMode};
+use super::admit::AdmitMode;
 use super::errors::StoreError;
 use super::rules::{ext_key, now_unix};
 use super::{ReextractError, ReparseCounts, ScanError, ScanProgress, Scanner, UpdateOutcome};
@@ -21,18 +21,11 @@ impl Scanner {
     /// funnel here): fresh mtime+size in the registry -> no-op.
     pub fn update_if_changed(&mut self, path: &Path) -> Result<UpdateOutcome, ScanError> {
         let path = &self.key_for(path);
-        let (mtime, size, previous) = match self.admit(path, AdmitMode::Idempotent)? {
-            Admit::Proceed {
-                mtime,
-                size,
-                previous,
-            } => (mtime, size, previous),
-            Admit::Removed => return Ok(UpdateOutcome::Removed),
-            Admit::Ignored => return Ok(UpdateOutcome::Ignored),
-            Admit::Unsupported => return Ok(UpdateOutcome::Unsupported),
-            Admit::Unchanged { failed: true } => return Ok(UpdateOutcome::UnchangedFailed),
-            Admit::Unchanged { failed: false } => return Ok(UpdateOutcome::Unchanged),
-        };
+        let (mtime, size, previous) =
+            match self.admit(path, AdmitMode::Idempotent)?.into_proceed() {
+                Ok(proceed) => proceed,
+                Err(outcome) => return Ok(outcome),
+            };
 
         // `password = None` → extraction can never answer WrongPassword (that
         // variant only exists on the explicit-password path), so that arm in
@@ -71,18 +64,14 @@ impl Scanner {
         password: Option<&str>,
     ) -> Result<UpdateOutcome, ReextractError> {
         let path = &self.key_for(path);
-        let (mtime, size, previous) = match self.admit(path, AdmitMode::Forced)? {
-            Admit::Proceed {
-                mtime,
-                size,
-                previous,
-            } => (mtime, size, previous),
-            Admit::Removed => return Ok(UpdateOutcome::Removed),
-            Admit::Ignored => return Ok(UpdateOutcome::Ignored),
-            Admit::Unsupported => return Ok(UpdateOutcome::Unsupported),
+        let (mtime, size, previous) = match self.admit(path, AdmitMode::Forced)?.into_proceed() {
+            Ok(proceed) => proceed,
             // The whole point of Forced admission: no signature check —
             // extraction runs even though the mtime+size pair is unchanged.
-            Admit::Unchanged { .. } => unreachable!("Forced admission never reports Unchanged"),
+            Err(UpdateOutcome::Unchanged | UpdateOutcome::UnchangedFailed) => {
+                unreachable!("Forced admission never reports Unchanged")
+            }
+            Err(outcome) => return Ok(outcome),
         };
         self.extract_and_store(path, mtime, size, previous, password)
             .map_err(ReextractError::from)
@@ -335,18 +324,10 @@ impl Scanner {
     /// logging failure must not turn an extraction failure into a scan error,
     /// and must never be the reason a scan stops.
     pub(super) fn log_failure(&self, path: &Path, err: &rstxt_parsers::ExtractError) {
-        use std::io::Write as _;
-        if let Some(parent) = self.failures_log.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let line = format!("[{}] {}: {err}\n", now_unix(), path.to_string_lossy());
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.failures_log)
-        {
-            let _ = file.write_all(line.as_bytes());
-        }
+        rstxt_core::paths::append_log_line(
+            &self.failures_log,
+            &format!("{}: {err}", path.to_string_lossy()),
+        );
     }
 
     /// Record a file the scanner cannot extract in the coverage ledger (票 #98).

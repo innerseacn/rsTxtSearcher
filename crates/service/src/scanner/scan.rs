@@ -15,6 +15,18 @@ use super::rules::{absorb_candidate_total, count_candidates, should_descend};
 use super::{ScanError, ScanProgress, Scanner, PROGRESS_INTERVAL};
 
 impl Scanner {
+    /// Emit one progress sample under the Emit stage timing — the walk,
+    /// cancelled and final emit points share this triple.
+    fn emit_progress(
+        &mut self,
+        progress: &ScanProgress,
+        on_progress: &mut impl FnMut(&ScanProgress),
+    ) {
+        let emit_start = self.stage_start(Stage::Emit);
+        on_progress(progress);
+        self.stage_finish(Stage::Emit, emit_start, Path::new("<progress>"));
+    }
+
     /// Walk every root, apply exclusions, update incrementally, sweep
     /// deletions under the scanned roots, commit, report progress.
     pub fn scan(
@@ -144,9 +156,7 @@ impl Scanner {
                         absorb_candidate_total(&total_rx, &mut progress);
                         progress.elapsed = start.elapsed();
                         progress.refresh_eta(total_hint);
-                        let emit_start = self.stage_start(Stage::Emit);
-                        on_progress(&progress);
-                        self.stage_finish(Stage::Emit, emit_start, Path::new("<progress>"));
+                        self.emit_progress(&progress, &mut on_progress);
                         last_emit = Some(Instant::now());
                     }
                 }
@@ -167,9 +177,7 @@ impl Scanner {
             progress.elapsed = start.elapsed();
             absorb_candidate_total(&total_rx, &mut progress);
             progress.refresh_eta(total_hint);
-            let emit_start = self.stage_start(Stage::Emit);
-            on_progress(&progress);
-            self.stage_finish(Stage::Emit, emit_start, Path::new("<progress>"));
+            self.emit_progress(&progress, &mut on_progress);
             self.profile.finish(roots, progress.elapsed, "cancelled");
             return Ok(progress);
         }
@@ -243,9 +251,7 @@ impl Scanner {
         progress.elapsed = start.elapsed();
         absorb_candidate_total(&total_rx, &mut progress);
         progress.refresh_eta(total_hint);
-        let emit_start = self.stage_start(Stage::Emit);
-        on_progress(&progress);
-        self.stage_finish(Stage::Emit, emit_start, Path::new("<progress>"));
+        self.emit_progress(&progress, &mut on_progress);
         self.profile.finish(roots, progress.elapsed, "complete");
         Ok(progress)
     }

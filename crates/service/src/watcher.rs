@@ -4,8 +4,6 @@
 //! up and are drained afterwards (idempotence makes the race safe).
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -131,6 +129,10 @@ impl Watcher {
     }
 
     pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -140,10 +142,7 @@ impl Watcher {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -152,23 +151,10 @@ impl Drop for Watcher {
 /// it to stderr for dev builds. A logging failure must never affect startup.
 fn log_watch_failure(watch_log: &Path, root: &Path, err: &notify::Error) {
     eprintln!("rstxt: cannot watch {}: {err} (skipped)", root.display());
-    if let Some(dir) = watch_log.parent() {
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let line = format!("[{now}] cannot watch {}: {err} (skipped)\n", root.display());
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(watch_log)
-    {
-        let _ = file.write_all(line.as_bytes());
-    }
+    rstxt_core::paths::append_log_line(
+        watch_log,
+        &format!("cannot watch {}: {err} (skipped)", root.display()),
+    );
 }
 
 fn classify(kind: &EventKind) -> Option<Action> {

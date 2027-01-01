@@ -8,7 +8,7 @@ use rstxt_core::rootset;
 use crate::profile::Stage;
 
 use super::rules::{hidden_below, is_db_artifact, local_index_below};
-use super::{ScanError, Scanner};
+use super::{ScanError, Scanner, UpdateOutcome};
 
 /// Which entry point is asking for admission, and therefore whether an
 /// unchanged signature may short-circuit the work.
@@ -43,7 +43,36 @@ pub(super) enum Admit {
     Unchanged { failed: bool },
 }
 
+impl Admit {
+    /// `Ok((mtime, size, previous))` for `Proceed`; every other verdict is a
+    /// finished [`UpdateOutcome`] the caller returns as-is.
+    pub(super) fn into_proceed(self) -> Result<(i64, i64, Option<FileRecord>), UpdateOutcome> {
+        match self {
+            Admit::Proceed {
+                mtime,
+                size,
+                previous,
+            } => Ok((mtime, size, previous)),
+            Admit::Removed => Err(UpdateOutcome::Removed),
+            Admit::Ignored => Err(UpdateOutcome::Ignored),
+            Admit::Unsupported => Err(UpdateOutcome::Unsupported),
+            Admit::Unchanged { failed: true } => Err(UpdateOutcome::UnchangedFailed),
+            Admit::Unchanged { failed: false } => Err(UpdateOutcome::Unchanged),
+        }
+    }
+}
+
 impl Scanner {
+    /// Drop a stale registry row — plus its index and coverage-ledger rows —
+    /// when one exists for `path_str`; reports whether anything was removed.
+    fn drop_stale_row(&mut self, path: &Path, path_str: &str) -> Result<bool, ScanError> {
+        if self.registry.get(path_str)?.is_some() {
+            self.remove_file(path)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// The one place a path becomes a registry/index key (票 #84).
     ///
     /// A file under a scan root reaches us spelled two ways: the walk builds it
@@ -125,9 +154,7 @@ impl Scanner {
         // #280: watcher events bypass `should_skip_file`, so the single-file
         // admission chain needs the same db-artifact guard as the walk.
         if is_db_artifact(path, self.registry.db_path()) {
-            if self.registry.get(&path_str)?.is_some() {
-                self.remove_file(path)?;
-            }
+            self.drop_stale_row(path, &path_str)?;
             return Ok(Admit::Ignored);
         }
 
@@ -146,9 +173,7 @@ impl Scanner {
         )
         .is_some()
         {
-            if self.registry.get(&path_str)?.is_some() {
-                self.remove_file(path)?;
-            }
+            self.drop_stale_row(path, &path_str)?;
             return Ok(Admit::Ignored);
         }
 
@@ -156,9 +181,7 @@ impl Scanner {
         // false` (notify events bypass the walk's directory pruning entirely).
         // Drop a stale row if the rules just started excluding this path.
         if local_index_below(path, &self.root_spellings()) {
-            if self.registry.get(&path_str)?.is_some() {
-                self.remove_file(path)?;
-            }
+            self.drop_stale_row(path, &path_str)?;
             return Ok(Admit::Ignored);
         }
 
@@ -167,21 +190,21 @@ impl Scanner {
         // already-registered path loses its row here, exactly like any other
         // path the rules just started excluding.
         if self.config.skip_hidden && hidden_below(path, &self.root_spellings()) {
-            if self.registry.get(&path_str)?.is_some() {
-                self.remove_file(path)?;
-                return Ok(Admit::Removed);
-            }
-            return Ok(Admit::Ignored);
+            return Ok(if self.drop_stale_row(path, &path_str)? {
+                Admit::Removed
+            } else {
+                Admit::Ignored
+            });
         }
 
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(_) => {
-                if self.registry.get(&path_str)?.is_some() {
-                    self.remove_file(path)?;
-                    return Ok(Admit::Removed);
-                }
-                return Ok(Admit::Ignored);
+                return Ok(if self.drop_stale_row(path, &path_str)? {
+                    Admit::Removed
+                } else {
+                    Admit::Ignored
+                });
             }
         };
         let mtime = meta
@@ -200,9 +223,7 @@ impl Scanner {
             // format we will never open. A stale row from an earlier build
             // goes first (remove_file also prunes the coverage ledger, hence
             // this order).
-            if self.registry.get(&path_str)?.is_some() {
-                self.remove_file(path)?;
-            }
+            self.drop_stale_row(path, &path_str)?;
             self.record_unsupported(path, mtime, size)?;
             return Ok(Admit::Unsupported);
         }
