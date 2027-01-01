@@ -569,6 +569,19 @@ body.col-resizing #table-head .col-resizer::after { opacity: 1; }
 }
 .row-act:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 2px; }
 .row-act svg { width: 14px; height: 14px; }
+/* 结果表单元格自定义悬停提示：原生 title 延迟不可调，这里用固定定位小窗
+   快速显示完整路径；pointer-events:none 不拦截行点击/文本选择。 */
+.cell-tooltip {
+  position: fixed; z-index: 70;
+  max-width: min(560px, calc(100vw - 16px));
+  padding: 6px 8px;
+  border: 1px solid var(--border); border-radius: var(--r-sm);
+  background: var(--panel); color: var(--fg);
+  font-size: var(--fs-sm); line-height: 1.4;
+  white-space: normal; overflow-wrap: anywhere;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+  pointer-events: none; user-select: none;
+}
 #result-action-err {
   flex: none; padding: 3px var(--sp-3);
   font-size: var(--fs-xs); color: var(--danger);

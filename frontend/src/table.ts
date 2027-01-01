@@ -2,6 +2,12 @@ import type { Hit } from "./ipc";
 import { state } from "./state";
 import { categoryLabel, t } from "./i18n";
 import { resultActionFor, resultActionTitle, type ResultAction } from "./result-actions";
+import {
+  RESULT_CELL_TOOLTIP_DELAY_MS,
+  placeTooltip,
+  resultCellTooltip,
+  resultDirText,
+} from "./cell-tooltip";
 const ROW_H = 32;
 const OVERSCAN = 6;
 
@@ -38,12 +44,6 @@ function esc(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-function dirOf(path: string): string {
-  const i = path.lastIndexOf("/");
-  return i <= 0 ? path : path.slice(0, i);
-}
-
-
 export class VirtualTable {
   private scroll: HTMLElement;
   private rows: HTMLElement;
@@ -52,6 +52,11 @@ export class VirtualTable {
   private onPick: (index: number) => void;
   private onAction: (action: ResultAction, path: string) => void;
   private raf = 0;
+  private tip: HTMLElement;
+  private tipCell: HTMLElement | null = null;
+  private tipTimer: number | undefined;
+  private pointerX = 0;
+  private pointerY = 0;
 
   constructor(
     onPick: (index: number) => void,
@@ -71,9 +76,26 @@ export class VirtualTable {
     this.onPick = onPick;
     this.onAction = onAction;
 
+    const tip = document.createElement("div");
+    tip.id = "cell-tooltip";
+    tip.className = "cell-tooltip";
+    tip.setAttribute("role", "tooltip");
+    tip.hidden = true;
+    document.body.appendChild(tip);
+    this.tip = tip;
+    window.addEventListener("blur", () => this.hideTooltip());
+
+    this.rows.addEventListener("mouseover", (e) => this.onRowsMouseOver(e));
+    this.rows.addEventListener("mouseout", (e) => this.onRowsMouseOut(e));
+    this.rows.addEventListener("mousemove", (e) => {
+      this.pointerX = e.clientX;
+      this.pointerY = e.clientY;
+    });
+
     // No near-end fetch (#71): the whole result set is already in `state.rows`,
     // scrolling is pure virtualization.
     scroll.addEventListener("scroll", () => {
+      this.hideTooltip();
       if (this.raf) return;
       this.raf = requestAnimationFrame(() => {
         this.raf = 0;
@@ -101,7 +123,78 @@ export class VirtualTable {
       this.onPick(idx);
     });
   }
+  private onRowsMouseOver(e: MouseEvent): void {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    // 行内打开/定位按钮保留自己的原生 title，不弹单元格提示。
+    if (target.closest(".row-act")) {
+      this.hideTooltip();
+      return;
+    }
+    const cell = target.closest<HTMLElement>(".col-name, .col-dir");
+    if (!cell || !this.rows.contains(cell)) {
+      this.hideTooltip();
+      return;
+    }
+    if (cell === this.tipCell) return;
+    this.hideTooltip();
+    this.tipCell = cell;
+    this.pointerX = e.clientX;
+    this.pointerY = e.clientY;
+    const row = cell.closest<HTMLElement>(".row");
+    const idx = Number(row?.dataset.idx);
+    const hit = Number.isNaN(idx) ? undefined : state.rows[idx];
+    if (!hit) {
+      this.tipCell = null;
+      return;
+    }
+    const text = resultCellTooltip(hit);
+    if (!text) {
+      this.tipCell = null;
+      return;
+    }
+    this.tipTimer = window.setTimeout(() => {
+      this.tipTimer = undefined;
+      if (this.tipCell !== cell) return;
+      this.showTooltip(text);
+    }, RESULT_CELL_TOOLTIP_DELAY_MS);
+  }
+
+  private onRowsMouseOut(e: MouseEvent): void {
+    const cell = this.tipCell;
+    if (!cell) return;
+    const related = e.relatedTarget;
+    if (related instanceof Node && cell.contains(related)) return;
+    this.hideTooltip();
+  }
+
+  private showTooltip(text: string): void {
+    this.tip.textContent = text;
+    this.tip.hidden = false;
+    const rect = this.tip.getBoundingClientRect();
+    const pos = placeTooltip(
+      this.pointerX,
+      this.pointerY,
+      rect.width,
+      rect.height,
+      window.innerWidth,
+      window.innerHeight,
+    );
+    this.tip.style.left = `${pos.left}px`;
+    this.tip.style.top = `${pos.top}px`;
+  }
+
+  private hideTooltip(): void {
+    if (this.tipTimer !== undefined) {
+      window.clearTimeout(this.tipTimer);
+      this.tipTimer = undefined;
+    }
+    this.tipCell = null;
+    this.tip.hidden = true;
+  }
+
   render(): void {
+    this.hideTooltip();
     const hits = state.rows;
     const msg = !hits.length && state.loading ? t("loading") : "";
     this.empty.hidden = hits.length > 0 || !msg;
@@ -121,8 +214,8 @@ export class VirtualTable {
       const sel = i === state.selectedIndex ? " selected" : "";
       parts.push(
         `<div class="row${sel}" data-idx="${i}" style="top:${i * ROW_H}px">` +
-          `<span class="col-name" title="${esc(h.path)}"><span class="cell-text">${esc(h.name)}</span>${actionButtonHtml("openFile", ICON_OPEN_FILE)}</span>` +
-          `<span class="col-dir" title="${esc(h.path)}"><span class="cell-text">${esc(dirOf(h.path))}</span>${actionButtonHtml("revealDir", ICON_REVEAL_DIR)}</span>` +
+          `<span class="col-name"><span class="cell-text">${esc(h.name)}</span>${actionButtonHtml("openFile", ICON_OPEN_FILE)}</span>` +
+          `<span class="col-dir"><span class="cell-text">${esc(resultDirText(h.path))}</span>${actionButtonHtml("revealDir", ICON_REVEAL_DIR)}</span>` +
           `<span class="col-type">${esc(categoryLabel(h.category))}</span>` +
           `<span class="col-mtime">${formatMtime(h.mtime)}</span>` +
           `<span class="col-size">${formatSize(h.size)}</span>` +
