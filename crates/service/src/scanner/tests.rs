@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -26,6 +26,66 @@ fn internal_error() -> ScanError {
     ScanError::Registry(rstxt_core::registry::Error::Io(std::io::Error::other(
         "simulated registry failure",
     )))
+}
+
+/// Unique per-test temp root, cleaned up on drop.
+///
+/// A PID-only name collides with leftovers from an earlier `cargo test` run:
+/// on Windows `remove_dir_all` at the end of a test fails while the Tantivy
+/// writer / `IndexReader` / SQLite `Registry` still hold open handles, so the
+/// next run opens a stale index and its `commit()` hits `Access is denied`.
+/// Declared first in each test, `TempBase` drops *last* (after every handle),
+/// and its unique nanosecond + sequence suffix never reuses a stale index.
+struct TempBase(PathBuf);
+
+impl TempBase {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!(
+            "rstxt-{tag}-{}-{nanos}-{seq}",
+            std::process::id()
+        )))
+    }
+}
+
+impl Drop for TempBase {
+    fn drop(&mut self) {
+        for attempt in 0..20 {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(err)
+                    if attempt < 19
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::DirectoryNotEmpty
+                                | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => return, // best-effort cleanup; never panic during unwind
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for TempBase {
+    type Target = PathBuf;
+
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempBase {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
 }
 
 #[test]
@@ -96,9 +156,7 @@ fn reparse_counts_bucket_each_forced_outcome_once() {
 /// `skip_hidden` (which is `true` by default but is user-configurable).
 #[test]
 fn local_index_dir_is_pruned_even_with_hidden_scanning_on() {
-    let base =
-        std::env::temp_dir().join(format!("rstxt-scanner-local-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("scanner-local");
     let root = base.join("docs");
     let local = config::local_index_dir(&root);
     let notes = root.join("notes");
@@ -133,7 +191,6 @@ fn local_index_dir_is_pruned_even_with_hidden_scanning_on() {
             "an ordinary directory must still be descended"
         );
     }
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -175,9 +232,7 @@ fn db_artifacts_are_never_corpus() {
 /// when `skip_hidden = false`.
 #[test]
 fn admit_ignores_local_index_files_when_hidden_scanning_is_off() {
-    let base =
-        std::env::temp_dir().join(format!("rstxt-scanner-admit-local-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("scanner-admit-local");
     let root = base.join("docs");
     let index_file = config::local_index_dir(&root).join("index").join("seg.bin");
     std::fs::create_dir_all(index_file.parent().unwrap()).unwrap();
@@ -198,8 +253,6 @@ fn admit_ignores_local_index_files_when_hidden_scanning_is_off() {
     let outcome = scanner.update_if_changed(&index_file).unwrap();
     assert!(matches!(outcome, UpdateOutcome::Ignored), "got {outcome:?}");
     assert_eq!(scanner.registry().count_files().unwrap(), 0, "no corpus row");
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #277: the telemetry is wired into the real scan pipeline, not just
@@ -207,9 +260,7 @@ fn admit_ignores_local_index_files_when_hidden_scanning_is_off() {
 /// line; a disabled pass writes nothing at all.
 #[test]
 fn scan_writes_profile_log_only_when_enabled() {
-    let base =
-        std::env::temp_dir().join(format!("rstxt-profile-scan-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("profile-scan");
     let root = base.join("corpus");
     let data = base.join("data");
     std::fs::create_dir_all(&root).unwrap();
@@ -263,8 +314,6 @@ fn scan_writes_profile_log_only_when_enabled() {
     let mut scanner = Scanner::new(registry, indexer, cfg, quiet_data.join("scan-failures.log"));
     scanner.scan(std::slice::from_ref(&root), |_| {}).unwrap();
     assert!(!quiet_log.exists(), "gate off writes no log");
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 // ---- 票 #209: determinate progress ----
@@ -335,9 +384,7 @@ fn absorb_candidate_total_never_blocks_or_flip_flops() {
 
 #[test]
 fn candidate_count_honours_stop_without_a_partial_total() {
-    let base =
-        std::env::temp_dir().join(format!("rstxt-scanner-prescan-stop-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("scanner-prescan-stop");
     let root = base.join("docs");
     std::fs::create_dir_all(&root).unwrap();
     for i in 0..3 {
@@ -371,7 +418,6 @@ fn candidate_count_honours_stop_without_a_partial_total() {
         &finished,
     );
     assert_eq!(n, Some(3));
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// The candidate total and the main walk's `files_seen` must derive from
@@ -381,9 +427,7 @@ fn candidate_count_honours_stop_without_a_partial_total() {
 /// index dir and a configured in-place root.
 #[test]
 fn candidate_total_matches_files_seen_under_all_exclusion_rules() {
-    let base =
-        std::env::temp_dir().join(format!("rstxt-scanner-total-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("scanner-total");
     let root = base.join("docs");
     let local = root.join("private"); // nested in-place root → pruned by both walks
     for dir in [
@@ -438,7 +482,6 @@ fn candidate_total_matches_files_seen_under_all_exclusion_rules() {
     );
     assert_eq!(result.files_seen, 2, "only a.txt and b.txt are candidates");
     assert!(result.done);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #257 parity: the global scanner's backstop guard answers with the same
@@ -449,11 +492,7 @@ fn candidate_total_matches_files_seen_under_all_exclusion_rules() {
 #[cfg(unix)]
 #[test]
 fn admit_backstop_owns_the_resolved_spelling_of_a_local_root() {
-    let base = std::env::temp_dir().join(format!(
-        "rstxt-scanner-owner-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("scanner-owner");
     let real = base.join("real").join("private");
     std::fs::create_dir_all(&real).unwrap();
     std::fs::write(real.join("a.txt"), "私密正文").unwrap();
@@ -493,17 +532,13 @@ fn admit_backstop_owns_the_resolved_spelling_of_a_local_root() {
             .unwrap(),
         UpdateOutcome::Ignored
     );
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #278: a full scan batches SQLite writes across the 200-op gate and
 /// leaves no open transaction; a fresh connection sees every committed row.
 #[test]
 fn scan_batches_writes_at_commit_every_boundary() {
-    let base =
-        std::env::temp_dir().join(format!("rstxt-batch-scan-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("batch-scan");
     let root = base.join("corpus");
     let data = base.join("data");
     std::fs::create_dir_all(&root).unwrap();
@@ -538,7 +573,6 @@ fn scan_batches_writes_at_commit_every_boundary() {
     }
     let fresh = Registry::open(&reg_path).unwrap();
     assert_eq!(fresh.count_files().unwrap(), n, "fresh connection sees all rows");
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #278: the single-file entry points (watcher update, watcher-style
@@ -546,9 +580,7 @@ fn scan_batches_writes_at_commit_every_boundary() {
 /// open transaction behind.
 #[test]
 fn single_file_entry_points_leave_no_open_transaction() {
-    let base =
-        std::env::temp_dir().join(format!("rstxt-batch-single-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("batch-single");
     let root = base.join("corpus");
     let data = base.join("data");
     std::fs::create_dir_all(&root).unwrap();
@@ -576,7 +608,6 @@ fn single_file_entry_points_leave_no_open_transaction() {
 
     let fresh = Registry::open(&reg_path).unwrap();
     assert_eq!(fresh.count_files().unwrap(), 0, "all changes are committed");
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 fn plugin_host_for(
@@ -610,9 +641,7 @@ fn plugin_host_for(
 /// and the scan is not blocked.
 #[test]
 fn plugin_handshake_fault_writes_no_files_or_coverage_rows() {
-    let base = std::env::temp_dir()
-        .join(format!("rstxt-plugin-fault-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("plugin-fault");
     let corpus = base.join("corpus");
     let data = base.join("data");
     std::fs::create_dir_all(&corpus).unwrap();
@@ -667,15 +696,13 @@ fn plugin_handshake_fault_writes_no_files_or_coverage_rows() {
         1,
         "faulted plugin is disabled for the service lifetime"
     );
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #319 seam/lifecycle only: the scanner batch boundary brackets the lazy
 /// plugin process (one spawn reused across a batch, one-shot outside).
 #[test]
 fn plugin_batch_lifecycle_is_driven_by_scanner_and_stops_at_batch_end() {
-    let base = std::env::temp_dir().join(format!("rstxt-plugin-lifecycle-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("plugin-lifecycle");
     let (corpus, data) = (base.join("corpus"), base.join("data"));
     std::fs::create_dir_all(&corpus).unwrap();
     std::fs::create_dir_all(&data).unwrap();
@@ -708,7 +735,6 @@ fn plugin_batch_lifecycle_is_driven_by_scanner_and_stops_at_batch_end() {
     assert_eq!(outcome, UpdateOutcome::Indexed);
     assert_eq!(mock_plugin_support::read_lines(&plugin_dir, "starts.log").len(), 2);
     drop(scanner);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 fn scanner_for_host(
@@ -746,9 +772,7 @@ fn fresh_registry(base: &std::path::Path) -> Registry {
 /// that shard through the unchanged core APIs.
 #[test]
 fn derived_text_is_leading_labeled_shard_and_is_searchable() {
-    let base = std::env::temp_dir()
-        .join(format!("rstxt-derived-image-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("derived-image");
     let (mut scanner, reader, corpus) =
         scanner_with_plugin(&base, &[("ocr", "ok", "派生正文关键词")]);
     let file = corpus.join("shot.rstxtimg");
@@ -790,7 +814,6 @@ fn derived_text_is_leading_labeled_shard_and_is_searchable() {
     assert!(!rec.no_text_layer);
     assert_eq!(reg.count_unsupported_files().unwrap(), 0, "no coverage row");
     assert!(reg.list_failed().unwrap().is_empty(), "no failure row");
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #320/#324: a scanned PDF with no_text_layer=1 is filtered on the
@@ -798,9 +821,7 @@ fn derived_text_is_leading_labeled_shard_and_is_searchable() {
 /// preview + search from the leading shard.
 #[test]
 fn scanned_pdf_derived_text_drives_preview_and_search() {
-    let base = std::env::temp_dir()
-        .join(format!("rstxt-derived-pdf-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("derived-pdf");
     let (mut scanner, reader, corpus) =
         scanner_with_plugin(&base, &[("ocr", "ok", "扫描件派生正文")]);
     let file = corpus.join("scan.pdf");
@@ -849,16 +870,13 @@ fn scanned_pdf_derived_text_drives_preview_and_search() {
     assert_eq!(rec.status, FileStatus::Indexed);
     assert!(rec.no_text_layer, "scan signal carried into the files row");
     assert_eq!(reg.count_unsupported_files().unwrap(), 0, "never a coverage row");
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #320: with several plugins claiming one path, shards stack in discovery
 /// order (id-sorted) and each keeps its own id label.
 #[test]
 fn multiple_plugins_keep_stable_shard_order_and_labels() {
-    let base = std::env::temp_dir()
-        .join(format!("rstxt-derived-multi-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("derived-multi");
     let (mut scanner, reader, corpus) = scanner_with_plugin(
         &base,
         &[("alpha", "ok", "甲派生"), ("beta", "ok", "乙派生")],
@@ -893,7 +911,6 @@ fn multiple_plugins_keep_stable_shard_order_and_labels() {
             "{id} derived exactly once"
         );
     }
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #320/#316: an unknown engine code falls back to Parse, the detail
@@ -901,8 +918,7 @@ fn multiple_plugins_keep_stable_shard_order_and_labels() {
 /// ledger with the unsupported row that existed for the same path.
 #[test]
 fn plugin_unknown_code_falls_back_to_parse_without_coverage_overlap() {
-    let base = std::env::temp_dir().join(format!("rstxt-derived-error-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("derived-error");
     let corpus = base.join("corpus");
     let data = base.join("data");
     std::fs::create_dir_all(&corpus).unwrap();
@@ -953,7 +969,6 @@ fn plugin_unknown_code_falls_back_to_parse_without_coverage_overlap() {
         rstxt_core::indexer::get_stored_shards(&reader, &path, 16).is_none(),
         "a failed file is never indexed"
     );
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #320/#324 invariant: a claimed text/Office/PDF path that still has a
@@ -961,9 +976,7 @@ fn plugin_unknown_code_falls_back_to_parse_without_coverage_overlap() {
 /// and snippet are byte-for-byte the built-in ones.
 #[test]
 fn built_in_bodies_are_never_derived_and_keep_single_shard_shape() {
-    let base = std::env::temp_dir()
-        .join(format!("rstxt-no-derive-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("no-derive");
     let plugins_root = base.join("plugins");
     let dir = mock_plugin_support::install_mock_plugin(&plugins_root, "ocr", "ok");
     mock_plugin_support::set_reply(&dir, "SHOULD_NOT_APPEAR");
@@ -1044,16 +1057,13 @@ fn built_in_bodies_are_never_derived_and_keep_single_shard_shape() {
     assert_eq!(txt_preview.text.as_deref(), Some("北京天安门 普通文本"));
     let pdf_preview = rstxt_core::preview::preview_of(&reader, &pdf_path, None);
     assert_eq!(pdf_preview.text.as_deref(), Some("PDF 文本层正文"));
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #320 invariant: with no plugin host attached at all, the built-in path
 /// keeps the exact single-shard shape and preview.
 #[test]
 fn no_plugin_text_file_keeps_legacy_single_shard_shape() {
-    let base = std::env::temp_dir()
-        .join(format!("rstxt-no-plugin-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("no-plugin");
     let corpus = base.join("corpus");
     let data = base.join("data");
     std::fs::create_dir_all(&corpus).unwrap();
@@ -1087,7 +1097,6 @@ fn no_plugin_text_file_keeps_legacy_single_shard_shape() {
     let preview = rstxt_core::preview::preview_of(&reader, &path, None);
     assert_eq!(preview.source, rstxt_core::preview::PreviewSource::Disk);
     assert_eq!(preview.text.as_deref(), Some("北京天安门 普通文本"));
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// #329 review fix: a scanned PDF whose OCR derive fails must keep
@@ -1100,9 +1109,7 @@ fn ocr_failed_scanned_pdf_keeps_no_text_layer_and_is_claimed_for_retry() {
     use rstxt_plugins::manifest::PluginManifest;
     use rstxt_plugins::PluginClaim;
 
-    let base = std::env::temp_dir()
-        .join(format!("rstxt-ocr-failed-pdf-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = TempBase::new("ocr-failed-pdf");
     let (mut scanner, _reader, corpus) =
         scanner_with_plugin(&base, &[("ocr", "error_unknown", "")]);
 
@@ -1195,5 +1202,4 @@ no_text_layer = true
         vec![std::path::PathBuf::from(scan_path)],
         "only the failed scanned PDF is claimed for old-file retry"
     );
-    let _ = std::fs::remove_dir_all(&base);
 }

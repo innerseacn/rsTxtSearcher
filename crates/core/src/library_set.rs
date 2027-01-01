@@ -580,6 +580,29 @@ mod tests {
         dir
     }
 
+    /// Tantivy's mmap-backed readers can leave a transient `DirectoryNotEmpty`
+    /// / `PermissionDenied` on the directory right after the last reader drops.
+    /// Retry the transient cleanup error instead of making the test flaky; a
+    /// persistent failure still panics, so cleanup is never silently skipped.
+    fn remove_temp_dir(dir: &Path) {
+        for attempt in 0..20 {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => return,
+                Err(err)
+                    if attempt < 19
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::DirectoryNotEmpty
+                                | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(err) => panic!("failed to remove temp dir {}: {err}", dir.display()),
+            }
+        }
+    }
+
     #[test]
     fn from_data_paths_uses_paired_roots_and_never_creates_a_missing_local() {
         let dir = temp_dir("paths");
@@ -616,7 +639,7 @@ mod tests {
         let strict = LibrarySet::from_data_paths(&paths, true).unwrap_err();
         assert!(matches!(strict, AgentError::MissingIndex(_)));
         drop(lenient);
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_temp_dir(&dir);
     }
 
     #[test]
@@ -641,6 +664,6 @@ mod tests {
                 "drift is refused, never skipped (strict={strict})"
             );
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_temp_dir(&dir);
     }
 }

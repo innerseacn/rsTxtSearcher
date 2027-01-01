@@ -10,8 +10,12 @@
 #   - count decreases          -> failure; a suite vanished or a platform gate
 #     silently dropped its tests (2026-12-09 retro).
 #
-# Usage: scripts/check-test-count.sh
-# CI: a step after `cargo test` (emits a GitHub ::warning:: annotation there).
+# Usage: scripts/check-test-count.sh [cargo-test-output-file]
+# CI passes the log captured by the preceding `Cargo test` step (via
+# `set -o pipefail; cargo test --offline 2>&1 | tee cargo-test.log`) so the
+# full suite is not run twice — every extra full run doubles the exposure to
+# transient filesystem races in I/O-heavy tests. Without an argument, this
+# script still runs `cargo test --offline` itself (local usage).
 set -uo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -19,15 +23,23 @@ case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) baseline_file="$here/test-count-baseline-windows.txt" ;;
   *) baseline_file="$here/test-count-baseline.txt" ;;
 esac
-out="$(mktemp)"
-trap 'rm -f "$out"' EXIT
 
-cargo test --offline >"$out" 2>&1
-status=$?
-if [ "$status" -ne 0 ]; then
-  cat "$out"
-  echo "check-test-count: cargo test failed (exit $status) — see output above." >&2
-  exit "$status"
+if [ "$#" -gt 0 ]; then
+  out="$1"
+  if [ ! -f "$out" ]; then
+    echo "check-test-count: missing cargo test output file: $out" >&2
+    exit 2
+  fi
+else
+  out="$(mktemp)"
+  trap 'rm -f "$out"' EXIT
+  cargo test --offline >"$out" 2>&1
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    cat "$out"
+    echo "check-test-count: cargo test failed (exit $status) — see output above." >&2
+    exit "$status"
+  fi
 fi
 
 actual="$(awk '/^test result/ {sum += $4} END {print sum + 0}' "$out")"
