@@ -505,7 +505,7 @@ input:focus-visible,
 /* ---- results table ---- */
 #table-head, .row {
   display: grid;
-  grid-template-columns: var(--col-template, 240px 260px 64px 140px 90px);
+  grid-template-columns: var(--col-template, minmax(110px, 2.2fr) minmax(90px, 2.4fr) 56px 124px 76px);
   gap: 6px; padding: 0 var(--sp-3); align-items: center;
 }
 #table-head {
@@ -518,21 +518,20 @@ input:focus-visible,
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 #table-head [data-sort].sorted .col-label { max-width: calc(100% - 16px); }
-#table-head [data-sort] { cursor: pointer; position: relative; }
-/* 列宽拖动把手：贴在表头单元格右缘、跨过 6px 列间隙，hover/拖动时显示强调竖线。 */
+#table-head [data-sort] { cursor: pointer; position: relative; overflow: visible; }
+/* 极简把手：6px 列间隙即热区（向两侧各延 2px 便于抓取），间隙中央常驻 2px accent 细条，hover 仅换光标。 */
 #table-head .col-resizer {
-  position: absolute; top: -8px; bottom: -8px; right: -6px; width: 10px;
+  position: absolute; top: 0; bottom: 0; right: -8px; width: 10px;
   cursor: col-resize; z-index: 2; touch-action: none;
 }
 #table-head .col-resizer::after {
-  content: ""; position: absolute; left: 4px; top: 8px; bottom: 8px; width: 2px;
-  background: var(--accent); border-radius: 1px; opacity: 0; transition: opacity 0.12s;
+  content: ""; position: absolute; pointer-events: none;
+  left: 4px; top: 5px; bottom: 5px;
+  width: 2px; background: var(--accent); border-radius: 1px;
 }
-#table-head .col-resizer:hover::after { opacity: 0.7; }
 body.col-resizing, body.col-resizing * {
   cursor: col-resize !important; user-select: none !important;
 }
-body.col-resizing #table-head .col-resizer::after { opacity: 1; }
 #col-width-bubble {
   position: fixed; z-index: 90;
   padding: 4px 8px; border-radius: var(--r-sm);
@@ -551,7 +550,7 @@ body.col-resizing #table-head .col-resizer::after { opacity: 1; }
 
 #table-viewport { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #table-scroll { position: relative; flex: 1; overflow: auto; background: var(--panel); }
-#table-grid { min-width: var(--grid-min, 842px); }
+#table-grid { min-width: var(--grid-min, 504px); }
 #table-spacer { position: relative; width: 100%; }
 #table-rows { position: absolute; left: 0; right: 0; top: 0; }
 .row {
@@ -568,7 +567,8 @@ body.col-resizing #table-head .col-resizer::after { opacity: 1; }
 #table-head .col-mtime, #table-head .col-size { text-align: right; }
 
 /* #344 就近悬浮打开动作：20px 槽位常驻避免 hover 文本跳动；默认不可见且不拦截点击 */
-.col-name, .col-dir {
+/* 仅行单元格裁切溢出；表头 [data-sort] 需 overflow:visible 以显示间隙中的把手 */
+.row .col-name, .row .col-dir {
   display: flex; align-items: center; gap: 2px;
   min-width: 0; overflow: hidden;
 }

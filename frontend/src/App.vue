@@ -224,7 +224,7 @@ import { previewPanelDefaultOpenPref, previewWrapPref } from "./ui-prefs";
 import { traced } from "./search-profile";
 import { CANCEL_NOTICE_MS, canCancelProgress, cancelNoticeText, cancellingText, resolveProgressEvent } from "./scan-cancel";
 import { resultActionErrorText, type ResultAction } from "./result-actions";
-import { COL_DEFAULT, clampColWidth, colGridMin, colTemplate as buildColTemplate, loadColWidths, saveColWidths, type ColKey, type ColWidths } from "./col-widths";
+import { COL_DEFAULT, clampColWidth, colGridMin, colTemplate as buildColTemplate, loadColWidths, saveColWidths, type ColKey, type ColOverrides } from "./col-widths";
 
 type FilterTab = "name" | "kind" | "time";
 const tabs: { id: FilterTab; key: TKey }[] = [
@@ -572,7 +572,7 @@ function onModeClick(m: { id: "fuzzy" | "precise" | "regex"; disabled?: boolean 
   patch({ mode: m.id as "fuzzy" | "precise" });
   commitSearch();
 }
-const colWidths = ref<ColWidths>(loadColWidths());
+const colWidths = ref<ColOverrides>(loadColWidths());
 const colTemplate = computed(() => buildColTemplate(colWidths.value));
 const gridMin = computed(() => colGridMin(colWidths.value));
 const colBubbleEl = ref<HTMLDivElement | null>(null);
@@ -583,7 +583,9 @@ const COL_TITLE_KEY: Record<ColKey, TKey> = {
 function onColResizeStart(e: PointerEvent, key: ColKey): void {
   if (e.button !== 0) return;
   const startX = e.clientX;
-  const startW = colWidths.value[key];
+  // 自适应列没有固定宽度，从表头单元格实测当前列宽作为拖动起点
+  const cell = (e.currentTarget as HTMLElement | null)?.closest("[data-sort]") as HTMLElement | null;
+  const startW = cell ? cell.getBoundingClientRect().width : (colWidths.value[key] ?? COL_DEFAULT[key]);
   let moved = false;
   const bubble = colBubbleEl.value;
   const showBubble = (x: number, y: number, width: number): void => {
@@ -597,7 +599,7 @@ function onColResizeStart(e: PointerEvent, key: ColKey): void {
     bubble.style.left = `${left}px`;
     bubble.style.top = `${top}px`;
   };
-  showBubble(e.clientX, e.clientY, startW);
+  showBubble(e.clientX, e.clientY, Math.round(startW));
   const move = (ev: PointerEvent): void => {
     if (ev.clientX !== startX) moved = true;
     const width = clampColWidth(key, startW + ev.clientX - startX);
@@ -618,8 +620,10 @@ function onColResizeStart(e: PointerEvent, key: ColKey): void {
   document.body.classList.add("col-resizing");
 }
 function resetColWidth(key: ColKey): void {
-  colWidths.value = { ...colWidths.value, [key]: COL_DEFAULT[key] };
-  saveColWidths(colWidths.value);
+  const next: ColOverrides = { ...colWidths.value };
+  delete next[key];
+  colWidths.value = next;
+  saveColWidths(next);
 }
 
 function onSort(key: ColKey): void {
