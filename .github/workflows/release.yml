@@ -172,9 +172,10 @@ jobs:
           set -e
           CACHE="$RUNNER_TEMP/rstxt-ocr-components"
           OUT="$RUNNER_TEMP/ocr-rapidocr-offline"
-          ZIP="$RUNNER_TEMP/ocr-rapidocr-${VERSION}-windows-x86_64-offline.zip"
+          ZIP_NAME="ocr-rapidocr-${VERSION}-windows-x86_64-offline.zip"
+          ZIP="$RUNNER_TEMP/$ZIP_NAME"
           python scripts/package-ocr-offline.py --out "$OUT" --cache-dir "$CACHE" --zip "$ZIP" --force
-          sha256sum "$ZIP" | awk '{print $1}' > "${ZIP}.sha256"
+          (cd "$RUNNER_TEMP" && sha256sum "$ZIP_NAME") | awk '{print $1}' > "${ZIP}.sha256"
           echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
           echo "sum=${ZIP}.sha256" >> "$GITHUB_OUTPUT"
           ls -lh "$ZIP" "${ZIP}.sha256"
