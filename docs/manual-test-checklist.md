@@ -13,6 +13,8 @@
 
 - [ ] **Release Windows OCR 离线包下载与内网导入（非 UI：发布产物）**：从 `v*` Release（GitHub 与 cnb.cool 镜像）下载 `ocr-rapidocr-<VERSION>-windows-x86_64-offline.zip` 及同名 `.sha256`，核对摘要；解压后应得到单个插件目录（根含 `manifest.toml`、`components.json`、`runtime/.installed/*.sha256`），在 Windows 原生 release 用临时 `RSTXT_HOME` 经设置页「导入离线包」选择该文件夹，全程断网启用并扫描含中文 PNG，期望校验通过、导入成功、零外网请求且识别结果与在线补齐一致。触发词：OCR 离线包 / release 产物 / 内网导入。改动文件：`.github/workflows/release.yml`、`scripts/package-ocr-offline.py`。
 
+- [ ] **Release macOS arm64 OCR 离线包下载与内网导入（非 UI：发布产物）**：从 `v*` Release（GitHub 与 cnb.cool 镜像）下载 `ocr-rapidocr-<VERSION>-macos-arm64-offline.zip` 及同名 `.sha256`，核对摘要；解压后应得到单个插件目录（根含 `manifest.toml`、`components-macos-arm64.json`、`runtime/.installed/*.sha256`），在 macOS Apple Silicon 原生 release 用临时 `RSTXT_HOME` 经设置页「导入离线包」选择该文件夹，全程断网启用并扫描含中文 PNG，期望校验通过、导入成功、零外网请求且识别结果与在线补齐一致。触发词：OCR 离线包 / macOS / release 产物 / 内网导入。改动文件：`.github/workflows/release.yml`、`scripts/package-ocr-offline.py`。
+
 ## #329 插件管理页：精确重抽旧文件（非 UI：索引重抽）
 
 - [x] **#329 启用/改参后「补识别旧文件」精确重抽（触发词：插件 / 补识别旧文件 / plugins.log / 旧文件；改动文件 `crates/plugins/src/host.rs`、`crates/plugins/src/manifest.rs`、`crates/service/src/scanner/extract.rs`、`crates/service/src/service/queries.rs`、`crates/app/src/ipc/plugins.rs`、`crates/app/src/ipc/settings.rs`、`crates/app/src/lib.rs`）**：Windows 原生 release 用临时 `RSTXT_HOME`，先把 `ocr-rapidocr` 离线包补齐并关闭；扫含中文 PNG 与扫描件 PDF 的目录（此时图片进「未索引文件」图片组、扫描件 PDF 标「扫描件 / 无文本层」），另放一份普通文本与一份有文本层 PDF 作对照。再打开设置页「插件」节勾选启用、改参数并点「保存设置」，期望出现「有旧文件待识别」提示条与「补识别旧文件」按钮，且卡片显示「本次启动以来」处理/成功/失败/累计耗时与 `plugins.log` 最近错误摘要。扫描进行中按钮禁用、进度条可见。点「补识别旧文件」后期望：仅图片与无文本层 PDF 被重新识别并可搜到 OCR 文字，普通文本与有文本层 PDF 的索引/正文不变、不重建全库；再次点保存不再出现提示条。故障场景（人为破坏 sidecar 触发 `faulted:` / 引擎报错 `engine_error:`）期望计数失败数增加、错误摘要出现在卡片，点「打开日志文件」能打开 `<RSTXT_HOME>/logs/plugins.log`。

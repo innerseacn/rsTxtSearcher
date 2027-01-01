@@ -65,8 +65,8 @@ jobs:
 
           - **Windows**：NSIS 安装包（当前用户安装，双击即可，不弹 UAC）；SmartScreen 提示时选「仍要运行」。
           - **macOS**：dmg 安装包，分 Apple Silicon（aarch64）与 Intel（x64）；未签名/未公证，打开时若提示「已损坏」，在终端执行 \`xattr -d com.apple.quarantine <dmg路径>\` 后再打开。
-          - **Windows OCR 离线包**：另提供 ocr-rapidocr-${VERSION}-windows-x86_64-offline.zip 及 .sha256，供内网用户下载导入；解压后选择解压出的文件夹导入插件。
-          - **OCR 插件骨架**已随包附带；macOS 暂未提供离线包，模型首次启用时联网补齐。
+          - **OCR 离线包**：Windows 提供 ocr-rapidocr-${VERSION}-windows-x86_64-offline.zip 及 .sha256，macOS Apple Silicon（arm64）提供 ocr-rapidocr-${VERSION}-macos-arm64-offline.zip 及 .sha256，供内网用户下载导入；解压后选择解压出的文件夹导入插件。
+          - **OCR 插件骨架**已随包附带；macOS Intel 暂未提供离线包，模型首次启用时联网补齐。
           EOF
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -261,3 +261,39 @@ jobs:
           SUM="${{ steps.artifact.outputs.sum }}"
           gh release upload "v${VERSION}" "$DMG" "$SUM" --clobber
           python scripts/release-sync.py upload-cnb "$VERSION" "$DMG" "$SUM"
+
+      - name: Cache macOS OCR offline components
+        if: matrix.runner == 'macos-26'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rstxt-ocr-components
+          key: ocr-components-macos-arm64-${{ hashFiles('plugins/ocr-rapidocr/components-macos-arm64.json') }}
+
+      - name: Build macOS OCR offline bundle
+        if: matrix.runner == 'macos-26'
+        id: ocr_offline
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -e
+          OUT="$RUNNER_TEMP/ocr-rapidocr-offline"
+          ZIP_NAME="ocr-rapidocr-${VERSION}-macos-arm64-offline.zip"
+          ZIP="$RUNNER_TEMP/$ZIP_NAME"
+          python scripts/package-ocr-offline.py --out "$OUT" --cache-dir "$RUNNER_TEMP/rstxt-ocr-components" --target macosx_arm64 --zip "$ZIP" --force
+          (cd "$RUNNER_TEMP" && shasum -a 256 "$ZIP_NAME" | awk '{print $1}') > "${ZIP}.sha256"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "sum=${ZIP}.sha256" >> "$GITHUB_OUTPUT"
+          ls -lh "$ZIP" "${ZIP}.sha256"
+
+      - name: Publish macOS OCR offline bundle to GitHub and cnb.cool
+        if: matrix.runner == 'macos-26'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -e
+          ZIP="${{ steps.ocr_offline.outputs.zip }}"
+          ZSUM="${{ steps.ocr_offline.outputs.sum }}"
+          gh release upload "v${VERSION}" "$ZIP" "$ZSUM" --clobber
+          python scripts/release-sync.py upload-cnb "$VERSION" "$ZIP" "$ZSUM"
