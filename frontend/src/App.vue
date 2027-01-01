@@ -134,7 +134,7 @@
           <div id="table-scroll">
             <div id="table-grid">
               <div id="table-head">
-                <span v-for="col in columns" :key="col.key" :data-sort="col.key" :class="[col.cls, { sorted: state.sort?.key === col.key, asc: state.sort?.key === col.key && state.sort.asc }]" @click="onSort(col.key)"><span class="col-label">{{ tr(col.key) }}</span><span class="col-resizer" role="separator" aria-orientation="vertical" @pointerdown.stop.prevent="onColResizeStart($event, col.key)" @dblclick.stop.prevent="resetColWidth(col.key)" @click.stop></span></span>
+                <span v-for="col in columns" :key="col.key" :data-sort="col.key" :class="[col.cls, { sorted: state.sort?.key === col.key, asc: state.sort?.key === col.key && state.sort.asc }]" @click="onSort(col.key)"><span class="col-label">{{ tr(col.key) }}</span><span v-if="col.key !== 'size'" class="col-resizer" role="separator" aria-orientation="vertical" @pointerdown.stop.prevent="onColResizeStart($event, col.key)" @dblclick.stop.prevent="resetColWidth(col.key)" @click.stop></span></span>
               </div>
               <div id="table-spacer">
                 <div id="table-rows"></div>

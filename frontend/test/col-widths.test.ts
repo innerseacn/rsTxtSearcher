@@ -67,12 +67,19 @@ test("CSS pin: 默认模板、--grid-min 回退、常驻 accent 把手与表头�
 
   // 极简 B 把手：6px 间隙中央常驻 2px --accent 细条，静态即 accent、hover 不变色
   assert.match(css, /#table-head \.col-resizer \{[^}]*right: -8px; width: 10px;[^}]*\}/);
-  assert.match(css, /#table-head \.col-resizer::after \{[^}]*left: 4px;[^}]*width: 2px;\s*background: var\(--accent\);/);
-  assert.doesNotMatch(css, /#table-head \.col-resizer:hover::after/);
+  const resizerAfter = css.match(/#table-head \.col-resizer::after \{([^}]*)\}/)?.[1] ?? "";
+  assert.match(resizerAfter, /left:\s*4px;/);
+  assert.match(resizerAfter, /width:\s*2px;/);
+  assert.match(resizerAfter, /background:\s*var\(--accent\);/);
+  assert.doesNotMatch(resizerAfter, /\b(?:opacity|transition)\s*:/);
+  assert.doesNotMatch(css, /\.col-resizer::after[^{]*\{[^}]*\b(?:opacity|transition)\s*:/);
+  assert.doesNotMatch(css, /\.col-resizer:hover[^{]*\{[^}]*(?:opacity|background|color|border-color)\s*:/);
   assert.doesNotMatch(css, /opacity:\s*0;\s*transition:\s*opacity/);
 
   // 表头 [data-sort] 不裁切把手，overflow:hidden 仅作用于行单元格
   assert.match(css, /#table-head \[data-sort\] \{[^}]*overflow: visible;/);
+  assert.match(css, /#table-head \.col-name, #table-head \.col-dir \{[^}]*display:\s*flex;[^}]*align-items:\s*center;[^}]*gap:\s*2px;[^}]*min-width:\s*0;[^}]*overflow:\s*visible;/);
   assert.match(css, /\.row \.col-name, \.row \.col-dir \{[^}]*overflow: hidden;/);
+  assert.doesNotMatch(css, /\.col-name,\s*\.col-dir \{[^}]*overflow:\s*hidden/);
   assert.match(css, /#table-head \.col-label \{[^}]*text-overflow: ellipsis;/);
 });

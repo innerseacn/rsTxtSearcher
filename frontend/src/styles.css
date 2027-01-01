@@ -519,7 +519,8 @@ input:focus-visible,
 }
 #table-head [data-sort].sorted .col-label { max-width: calc(100% - 16px); }
 #table-head [data-sort] { cursor: pointer; position: relative; overflow: visible; }
-/* 极简把手：6px 列间隙即热区（向两侧各延 2px 便于抓取），间隙中央常驻 2px accent 细条，hover 仅换光标。 */
+/* 极简把手：6px 列间隙即热区（向两侧各延 2px 便于抓取），间隙中央常驻 2px accent 细条，hover 仅换光标。
+   表头 [data-sort] 保持 overflow:visible 不裁切间隙中的把手；仅行单元格裁切溢出。 */
 #table-head .col-resizer {
   position: absolute; top: 0; bottom: 0; right: -8px; width: 10px;
   cursor: col-resize; z-index: 2; touch-action: none;
@@ -567,7 +568,10 @@ body.col-resizing, body.col-resizing * {
 #table-head .col-mtime, #table-head .col-size { text-align: right; }
 
 /* #344 就近悬浮打开动作：20px 槽位常驻避免 hover 文本跳动；默认不可见且不拦截点击 */
-/* 仅行单元格裁切溢出；表头 [data-sort] 需 overflow:visible 以显示间隙中的把手 */
+#table-head .col-name, #table-head .col-dir {
+  display: flex; align-items: center; gap: 2px;
+  min-width: 0; overflow: visible;
+}
 .row .col-name, .row .col-dir {
   display: flex; align-items: center; gap: 2px;
   min-width: 0; overflow: hidden;
