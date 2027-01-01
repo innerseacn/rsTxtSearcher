@@ -1,0 +1,359 @@
+{
+  "schema": 1,
+  "python": "3.12.10",
+  "target": "macosx_arm64",
+  "components": [
+    {
+      "name": "python-embed",
+      "version": "3.12.10",
+      "filename": "cpython-3.12.10+20250409-aarch64-apple-darwin-install_only.tar.gz",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20250409/cpython-3.12.10%2B20250409-aarch64-apple-darwin-install_only.tar.gz",
+      "sha256": "2d6477ecd10191675b7e7979e4b9e811fef36833ef3a7f3aa445eec305ce59a2",
+      "size": 15662494,
+      "kind": "python_embed",
+      "license": "PSF-2.0",
+      "license_files": [
+        "LICENSES/python-3.12.10/LICENSE.txt"
+      ]
+    },
+    {
+      "name": "certifi",
+      "version": "2026.11.20",
+      "filename": "certifi-2026.11.20-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl",
+      "sha256": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
+      "size": 127913,
+      "kind": "wheel",
+      "license": "MPL-2.0",
+      "license_files": [
+        "LICENSES/certifi-2026.11.20/certifi-2026.11.20.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "charset-normalizer",
+      "version": "3.5.3",
+      "filename": "charset_normalizer-3.5.3-cp312-cp312-macosx_10_13_universal2.whl",
+      "url": "https://files.pythonhosted.org/packages/c6/3b/df144a2ee54de30605fb046b80c5948dca47499383e5efecfbca3c46c2f7/charset_normalizer-3.5.3-cp312-cp312-macosx_10_13_universal2.whl",
+      "sha256": "92bf85ecec3ad6374ae50d870bd1deb34de12bc1158b5fd09036d4c435c6f58c",
+      "size": 388675,
+      "kind": "wheel",
+      "license": "MIT",
+      "license_files": [
+        "LICENSES/charset-normalizer-3.5.3/charset_normalizer-3.5.3.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "colorlog",
+      "version": "6.12.0",
+      "filename": "colorlog-6.12.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/d4/19/0b6647bf5e331521e55d2b63bfbdc210bd9cd605189273f03614a05f702d/colorlog-6.12.0-py3-none-any.whl",
+      "sha256": "30d392604e9110045a2c2aeefc27d7a017abbab63f3a8aee594eac0801df784e",
+      "size": 12239,
+      "kind": "wheel",
+      "license": "MIT License",
+      "license_files": [
+        "LICENSES/colorlog-6.12.0/colorlog-6.12.0.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "flatbuffers",
+      "version": "26.12.11",
+      "filename": "flatbuffers-26.12.11-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/e6/7f/bcc7654037a71c703a330be75a85a76b0b548c8d0edbfe092a662d268724/flatbuffers-26.12.11-py3-none-any.whl",
+      "sha256": "d66fbef33012bcb895eed8254f91ced8c3d5ef4ed6019ae3fe96195edd53e6b3",
+      "size": 30962,
+      "kind": "wheel",
+      "license": "Apache 2.0",
+      "license_files": [
+        "LICENSES/flatbuffers-26.12.11/flatbuffers-26.12.11.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "idna",
+      "version": "3.22",
+      "filename": "idna-3.22-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl",
+      "sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4",
+      "size": 70668,
+      "kind": "wheel",
+      "license": "BSD-3-Clause",
+      "license_files": [
+        "LICENSES/idna-3.22/idna-3.22.dist-info/licenses/LICENSE.md"
+      ]
+    },
+    {
+      "name": "numpy",
+      "version": "2.5.5",
+      "filename": "numpy-2.5.5-cp312-cp312-macosx_11_0_arm64.whl",
+      "url": "https://files.pythonhosted.org/packages/5c/f4/06db317e93dd6d618786004c1761214b113832bb77294c8513776956702a/numpy-2.5.5-cp312-cp312-macosx_11_0_arm64.whl",
+      "sha256": "b96e9ee49ccbdb5676359f852a4497f7a9c5df6c377d8877f5330d6fd3ff42e4",
+      "size": 10749920,
+      "kind": "wheel",
+      "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
+      "license_files": [
+        "LICENSES/numpy-2.5.5/numpy/ma/LICENSE",
+        "LICENSES/numpy-2.5.5/numpy/random/LICENSE.md",
+        "LICENSES/numpy-2.5.5/numpy/_core/include/numpy/random/LICENSE.txt",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/LICENSE.txt",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/fft/pocketfft/LICENSE.md",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/linalg/lapack_lite/LICENSE.txt",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/ma/LICENSE",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/random/LICENSE.md",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/random/src/distributions/LICENSE.md",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/random/src/mt19937/LICENSE.md",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/random/src/pcg64/LICENSE.md",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/random/src/philox/LICENSE.md",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/random/src/sfc64/LICENSE.md",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/random/src/splitmix64/LICENSE.md",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/_core/include/numpy/libdivide/LICENSE.txt",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/_core/src/common/pythoncapi-compat/COPYING",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/_core/src/highway/LICENSE",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/_core/src/multiarray/dragon4_LICENSE.txt",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/_core/src/npysort/x86-simd-sort/LICENSE.md",
+        "LICENSES/numpy-2.5.5/numpy-2.5.5.dist-info/licenses/numpy/_core/src/umath/svml/LICENSE"
+      ]
+    },
+    {
+      "name": "omegaconf",
+      "version": "2.4.0",
+      "filename": "omegaconf-2.4.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/4f/bd/0d9f8247b0819385213d09564eda5c52d3673313c2414d51f72883ec24cd/omegaconf-2.4.0-py3-none-any.whl",
+      "sha256": "f141a664c777582405e3cc6e0545ecc79429e79f844995b1a6e71c35946a025c",
+      "size": 254152,
+      "kind": "wheel",
+      "license": "BSD License",
+      "license_files": [
+        "LICENSES/omegaconf-2.4.0/omegaconf-2.4.0.dist-info/licenses/LICENSE",
+        "LICENSES/omegaconf-2.4.0/omegaconf-2.4.0.dist-info/licenses/ATTRIBUTION/LICENSE-antlr4"
+      ]
+    },
+    {
+      "name": "onnxruntime",
+      "version": "1.32.0",
+      "filename": "onnxruntime-1.32.0-cp312-cp312-macosx_14_0_arm64.whl",
+      "url": "https://files.pythonhosted.org/packages/6f/a4/480cd367bc135dd9951c89d461cc6af6be9302cd2ce91e231f6cb0e7ee1b/onnxruntime-1.32.0-cp312-cp312-macosx_14_0_arm64.whl",
+      "sha256": "d52510bbbcc880c13b826f7d75cdf33ac5cf0bb864d960000fc29ce73f0cb83e",
+      "size": 22519308,
+      "kind": "wheel",
+      "license": "MIT License",
+      "license_files": [
+        "LICENSES/onnxruntime-1.32.0/onnxruntime/LICENSE",
+        "LICENSES/onnxruntime-1.32.0/onnxruntime/ThirdPartyNotices.txt"
+      ]
+    },
+    {
+      "name": "opencv-python-headless",
+      "version": "5.1.0.95",
+      "filename": "opencv_python_headless-5.1.0.95-cp37-abi3-macosx_15_0_arm64.whl",
+      "url": "https://files.pythonhosted.org/packages/a7/76/95bb6ecdb317bf839fc653d26055df7355b9290876ffebc0a8a68f0c8740/opencv_python_headless-5.1.0.95-cp37-abi3-macosx_15_0_arm64.whl",
+      "sha256": "512f5c704eeedd0c550cf2daca42e4312f6d30bb047680f1563c661eb9ee7e82",
+      "size": 25824488,
+      "kind": "wheel",
+      "license": "Apache 2.0",
+      "license_files": [
+        "LICENSES/opencv-python-headless-5.1.0.95/cv2/LICENSE-3RD-PARTY.txt",
+        "LICENSES/opencv-python-headless-5.1.0.95/cv2/LICENSE.txt",
+        "LICENSES/opencv-python-headless-5.1.0.95/opencv_python_headless-5.1.0.95.dist-info/LICENSE-3RD-PARTY.txt",
+        "LICENSES/opencv-python-headless-5.1.0.95/opencv_python_headless-5.1.0.95.dist-info/LICENSE.txt"
+      ]
+    },
+    {
+      "name": "packaging",
+      "version": "26.4",
+      "filename": "packaging-26.4-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+      "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+      "size": 140049,
+      "kind": "wheel",
+      "license": "Apache-2.0 OR BSD-2-Clause",
+      "license_files": [
+        "LICENSES/packaging-26.4/packaging-26.4.dist-info/licenses/LICENSE",
+        "LICENSES/packaging-26.4/packaging-26.4.dist-info/licenses/LICENSE.APACHE",
+        "LICENSES/packaging-26.4/packaging-26.4.dist-info/licenses/LICENSE.BSD"
+      ]
+    },
+    {
+      "name": "pillow",
+      "version": "13.0.0",
+      "filename": "pillow-13.0.0-cp312-cp312-macosx_11_0_arm64.whl",
+      "url": "https://files.pythonhosted.org/packages/39/4b/f2ed53d83aa44ac19599ac0a54897f867fafb95f406980d1e24083f8cbe3/pillow-13.0.0-cp312-cp312-macosx_11_0_arm64.whl",
+      "sha256": "fc481f742ccda20e9ed760b8f978dff50f2a4e9bc253ac167fb0a05b0783ef52",
+      "size": 4852329,
+      "kind": "wheel",
+      "license": "MIT-CMU",
+      "license_files": [
+        "LICENSES/pillow-13.0.0/pillow-13.0.0.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "protobuf",
+      "version": "7.37.1",
+      "filename": "protobuf-7.37.1-cp310-abi3-macosx_10_9_universal2.whl",
+      "url": "https://files.pythonhosted.org/packages/ec/5e/92e4f253cdc5a3c5ff1ddddef8342294480e75d7fd36cf3b0329ee21fa67/protobuf-7.37.1-cp310-abi3-macosx_10_9_universal2.whl",
+      "sha256": "e68478a816f168492354ee05fea56fd114ecf3d19014a9e8bd2afb15ecb82713",
+      "size": 486514,
+      "kind": "wheel",
+      "license": "BSD-3-Clause",
+      "license_files": [
+        "LICENSES/protobuf-7.37.1/protobuf-7.37.1.dist-info/LICENSE"
+      ]
+    },
+    {
+      "name": "pyclipper",
+      "version": "1.4.0",
+      "filename": "pyclipper-1.4.0-cp312-cp312-macosx_10_13_universal2.whl",
+      "url": "https://files.pythonhosted.org/packages/90/1b/7a07b68e0842324d46c03e512d8eefa9cb92ba2a792b3b4ebf939dafcac3/pyclipper-1.4.0-cp312-cp312-macosx_10_13_universal2.whl",
+      "sha256": "222ac96c8b8281b53d695b9c4fedc674f56d6d4320ad23f1bdbd168f4e316140",
+      "size": 265676,
+      "kind": "wheel",
+      "license": "MIT",
+      "license_files": [
+        "LICENSES/pyclipper-1.4.0/pyclipper-1.4.0.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "pypdfium2",
+      "version": "5.15.2",
+      "filename": "pypdfium2-5.15.2-py3-none-macosx_13_0_arm64.whl",
+      "url": "https://files.pythonhosted.org/packages/e7/bb/bf88a781a53c905022b25b2d1fb742c908f86b8076403471f626cc41a508/pypdfium2-5.15.2-py3-none-macosx_13_0_arm64.whl",
+      "sha256": "e71fe832e94421ac3c28d6a6ed4a9e61f22417089652d339f391c4ffc2a44c35",
+      "size": 3710813,
+      "kind": "wheel",
+      "license": "BSD-3-Clause, Apache-2.0, dependency licenses",
+      "license_files": [
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/abseil.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/agg23.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/dragonbox-Apache2-LLVM.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/dragonbox-Boost.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/fast_float.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/freetype.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/harfbuzz.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/highway.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/icu.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/lcms.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/libjpeg_turbo.ijg",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/libjpeg_turbo.md",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/libopenjpeg.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/libpng.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/libtiff.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/pdfium-binaries.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/pdfium.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/simdutf.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/zlib.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/SHARED/Apache-2.0.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/all_except_musl/llvm-libc.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/android/catapult.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/android/cpu_features.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/android/libunwind.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/cibw_musl/libgcc_and_libstdc++.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/pbin_and_sbuild/brotli.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/pbin_and_sbuild/libyuv.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/pbin_musl/musl.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/bigint.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/fdlibm.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/fp16.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/inspector_protocol.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/strongtalk.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/BUILD_LICENSES/v8_xfa/v8.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/LICENSES/Apache-2.0.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/LICENSES/BSD-3-Clause.txt",
+        "LICENSES/pypdfium2-5.15.2/pypdfium2-5.15.2.dist-info/licenses/LICENSES/CC-BY-4.0.txt"
+      ]
+    },
+    {
+      "name": "PyYAML",
+      "version": "6.0.5",
+      "filename": "pyyaml-6.0.5-cp312-cp312-macosx_11_0_arm64.whl",
+      "url": "https://files.pythonhosted.org/packages/b1/7a/7f92e1d4288a0b20e2657a2438b3d1df8a07bc3c65dc16eed469a0e7bf7e/pyyaml-6.0.5-cp312-cp312-macosx_11_0_arm64.whl",
+      "sha256": "33484b3c959ab405a3b120f664b0d8eb6aeae302b4e3fe3eab0e558d9eac7b5c",
+      "size": 180072,
+      "kind": "wheel",
+      "license": "MIT",
+      "license_files": [
+        "LICENSES/pyyaml-6.0.5/pyyaml-6.0.5.dist-info/licenses/LICENSE"
+      ]
+    },
+    {
+      "name": "rapidocr",
+      "version": "3.10.1",
+      "filename": "rapidocr-3.10.1-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/95/6b/9867b4316ef83931a631470c9a79145a4f1206866085363b012b7bf58c75/rapidocr-3.10.1-py3-none-any.whl",
+      "sha256": "2ee479ab844a802aaffb22b8dd3ae05b5a5f73094578cfdd533c16bf8431a31d",
+      "size": 27292350,
+      "kind": "wheel",
+      "license": "Apache-2.0",
+      "license_files": [
+        "LICENSES/rapidocr-3.10.1/rapidocr-3.10.1.dist-info/licenses/LICENSE",
+        "LICENSES/rapidocr-3.10.1/rapidocr-3.10.1.dist-info/licenses/MODEL_LICENSES.md"
+      ]
+    },
+    {
+      "name": "requests",
+      "version": "2.34.2",
+      "filename": "requests-2.34.2-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl",
+      "sha256": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0",
+      "size": 73075,
+      "kind": "wheel",
+      "license": "Apache-2.0",
+      "license_files": [
+        "LICENSES/requests-2.34.2/requests-2.34.2.dist-info/licenses/LICENSE",
+        "LICENSES/requests-2.34.2/requests-2.34.2.dist-info/licenses/NOTICE"
+      ]
+    },
+    {
+      "name": "shapely",
+      "version": "2.2.0",
+      "filename": "shapely-2.2.0-cp312-cp312-macosx_11_0_arm64.whl",
+      "url": "https://files.pythonhosted.org/packages/02/96/5c48977168f32de067bfafce7f584dd04becf152152bf088636cc034828e/shapely-2.2.0-cp312-cp312-macosx_11_0_arm64.whl",
+      "sha256": "c36ccbff5c3374c349c370bfdac22c7676b268b4a707c98e9031f498965aa02d",
+      "size": 1584868,
+      "kind": "wheel",
+      "license": "BSD-3-Clause",
+      "license_files": [
+        "LICENSES/shapely-2.2.0/shapely-2.2.0.dist-info/licenses/LICENSE.txt",
+        "LICENSES/shapely-2.2.0/shapely-2.2.0.dist-info/licenses/LICENSE_GEOS",
+        "LICENSES/shapely-2.2.0/shapely-2.2.0.dist-info/licenses/LICENSE_win32"
+      ]
+    },
+    {
+      "name": "six",
+      "version": "1.17.0",
+      "filename": "six-1.17.0-py2.py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl",
+      "sha256": "4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274",
+      "size": 11050,
+      "kind": "wheel",
+      "license": "MIT",
+      "license_files": [
+        "LICENSES/six-1.17.0/six-1.17.0.dist-info/LICENSE"
+      ]
+    },
+    {
+      "name": "tqdm",
+      "version": "4.70.2",
+      "filename": "tqdm-4.70.2-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/62/3b/1be88874b4a3ba59026e1eb28bf3a1e9b56641162e86cbfd38baeb3282d9/tqdm-4.70.2-py3-none-any.whl",
+      "sha256": "5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e",
+      "size": 80326,
+      "kind": "wheel",
+      "license": "MPL-2.0 AND MIT",
+      "license_files": [
+        "LICENSES/tqdm-4.70.2/tqdm-4.70.2.dist-info/licenses/LICENCE"
+      ]
+    },
+    {
+      "name": "urllib3",
+      "version": "2.8.1",
+      "filename": "urllib3-2.8.1-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/2a/6c/4df62db7d535c9b55abf7dfc92f86f15234eb82f7f45ce9ffc2be9f70743/urllib3-2.8.1-py3-none-any.whl",
+      "sha256": "12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435",
+      "size": 137362,
+      "kind": "wheel",
+      "license": "MIT",
+      "license_files": [
+        "LICENSES/urllib3-2.8.1/urllib3-2.8.1.dist-info/licenses/LICENSE.txt"
+      ]
+    }
+  ]
+}

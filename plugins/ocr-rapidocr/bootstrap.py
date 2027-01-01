@@ -15,6 +15,7 @@ import sys
 import tempfile
 
 from ocr_bootstrap_common import (
+    components_filename,
     component_installed,
     extract,
     fetch,
@@ -35,7 +36,7 @@ PROGRESS_PREFIX = "RSTXT_PROGRESS "
 
 
 def load_manifest():
-    with open(os.path.join(HERE, "components.json"), encoding="utf-8") as fh:
+    with open(os.path.join(HERE, components_filename()), encoding="utf-8") as fh:
         return json.load(fh)
 
 

@@ -15,6 +15,8 @@ ocr_bootstrap_common.
 """
 import argparse
 import json
+import platform
+import re
 import shutil
 import sys
 import zipfile
@@ -33,9 +35,22 @@ SOURCE_FILES = [
     "bootstrap.py",
     "bootstrap.ps1",
     "bootstrap.sh",
-    "components.json",
 ]
 SOURCE_DIRS = ["LICENSES", "resources"]
+TARGET_COMPONENTS = {
+    "windows_x86_64": "components.json",
+    "macosx_arm64": "components-macos-arm64.json",
+}
+TARGET_MANIFEST = {
+    "windows_x86_64": None,
+    "macosx_arm64": ("macos", "aarch64"),
+}
+
+
+def default_target() -> str:
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        return "macosx_arm64"
+    return "windows_x86_64"
 
 
 def get_component(comp: dict, cache_dir: Path) -> Path:
@@ -57,11 +72,18 @@ def extract_component(out: Path, comp: dict, archive: Path) -> None:
     write_marker(runtime, comp)
 
 
-def copy_sources(out: Path) -> None:
-    for name in SOURCE_FILES:
+def copy_sources(out: Path, target: str) -> None:
+    for name in SOURCE_FILES + [TARGET_COMPONENTS[target]]:
         src = PLUGIN / name
         if src.is_file():
             shutil.copy2(src, out / name)
+    override = TARGET_MANIFEST[target]
+    if override is not None:
+        manifest_path = out / "manifest.toml"
+        text = manifest_path.read_text(encoding="utf-8")
+        text = re.sub(r"^os\s*=.*$", f'os = "{override[0]}"', text, flags=re.MULTILINE)
+        text = re.sub(r"^arch\s*=.*$", f'arch = "{override[1]}"', text, flags=re.MULTILINE)
+        manifest_path.write_text(text, encoding="utf-8")
     for name in SOURCE_DIRS:
         src = PLUGIN / name
         if src.is_dir():
@@ -97,6 +119,12 @@ def main() -> int:
     )
     ap.add_argument("--force", action="store_true", help="replace an existing output dir")
     ap.add_argument(
+        "--target",
+        choices=sorted(TARGET_COMPONENTS),
+        default=default_target(),
+        help="platform to package (default: auto-detect current platform)",
+    )
+    ap.add_argument(
         "--zip",
         nargs="?",
         const="",
@@ -114,8 +142,8 @@ def main() -> int:
     out.mkdir(parents=True)
     cache.mkdir(parents=True, exist_ok=True)
 
-    manifest = json.loads((PLUGIN / "components.json").read_text(encoding="utf-8"))
-    copy_sources(out)
+    manifest = json.loads((PLUGIN / TARGET_COMPONENTS[args.target]).read_text(encoding="utf-8"))
+    copy_sources(out, args.target)
     total = 0
     for comp in manifest["components"]:
         archive = get_component(comp, cache)
@@ -130,6 +158,7 @@ def main() -> int:
             {
                 "ok": True,
                 "out": str(out),
+                "target": args.target,
                 "components": len(manifest["components"]),
                 "archive_bytes": total,
                 "zip": str(zip_path.resolve()) if zip_path else None,

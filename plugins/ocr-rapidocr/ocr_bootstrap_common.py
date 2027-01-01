@@ -9,6 +9,9 @@ implementation (it runs under the embedded Windows runtime without Python).
 """
 import hashlib
 import os
+import platform
+import sys
+import tarfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -31,6 +34,22 @@ def progress_percent(index, total, phase, bytes_, total_bytes) -> int:
     return max(0, min(100, int((done + base + span * ratio) / total * 100)))
 
 
+def macos_arm64() -> bool:
+    return sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
+
+
+def components_filename() -> str:
+    """Platform-pinned component list; Windows keeps components.json."""
+    return "components-macos-arm64.json" if macos_arm64() else "components.json"
+
+
+def runtime_paths() -> tuple[str, str]:
+    """(python executable, site-packages dir) relative to runtime/python."""
+    if sys.platform == "win32":
+        return "python.exe", "Lib/site-packages"
+    return "bin/python3.12", "lib/python3.12/site-packages"
+
+
 def sha256_file(path, on_progress=None) -> str:
     h = hashlib.sha256()
     total = os.path.getsize(path)
@@ -49,7 +68,7 @@ def fetch(url: str, dest, on_progress=None) -> None:
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    with urllib.request.urlopen(url, timeout=120) as resp, open(tmp, "wb") as out:
+    with urllib.request.urlopen(url, timeout=300) as resp, open(tmp, "wb") as out:
         try:
             total = int(resp.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
@@ -69,26 +88,62 @@ def fetch(url: str, dest, on_progress=None) -> None:
 def extract(comp: dict, archive, runtime_dir, on_progress=None) -> None:
     """Extract one pinned archive into <runtime_dir>/python*."""
     runtime = Path(runtime_dir)
+    _, site_packages = runtime_paths()
     if comp["kind"] == "python_embed":
         dest = runtime / "python"
+        dest.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            with zipfile.ZipFile(archive) as zf:
+                infos = zf.infolist()
+                total = sum(info.file_size for info in infos)
+                done = 0
+                for info in infos:
+                    zf.extract(info, dest)
+                    done += info.file_size
+                    if on_progress is not None:
+                        on_progress(done, total)
+            pth = dest / "python312._pth"
+            if pth.is_file():
+                text = pth.read_text(encoding="utf-8")
+                if "Lib\\site-packages" not in text:
+                    pth.write_text(text + "\nLib\\site-packages\nimport site\n", encoding="utf-8")
+            return
+        # python-build-standalone tarball: strip leading "python/" (some
+        # releases nest the install tree under "python/install/").
+        with tarfile.open(archive, "r:gz") as tf:
+            members = tf.getmembers()
+            total = sum(m.size for m in members if m.isfile())
+            done = 0
+            for member in members:
+                parts = Path(member.name).parts
+                if not parts or parts[0] != "python":
+                    continue
+                rest = parts[1:]
+                if rest and rest[0] == "install":
+                    rest = rest[1:]
+                if not rest:
+                    continue
+                member.name = str(Path(*rest))
+                try:
+                    tf.extract(member, dest, filter="data")
+                except TypeError:  # Python < 3.12 without extraction filters
+                    tf.extract(member, dest)
+                if member.isfile():
+                    done += member.size
+                    if on_progress is not None:
+                        on_progress(done, total)
     else:
-        dest = runtime / "python" / "Lib" / "site-packages"
-    dest.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive) as zf:
-        infos = zf.infolist()
-        total = sum(info.file_size for info in infos)
-        done = 0
-        for info in infos:
-            zf.extract(info, dest)
-            done += info.file_size
-            if on_progress is not None:
-                on_progress(done, total)
-    if comp["kind"] == "python_embed":
-        pth = dest / "python312._pth"
-        if pth.is_file():
-            text = pth.read_text(encoding="utf-8")
-            if "Lib\\site-packages" not in text:
-                pth.write_text(text + "\nLib\\site-packages\nimport site\n", encoding="utf-8")
+        dest = runtime / "python" / site_packages
+        dest.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(archive) as zf:
+            infos = zf.infolist()
+            total = sum(info.file_size for info in infos)
+            done = 0
+            for info in infos:
+                zf.extract(info, dest)
+                done += info.file_size
+                if on_progress is not None:
+                    on_progress(done, total)
 
 
 def marker_path(runtime_dir, filename: str) -> Path:
@@ -111,9 +166,10 @@ def component_installed(runtime_dir, comp: dict) -> bool:
     if not marker_matches(runtime_dir, comp):
         return False
     runtime = Path(runtime_dir) / "python"
+    python_exe, site_packages = runtime_paths()
     if comp["kind"] == "python_embed":
-        return (runtime / "python.exe").is_file()
-    return (runtime / "Lib" / "site-packages").is_dir()
+        return (runtime / python_exe).is_file()
+    return (runtime / site_packages).is_dir()
 
 
 def write_marker(runtime_dir, comp: dict) -> None:

@@ -54,7 +54,8 @@ def model_dir():
         return env
     for cand in (os.path.join(HERE, "resources", "models"),
                  os.path.join(HERE, "runtime", "models"),
-                 os.path.join(HERE, "runtime", "python", "Lib", "site-packages", "rapidocr", "models")):
+                 os.path.join(HERE, "runtime", "python", "Lib", "site-packages", "rapidocr", "models"),
+                 os.path.join(HERE, "runtime", "python", "lib", "python3.12", "site-packages", "rapidocr", "models")):
         if os.path.isdir(cand):
             return cand
     return os.path.join(HERE, "resources", "models")
