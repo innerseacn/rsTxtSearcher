@@ -1,4 +1,9 @@
-798
+803
+# 2027-01-01: 2faf1ca6 (legacy XMind 8 content.xml + fallback rules) adds 5
+# cross-platform parser tests in crates/parsers/src/xmind.rs (no cfg gate):
+# Linux 798 + 5 = 803 (Windows 794 + 5 = 799 in the -windows baseline).
+# macOS local run with canonical TMPDIR measured 804 = Linux 803 + 1
+# #[cfg(target_os = "macos")] tray template icon test (crates/app/src/tray.rs:444).
 # 2027-01-01: 4883d1e1 (.xmind extractor) adds 12 cross-platform parser tests,
 # so Linux 786 + 12 = 798 (Windows 782 + 12 = 794 in the -windows baseline).
 # 2027-01-01: CI run 53134895467 measured Linux 785 / Windows 781 on main

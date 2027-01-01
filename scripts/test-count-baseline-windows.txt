@@ -1,4 +1,7 @@
-794
+799
+# 2027-01-01: 2faf1ca6 (legacy XMind 8 content.xml + fallback rules) adds 5
+# cross-platform parser tests in crates/parsers/src/xmind.rs (no cfg gate),
+# so Windows 794 + 5 = 799 (Linux 798 + 5 = 803 in the Linux baseline).
 # 2027-01-01: 4883d1e1 (.xmind extractor) adds 12 cross-platform parser tests,
 # so Windows 782 + 12 = 794.
 # 2027-01-01: CI run 53134895467 measured Windows 781 on main (36af3125):
