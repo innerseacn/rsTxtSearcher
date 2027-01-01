@@ -242,16 +242,30 @@ fn notify_events_for_hidden_paths_never_reach_the_index() {
 
     // Positive control: the plain file rides the very same watcher batch, so
     // the negative assertions below cannot be explained by "watcher asleep".
-    fs::write(w.root.join("live.txt"), format!("{WORD} watcher-is-alive")).unwrap();
+    let live = w.root.join("live.txt");
+    fs::write(&live, format!("{WORD} watcher-is-alive")).unwrap();
     fs::write(w.root.join(".dotfile.md"), format!("{WORD} root-dotfile-live")).unwrap();
     fs::write(w.root.join(".hidden/inside.md"), format!("{WORD} inside-live")).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Windows' ReadDirectoryChangesW can drop a single create event under CI
+    // load (or deliver it before a short debounce window). Re-arm `live.txt`
+    // with a fresh signature every ~700ms — longer than the 500ms debounce so
+    // a quiet period still drains — until the watcher proves it is alive. The
+    // hidden files are written once, so every re-arm only reinforces the same
+    // positive control; the final negative assertions are unchanged.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut poke = 0usize;
+    let mut last_poke = Instant::now();
     while !hit_names(&w).contains("live.txt") {
         assert!(
             Instant::now() < deadline,
             "positive control: the plain file must be indexed by the watcher"
         );
+        if last_poke.elapsed() >= Duration::from_millis(700) {
+            poke += 1;
+            fs::write(&live, format!("{WORD} watcher-is-alive #{poke}")).unwrap();
+            last_poke = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     // Same 500ms debounce bucket as `live.txt`, plus slack for the drain tick.

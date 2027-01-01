@@ -1,4 +1,10 @@
-778
+786
+# 2027-01-01: CI run 53134895467 measured Linux 785 / Windows 781 on main
+# (36af3125): +7 bootstrap progress tests in crates/app/src/ipc/plugins.rs
+# (3 of them #[cfg(not(windows))], so Windows +4), plus +1 in the conservative
+# Windows estimate (773 was Linux-4 before the 777 measurement). This fix adds
+# 1 cross-platform watcher unit test (requeue_failed_retries_only_errored_events_
+# when_commit_succeeds): Linux 785 -> 786, Windows 781 -> 782.
 # 2026-12-27: CI fixes add 1 cfg(unix) export reserved-parent test (Linux
 # 777 -> 778; Windows unchanged at 773 in test-count-baseline-windows.txt).
 # 2026-12-27: #346–#351 batch adds 21 cross-platform tests on final merged main

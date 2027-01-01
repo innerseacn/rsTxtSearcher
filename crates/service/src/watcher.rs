@@ -26,6 +26,7 @@ enum Action {
     Remove,
 }
 
+#[derive(Clone, Copy)]
 struct Pending {
     action: Action,
     touched: Instant,
@@ -195,19 +196,53 @@ fn drain_bucket(
     let Ok(mut guard) = scanner.try_lock() else {
         return;
     };
+    let mut drained: Vec<(PathBuf, Pending)> = Vec::new();
+    let mut failed: Vec<PathBuf> = Vec::new();
     for path in bucket {
         if let Some(p) = pending.remove(path) {
-            match p.action {
-                Action::Update => {
-                    let _ = guard.update_if_changed(path);
-                }
-                Action::Remove => {
-                    let _ = guard.remove_file(path);
-                }
+            let result = match p.action {
+                Action::Update => guard.update_if_changed(path).map(|_| ()),
+                Action::Remove => guard.remove_file(path).map(|_| ()),
+            };
+            if let Err(err) = result {
+                eprintln!("rstxt: watcher event failed for {}: {err}", path.display());
+                failed.push(path.clone());
             }
+            drained.push((path.clone(), p));
         }
     }
-    let _ = guard.commit();
+    let commit_ok = match guard.commit() {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("rstxt: watcher commit failed: {err}");
+            false
+        }
+    };
+    requeue_failed(drained, &failed, commit_ok, Instant::now(), pending);
+}
+
+/// Re-queue events whose single-file update/removal or the batch commit failed.
+/// Transient Windows IO / registry / index errors must not drop an event forever
+/// (the next full scan can be 30 minutes away); `update_if_changed` and
+/// `remove_file` are idempotent, so a later debounce tick can safely retry.
+fn requeue_failed(
+    drained: Vec<(PathBuf, Pending)>,
+    failed: &[PathBuf],
+    commit_ok: bool,
+    now: Instant,
+    pending: &mut HashMap<PathBuf, Pending>,
+) {
+    for (path, p) in drained {
+        if !commit_ok || failed.contains(&path) {
+            pending.insert(
+                path,
+                Pending {
+                    action: p.action,
+                    touched: now,
+                },
+            );
+        }
+    }
 }
 
 fn run(
@@ -423,5 +458,45 @@ mod tests {
             pending.is_empty(),
             "skipped local root's events must be dequeued, not re-queued every tick"
         );
+    }
+
+    /// A transient `update_if_changed` / `commit` failure must leave the event
+    /// in `pending` for the next debounce tick instead of losing it until the
+    /// next full scan (which can be 30 minutes away).
+    #[test]
+    fn requeue_failed_retries_only_errored_events_when_commit_succeeds() {
+        let now = Instant::now();
+        let paths: Vec<PathBuf> = ["/data/a.txt", "/data/b.txt", "/data/c.txt"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let drained: Vec<(PathBuf, Pending)> = paths
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    Pending {
+                        action: Action::Update,
+                        touched: now,
+                    },
+                )
+            })
+            .collect();
+        let mut pending = HashMap::new();
+        for (path, _) in &drained {
+            pending.remove(path);
+        }
+
+        // commit ok: only the failed path is retried
+        requeue_failed(drained.clone(), &[paths[1].clone()], true, now, &mut pending);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.get(&paths[1]).unwrap().action, Action::Update);
+        assert_eq!(pending.get(&paths[1]).unwrap().touched, now);
+
+        // commit failed: the whole bucket must be retried, not just the errored path
+        pending.clear();
+        requeue_failed(drained, &[paths[1].clone()], false, now, &mut pending);
+        assert_eq!(pending.len(), paths.len());
+        assert!(pending.values().all(|p| p.touched == now));
     }
 }

@@ -1,4 +1,8 @@
-773
+782
+# 2027-01-01: CI run 53134895467 measured Windows 781 on main (36af3125):
+# 773 was a conservative Linux-4 bound, and the 7 bootstrap progress tests
+# in crates/app/src/ipc/plugins.rs add 4 on Windows (3 are #[cfg(not(windows))]).
+# This fix adds 1 cross-platform watcher unit test: Windows 781 -> 782.
 # 2026-12-27: #346–#351 batch: conservative Linux-4 bound (777 - 4); Windows
 # native re-measure pending with scripts/measure-windows-test-count.ps1.
 # 2026-12-27: #345 adds 1 cross-platform cancel_scan round test; Windows 754 + 1 = 755
