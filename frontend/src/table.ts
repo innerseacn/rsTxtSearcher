@@ -132,6 +132,7 @@ export class VirtualTable {
       return;
     }
     const cell = target.closest<HTMLElement>(".col-name, .col-dir");
+    const kind = cell?.classList.contains("col-name") ? "name" : "dir";
     if (!cell || !this.rows.contains(cell)) {
       this.hideTooltip();
       return;
@@ -148,7 +149,7 @@ export class VirtualTable {
       this.tipCell = null;
       return;
     }
-    const text = resultCellTooltip(hit);
+    const text = resultCellTooltip(hit, kind);
     if (!text) {
       this.tipCell = null;
       return;

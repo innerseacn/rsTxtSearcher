@@ -18,9 +18,12 @@ test("resultDirText 只返回父目录，不包含文件名", () => {
   assert.equal(resultDirText("a.txt"), "");
 });
 
-test("resultCellTooltip 保留完整路径作为悬停提示", () => {
-  const path = "D:\\资料\\2026\\a.xlsx";
-  assert.equal(resultCellTooltip({ path }), path);
+test("resultCellTooltip 按列区分：名称列只给文件名，目录列只给目录", () => {
+  const hit = { name: "a.xlsx", path: "D:\\资料\\2026\\a.xlsx" };
+  assert.equal(resultCellTooltip(hit, "name"), "a.xlsx");
+  assert.equal(resultCellTooltip(hit, "dir"), "D:\\资料\\2026");
+  assert.ok(!resultCellTooltip(hit, "dir").includes("a.xlsx"));
+  assert.equal(resultCellTooltip({ name: "a.txt", path: "/a.txt" }, "dir"), "/");
 });
 
 test("结果表悬停提示延迟明显短于系统原生 title", () => {

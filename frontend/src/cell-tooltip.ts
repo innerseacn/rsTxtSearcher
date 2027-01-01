@@ -16,9 +16,11 @@ export function resultDirText(path: string): string {
   return splitPreviewPath(path).dir;
 }
 
-/** 结果表文件名/目录单元格的悬停提示文本：保留原有完整路径。 */
-export function resultCellTooltip(hit: { path: string }): string {
-  return hit.path;
+export type ResultCellKind = "name" | "dir";
+
+/** 结果表单元格的悬停提示文本按列区分：名称列只给文件名，目录列只给目录。 */
+export function resultCellTooltip(hit: { name: string; path: string }, kind: ResultCellKind): string {
+  return kind === "name" ? hit.name : resultDirText(hit.path);
 }
 
 export interface TooltipPosition {
