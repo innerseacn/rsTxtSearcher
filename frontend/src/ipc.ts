@@ -355,6 +355,9 @@ export const autostartSet = (enabled: boolean): Promise<void> =>
  *  "linux" …。设置页据此决定「开机自启」开关显隐，替代 navigator.userAgent 嗅探。 */
 export const platform = (): Promise<string> => invoke("platform");
 
+/** 后端编译目标 CPU 架构（`std::env::consts::ARCH`）："aarch64" / "x86_64" …。 */
+export const arch = (): Promise<string> => invoke("arch");
+
 export const serviceStatus = (): Promise<Status> => invoke("service_status");
 
 export const scanNow = (): Promise<boolean> => invoke("scan_now");

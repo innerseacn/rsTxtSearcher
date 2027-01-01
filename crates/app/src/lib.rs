@@ -90,6 +90,7 @@ pub fn run() {
             ipc::system::autostart_get,
             ipc::system::autostart_set,
             ipc::system::platform,
+            ipc::system::arch,
             ipc::system::service_status,
             ipc::coverage::unindexed_summary,
             ipc::coverage::unindexed_files,

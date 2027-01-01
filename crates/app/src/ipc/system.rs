@@ -129,6 +129,13 @@ pub fn platform() -> &'static str {
     std::env::consts::OS
 }
 
+/// 后端编译目标 CPU 架构（`std::env::consts::ARCH`，如 "aarch64" / "x86_64"）。
+/// 与 `platform()` 同源，供前端区分 Apple Silicon 与 Intel Mac 的离线包可用性。
+#[tauri::command]
+pub fn arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
 /// #170 全局热键前置冲突检测（advisory，**不阻断保存**；最终裁决仍是
 /// `hotkey::apply`）。纯判定（解析 / 静态表 / 当前绑定短路）在
 /// `hotkey::classify`，这里把 `hotkey::check` 的结果原样透传给前端。

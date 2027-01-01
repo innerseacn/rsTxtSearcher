@@ -180,7 +180,7 @@
                 <template v-else>{{ p.busy ? tr("pluginBootstrapping") : tr("pluginBootstrapBtn") }}</template>
               </button>
               <button v-if="p.bootstrapFailed && !p.busy" type="button" class="set-btn small" @click="onBootstrapClick(p)">{{ tr("pluginBootstrapRetryBtn") }}</button>
-              <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy" @click="onImportOfflineClick(p)">{{ tr("pluginImportOfflineBtn") }}</button>
+              <button v-if="!hideOfflineImport && p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy" @click="onImportOfflineClick(p)">{{ tr("pluginImportOfflineBtn") }}</button>
               <button v-if="p.runtime.licenses_dir" type="button" class="set-btn small" @click="openPluginLicenses(p)">{{ tr("pluginLicensesBtn") }}</button>
             </div>
             <div v-if="p.error" class="set-hint plugin-error">{{ p.error }}</div>
@@ -290,6 +290,7 @@ import {
   type BootstrapProgressView,
 } from "../bootstrap-progress";
 import {
+  arch,
   autostartGet,
   autostartSet,
   clearPointerPrevious,
@@ -366,6 +367,7 @@ const loading = ref(true);
 const errorText = ref("");
 const cfg = ref<Config | null>(null);
 const os = ref("");
+const cpuArch = ref("");
 const savedMsg = ref("");
 const saveErr = ref("");
 const relocMsg = ref("");
@@ -407,6 +409,8 @@ const hkCheckTitle = ref("");
 let hotkeyCheckSeq = 0;
 
 const hideAutostart = computed(() => os.value !== "" && os.value !== "windows" && os.value !== "macos");
+// Intel Mac 没有对应的 OCR 离线包，隐藏「导入离线包」入口；Windows 与 Apple Silicon 保持可见。
+const hideOfflineImport = computed(() => os.value === "macos" && cpuArch.value === "x86_64");
 const initialJson = ref("");
 const dirty = computed(() => {
   if (!cfg.value) return false;
@@ -951,11 +955,13 @@ async function load(opts?: { saved?: boolean; plan?: ConsequencePlan; focusPlugi
   hkCheckVisible.value = false;
   try {
     const c = await configGet();
-    const [plat, pl] = await Promise.all([
+    const [plat, hostArch, pl] = await Promise.all([
       platform().catch(() => ""),
+      arch().catch(() => ""),
       pluginList().catch(() => [] as PluginInfo[]),
     ]);
     os.value = plat;
+    cpuArch.value = hostArch;
     cfg.value = c;
     roots.value = [...c.include_roots];
     localRoots.value = c.local_index_roots.filter((r) =>
