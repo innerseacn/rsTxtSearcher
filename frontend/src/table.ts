@@ -132,11 +132,11 @@ export class VirtualTable {
       return;
     }
     const cell = target.closest<HTMLElement>(".col-name, .col-dir");
-    const kind = cell?.classList.contains("col-name") ? "name" : "dir";
     if (!cell || !this.rows.contains(cell)) {
       this.hideTooltip();
       return;
     }
+    const kind = cell.classList.contains("col-name") ? "name" : "dir";
     if (cell === this.tipCell) return;
     this.hideTooltip();
     this.tipCell = cell;

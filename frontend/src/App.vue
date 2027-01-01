@@ -589,9 +589,13 @@ function onColResizeStart(e: PointerEvent, key: ColKey): void {
   const showBubble = (x: number, y: number, width: number): void => {
     if (!bubble) return;
     bubble.textContent = `${tr(COL_TITLE_KEY[key])} · ${width}px`;
-    bubble.style.left = `${Math.min(window.innerWidth - 150, x + 12)}px`;
-    bubble.style.top = `${Math.max(8, y - 34)}px`;
     bubble.hidden = false;
+    const bw = bubble.offsetWidth;
+    const bh = bubble.offsetHeight;
+    const left = Math.max(8, Math.min(window.innerWidth - bw - 8, x + 12));
+    const top = Math.max(8, Math.min(window.innerHeight - bh - 8, y - 34));
+    bubble.style.left = `${left}px`;
+    bubble.style.top = `${top}px`;
   };
   showBubble(e.clientX, e.clientY, startW);
   const move = (ev: PointerEvent): void => {

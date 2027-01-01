@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   COL_DEFAULT,
@@ -46,4 +47,14 @@ test("colGridMin covers fixed columns plus gap and horizontal padding", () => {
   assert.equal(COL_PAD_X, 12);
   assert.equal(colGridMin(COL_DEFAULT), 794 + 6 * 4 + 12 * 2);
   assert.equal(colGridMin({ ...COL_DEFAULT, name: 400 }), 954 + 6 * 4 + 12 * 2);
+});
+
+test("COL_GAP / COL_PAD_X 与 styles.css 的网格间距和 --grid-min 回退值一致", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.match(css, /--sp-3:\s*12px;/);
+  assert.match(css, /#table-head, \.row \{[\s\S]*?gap: 6px; padding: 0 var\(--sp-3\);/);
+  assert.match(css, /#table-grid \{ min-width: var\(--grid-min, 842px\); \}/);
+  assert.equal(COL_GAP, 6);
+  assert.equal(COL_PAD_X, 12);
+  assert.equal(colGridMin(COL_DEFAULT), 842);
 });

@@ -551,7 +551,7 @@ body.col-resizing #table-head .col-resizer::after { opacity: 1; }
 
 #table-viewport { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #table-scroll { position: relative; flex: 1; overflow: auto; background: var(--panel); }
-#table-grid { min-width: var(--grid-min, 866px); }
+#table-grid { min-width: var(--grid-min, 842px); }
 #table-spacer { position: relative; width: 100%; }
 #table-rows { position: absolute; left: 0; right: 0; top: 0; }
 .row {
