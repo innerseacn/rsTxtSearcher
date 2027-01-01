@@ -58,6 +58,107 @@ function MissingComponents {
   @($Manifest.components | Where-Object { -not (IsInstalled $_) })
 }
 
+function Download-WithProgress($url, $dest, $index, $total, $comp, $size) {
+  $req = [Net.HttpWebRequest]::Create($url)
+  $req.Method = "GET"
+  $req.Timeout = 120000
+  $req.ReadWriteTimeout = 120000
+  $resp = $req.GetResponse()
+  try {
+    $remote = [long]$resp.ContentLength
+    $totalBytes = if ($size -gt 0) { [long]$size } elseif ($remote -gt 0) { $remote } else { [long]0 }
+    $stream = $resp.GetResponseStream()
+    $file = [IO.File]::Create($dest)
+    try {
+      $buf = New-Object byte[] 65536
+      $done = [long]0
+      $last = [Diagnostics.Stopwatch]::StartNew()
+      $n = 0
+      while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+        $file.Write($buf, 0, $n)
+        $done += $n
+        if ($last.ElapsedMilliseconds -ge 200) {
+          $reported = if ($totalBytes -gt 0) { [Math]::Min($done, $totalBytes) } else { $done }
+          Emit-Progress "download" $index $total $comp $reported $totalBytes ("下载 " + $comp.filename)
+          $last.Restart()
+        }
+      }
+      $reported = if ($totalBytes -gt 0) { [Math]::Min($done, $totalBytes) } else { $done }
+      Emit-Progress "download" $index $total $comp $reported $totalBytes ("下载 " + $comp.filename)
+    } finally {
+      $file.Dispose()
+      $stream.Dispose()
+    }
+  } finally {
+    $resp.Close()
+  }
+}
+
+function Hash-WithProgress($path, $index, $total, $comp, $size) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [IO.File]::OpenRead($path)
+    try {
+      $fileSize = [long]$stream.Length
+      $buf = New-Object byte[] 1048576
+      $done = [long]0
+      $last = [Diagnostics.Stopwatch]::StartNew()
+      $n = 0
+      while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
+        $sha.TransformBlock($buf, 0, $n, $null, 0) | Out-Null
+        $done += $n
+        if ($last.ElapsedMilliseconds -ge 200) {
+          Emit-Progress "verify" $index $total $comp $done $fileSize ("SHA-256 校验 " + $comp.filename)
+          $last.Restart()
+        }
+      }
+      $sha.TransformFinalBlock([byte[]]@(), 0, 0) | Out-Null
+      return ([BitConverter]::ToString($sha.Hash) -replace "-", "").ToLowerInvariant()
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $sha.Dispose()
+  }
+}
+
+function Expand-WithProgress($archive, $dest, $index, $total, $comp, $size) {
+  Add-Type -AssemblyName System.IO.Compression
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  New-Item -ItemType Directory -Force -Path $dest | Out-Null
+  $root = [IO.Path]::GetFullPath($dest).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+  $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+  $last = [Diagnostics.Stopwatch]::StartNew()
+  $done = [long]0
+  try {
+    foreach ($entry in $zip.Entries) {
+      $target = [IO.Path]::GetFullPath((Join-Path $dest $entry.FullName))
+      if (-not $target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "invalid archive entry: $($entry.FullName)"
+      }
+      if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\")) {
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+      } else {
+        $parent = Split-Path -Parent $target
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        $src = $entry.Open()
+        $out = [IO.File]::Create($target)
+        try { $src.CopyTo($out) } finally { $out.Dispose(); $src.Dispose() }
+      }
+      $done += [long]$entry.Length
+      if ($last.ElapsedMilliseconds -ge 200) {
+        $reported = if ($size -gt 0) { [Math]::Min($done, $size) } else { $done }
+        Emit-Progress "extract" $index $total $comp $reported $size ("解压 " + $comp.filename)
+        $last.Restart()
+      }
+    }
+  } finally {
+    $zip.Dispose()
+  }
+  $reported = if ($size -gt 0) { [Math]::Min($done, $size) } else { $done }
+  Emit-Progress "extract" $index $total $comp $reported $size ("解压 " + $comp.filename)
+}
+
 if ($Check) {
   $missing = MissingComponents
   @{ installed = ($missing.Count -eq 0); missing = @($missing | ForEach-Object { $_.filename }) } | ConvertTo-Json -Compress
@@ -71,33 +172,33 @@ if (-not $Confirm) {
   @{ ok = $false; error = "download requires explicit confirmation (-Confirm)" } | ConvertTo-Json -Compress
   exit 1
 }
+$all = @($Manifest.components)
+$total = $all.Count
 $idx = 0
-$total = 0
 $current = $null
 $currentSize = [long]0
+$tmp = $null
 try {
-  $missing = MissingComponents
-  $total = $missing.Count
+  $missing = @($all | Where-Object { -not (IsInstalled $_) })
+  $completed = $total - $missing.Count
+  $idx = $completed
   foreach ($c in $missing) {
     $current = $c
     $currentSize = [long]$c.size
     $idx++
     $size = [long]$c.size
-    Emit-Progress "download" $idx $total $c 0 $size ("下载 " + $c.filename)
-    # Expand-Archive requires a .zip extension on Windows PowerShell 5.1.
     $tmp = Join-Path $env:TEMP ("ocr-rapidocr-" + $c.filename + ".zip")
-    Invoke-WebRequest -Uri $c.url -OutFile $tmp -UseBasicParsing -TimeoutSec 120
+    Emit-Progress "download" $idx $total $c 0 $size ("下载 " + $c.filename)
+    Download-WithProgress $c.url $tmp $idx $total $c $size
     $downloaded = (Get-Item -LiteralPath $tmp).Length
-    Emit-Progress "download" $idx $total $c $downloaded $downloaded ("下载 " + $c.filename)
     Emit-Progress "verify" $idx $total $c 0 $downloaded ("SHA-256 校验 " + $c.filename)
-    $got = (Get-FileHash -Algorithm SHA256 -Path $tmp).Hash.ToLower()
+    $got = Hash-WithProgress $tmp $idx $total $c $size
     if ($got -ne $c.sha256.ToLower()) { throw "sha256 mismatch for $($c.filename): got $got" }
     Emit-Progress "verify" $idx $total $c $downloaded $downloaded ("SHA-256 校验 " + $c.filename)
     Emit-Progress "extract" $idx $total $c 0 $size ("解压 " + $c.filename)
     if ($c.kind -eq "python_embed") {
       $dest = Join-Path $Here "runtime\python"
-      New-Item -ItemType Directory -Force -Path $dest | Out-Null
-      Expand-Archive -Path $tmp -DestinationPath $dest -Force
+      Expand-WithProgress $tmp $dest $idx $total $c $size
       $pth = Join-Path $dest "python312._pth"
       if (Test-Path $pth) {
         $text = Get-Content $pth -Raw
@@ -107,20 +208,22 @@ try {
       }
     } else {
       $dest = Join-Path $Here "runtime\python\Lib\site-packages"
-      New-Item -ItemType Directory -Force -Path $dest | Out-Null
-      Expand-Archive -Path $tmp -DestinationPath $dest -Force
+      Expand-WithProgress $tmp $dest $idx $total $c $size
     }
-    Emit-Progress "extract" $idx $total $c $size $size ("解压 " + $c.filename)
     Emit-Progress "mark" $idx $total $c $size $size ("写安装标记 " + $c.filename)
     $mp = MarkerPath $c
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mp) | Out-Null
     Set-Content -Path $mp -Value $c.sha256 -Encoding ASCII
-    Remove-Item -Force $tmp
+    Remove-Item -Force -LiteralPath $tmp
+    $tmp = $null
   }
   Emit-Progress "done" $total $total $null 0 0 ("已完成 " + $total + "/" + $total + " 项")
   @{ ok = $true; installed = $missing.Count; missing = @() } | ConvertTo-Json -Compress
   exit 0
 } catch {
+  if ($tmp -and (Test-Path -LiteralPath $tmp)) {
+    Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+  }
   Emit-Progress "error" $idx $total $current 0 $currentSize ("失败：" + $_.Exception.Message)
   @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
   exit 1

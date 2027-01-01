@@ -8,7 +8,6 @@
 //! bootstrap runs the plugin-local script only after explicit user
 //! confirmation, offline bundles arrive with the same SHA-256 markers.
 
-use std::cell::Cell;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -423,15 +422,93 @@ impl ProgressThrottle {
     }
 }
 
+/// One terminal progress event; shared by the fallback paths so the payload
+/// shape never drifts between scripted and Rust-detected outcomes.
+fn terminal_progress(
+    id: &str,
+    phase: &str,
+    percent: u8,
+    message: Option<String>,
+) -> BootstrapProgress {
+    BootstrapProgress {
+        id: id.to_string(),
+        phase: phase.into(),
+        index: 0,
+        total: 0,
+        component: String::new(),
+        bytes: 0,
+        total_bytes: 0,
+        percent,
+        elapsed_ms: 0,
+        message,
+    }
+}
+
+fn stderr_tail(stderr: &str) -> String {
+    stderr
+        .trim()
+        .chars()
+        .rev()
+        .take(500)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+/// Holds the throttled emitter together with the terminal-phase flags so
+/// `bootstrap_plugin` does not need `Cell` flags or a wrapped closure.
+struct ProgressSink<'a> {
+    id: String,
+    emit: Option<&'a dyn Fn(BootstrapProgress)>,
+    throttle: ProgressThrottle,
+    started: Instant,
+    saw_done: bool,
+    saw_error: bool,
+}
+
+impl<'a> ProgressSink<'a> {
+    fn new(id: &str, emit: Option<&'a dyn Fn(BootstrapProgress)>) -> Self {
+        Self {
+            id: id.to_string(),
+            emit,
+            throttle: ProgressThrottle::default(),
+            started: Instant::now(),
+            saw_done: false,
+            saw_error: false,
+        }
+    }
+
+    fn push(&mut self, mut progress: BootstrapProgress) {
+        match progress.phase.as_str() {
+            "done" => self.saw_done = true,
+            "error" => self.saw_error = true,
+            _ => {}
+        }
+        if let Some(emit) = self.emit {
+            progress.id = self.id.clone();
+            progress.elapsed_ms = self.started.elapsed().as_millis() as u64;
+            if self.throttle.should_emit(&progress, Instant::now()) {
+                emit(progress);
+            }
+        }
+    }
+
+    fn emit_terminal(&self, phase: &str, percent: u8, message: Option<String>) {
+        if let Some(emit) = self.emit {
+            emit(terminal_progress(&self.id, phase, percent, message));
+        }
+    }
+}
+
 /// Drain stdout line by line (emitting progress events) while stderr is read
-/// on a separate thread so neither pipe can deadlock a chatty script.
+/// on a separate thread so neither pipe can deadlock a chatty script. On a
+/// stdout read error the child is killed/reaped and stderr is still joined so
+/// its diagnostics are not lost.
 fn stream_bootstrap_output(
     mut child: Child,
-    id: &str,
-    emit: Option<&dyn Fn(BootstrapProgress)>,
+    sink: &mut ProgressSink<'_>,
 ) -> Result<Output, String> {
-    let started = Instant::now();
-    let mut throttle = ProgressThrottle::default();
     let stderr_thread = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
             let mut buf = String::new();
@@ -440,29 +517,41 @@ fn stream_bootstrap_output(
         })
     });
     let mut stdout_text = String::new();
+    let mut read_err = None;
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines() {
-            let line = line.map_err(|e| format!("read bootstrap output: {e}"))?;
-            if let Some(mut progress) = parse_progress_line(&line) {
-                if let Some(emit) = emit {
-                    progress.id = id.to_string();
-                    progress.elapsed_ms = started.elapsed().as_millis() as u64;
-                    if throttle.should_emit(&progress, Instant::now()) {
-                        emit(progress);
-                    }
+            let line = match line {
+                Ok(line) => line,
+                Err(e) => {
+                    read_err = Some(format!("read bootstrap output: {e}"));
+                    break;
                 }
+            };
+            if let Some(progress) = parse_progress_line(&line) {
+                sink.push(progress);
                 continue;
             }
             stdout_text.push_str(&line);
             stdout_text.push('\n');
         }
     }
-    let status = child
-        .wait()
-        .map_err(|e| format!("wait for bootstrap: {e}"))?;
+    if read_err.is_some() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
     let stderr = stderr_thread
         .map(|t| t.join().unwrap_or_default())
         .unwrap_or_default();
+    let status = status.map_err(|e| format!("wait for bootstrap: {e}"))?;
+    if let Some(err) = read_err {
+        let mut detail = err;
+        let tail = stderr_tail(&stderr);
+        if !tail.is_empty() {
+            detail.push_str("; stderr: ");
+            detail.push_str(&tail);
+        }
+        return Err(detail);
+    }
     Ok(Output {
         status,
         stdout: stdout_text.into_bytes(),
@@ -490,21 +579,7 @@ pub fn bootstrap_plugin(
     if !confirm {
         return Err("online component download requires explicit user confirmation".to_string());
     }
-    let saw_done = Cell::new(false);
-    let saw_error = Cell::new(false);
-    let done_ref = &saw_done;
-    let error_ref = &saw_error;
-    let wrapped = emit.map(|f| {
-        move |p: BootstrapProgress| {
-            match p.phase.as_str() {
-                "done" => done_ref.set(true),
-                "error" => error_ref.set(true),
-                _ => {}
-            }
-            f(p);
-        }
-    });
-    let cb = wrapped.as_ref().map(|f| f as &dyn Fn(BootstrapProgress));
+    let mut sink = ProgressSink::new(id, emit);
     let child = if windows {
         let script = plugin_dir.join("bootstrap.ps1");
         if !script.is_file() {
@@ -533,7 +608,13 @@ pub fn bootstrap_plugin(
             .spawn()
             .map_err(|e| format!("run bootstrap.py: {e}"))?
     };
-    let output = stream_bootstrap_output(child, id, cb)?;
+    let output = match stream_bootstrap_output(child, &mut sink) {
+        Ok(output) => output,
+        Err(detail) => {
+            sink.emit_terminal("error", 0, Some(detail.clone()));
+            return Err(detail);
+        }
+    };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let report = parse_bootstrap_report(&stdout);
@@ -553,39 +634,13 @@ pub fn bootstrap_plugin(
                     tail.chars().take(500).collect()
                 }
             });
-        if !saw_error.get() {
-            if let Some(f) = cb {
-                f(BootstrapProgress {
-                    id: id.to_string(),
-                    phase: "error".into(),
-                    index: 0,
-                    total: 0,
-                    component: String::new(),
-                    bytes: 0,
-                    total_bytes: 0,
-                    percent: 0,
-                    elapsed_ms: 0,
-                    message: Some(detail.clone()),
-                });
-            }
+        if !sink.saw_error {
+            sink.emit_terminal("error", 0, Some(detail.clone()));
         }
         return Err(detail);
     }
-    if !saw_done.get() {
-        if let Some(f) = cb {
-            f(BootstrapProgress {
-                id: id.to_string(),
-                phase: "done".into(),
-                index: 0,
-                total: 0,
-                component: String::new(),
-                bytes: 0,
-                total_bytes: 0,
-                percent: 100,
-                elapsed_ms: 0,
-                message: None,
-            });
-        }
+    if !sink.saw_done {
+        sink.emit_terminal("done", 100, None);
     }
     let runtime = plugin_runtime(&plugin_dir);
     let Some(report) = report else {
@@ -1064,5 +1119,73 @@ sys.exit(1)
         assert!(events.iter().all(|e| e.id == "ocr-rapidocr" && e.elapsed_ms < 60_000));
         assert_eq!(events[0].percent, 10);
         assert_eq!(events[4].percent, 100, "out-of-range percent is clamped");
+    }
+
+    /// A chatty stderr must not deadlock stdout draining: the stderr reader
+    /// thread runs concurrently and its tail survives into the error detail.
+    #[cfg(not(windows))]
+    #[test]
+    fn bootstrap_stderr_flood_does_not_deadlock() {
+        let root = scratch("plugin-stderr-flood");
+        let plugin = root.join("plugins/ocr-rapidocr");
+        write_components(&plugin);
+        fs::write(
+            plugin.join("bootstrap.py"),
+            r#"import json, sys
+for i in range(200):
+    sys.stderr.write("stderr-line-%03d-" % i + "x" * 4096 + "\n")
+    sys.stderr.flush()
+print("RSTXT_PROGRESS " + json.dumps({"phase": "download", "index": 1, "total": 2,
+    "component": "python.zip", "percent": 20}), flush=True)
+print(json.dumps({"ok": False, "error": "flooded stderr"}), flush=True)
+sys.exit(1)
+"#,
+        )
+        .unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
+        let err = bootstrap_plugin(&root, "ocr-rapidocr", true, false, Some(&|p| {
+            events.borrow_mut().push(p);
+        }))
+        .unwrap_err();
+        assert_eq!(err, "flooded stderr");
+        let events = events.into_inner();
+        let phases: Vec<_> = events.iter().map(|e| e.phase.as_str()).collect();
+        assert_eq!(phases, vec!["download", "error"]);
+        assert_eq!(events[1].message.as_deref(), Some("flooded stderr"));
+    }
+
+    /// Invalid UTF-8 on stdout (script crash mid-line) must kill/reap the
+    /// child, preserve stderr diagnostics and still emit a terminal error.
+    #[cfg(not(windows))]
+    #[test]
+    fn bootstrap_crash_emits_fallback_error_with_stderr_tail() {
+        let root = scratch("plugin-crash-fallback");
+        let plugin = root.join("plugins/ocr-rapidocr");
+        write_components(&plugin);
+        fs::write(
+            plugin.join("bootstrap.py"),
+            r#"import json, sys
+print("RSTXT_PROGRESS " + json.dumps({"phase": "download", "index": 1, "total": 2,
+    "component": "python.zip", "percent": 10}), flush=True)
+sys.stderr.write("fatal traceback tail\n")
+sys.stderr.flush()
+sys.stdout.buffer.write(b"\xff\xfe\n")
+sys.stdout.buffer.flush()
+"#,
+        )
+        .unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
+        let err = bootstrap_plugin(&root, "ocr-rapidocr", true, false, Some(&|p| {
+            events.borrow_mut().push(p);
+        }))
+        .unwrap_err();
+        assert!(err.contains("read bootstrap output"), "{err}");
+        assert!(err.contains("fatal traceback tail"), "{err}");
+        let events = events.into_inner();
+        assert_eq!(events[0].phase, "download");
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal.phase, "error");
+        assert_eq!(terminal.id, "ocr-rapidocr");
+        assert_eq!(terminal.message.as_deref(), Some(err.as_str()));
     }
 }

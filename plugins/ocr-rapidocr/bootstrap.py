@@ -23,6 +23,12 @@ from ocr_bootstrap_common import (
     write_marker,
 )
 
+# Progress lines and the final report embed Chinese text with ensure_ascii=False;
+# lock stdout to UTF-8 so a non-UTF-8 locale cannot turn a network/hash error
+# into a UnicodeEncodeError that hides the real failure.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = os.path.join(HERE, "runtime")
 PROGRESS_PREFIX = "RSTXT_PROGRESS "
@@ -59,12 +65,15 @@ def emit_progress(phase, index, total, comp, bytes_, total_bytes, message):
 def install(confirm):
     if not confirm:
         raise RuntimeError("download requires explicit confirmation (--confirm)")
-    todo = missing_components()
-    total = len(todo)
-    index = 0
+    components = load_manifest()["components"]
+    total = len(components)
+    todo = [c for c in components if not is_installed(c)]
+    completed = total - len(todo)
+    index = completed
     comp = None
     try:
-        for index, comp in enumerate(todo, 1):
+        for step, comp in enumerate(todo, 1):
+            index = completed + step
             size = int(comp.get("size") or 0)
             filename = comp["filename"]
             emit_progress("download", index, total, comp, 0, size, "下载 " + filename)
