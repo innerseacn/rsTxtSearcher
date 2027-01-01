@@ -129,7 +129,9 @@ fn plugin_command(
                     .join("site-packages"),
             )
             .map_err(|e| format!("python site-packages path: {e}"))?;
-            return Ok((python, vec![exe.into_os_string()], Some(site)));
+            if site.is_dir() {
+                return Ok((python, vec![exe.into_os_string()], Some(site)));
+            }
         }
     }
     Ok((exe, Vec::new(), None))
@@ -147,7 +149,15 @@ impl PluginProcess {
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8");
         if let Some(site) = pythonpath {
-            command.env("PYTHONPATH", site);
+            // Prepend the plugin's site-packages without discarding an
+            // inherited PYTHONPATH from the host environment.
+            let mut paths: Vec<_> =
+                std::env::split_paths(&std::env::var_os("PYTHONPATH").unwrap_or_default())
+                    .collect();
+            paths.insert(0, site);
+            if let Ok(joined) = std::env::join_paths(paths) {
+                command.env("PYTHONPATH", joined);
+            }
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -604,10 +614,14 @@ extensions = ["png"]
         assert!(unix_args.is_empty());
         assert!(unix_pythonpath.is_none());
 
-        // Unix with a standalone CPython runtime: launch it with PYTHONPATH.
+        // Unix with a standalone CPython runtime: launch it with PYTHONPATH
+        // only when site-packages is present.
         let runtime = dir.join("runtime").join("python");
         std::fs::create_dir_all(runtime.join("bin")).unwrap();
         std::fs::write(runtime.join("bin/python3.12"), b"stub").unwrap();
+        let (_, _, no_site) = plugin_command(&dir, &manifest, false).unwrap();
+        assert!(no_site.is_none());
+        std::fs::create_dir_all(runtime.join("lib/python3.12/site-packages")).unwrap();
         let (mac_prog, mac_args, mac_pythonpath) =
             plugin_command(&dir, &manifest, false).unwrap();
         assert_eq!(

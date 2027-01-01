@@ -743,7 +743,7 @@ pub fn import_offline_bundle(
     }
     let bundle_components = read_components(src)?;
     let dest = data_dir.join("plugins").join(id);
-    let installed_components = if dest.join("components.json").is_file() {
+    let installed_components = if components_file(&dest).is_file() {
         read_components(&dest)?
     } else {
         bundle_components.clone()

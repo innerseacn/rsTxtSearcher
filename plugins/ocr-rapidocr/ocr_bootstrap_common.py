@@ -85,37 +85,42 @@ def fetch(url: str, dest, on_progress=None) -> None:
     os.replace(tmp, dest)
 
 
-def extract(comp: dict, archive, runtime_dir, on_progress=None) -> None:
-    """Extract one pinned archive into <runtime_dir>/python*."""
-    runtime = Path(runtime_dir)
-    _, site_packages = runtime_paths()
-    if comp["kind"] == "python_embed":
-        dest = runtime / "python"
-        dest.mkdir(parents=True, exist_ok=True)
-        if sys.platform == "win32":
-            with zipfile.ZipFile(archive) as zf:
-                infos = zf.infolist()
-                total = sum(info.file_size for info in infos)
-                done = 0
-                for info in infos:
-                    zf.extract(info, dest)
-                    done += info.file_size
-                    if on_progress is not None:
-                        on_progress(done, total)
-            pth = dest / "python312._pth"
-            if pth.is_file():
-                text = pth.read_text(encoding="utf-8")
-                if "Lib\\site-packages" not in text:
-                    pth.write_text(text + "\nLib\\site-packages\nimport site\n", encoding="utf-8")
-            return
-        # python-build-standalone tarball: strip leading "python/" (some
-        # releases nest the install tree under "python/install/").
-        with tarfile.open(archive, "r:gz") as tf:
-            members = tf.getmembers()
-            total = sum(m.size for m in members if m.isfile())
-            done = 0
-            for member in members:
-                parts = Path(member.name).parts
+def _safe_tar_member(member: tarfile.TarInfo, dest: Path) -> None:
+    """Reject traversal/absolute/drive/backslash paths and unsafe member types.
+    Explicit validation works on Python 3.9+ (no `filter=` dependency)."""
+    name = member.name
+    if not name or name.startswith(("/", "\\")) or "\\" in name:
+        raise ValueError("unsafe tar member path: %r" % name)
+    parts = Path(name).parts
+    if any(part in ("..", "") for part in parts) or ":" in parts[0]:
+        raise ValueError("unsafe tar member path: %r" % name)
+    if member.isfile() or member.isdir():
+        return
+    # python-build-standalone ships relative symlinks (e.g. bin/python3).
+    # Allow only in-tree relative symlinks; reject links, devices and FIFOs.
+    if member.issym():
+        target = member.linkname
+        if not target or target.startswith(("/", "\\")) or "\\" in target:
+            raise ValueError("unsafe tar symlink target: %r -> %r" % (name, target))
+        tparts = Path(target).parts
+        if any(part in ("..", "") for part in tparts) or ":" in tparts[0]:
+            raise ValueError("unsafe tar symlink target: %r -> %r" % (name, target))
+        resolved = (dest / Path(name).parent / target).resolve()
+        if not resolved.is_relative_to(dest.resolve()):
+            raise ValueError("unsafe tar symlink target: %r -> %r" % (name, target))
+        return
+    raise ValueError("unsupported tar member type: %r" % name)
+
+
+def _extract_tar(archive, dest: Path, strip_python_prefix: bool, on_progress=None) -> None:
+    with tarfile.open(archive, "r:gz") as tf:
+        selected = []
+        for member in tf.getmembers():
+            _safe_tar_member(member, dest)
+            parts = Path(member.name).parts
+            if strip_python_prefix:
+                # python-build-standalone tarball: strip "python/" (some
+                # releases nest the install tree under "python/install/").
                 if not parts or parts[0] != "python":
                     continue
                 rest = parts[1:]
@@ -124,26 +129,66 @@ def extract(comp: dict, archive, runtime_dir, on_progress=None) -> None:
                 if not rest:
                     continue
                 member.name = str(Path(*rest))
-                try:
-                    tf.extract(member, dest, filter="data")
-                except TypeError:  # Python < 3.12 without extraction filters
-                    tf.extract(member, dest)
-                if member.isfile():
-                    done += member.size
-                    if on_progress is not None:
-                        on_progress(done, total)
+            selected.append(member)
+        total = sum(m.size for m in selected if m.isfile())
+        done = 0
+        for member in selected:
+            if member.issym():
+                out = dest / Path(member.name)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if out.is_symlink() or out.exists():
+                    out.unlink()
+                os.symlink(member.linkname, out)
+            else:
+                tf.extract(member, dest)
+            if member.isfile():
+                done += member.size
+                if on_progress is not None:
+                    on_progress(done, total)
+
+
+def _extract_zip(archive, dest: Path, on_progress=None) -> None:
+    with zipfile.ZipFile(archive) as zf:
+        infos = zf.infolist()
+        total = sum(info.file_size for info in infos)
+        done = 0
+        for info in infos:
+            zf.extract(info, dest)
+            done += info.file_size
+            if on_progress is not None:
+                on_progress(done, total)
+
+
+def extract(comp: dict, archive, runtime_dir, on_progress=None) -> None:
+    """Extract one pinned archive into <runtime_dir>/python*."""
+    runtime = Path(runtime_dir)
+    _, site_packages = runtime_paths()
+    if comp["kind"] == "python_embed":
+        dest = runtime / "python"
+        dest.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            _extract_zip(archive, dest, on_progress)
+            pth = dest / "python312._pth"
+            if pth.is_file():
+                text = pth.read_text(encoding="utf-8")
+                if "Lib\\site-packages" not in text:
+                    pth.write_text(text + "\nLib\\site-packages\nimport site\n", encoding="utf-8")
+            return
+        lower = str(archive).lower()
+        if lower.endswith((".tar.gz", ".tgz")):
+            _extract_tar(archive, dest, strip_python_prefix=True, on_progress=on_progress)
+        elif lower.endswith((".zip", ".whl")):
+            _extract_zip(archive, dest, on_progress)
+        else:
+            raise ValueError("unsupported python_embed archive: %s" % archive)
     else:
         dest = runtime / "python" / site_packages
         dest.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(archive) as zf:
-            infos = zf.infolist()
-            total = sum(info.file_size for info in infos)
-            done = 0
-            for info in infos:
-                zf.extract(info, dest)
-                done += info.file_size
-                if on_progress is not None:
-                    on_progress(done, total)
+        lower = str(archive).lower()
+        if sys.platform != "win32" and lower.endswith((".tar.gz", ".tgz")):
+            _extract_tar(archive, dest, strip_python_prefix=False, on_progress=on_progress)
+        else:
+            _extract_zip(archive, dest, on_progress)
 
 
 def marker_path(runtime_dir, filename: str) -> Path:
