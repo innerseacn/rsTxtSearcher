@@ -179,13 +179,11 @@
                 </template>
                 <template v-else>{{ p.busy ? tr("pluginBootstrapping") : tr("pluginBootstrapBtn") }}</template>
               </button>
+              <button v-if="p.bootstrapFailed && !p.busy" type="button" class="set-btn small" @click="onBootstrapClick(p)">{{ tr("pluginBootstrapRetryBtn") }}</button>
               <button v-if="p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy" @click="onImportOfflineClick(p)">{{ tr("pluginImportOfflineBtn") }}</button>
               <button v-if="p.runtime.licenses_dir" type="button" class="set-btn small" @click="openPluginLicenses(p)">{{ tr("pluginLicensesBtn") }}</button>
             </div>
             <div v-if="p.error" class="set-hint plugin-error">{{ p.error }}</div>
-            <div v-if="p.bootstrapFailed && !p.busy" class="pc-retry">
-              <button type="button" class="set-btn small" @click="onBootstrapClick(p)">{{ tr("pluginBootstrapRetryBtn") }}</button>
-            </div>
             <details class="pc-details">
               <summary>{{ tr("pluginDetailsSummary") }}</summary>
               <dl class="pc-grid">
@@ -255,6 +253,7 @@
   border: 1px solid var(--accent); border-radius: var(--r-sm);
   background: var(--accent-soft); color: var(--accent);
   font-size: var(--fs-xs); font-weight: 600; text-align: left; opacity: 1;
+  overflow: hidden;
 }
 .plugin-card .plugin-bootstrap-btn .fill {
   position: absolute; inset: 0 auto 0 0; width: 0;
@@ -276,7 +275,6 @@
   position: relative; z-index: 1; margin-left: auto;
   font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap;
 }
-.plugin-card .pc-retry { padding: 0 var(--sp-3) var(--sp-3); }
 </style>
 
 <script setup lang="ts">
@@ -498,13 +496,19 @@ function isNumberOption(opt: PluginOptionForm): boolean {
 function bootstrapButtonText(p: PluginForm): string {
   const view = bootstrapViews.value[p.id];
   if (!view || !view.active) return tr("pluginBootstrapBtn");
-  if (view.stalled) return tr("pluginBootstrapStalled", { secs: formatBootstrapDuration(view.waitedMs) });
+  if (view.stalled) {
+    return tr("pluginBootstrapStalled", {
+      component: view.component || view.message || "…",
+      secs: formatBootstrapDuration(view.waitedMs),
+    });
+  }
   const stageKey = BOOTSTRAP_STAGE_KEY[view.phase];
   return stageKey ? tr("pluginBootstrapping") + " " + tr(stageKey) : tr("pluginBootstrapping");
 }
 function bootstrapCount(p: PluginForm): string {
   const view = bootstrapViews.value[p.id];
-  return formatBootstrapCount(view?.index ?? 0, view?.total || p.runtime.total);
+  const total = view?.total || p.runtime.total;
+  return view?.percent === null ? `—/${total}` : formatBootstrapCount(view?.index ?? 0, total);
 }
 async function bootstrapPlugin(p: PluginForm): Promise<boolean> {
   p.busy = true;
@@ -1028,22 +1032,24 @@ let unlistenProgress: UnlistenFn | null = null;
 let disposed = false;
 let tickTimer: number | null = null;
 
-onMounted(async () => {
+onMounted(() => {
+  // Register synchronously at mount start so early progress events are not lost to an await gap.
+  void onBootstrapProgress((event) => {
+    const now = performance.now();
+    const p = pluginForms.value.find((x) => x.id === event.id && x.busy && x.progressStartedAt > 0);
+    if (!p) return;
+    p.progress = mergeBootstrapProgress(p.progress, event, now, p.id);
+    nowTick.value = now;
+  }).then((unlisten) => {
+    if (disposed) unlisten();
+    else unlistenProgress = unlisten;
+  });
   window.addEventListener("keydown", onRecordKeydown, true);
   tickTimer = window.setInterval(() => {
     if (pluginForms.value.some((p) => p.busy && p.progressStartedAt > 0)) {
       nowTick.value = performance.now();
     }
   }, 250);
-  const unlisten = await onBootstrapProgress((event) => {
-    const now = performance.now();
-    const p = pluginForms.value.find((x) => x.id === event.id && x.busy && x.progressStartedAt > 0);
-    if (!p) return;
-    p.progress = mergeBootstrapProgress(p.progress, event, now, p.id);
-    nowTick.value = now;
-  });
-  if (disposed) unlisten();
-  else unlistenProgress = unlisten;
 });
 onBeforeUnmount(() => {
   disposed = true;
