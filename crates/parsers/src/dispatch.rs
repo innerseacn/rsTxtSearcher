@@ -20,7 +20,7 @@ use rstxt_core::category::{
     category_for_path, is_delimited_sheet, is_doc, is_docx, is_ppt, is_pptx, Category,
 };
 
-use crate::{office, ole, pdf, sheet, ExtractError, Extracted};
+use crate::{office, ole, pdf, sheet, xmind, ExtractError, Extracted};
 
 /// One extraction path for one family of files.
 pub trait Extractor: Send + Sync {
@@ -370,6 +370,23 @@ impl Extractor for LegacySlidesExtractor {
     }
 }
 
+/// XMind mind maps (Zen/2020+ `content.json`, XMind 8 `content.xml`).
+struct XmindExtractor;
+
+impl Extractor for XmindExtractor {
+    fn handles(&self, path: &Path) -> bool {
+        xmind::is_xmind(path)
+    }
+
+    fn extract_file(&self, path: &Path) -> Result<Extracted, ExtractError> {
+        xmind::extract_xmind_file(path)
+    }
+
+    fn extract_bytes(&self, bytes: &[u8], _path: &Path) -> Result<Extracted, ExtractError> {
+        xmind::extract_xmind_bytes(bytes)
+    }
+}
+
 /// The production format table — the one place a new format is registered.
 /// `ods`/`numbers`/email/archives stay out until they can produce full text,
 /// so no file is ever indexed as an empty shell.
@@ -382,6 +399,7 @@ pub fn default_registry() -> ExtractorRegistry {
         .register(Category::Pdf, Box::new(PdfExtractor))
         .register(Category::Word, Box::new(WordExtractor))
         .register(Category::Word, Box::new(LegacyWordExtractor))
+        .register(Category::Word, Box::new(XmindExtractor))
         .register(Category::Slides, Box::new(SlidesExtractor))
         .register(Category::Slides, Box::new(LegacySlidesExtractor));
     r

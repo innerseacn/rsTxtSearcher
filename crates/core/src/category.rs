@@ -173,7 +173,7 @@ fn category_of_ext(ext_lower: &str) -> Category {
         | "gradle" | "properties" | "gitignore" | "env" => Category::Code,
         // documents. `wps`/`et` are WPS Office's names for the `.doc`/`.xls`
         // containers — aliases, not new formats (#128).
-        "doc" | "docx" | "odt" | "rtf" | "pages" | "wps" => Category::Word,
+        "doc" | "docx" | "odt" | "rtf" | "pages" | "wps" | "xmind" => Category::Word,
         "xls" | "xlsx" | "csv" | "tsv" | "ods" | "numbers" | "et" => Category::Sheet,
         "ppt" | "pptx" | "odp" | "key" => Category::Slides,
         "pdf" => Category::Pdf,
@@ -285,6 +285,7 @@ mod tests {
         assert_eq!(cat("/a/b.docx"), Category::Word);
         assert_eq!(cat("/a/b.doc"), Category::Word);
         assert_eq!(cat("/a/b.wps"), Category::Word);
+        assert_eq!(cat("/a/b.xmind"), Category::Word);
         assert_eq!(cat("/a/b.xls"), Category::Sheet);
         assert_eq!(cat("/a/b.xlsx"), Category::Sheet);
         assert_eq!(cat("/a/b.et"), Category::Sheet);
@@ -309,6 +310,7 @@ mod tests {
         assert_eq!(cat("/a/B.PDF"), Category::Pdf);
         assert_eq!(cat("/a/B.DOCX"), Category::Word);
         assert_eq!(cat("/a/B.WPS"), Category::Word);
+        assert_eq!(cat("/a/B.XMIND"), Category::Word);
         assert_eq!(cat("/a/B.ET"), Category::Sheet);
     }
 

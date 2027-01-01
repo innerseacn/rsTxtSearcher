@@ -36,6 +36,7 @@ pub mod probe;
 mod sheet;
 mod sniff;
 pub mod table;
+mod xmind;
 
 /// Whether this build has the OCR extractor glue (the `ocr` cargo feature).
 /// The trait and fake engine in [`ocr`] are always available; only the

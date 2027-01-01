@@ -36,8 +36,8 @@ pub const EXT_GROUPS: [(ExtGroup, &[&str]); 4] = [
         ExtGroup::Document,
         &[
             "txt", "text", "md", "markdown", "mdx", "rst", "adoc", "org", "tex", "nfo", "log",
-            "doc", "docx", "odt", "rtf", "wps", "wpd", "pages", "abw", "pdf", "epub", "mobi",
-            "azw3",
+            "doc", "docx", "odt", "rtf", "wps", "wpd", "pages", "abw", "xmind", "pdf", "epub",
+            "mobi", "azw3",
         ],
     ),
     (
@@ -153,7 +153,9 @@ mod tests {
 
     #[test]
     fn document_extensions_match_the_ticket_draft() {
-        for ext in ["txt", "md", "doc", "docx", "odt", "rtf", "wps", "pdf", "epub", "log"] {
+        for ext in [
+            "txt", "md", "doc", "docx", "odt", "rtf", "wps", "xmind", "pdf", "epub", "log",
+        ] {
             assert_eq!(group(ext), ExtGroup::Document, "{ext}");
         }
     }
