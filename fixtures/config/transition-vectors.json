@@ -30,7 +30,8 @@
     "context_menu": true,
     "hotkey": "CommandOrControl+Shift+Space",
     "plugins": {},
-    "plugins_pending_reextract": []
+    "plugins_pending_reextract": [],
+    "plugins_uninstalled": []
   },
   "root_identity": [
     {

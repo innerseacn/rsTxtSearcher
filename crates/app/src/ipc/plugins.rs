@@ -912,20 +912,31 @@ pub fn remove_plugin_tree(plugin_dir: &Path) -> Result<u64, String> {
         return Ok(0);
     }
     let mut freed: u64 = 0;
-    let mut stack = vec![plugin_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries =
-            fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-            if meta.is_dir() {
-                stack.push(path);
-            } else {
-                freed += meta.len();
-            }
+    // Post-order walk with an explicit "delete me" marker: a directory is
+    // pushed for deletion only after its own entries have been queued, so
+    // every `remove_dir` sees an empty directory. Files are unlinked right
+    // away (their size feeds the freed-bytes report). Symlinks to directories
+    // are unlinked, never followed.
+    let mut stack: Vec<(PathBuf, bool)> = vec![(plugin_dir.to_path_buf(), false)];
+    while let Some((path, delete)) = stack.pop() {
+        if delete {
+            fs::remove_dir(&path).map_err(|e| format!("delete {}: {e}", path.display()))?;
+            continue;
         }
-        fs::remove_dir(&dir).map_err(|e| format!("delete {}: {e}", dir.display()))?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !meta.is_dir() {
+            freed += meta.len();
+            fs::remove_file(&path)
+                .map_err(|e| format!("delete {}: {e}", path.display()))?;
+            continue;
+        }
+        let entries =
+            fs::read_dir(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        stack.push((path, true));
+        for entry in entries.flatten() {
+            stack.push((entry.path(), false));
+        }
     }
     Ok(freed)
 }
@@ -969,6 +980,7 @@ fn clear_uninstalled_marker(config_path: &Path, id: &str) -> Result<(), String> 
 mod tests {
     use super::*;
     use crate::ipc::test_support::scratch;
+    use std::collections::BTreeMap;
 
     fn write_components(dir: &Path) {
         fs::create_dir_all(dir.join("LICENSES")).unwrap();
@@ -1219,7 +1231,7 @@ mod tests {
 
         let mut cfg = rstxt_service::config::Config::default();
         cfg.plugins_uninstalled.insert("ocr-rapidocr".into());
-        deliver_bundled_plugins(&[bundled.clone()], &dest_root, &cfg);
+        deliver_bundled_plugins(std::slice::from_ref(&bundled), &dest_root, &cfg);
         assert!(!dest_root.join("ocr-rapidocr").exists(), "marked plugin is not re-delivered");
         assert!(dest_root.join("other-plugin").exists(), "unmarked plugin still delivered");
 
