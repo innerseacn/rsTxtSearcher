@@ -1,4 +1,8 @@
-799
+798
+# 2027-01-02: f2fdb32d (精简重复代码) removes 1 debug-only test
+# (crates/parsers/src/office.rs pptx_debug::debug_pptx_fixture), so Windows
+# 799 - 1 = 798 (Linux 803 - 1 = 802 in the Linux baseline). CI run
+# 53232783953 measured Windows 798 on f2fdb32d.
 # 2027-01-01: 2faf1ca6 (legacy XMind 8 content.xml + fallback rules) adds 5
 # cross-platform parser tests in crates/parsers/src/xmind.rs (no cfg gate),
 # so Windows 794 + 5 = 799 (Linux 798 + 5 = 803 in the Linux baseline).

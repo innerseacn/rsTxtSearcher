@@ -1,4 +1,9 @@
-803
+802
+# 2027-01-02: f2fdb32d (精简重复代码) removes 1 debug-only test
+# (crates/parsers/src/office.rs pptx_debug::debug_pptx_fixture), so Linux
+# 803 - 1 = 802 (Windows 799 - 1 = 798 in the -windows baseline). macOS local
+# run with canonical TMPDIR measured 803 = Linux 802 + 1 tray template icon
+# test. CI run 53232783953 measured Linux 802 / Windows 798 on f2fdb32d.
 # 2027-01-01: 2faf1ca6 (legacy XMind 8 content.xml + fallback rules) adds 5
 # cross-platform parser tests in crates/parsers/src/xmind.rs (no cfg gate):
 # Linux 798 + 5 = 803 (Windows 794 + 5 = 799 in the -windows baseline).
