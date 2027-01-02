@@ -1812,12 +1812,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--install-dir",
         default=None,
-        help="覆盖安装目录（默认 %LOCALAPPDATA%\\rsTxtSearcher）",
+        help="覆盖安装目录（默认 %%LOCALAPPDATA%%\\rsTxtSearcher）",
     )
     parser.add_argument(
         "--user-data-dir",
         default=None,
-        help="覆盖用户数据目录（默认 %USERPROFILE%\\.rstxt）",
+        help="覆盖用户数据目录（默认 %%USERPROFILE%%\\.rstxt）",
     )
     parser.add_argument(
         "--start-menu-dir", default=None, help="覆盖开始菜单 Programs 目录"

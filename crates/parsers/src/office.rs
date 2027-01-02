@@ -271,38 +271,5 @@ fn walk_pptx_slide(xml: &[u8]) -> Result<String, ExtractError> {
     Ok(walk_xml_text(xml, false)?.join(""))
 }
 
-// ---- tests ---------------------------------------------------------------
-
-
-#[cfg(test)]
-mod pptx_debug {
-    use super::*;
-    #[test]
-    fn debug_pptx_fixture() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/corpus/office");
-        let path = root.join("pptx/cjk_slides.pptx");
-        let bytes = std::fs::read(&path).unwrap();
-        let cursor = std::io::Cursor::new(bytes);
-        let mut zip = zip::ZipArchive::new(cursor).unwrap();
-        println!("names: {:?}", zip.file_names().collect::<Vec<_>>());
-        let slide_names: Vec<_> = zip
-            .file_names()
-            .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
-            .map(|n| n.to_string())
-            .collect();
-        for name in &slide_names {
-            let mut content = Vec::new();
-            zip.by_name(name)
-                .unwrap()
-                .read_to_end(&mut content)
-                .unwrap();
-            println!("slide {} raw: {}", name, String::from_utf8_lossy(&content));
-            let text = walk_pptx_slide(&content).unwrap();
-            println!("slide {} text: {:?}", name, text);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;

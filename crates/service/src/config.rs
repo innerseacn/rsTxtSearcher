@@ -23,6 +23,14 @@ pub enum ScanInterval {
 }
 
 impl ScanInterval {
+    const ALL: [ScanInterval; 5] = [
+        ScanInterval::ThirtyMinutes,
+        ScanInterval::OneHour,
+        ScanInterval::TwoHours,
+        ScanInterval::FourHours,
+        ScanInterval::Daily,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             ScanInterval::ThirtyMinutes => "30min",
@@ -35,14 +43,9 @@ impl ScanInterval {
 
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "30min" => Some(ScanInterval::ThirtyMinutes),
-            "1h" => Some(ScanInterval::OneHour),
-            "2h" => Some(ScanInterval::TwoHours),
-            "4h" => Some(ScanInterval::FourHours),
-            "daily" => Some(ScanInterval::Daily),
-            _ => None,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|interval| interval.as_str() == s.to_ascii_lowercase())
     }
 
     pub fn duration(&self) -> std::time::Duration {

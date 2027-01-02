@@ -51,21 +51,13 @@ fi
 
 if [ "$actual" -lt "$baseline" ]; then
   msg="test count LOST: baseline=$baseline actual=$actual — a test suite may have gone missing."
-  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-    echo "::error::$msg"
-  else
-    echo "ERROR: $msg" >&2
-  fi
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then echo "::error::$msg"; else echo "ERROR: $msg" >&2; fi
   exit 1
 fi
 
 if [ "$actual" -gt "$baseline" ]; then
   msg="test count drift: baseline=$baseline actual=$actual — if intentional, update scripts/test-count-baseline.txt in the same commit."
-  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-    echo "::warning::$msg"
-  else
-    echo "WARNING: $msg" >&2
-  fi
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then echo "::warning::$msg"; else echo "WARNING: $msg" >&2; fi
   exit 0
 fi
 

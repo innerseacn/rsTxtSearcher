@@ -54,10 +54,12 @@ fn validate_export(data_dir: &std::path::Path, target: &std::path::Path, bytes: 
 /// junction aliases the reserved dir itself may have.
 fn canonical_for_compare(path: &std::path::Path) -> PathBuf {
     match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => parent
-            .canonicalize()
-            .map(|p| p.join(name))
-            .unwrap_or_else(|_| path.to_path_buf()),
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            parent.canonicalize().map_or_else(
+                |_| path.to_path_buf(),
+                |p| p.join(name),
+            )
+        }
         _ => path.to_path_buf(),
     }
 }

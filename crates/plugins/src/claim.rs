@@ -47,17 +47,14 @@ impl PluginClaim {
     }
 
     pub fn claims(&self, path: &Path) -> bool {
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            let ext = ext.to_ascii_lowercase();
-            if self.extensions.iter().any(|e| e == &ext) {
-                return true;
-            }
-        }
-        !self.categories.is_empty()
-            && self
-                .categories
-                .iter()
-                .any(|c| c == category_for_path(path).as_str())
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| self.extensions.iter().any(|e| e == &ext.to_ascii_lowercase()))
+            || !self.categories.is_empty()
+                && self
+                    .categories
+                    .iter()
+                    .any(|c| c == category_for_path(path).as_str())
     }
 }
 

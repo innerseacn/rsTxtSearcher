@@ -1,8 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-
-
 /// A file known to the index registry (meta.db).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRecord {

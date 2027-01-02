@@ -315,21 +315,17 @@ fn extract_text_file(path: &Path) -> Result<Extracted, ExtractError> {
 }
 
 fn decode(bytes: &[u8]) -> Result<Extracted, ExtractError> {
+    let plain = |text: String| Extracted {
+        text,
+        truncated: false,
+        no_text_layer: false,
+    };
     if bytes.is_empty() {
-        return Ok(Extracted {
-            text: String::new(),
-            truncated: false,
-            no_text_layer: false,
-        });
+        return Ok(plain(String::new()));
     }
     // BOM first — UTF-16 BOMs contain NUL bytes and must not be sniffed out
     if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
-        let text = encoding.decode(&bytes[bom_len..]).0.into_owned();
-        return Ok(Extracted {
-            text,
-            truncated: false,
-            no_text_layer: false,
-        });
+        return Ok(plain(encoding.decode(&bytes[bom_len..]).0.into_owned()));
     }
     // v1 policy: BOM-less UTF-16 (NUL in the window) is rejected as binary
     let window = &bytes[..bytes.len().min(SNIFF_WINDOW)];
@@ -339,12 +335,7 @@ fn decode(bytes: &[u8]) -> Result<Extracted, ExtractError> {
     let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
     detector.feed(bytes, true);
     let encoding = detector.guess(None, chardetng::Utf8Detection::Allow);
-    let (text, _enc_used, _had_errors) = encoding.decode(bytes);
-    Ok(Extracted {
-        text: text.into_owned(),
-        truncated: false,
-        no_text_layer: false,
-    })
+    Ok(plain(encoding.decode(bytes).0.into_owned()))
 }
 
 #[cfg(test)]

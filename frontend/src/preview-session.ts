@@ -80,14 +80,19 @@ export function openPreview(path: string, mode: PreviewMode): PreviewSession {
   };
 }
 
+/** Header-row state of the session's active sheet (票 #216); unset = first row, not manual. */
+export function headerStateOf(session: PreviewSession): { row: number; manual: boolean } {
+  return session.headerState.get(session.sheet) ?? { row: 0, manual: false };
+}
+
 /** Effective 0-based header row for the session's active sheet (票 #216). */
 export function headerRowOf(session: PreviewSession): number {
-  return session.headerState.get(session.sheet)?.row ?? 0;
+  return headerStateOf(session).row;
 }
 
 /** Whether the active sheet's header row came from the user's override. */
 export function headerRowManual(session: PreviewSession): boolean {
-  return session.headerState.get(session.sheet)?.manual ?? false;
+  return headerStateOf(session).manual;
 }
 
 /** Detects the header once, on the first table window (票 #216). Later windows
