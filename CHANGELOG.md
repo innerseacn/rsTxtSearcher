@@ -1,5 +1,17 @@
 # 更新日志
 
+## 2027-01-02 · 0.3.0
+
+在 0.2.1 之后新增的格式支持、OCR 离线分发与界面改进：
+
+- **XMind 思维导图**：新增 `.xmind` 全文提取，支持新版 JSON 格式与老版 XMind 8 `content.xml`，含回退规则。
+- **OCR 离线包随安装包发布**：Windows x86_64 与 macOS Apple Silicon (arm64) 提供 `ocr-rapidocr-<版本>-<平台>-offline.zip` 及 `.sha256`，供内网用户下载导入；插件在线补齐运行时与模型时展示逐组件进度；Intel macOS 不提供离线包，插件界面已隐藏对应入口，首次启用时联网补齐。
+- **macOS 安装包**：dmg 分 Apple Silicon 与 Intel 两个架构自动构建发布；菜单栏托盘图标改为黑白单色模板图，对齐系统风格。
+- **检索结果表**：表头列宽支持拖动调整并持久化，默认布局保持改前自适应；悬停提示按名称/目录列分别显示。
+- **CI 与稳定性**：修复 Windows watcher 事件处理与隐藏文件测试握手、临时目录清理；cnb 镜像同步脚本加固（UTF-8 解码、幂等重跑）；精简重复代码与调试残留。
+
+安装包：Windows `rsTxtSearcher_0.3.0_x64-setup.exe`、macOS `rsTxtSearcher_0.3.0_aarch64.dmg` / `rsTxtSearcher_0.3.0_x64.dmg`，均随附同名 `.sha256` 校验文件；OCR 离线包含 Windows x86_64 与 macOS arm64 两份。
+
 ## 2026-12-28 · 0.2.0
 
 在 0.1.0 之后新增的界面与稳定性改进：
