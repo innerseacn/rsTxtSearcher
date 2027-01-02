@@ -248,12 +248,12 @@ fn bundled_roots(app: &AppHandle) -> Vec<PathBuf> {
     roots
 }
 
-/// Deliver every bundled first-party plugin skeleton into the data dir.
-/// Failures are non-fatal diagnostics (the app still starts without plugins).
-pub fn ensure_bundled_plugins(app: &AppHandle, data_dir: &Path) {
-    let dest_root = data_dir.join("plugins");
-    for root in bundled_roots(app) {
-        let Ok(entries) = fs::read_dir(&root) else {
+/// Test-facing skeleton delivery: same skip-uninstalled rule as
+/// [`ensure_bundled_plugins`], but over an explicit list of bundled roots
+/// instead of Tauri resource dirs (unit tests run without an AppHandle).
+pub fn deliver_bundled_plugins(roots: &[PathBuf], dest_root: &Path, cfg: &rstxt_service::config::Config) {
+    for root in roots {
+        let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
         let mut had_plugin = false;
@@ -266,17 +266,30 @@ pub fn ensure_bundled_plugins(app: &AppHandle, data_dir: &Path) {
             let Some(name) = src.file_name() else {
                 continue;
             };
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if cfg.is_uninstalled(name_str) {
+                continue;
+            }
             let dest = dest_root.join(name);
             if let Err(err) = sync_plugin_tree(&src, &dest, false) {
                 eprintln!("bundled plugin {} delivery failed: {err}", src.display());
             }
         }
-        // The first root that contains any plugin is authoritative; the dev
-        // fallback should not overwrite a packaged resource copy.
         if had_plugin {
             break;
         }
     }
+}
+
+/// Deliver every bundled first-party plugin skeleton into the data dir.
+/// Failures are non-fatal diagnostics (the app still starts without plugins).
+/// A plugin listed in `cfg.plugins_uninstalled` is skipped: uninstall is a
+/// persistent state, and re-delivering the skeleton would resurrect a plugin
+/// the user removed.
+pub fn ensure_bundled_plugins(app: &AppHandle, data_dir: &Path, cfg: &rstxt_service::config::Config) {
+    deliver_bundled_plugins(&bundled_roots(app), &data_dir.join("plugins"), cfg);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -694,11 +707,15 @@ pub async fn plugin_bootstrap(
     confirm: bool,
 ) -> Result<BootstrapOut, String> {
     let data_dir = state.data_dir()?;
+    let config_path = state.config_path.clone();
     let windows = cfg!(windows);
     tauri::async_runtime::spawn_blocking(move || {
-        bootstrap_plugin(&data_dir, &id, confirm, windows, Some(&|progress| {
+        let out = bootstrap_plugin(&data_dir, &id, confirm, windows, Some(&|progress| {
             let _ = app.emit("plugin_bootstrap_progress", progress);
-        }))
+        }))?;
+        // A successful bootstrap clears the uninstall marker.
+        clear_uninstalled_marker(&config_path, &id)?;
+        Ok(out)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -787,9 +804,15 @@ pub async fn plugin_import_offline(
     path: String,
 ) -> Result<BootstrapOut, String> {
     let data_dir = state.data_dir()?;
-    tauri::async_runtime::spawn_blocking(move || import_offline_bundle(&data_dir, &id, &path))
-        .await
-        .map_err(|e| e.to_string())?
+    let config_path = state.config_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = import_offline_bundle(&data_dir, &id, &path)?;
+        // A successful reinstall clears the uninstall marker.
+        clear_uninstalled_marker(&config_path, &id)?;
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// #329: result of recognizing old files declared by one plugin. Counts come
@@ -799,6 +822,12 @@ pub struct PluginReextractOut {
     pub indexed: usize,
     pub still_failed: usize,
     pub gone: usize,
+}
+
+/// Result of `plugin_uninstall`: the bytes freed by the deleted plugin tree.
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginUninstallOut {
+    pub freed_bytes: u64,
 }
 
 /// #329: precise old-file recognition for one built-in plugin, launched only
@@ -844,11 +873,93 @@ pub async fn plugin_reextract_old(
     }
 }
 
+/// Uninstall one plugin from the settings page: persistent marker + config
+/// cleanup first, then the directory delete (see [`uninstall_plugin`]). The
+/// caller restarts the service afterwards so the running host drops the
+/// plugin processes and the injected format table; the index is untouched.
+#[tauri::command]
+pub async fn plugin_uninstall(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<PluginUninstallOut, String> {
+    let data_dir = state.data_dir()?;
+    let config_path = state.config_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let freed = uninstall_plugin(&data_dir, &config_path, &id)?;
+        Ok(PluginUninstallOut { freed_bytes: freed })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// #347: clear one plugin's pending-reextract flag after a successful
 /// `reextract_plugin`; the other plugins' flags are left untouched.
 fn clear_pending_reextract(config_path: &Path, id: &str) -> Result<(), String> {
     let mut cfg = rstxt_service::config::load(config_path).map_err(|e| e.to_string())?;
     if !cfg.clear_pending_reextract(id) {
+        return Ok(());
+    }
+    rstxt_service::config::save(&cfg, config_path).map_err(|e| e.to_string())
+}
+
+/// Delete one plugin's directory tree. Returns the freed byte count (best
+/// effort — a file that cannot be stat'd just counts as 0). Directory
+/// deletion failures surface as errors: on Windows a still-running sidecar
+/// holds file handles, and a half-deleted tree must be reported, never
+/// silently accepted.
+pub fn remove_plugin_tree(plugin_dir: &Path) -> Result<u64, String> {
+    if !plugin_dir.exists() {
+        return Ok(0);
+    }
+    let mut freed: u64 = 0;
+    let mut stack = vec![plugin_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                freed += meta.len();
+            }
+        }
+        fs::remove_dir(&dir).map_err(|e| format!("delete {}: {e}", dir.display()))?;
+    }
+    Ok(freed)
+}
+
+/// #323 follow-up: uninstall one plugin completely.
+///
+/// Order: record the persistent marker and drop the config entries first, so
+/// a crash between the steps can never resurrect a half-uninstalled plugin
+/// (skeleton delivery skips marked ids, and the service no longer loads the
+/// entry); then delete the plugin directory. The index is deliberately
+/// untouched — derived text stays searchable and re-recognition is available
+/// after a reinstall (`plugin_reextract_old` / pending-reextract flow).
+/// Returns the freed bytes of the deleted tree.
+pub fn uninstall_plugin(
+    data_dir: &Path,
+    config_path: &Path,
+    id: &str,
+) -> Result<u64, String> {
+    validate_plugin_id(id)?;
+    let plugin_dir = data_dir.join("plugins").join(id);
+    let mut cfg = rstxt_service::config::load(config_path).map_err(|e| e.to_string())?;
+    if !plugin_dir.exists() && !cfg.is_uninstalled(id) {
+        return Err(format!("plugin {id} is not installed"));
+    }
+    cfg.uninstall_plugin(id);
+    rstxt_service::config::save(&cfg, config_path).map_err(|e| e.to_string())?;
+    remove_plugin_tree(&plugin_dir)
+}
+
+/// Reinstalling (online bootstrap or offline import) clears the persistent
+/// uninstall marker so future skeleton deliveries are allowed again.
+fn clear_uninstalled_marker(config_path: &Path, id: &str) -> Result<(), String> {
+    let mut cfg = rstxt_service::config::load(config_path).map_err(|e| e.to_string())?;
+    if !cfg.plugins_uninstalled.remove(id) {
         return Ok(());
     }
     rstxt_service::config::save(&cfg, config_path).map_err(|e| e.to_string())
@@ -1038,6 +1149,108 @@ mod tests {
         let back = rstxt_service::config::load(&path).unwrap();
         assert!(!back.plugins_pending_reextract.contains("ocr-rapidocr"));
         assert!(back.plugins_pending_reextract.contains("other"));
+    }
+
+    /// Uninstall deletes the whole plugin tree (skeleton + runtime), records
+    /// the persistent marker, drops the config entry and the pending flag,
+    /// and leaves other plugins untouched.
+    #[test]
+    fn uninstall_plugin_removes_tree_and_records_marker() {
+        let root = scratch("plugin-uninstall");
+        let data_dir = root.join("data");
+        let config_path = root.join("config.toml");
+        let plugin = data_dir.join("plugins/ocr-rapidocr");
+        write_components(&plugin);
+        fs::create_dir_all(plugin.join("runtime/python/Lib/site-packages")).unwrap();
+        fs::write(plugin.join("runtime/python/Lib/site-packages/x.py"), "x").unwrap();
+        let mut cfg = rstxt_service::config::Config::default();
+        cfg.plugins.insert(
+            "ocr-rapidocr".into(),
+            rstxt_plugins::PluginConfig { enabled: true, options: BTreeMap::new() },
+        );
+        cfg.plugins.insert(
+            "other".into(),
+            rstxt_plugins::PluginConfig { enabled: true, options: BTreeMap::new() },
+        );
+        cfg.plugins_pending_reextract.insert("ocr-rapidocr".into());
+        rstxt_service::config::save(&cfg, &config_path).unwrap();
+
+        let freed = uninstall_plugin(&data_dir, &config_path, "ocr-rapidocr").unwrap();
+        assert!(freed > 0, "deleted tree bytes are reported: {freed}");
+        assert!(!plugin.exists(), "the whole plugin tree is gone");
+
+        let back = rstxt_service::config::load(&config_path).unwrap();
+        assert!(back.is_uninstalled("ocr-rapidocr"));
+        assert!(!back.plugins.contains_key("ocr-rapidocr"));
+        assert!(back.plugins.contains_key("other"));
+        assert!(!back.plugins_pending_reextract.contains("ocr-rapidocr"));
+    }
+
+    /// Uninstalling an id that is neither installed nor marked is an error;
+    /// uninstalling twice (marker present, tree already gone) is idempotent.
+    #[test]
+    fn uninstall_plugin_rejects_unknown_and_is_idempotent() {
+        let root = scratch("plugin-uninstall-idem");
+        let data_dir = root.join("data");
+        let config_path = root.join("config.toml");
+        rstxt_service::config::save(&rstxt_service::config::Config::default(), &config_path).unwrap();
+
+        let err = uninstall_plugin(&data_dir, &config_path, "ghost").unwrap_err();
+        assert_eq!(err, "plugin ghost is not installed");
+
+        fs::create_dir_all(data_dir.join("plugins/ocr-rapidocr")).unwrap();
+        uninstall_plugin(&data_dir, &config_path, "ocr-rapidocr").unwrap();
+        // Second call: marker present, tree gone — must not error.
+        let freed = uninstall_plugin(&data_dir, &config_path, "ocr-rapidocr").unwrap();
+        assert_eq!(freed, 0);
+    }
+
+    /// A marked plugin is skipped by skeleton delivery and re-delivered only
+    /// after the marker is cleared (the reinstall path).
+    #[test]
+    fn bundled_delivery_skips_uninstalled_until_marker_cleared() {
+        let root = scratch("plugin-delivery-skip");
+        let bundled = root.join("bundled");
+        let src = bundled.join("ocr-rapidocr");
+        write_components(&src);
+        let other_src = bundled.join("other-plugin");
+        write_components(&other_src);
+        let dest_root = root.join("data/plugins");
+
+        let mut cfg = rstxt_service::config::Config::default();
+        cfg.plugins_uninstalled.insert("ocr-rapidocr".into());
+        deliver_bundled_plugins(&[bundled.clone()], &dest_root, &cfg);
+        assert!(!dest_root.join("ocr-rapidocr").exists(), "marked plugin is not re-delivered");
+        assert!(dest_root.join("other-plugin").exists(), "unmarked plugin still delivered");
+
+        clear_uninstalled_marker(
+            &root.join("config.toml"),
+            "ocr-rapidocr",
+        )
+        .unwrap();
+        // clear_uninstalled_marker on a config that never had the marker is a
+        // no-op; write the marker-cleared config explicitly for the delivery.
+        let mut cleared = cfg;
+        cleared.plugins_uninstalled.remove("ocr-rapidocr");
+        deliver_bundled_plugins(&[bundled], &dest_root, &cleared);
+        assert!(dest_root.join("ocr-rapidocr").exists(), "delivery resumes after clearing");
+    }
+
+    /// A successful reinstall clears the uninstall marker.
+    #[test]
+    fn reinstall_clears_uninstalled_marker() {
+        let path = scratch("plugin-marker-clear").join("config.toml");
+        let mut cfg = rstxt_service::config::Config::default();
+        cfg.plugins_uninstalled.insert("ocr-rapidocr".into());
+        cfg.plugins_uninstalled.insert("other".into());
+        rstxt_service::config::save(&cfg, &path).unwrap();
+
+        clear_uninstalled_marker(&path, "ocr-rapidocr").unwrap();
+        let back = rstxt_service::config::load(&path).unwrap();
+        assert!(!back.is_uninstalled("ocr-rapidocr"));
+        assert!(back.is_uninstalled("other"), "other markers untouched");
+        // Clearing an absent marker is a no-op.
+        clear_uninstalled_marker(&path, "ocr-rapidocr").unwrap();
     }
 
     #[test]

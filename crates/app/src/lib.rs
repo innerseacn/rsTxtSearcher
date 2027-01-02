@@ -86,6 +86,7 @@ pub fn run() {
             ipc::plugins::plugin_bootstrap,
             ipc::plugins::plugin_import_offline,
             ipc::plugins::plugin_reextract_old,
+            ipc::plugins::plugin_uninstall,
             ipc::system::hotkey_check,
             ipc::system::autostart_get,
             ipc::system::autostart_set,

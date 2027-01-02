@@ -82,7 +82,9 @@ pub fn setup_state(app: &AppHandle) -> Result<(), String> {
     let config_path = data_dir.join("config.toml");
     let cfg = config::load(&config_path).unwrap_or_default();
     // #323: deliver bundled first-party plugin skeletons before service start.
-    plugins::ensure_bundled_plugins(app, &data_dir);
+    // Plugin uninstall is a persistent config marker — without it a manually
+    // deleted directory would be re-delivered on every start.
+    plugins::ensure_bundled_plugins(app, &data_dir, &cfg);
     // Derived-pair pre-flight: an index written by an older build must be
     // wiped before anything opens it (see `schema::DerivedPair::repair_all`).
     // The service repeats the main-library pass in `start_in`; both are no-ops

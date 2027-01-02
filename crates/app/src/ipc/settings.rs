@@ -104,7 +104,7 @@ pub fn plugin_list(
 ) -> Result<Vec<PluginOut>, String> {
     let cfg = config::load(&state.config_path).unwrap_or_default();
     let data_dir = state.data_dir()?;
-    super::plugins::ensure_bundled_plugins(&app, &data_dir);
+    super::plugins::ensure_bundled_plugins(&app, &data_dir, &cfg);
     let plugins_log = data_dir.join("logs").join("plugins.log");
     let discovered = rstxt_plugins::discover(&data_dir.join("plugins"), &plugins_log);
     let stats = state
@@ -221,6 +221,9 @@ fn config_from_payload(payload: &serde_json::Value, old: &Config) -> Result<Conf
     // #347: pending flags are server-owned. The settings form does not send
     // this field, and a direct invoke must not be able to inject or clear it.
     cfg.plugins_pending_reextract = old.plugins_pending_reextract.clone();
+    // Uninstall markers are server-owned too (only `plugin_uninstall` writes
+    // them); the settings form must never drop one by omitting the field.
+    cfg.plugins_uninstalled = old.plugins_uninstalled.clone();
     Ok(cfg)
 }
 

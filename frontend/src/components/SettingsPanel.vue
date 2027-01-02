@@ -182,6 +182,7 @@
               <button v-if="p.bootstrapFailed && !p.busy" type="button" class="set-btn small" @click="onBootstrapClick(p)">{{ tr("pluginBootstrapRetryBtn") }}</button>
               <button v-if="!hideOfflineImport && p.runtime.total > 0 && !p.runtime.ready" type="button" class="set-btn small" :disabled="p.busy" @click="onImportOfflineClick(p)">{{ tr("pluginImportOfflineBtn") }}</button>
               <button v-if="p.runtime.licenses_dir" type="button" class="set-btn small" @click="openPluginLicenses(p)">{{ tr("pluginLicensesBtn") }}</button>
+              <button type="button" class="set-btn small plugin-uninstall-btn" :disabled="p.busy" @click="onUninstallClick(p)">{{ p.busy && uninstalling[p.id] ? tr("pluginUninstalling") : tr("pluginUninstallBtn") }}</button>
             </div>
             <div v-if="p.error" class="set-hint plugin-error">{{ p.error }}</div>
             <details class="pc-details">
@@ -216,6 +217,24 @@
             </details>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="uninstallTarget" class="pu-overlay" @click.self="onUninstallCancel">
+    <div class="pu-dialog" role="dialog" aria-modal="true">
+      <h2 class="pu-title">{{ tr("pluginUninstallTitle", { name: pluginTitle(uninstallTarget) }) }}</h2>
+      <div class="pu-body">{{ tr("pluginUninstallBody") }}</div>
+      <div v-if="uninstallTarget.enabled && uninstallTarget.pendingReextract" class="pu-warn">
+        {{ tr("pluginUninstallPendingWarn") }}
+      </div>
+      <label class="pu-ack">
+        <input type="checkbox" :checked="uninstallAck" @change="onUninstallAckChange" />
+        <span>{{ tr("pluginUninstallAck") }}</span>
+      </label>
+      <div class="pu-actions">
+        <button type="button" class="set-btn" @click="onUninstallCancel">{{ tr("cancelBtn") }}</button>
+        <button type="button" class="set-btn pu-danger" :disabled="!uninstallAck" @click="onUninstallConfirm">{{ tr("pluginUninstallOk") }}</button>
       </div>
     </div>
   </div>
@@ -275,6 +294,40 @@
   position: relative; z-index: 1; margin-left: auto;
   font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap;
 }
+/* Uninstall entry: muted danger tone, same size as the other card actions. */
+.plugin-card .plugin-uninstall-btn { color: var(--danger); border-color: var(--danger); opacity: 0.75; }
+.plugin-card .plugin-uninstall-btn:hover { opacity: 1; background: var(--danger-soft); }
+/* In-app uninstall confirm dialog (方案 A: explicit acknowledgment gate). */
+.pu-overlay {
+  position: fixed; inset: 0; z-index: 60; display: flex;
+  align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+.pu-dialog {
+  width: 480px; max-width: calc(100vw - 48px); max-height: calc(100vh - 48px);
+  overflow: auto; padding: var(--sp-4);
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-md);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18);
+}
+.pu-title { margin: 0 0 var(--sp-3); font-size: var(--fs-lg); }
+.pu-body {
+  white-space: pre-line; font-size: var(--fs-sm); line-height: 1.6;
+  color: var(--fg); margin-bottom: var(--sp-3);
+}
+.pu-warn {
+  background: var(--warn-soft); border-left: 3px solid var(--warn);
+  padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm);
+  font-size: var(--fs-sm); color: var(--warn); margin-bottom: var(--sp-3);
+}
+.pu-ack {
+  display: flex; align-items: flex-start; gap: var(--sp-2);
+  font-size: var(--fs-sm); cursor: pointer; margin-bottom: var(--sp-3);
+}
+.pu-ack input { margin-top: 2px; }
+.pu-actions { display: flex; justify-content: flex-end; gap: var(--sp-2); }
+.set-btn.pu-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.set-btn.pu-danger:hover { filter: brightness(1.08); color: #fff; }
+.set-btn.pu-danger:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
 </style>
 
 <script setup lang="ts">
@@ -305,6 +358,7 @@ import {
   pluginImportOffline,
   pluginList,
   pluginReextractOld,
+  pluginUninstall,
   pointerStatus as fetchPointerStatus,
   relocateStorage,
   restartApp,
@@ -362,6 +416,9 @@ type PluginForm = {
   envOsMismatch: boolean; envArchMismatch: boolean; envSystemPdfRendererRequired: boolean;
   pendingReextract: boolean; reindexing: boolean;
 };
+
+/** Per-plugin uninstall in-flight flag (drives the button label). */
+const uninstalling = reactive<Record<string, boolean>>({});
 
 const loading = ref(true);
 const errorText = ref("");
@@ -666,6 +723,56 @@ async function openPluginLicenses(p: PluginForm): Promise<void> {
     // ignore
   }
 }
+// Uninstall (方案 A): an in-app confirm dialog that spells out what is
+// deleted and what is kept, with an explicit acknowledgment gate — the
+// confirm button stays disabled until the user ticks it. Pending recognition
+// is warned about inside the same dialog. After success the card is removed,
+// the settings reload so the backend-saved state (marker + dropped entry) is
+// reflected, and the freed-bytes banner shows.
+const uninstallAck = ref(false);
+const uninstallTarget = ref<PluginForm | null>(null);
+
+function onUninstallClick(p: PluginForm): void {
+  if (p.busy || uninstalling[p.id]) return;
+  uninstallTarget.value = p;
+  uninstallAck.value = false;
+}
+
+function onUninstallAckChange(e: Event): void {
+  uninstallAck.value = (e.target as HTMLInputElement).checked;
+}
+
+function onUninstallCancel(): void {
+  uninstallTarget.value = null;
+  uninstallAck.value = false;
+}
+
+async function onUninstallConfirm(): Promise<void> {
+  const p = uninstallTarget.value;
+  if (!p || !uninstallAck.value) return;
+  const name = pluginTitle(p);
+  uninstallTarget.value = null;
+  uninstallAck.value = false;
+  uninstalling[p.id] = true;
+  p.busy = true;
+  p.error = "";
+  try {
+    const res = await pluginUninstall(p.id);
+    await load({
+      savedMsg: tr("pluginUninstallDone", { name, size: formatBytes(res.freed_bytes) }),
+    });
+  } catch (e) {
+    p.error = tr("pluginUninstallFailed") + String(e);
+  } finally {
+    uninstalling[p.id] = false;
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB";
+  if (bytes >= 1024) return (bytes / 1024).toFixed(0) + " KB";
+  return bytes + " B";
+}
 
 function buildNext(): Config {
   const base = cfg.value;
@@ -940,7 +1047,7 @@ async function changeStoragePath(): Promise<void> {
   }
 }
 
-async function load(opts?: { saved?: boolean; plan?: ConsequencePlan; focusPlugins?: boolean }): Promise<void> {
+async function load(opts?: { saved?: boolean; plan?: ConsequencePlan; focusPlugins?: boolean; savedMsg?: string }): Promise<void> {
   loading.value = true;
   errorText.value = "";
   savedMsg.value = "";
@@ -1017,7 +1124,10 @@ async function load(opts?: { saved?: boolean; plan?: ConsequencePlan; focusPlugi
       void nextTick(() => jumpToSection("sec-plugins"));
     }
     initialJson.value = JSON.stringify(buildNext());
-    if (opts?.saved) savedMsg.value = tr(savedTipKey(opts.plan));
+    // Uninstall confirmation wins over the save tip: the reload is driven by
+    // the uninstall itself, not by a settings save.
+    if (opts?.savedMsg) savedMsg.value = opts.savedMsg;
+    else if (opts?.saved) savedMsg.value = tr(savedTipKey(opts.plan));
     loading.value = false;
     void nextTick(updateSpy);
     void dataDir().then((d) => { dataDirValue.value = d; }).catch(() => { dataDirValue.value = "?"; });

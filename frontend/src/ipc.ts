@@ -238,6 +238,16 @@ export const pluginImportOffline = (
   path: string,
 ): Promise<PluginBootstrapResult> => invoke("plugin_import_offline", { id, path });
 
+/** Bytes freed by `pluginUninstall` (deleted plugin tree). */
+export interface PluginUninstallOut {
+  freed_bytes: number;
+}
+
+/** Uninstall one plugin: persistent marker + config cleanup + directory
+ *  delete. The index is untouched; reinstalling restores the plugin. */
+export const pluginUninstall = (id: string): Promise<PluginUninstallOut> =>
+  invoke("plugin_uninstall", { id });
+
 /** wire 转 domain 的唯一发生点：投影与 state 都不再接触 snake_case DTO。 */
 export async function search(req: SearchReq): Promise<ResultInput> {
   const wire = await invoke<SearchOutWire>("search", { req });
